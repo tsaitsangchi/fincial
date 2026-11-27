@@ -332,6 +332,34 @@ pub struct RiskModelRow {
     pub spec: String,
 }
 
+/// 個股外資持股（證交所／櫃買中心每日公布）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct StockShareholding {
+    pub stock_id: String,
+    pub date: NaiveDate,
+    /// 外資持有股數
+    pub foreign_shares: i64,
+    /// 外資持股比例（%）
+    pub foreign_ratio: f64,
+    /// 發行股數
+    pub shares_issued: i64,
+    /// 外資投資上限比例（%）
+    pub foreign_limit_ratio: f64,
+}
+
+/// 個股的一般數值序列（財報、借券、當沖、股利政策等）中的一個點。
+///
+/// `series` 格式為 `來源:欄位`（例如 `fs:EPS`、`sbl:balance`）。`available` 是可以開始
+/// 使用的日期：每日資料等於 `date`；季報為法定公布期限。
+#[derive(Debug, Clone, PartialEq)]
+pub struct StockSeriesPoint {
+    pub stock_id: String,
+    pub series: String,
+    pub date: NaiveDate,
+    pub available: NaiveDate,
+    pub value: f64,
+}
+
 /// 解析 `YYYY-MM-DD`。
 pub fn parse_date(s: &str) -> Result<NaiveDate, chrono::ParseError> {
     NaiveDate::from_str(s)

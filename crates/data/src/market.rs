@@ -130,6 +130,20 @@ pub const MARKET_SPECS: &[SeriesSpec] = &[
         ],
         positive_only: false,
     },
+    // 台指選擇權三大法人：買權／賣權的多空成交量與未平倉量
+    SeriesSpec {
+        prefix: "opt_inst",
+        dataset: "TaiwanOptionInstitutionalInvestors",
+        data_id: Some("TXO"),
+        entity_fields: &["option_id", "call_put", "institutional_investors"],
+        value_fields: &[
+            "long_deal_volume",
+            "short_deal_volume",
+            "long_open_interest_balance_volume",
+            "short_open_interest_balance_volume",
+        ],
+        positive_only: false,
+    },
     // 美股（日期為美國交易日）
     us("^GSPC"),
     us("^IXIC"),

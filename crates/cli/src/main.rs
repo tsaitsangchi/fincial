@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+mod decide;
 mod risk;
 mod stocks;
 
@@ -68,6 +69,15 @@ enum Command {
         #[arg(long)]
         model_version: Option<String>,
     },
+    /// 決策建議（不預測方向）：分散程度、每檔權重、整體風險與建議持股比例
+    Decide {
+        /// 目標年化波動（0.15 = 15%）
+        #[arg(long, default_value_t = 0.15)]
+        target_vol: f64,
+        /// 自己的持股或候選股，逗號分隔（例如 2330,2454,3105）；不指定時以整個選股範圍示範
+        #[arg(long, value_delimiter = ',')]
+        holdings: Vec<String>,
+    },
     /// 顯示資料庫各資料表筆數
     Status,
 }
@@ -100,11 +110,23 @@ enum SyncCommand {
         #[arg(long)]
         wait: bool,
     },
-    /// 候選池股票的除權息、法人、融資融券、本益比、月營收、減資，以及全市場分割
+    /// 台指選擇權與台指期的每日加總（成交量、未平倉量、近月收盤），一次一個月
+    Options {
+        #[arg(long, default_value = "2005-01-01")]
+        start: NaiveDate,
+        /// 額度用完時等待後自動繼續
+        #[arg(long)]
+        wait: bool,
+    },
+    /// 候選池股票的除權息、法人、融資融券、本益比、月營收、減資、外資持股，以及全市場分割
     Universe {
         /// 只同步最新一期選股範圍（每日更新用，含日 K）；預設為歷史上曾入選的全部股票
         #[arg(long)]
         current: bool,
+        /// 只同步某一種資料：dividend、institutional、margin、valuation、revenue、
+        /// capital-reduction、shareholding、price
+        #[arg(long)]
+        only: Option<String>,
         #[arg(long, default_value = stocks::DEFAULT_START)]
         start: NaiveDate,
         /// 額度用完時等待後自動繼續，而不是停止
@@ -146,15 +168,17 @@ async fn main() -> Result<()> {
                 SyncCommand::AllPrices { start, wait } => {
                     stocks::sync_all_prices(&client, &mut store, start, taiwan_today(), wait).await?
                 }
-                SyncCommand::Universe { current, start, wait } => {
-                    stocks::sync_universe(&client, &mut store, current, start, taiwan_today(), wait)
+                SyncCommand::Universe { current, only, start, wait } => {
+                    stocks::sync_universe(&client, &mut store, current, only.as_deref(), start, taiwan_today(), wait)
                         .await?
                 }
+                SyncCommand::Options { start, wait } => stocks::sync_options(&client, &mut store, start, taiwan_today(), wait).await?,
             }
         }
         Command::Universe { size, pool, window } => stocks::build_universe(&mut store, size, pool, window)?,
         Command::StockFeatures => stocks::build_stock_panel(&mut store)?,
         Command::Risk { model_version } => risk::report(&mut store, model_version.as_deref())?,
+        Command::Decide { target_vol, holdings } => decide::report(&store, target_vol, &holdings)?,
         Command::MarketFeatures { horizons, csv } => market_features(&mut store, &horizons, csv.as_deref())?,
         Command::Series { filter } => {
             let catalog = store.series_catalog()?;
@@ -206,6 +230,22 @@ async fn sync_market(
             Err(e) => {
                 eprintln!("{} 失敗：{e}", spec.label());
                 failed.push(spec.label());
+            }
+        }
+    }
+    for futures in [false, true] {
+        let label = if futures { "台指期加總" } else { "台指選擇權加總" };
+        let from = start.max(OPTIONS_START);
+        let result = if futures {
+            fincial_data::options::sync_futures_aggregates(client, store, from, today, |_, _, _| {}).await
+        } else {
+            fincial_data::options::sync_option_aggregates(client, store, from, today, |_, _, _| {}).await
+        };
+        match result {
+            Ok(r) => print_report(label, &r),
+            Err(e) => {
+                eprintln!("{label}失敗：{e}（可用 fincial sync options --wait 補齊）");
+                failed.push(label.into());
             }
         }
     }
@@ -275,6 +315,9 @@ fn market_features(
     }
     Ok(())
 }
+
+/// 台指選擇權加總的預設起始日。
+const OPTIONS_START: NaiveDate = NaiveDate::from_ymd_opt(2005, 1, 1).unwrap();
 
 /// 台灣時間（UTC+8）的今天，避免系統時區造成日期差一天。
 fn taiwan_today() -> NaiveDate {

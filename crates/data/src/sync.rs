@@ -11,6 +11,7 @@ use fincial_storage::{StockStorage, Storage, StorageError};
 use crate::finmind::{self, FinMindClient, FinMindError};
 use crate::market::SeriesSpec;
 use crate::stock;
+use crate::stock_series::{self, StockSeriesSpec};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
@@ -157,18 +158,49 @@ pub enum StockDataset {
     Valuation,
     Revenue,
     CapitalReduction,
+    Shareholding,
+    /// 存在 `stock_series` 的一般數值序列（財報、借券、當沖…）
+    Series(&'static StockSeriesSpec),
 }
 
 impl StockDataset {
     /// 選股範圍內的股票需要的全部資料集（日 K 另外處理）。
-    pub const DETAIL: [StockDataset; 6] = [
+    pub const DETAIL: [StockDataset; 15] = [
         StockDataset::Dividend,
         StockDataset::Institutional,
         StockDataset::Margin,
         StockDataset::Valuation,
         StockDataset::Revenue,
         StockDataset::CapitalReduction,
+        StockDataset::Shareholding,
+        StockDataset::Series(&stock_series::FINANCIALS),
+        StockDataset::Series(&stock_series::BALANCE_SHEET),
+        StockDataset::Series(&stock_series::CASH_FLOW),
+        StockDataset::Series(&stock_series::DIVIDEND_POLICY),
+        StockDataset::Series(&stock_series::DAY_TRADING),
+        StockDataset::Series(&stock_series::LENDING),
+        StockDataset::Series(&stock_series::SBL_BALANCE),
+        StockDataset::Series(&stock_series::SHORT_SUSPENSION),
     ];
+
+    /// 命令列用的名稱。
+    pub fn key(self) -> &'static str {
+        match self {
+            StockDataset::Price => "price",
+            StockDataset::Dividend => "dividend",
+            StockDataset::Institutional => "institutional",
+            StockDataset::Margin => "margin",
+            StockDataset::Valuation => "valuation",
+            StockDataset::Revenue => "revenue",
+            StockDataset::CapitalReduction => "capital-reduction",
+            StockDataset::Shareholding => "shareholding",
+            StockDataset::Series(spec) => spec.key,
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        [StockDataset::Price].into_iter().chain(Self::DETAIL).find(|d| d.key() == key)
+    }
 
     pub fn dataset(self) -> &'static str {
         match self {
@@ -179,6 +211,8 @@ impl StockDataset {
             StockDataset::Valuation => stock::DATASET_VALUATION,
             StockDataset::Revenue => stock::DATASET_REVENUE,
             StockDataset::CapitalReduction => stock::DATASET_CAPITAL_REDUCTION,
+            StockDataset::Shareholding => stock::DATASET_SHAREHOLDING,
+            StockDataset::Series(spec) => spec.dataset,
         }
     }
 
@@ -191,6 +225,8 @@ impl StockDataset {
             StockDataset::Valuation => "本益比",
             StockDataset::Revenue => "月營收",
             StockDataset::CapitalReduction => "減資",
+            StockDataset::Shareholding => "外資持股",
+            StockDataset::Series(spec) => spec.label,
         }
     }
 }
@@ -212,6 +248,13 @@ pub async fn sync_stock_dataset(
     let last = store.last_synced(dataset, stock_id)?;
     if let (Some(delisted), Some(last)) = (delisted_on, last)
         && last >= delisted
+    {
+        return Ok(SyncReport::up_to_date(dataset, stock_id, Some(last)));
+    }
+    // 低頻資料（季報、股利政策）：距上次資料日期太近時不請求
+    if let (StockDataset::Series(spec), Some(last)) = (ds, last)
+        && spec.min_gap_days > 0
+        && (today - last).num_days() < spec.min_gap_days
     {
         return Ok(SyncReport::up_to_date(dataset, stock_id, Some(last)));
     }
@@ -248,6 +291,15 @@ pub async fn sync_stock_dataset(
                 NaiveDate::from_ymd_opt(r.year, r.month, 1)?.checked_add_months(chrono::Months::new(1))
             });
             (store.upsert_monthly_revenue(&v)?, marks.max())
+        }
+        StockDataset::Series(spec) => {
+            let rows: Vec<stock_series::Row> = client.fetch(spec.dataset, Some(stock_id), Some(start), Some(end)).await?;
+            let points = spec.to_points(stock_id, &rows)?;
+            (store.upsert_stock_series(&points)?, points.iter().map(|p| p.date).max())
+        }
+        StockDataset::Shareholding => {
+            let v = client.stock_shareholding(stock_id, start, end).await?;
+            (store.upsert_stock_shareholding(&v)?, v.iter().map(|x| x.date).max())
         }
         StockDataset::CapitalReduction => {
             let v = client.capital_reductions(stock_id, start, end).await?;

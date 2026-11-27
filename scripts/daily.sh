@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 每日更新：同步資料 → 重算特徵 → 風險報告（Rust 推論，寫入 risk_predictions）。
+# 每日更新：同步資料 → 重算特徵 → 風險報告（Rust 推論，寫入 risk_predictions）→ 決策建議。
 # 模型超過 30 天沒有重新訓練時，自動用 Python 重新訓練並檢查 Rust/Python 一致性。
 # 免費版 FinMind 額度下，個股同步約需 1 小時；建議在晚上或隔天早上執行。
 set -euo pipefail
@@ -26,6 +26,12 @@ if [[ -z "$trained" ]] || (( ( $(date +%s) - $(date -d "$trained" +%s) ) / 86400
 fi
 
 $FINCIAL risk | tee "data/risk_report_$(date +%F).txt"
+
+# 決策建議：設定 FINCIAL_HOLDINGS（例如 2330,2454,2317）與 FINCIAL_TARGET_VOL（預設 0.15）
+if [[ -n "${FINCIAL_HOLDINGS:-}" ]]; then
+  $FINCIAL decide --holdings "$FINCIAL_HOLDINGS" --target-vol "${FINCIAL_TARGET_VOL:-0.15}" \
+    | tee "data/decision_$(date +%F).txt"
+fi
 
 # 每週一評估紙上交易紀錄
 if [[ $(date +%u) == 1 ]]; then

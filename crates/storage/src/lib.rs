@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 use fincial_core::{
     CorporateAction, DailyBar, Delisting, DividendEvent, FeatureSetInfo, FeatureValue,
     MonthlyRevenue, RiskModelRow, RiskPrediction, Security, SeriesInfo, SeriesPoint, StockInstitutional, StockMargin, StockPanelRow,
-    StockValuation, UniverseMember,
+    StockSeriesPoint, StockShareholding, StockValuation, UniverseMember,
 };
 
 mod sqlite;
@@ -62,6 +62,18 @@ pub trait StockStorage: Storage {
     fn replace_universe(&mut self, members: &[UniverseMember]) -> Result<usize>;
     /// 依調整日、名次排序。
     fn universe(&self) -> Result<Vec<UniverseMember>>;
+
+    fn upsert_stock_shareholding(&mut self, items: &[StockShareholding]) -> Result<usize>;
+    fn stock_shareholding(
+        &self,
+        stock_id: &str,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Result<Vec<StockShareholding>>;
+
+    fn upsert_stock_series(&mut self, items: &[StockSeriesPoint]) -> Result<usize>;
+    /// 某檔股票、`series` 以 `prefix` 開頭的全部點，依序列名稱、日期排序。
+    fn stock_series(&self, stock_id: &str, prefix: &str) -> Result<Vec<StockSeriesPoint>>;
 
     /// 整組取代個股面板（`stock_panel` 資料表依 `info.columns` 重建）。
     /// 欄位名稱只能包含小寫英文、數字與底線。

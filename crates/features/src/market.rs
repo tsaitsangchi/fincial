@@ -19,7 +19,7 @@ pub const DEFAULT_HORIZON: usize = 10;
 pub const FEATURE_SET: &str = "market";
 /// 特徵公式版本。修改任何特徵的計算方式（名稱不變）時要遞增，
 /// 讓讀取端知道資料庫裡的特徵是哪一版公式算出來的。
-pub const FEATURE_VERSION: u32 = 2; // v2：加入技術指標（ta_*）
+pub const FEATURE_VERSION: u32 = 3; // v3：加入台指選擇權 Put/Call 與外資選擇權部位
 
 /// 交易日曆所用的指數。
 const CALENDAR_ID: &str = "TAIEX";
@@ -73,6 +73,14 @@ pub const SERIES_IDS: &[&str] = &[
     "fx:JPY:cash_buy",
     "fx:KRW:cash_buy",
     "fx:CNY:cash_buy",
+    "opt:TXO:call_volume",
+    "opt:TXO:put_volume",
+    "opt:TXO:call_oi",
+    "opt:TXO:put_oi",
+    "opt_inst:TXO:買權:外資:long_open_interest_balance_volume",
+    "opt_inst:TXO:買權:外資:short_open_interest_balance_volume",
+    "opt_inst:TXO:賣權:外資:long_open_interest_balance_volume",
+    "opt_inst:TXO:賣權:外資:short_open_interest_balance_volume",
 ];
 
 /// 特徵計算的輸入，全部載入記憶體。
@@ -287,6 +295,26 @@ pub fn market_features(inp: &MarketInputs, horizon: usize) -> FeatureTable {
         ("cal_month", inp.calendar.iter().map(|d| Some(f64::from(d.month()))).collect()),
         ("cal_tdom", trading_day_of_month(&inp.calendar)),
     ];
+
+    // 台指選擇權：Put/Call 比（成交量、未平倉量）與外資在買權、賣權的淨未平倉（萬口）
+    let opt = |f: &str| inp.tw(&format!("opt:TXO:{f}"));
+    let (call_vol, put_vol, call_oi, put_oi) = (opt("call_volume"), opt("put_volume"), opt("call_oi"), opt("put_oi"));
+    let pc_oi = ops::zip_with(&put_oi, &call_oi, |p, c| p / c);
+    let foreign_opt = |side: &str| {
+        let id = |f: &str| format!("opt_inst:TXO:{side}:外資:{f}_open_interest_balance_volume");
+        ops::map(&ops::zip_with(&inp.tw(&id("long")), &inp.tw(&id("short")), |l, s| l - s), |x| x / 10_000.0)
+    };
+    let (foreign_call, foreign_put) = (foreign_opt("買權"), foreign_opt("賣權"));
+    features.extend([
+        ("opt_pc_volume_5", ops::rolling_ratio(&put_vol, &call_vol, 5)),
+        ("opt_pc_volume_20", ops::rolling_ratio(&put_vol, &call_vol, 20)),
+        ("opt_pc_oi", pc_oi.clone()),
+        ("opt_pc_oi_chg_5", ops::diff(&pc_oi, 5)),
+        ("opt_foreign_net_call_oi", foreign_call.clone()),
+        ("opt_foreign_net_put_oi", foreign_put.clone()),
+        // 外資選擇權偏多程度：買權淨多單 − 賣權淨多單
+        ("opt_foreign_bias", ops::zip_with(&foreign_call, &foreign_put, |c, p| c - p)),
+    ]);
 
     // 技術指標：以加權指數（價格指數）的開高低收計算
     let px = |f: fn(&DailyBar) -> Decimal| -> Col { inp.taiex.iter().map(|b| Some(decimal::to_f64(f(b)))).collect() };

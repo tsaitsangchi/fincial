@@ -210,6 +210,29 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (model_version, name)
     ) STRICT, WITHOUT ROWID;
     "#,
+    // v8：個股外資持股
+    r#"
+    CREATE TABLE stock_shareholding (
+        stock_id            TEXT    NOT NULL,
+        date                TEXT    NOT NULL,
+        foreign_shares      INTEGER NOT NULL,
+        foreign_ratio       REAL    NOT NULL,   -- %
+        shares_issued       INTEGER NOT NULL,
+        foreign_limit_ratio REAL    NOT NULL,   -- %
+        PRIMARY KEY (stock_id, date)
+    ) STRICT, WITHOUT ROWID;
+    "#,
+    // v9：個股一般數值序列（財報、借券、當沖、股利政策…）
+    r#"
+    CREATE TABLE stock_series (
+        stock_id  TEXT NOT NULL,
+        series    TEXT NOT NULL,          -- 來源:欄位，例如 fs:EPS
+        date      TEXT NOT NULL,          -- 資料所屬日期（季報為季末）
+        available TEXT NOT NULL,          -- 可以開始使用的日期
+        value     REAL NOT NULL,
+        PRIMARY KEY (stock_id, series, date)
+    ) STRICT, WITHOUT ROWID;
+    "#,
 ];
 
 pub struct SqliteStorage {

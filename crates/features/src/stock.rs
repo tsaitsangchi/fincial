@@ -10,7 +10,7 @@ use chrono::NaiveDate;
 use fincial_core::tw::{SecurityKind, limit_ratio, price_limits};
 use fincial_core::{
     CorporateAction, DailyBar, DividendEvent, MonthlyRevenue, StockInstitutional, StockMargin,
-    StockValuation, decimal,
+    StockShareholding, StockValuation, decimal,
 };
 use fincial_storage::{StockStorage, Storage};
 use rust_decimal::Decimal;
@@ -38,6 +38,7 @@ pub struct StockInputs {
     pub margin: Vec<StockMargin>,
     pub valuation: Vec<StockValuation>,
     pub revenue: Vec<MonthlyRevenue>,
+    pub shareholding: Vec<StockShareholding>,
 }
 
 impl StockInputs {
@@ -51,6 +52,7 @@ impl StockInputs {
             margin: store.stock_margin(stock_id, None, None)?,
             valuation: store.stock_valuation(stock_id, None, None)?,
             revenue: store.monthly_revenue(stock_id)?,
+            shareholding: store.stock_shareholding(stock_id, None, None)?,
         })
     }
 
@@ -65,6 +67,7 @@ impl StockInputs {
             margin: self.margin.iter().filter(|x| x.date <= end).cloned().collect(),
             valuation: self.valuation.iter().filter(|x| x.date <= end).cloned().collect(),
             revenue: self.revenue.iter().filter(|x| x.published <= end).cloned().collect(),
+            shareholding: self.shareholding.iter().filter(|x| x.date <= end).cloned().collect(),
         }
     }
 }
@@ -196,6 +199,8 @@ pub const FEATURE_NAMES: &[&str] = &[
     "trust_streak", "margin_chg_5", "margin_chg_20", "short_chg_20", "short_margin_ratio", "margin_util",
     "shortable", "ep", "is_loss", "bp", "dividend_yield", "rev_yoy", "rev_yoy_3m", "rev_mom", "rev_accel",
     "rev_days_since",
+    // 外資持股比例（%）與變化（百分點）
+    "foreign_ratio", "foreign_ratio_chg_5", "foreign_ratio_chg_20", "foreign_ratio_chg_60",
     // 技術指標（以還原後的開高低收計算）
     "ta_rsi_6", "ta_rsi_12", "ta_rsi_20", "ta_rsi_40", "ta_k_9", "ta_d_9", "ta_kd_diff_9", "ta_k_40",
     "ta_kd_diff_40", "ta_macd_hist", "ta_boll_b_20", "ta_boll_b_60", "ta_willr_14",
@@ -258,6 +263,13 @@ pub fn stock_features(calendar: &[NaiveDate], market_return: &[Option<f64>], inp
         ("rev_accel", rev.accel),
         ("rev_days_since", rev.days_since),
     ];
+    let ratio = ops::align_asof(calendar, &inp.shareholding.iter().map(|x| (x.date, x.foreign_ratio)).collect::<Vec<_>>(), false, MAX_GAP_DAILY);
+    cols.extend([
+        ("foreign_ratio", ratio.clone()),
+        ("foreign_ratio_chg_5", ops::diff(&ratio, 5)),
+        ("foreign_ratio_chg_20", ops::diff(&ratio, 20)),
+        ("foreign_ratio_chg_60", ops::diff(&ratio, 60)),
+    ]);
     // 技術指標：停牌日沿用前值，避免視窗型指標整段消失
     cols.extend(crate::indicators::indicator_set(&ops::ffill(&adj.adj_high), &ops::ffill(&adj.adj_low), tr));
     debug_assert_eq!(cols.iter().map(|c| c.0).collect::<Vec<_>>(), FEATURE_NAMES);

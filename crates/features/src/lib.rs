@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use chrono::NaiveDate;
 use fincial_core::{FeatureSetInfo, FeatureValue};
 
+pub mod decision;
 pub mod indicators;
 pub mod market;
 pub mod ops;

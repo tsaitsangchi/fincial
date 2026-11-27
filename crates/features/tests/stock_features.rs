@@ -5,7 +5,7 @@ use std::str::FromStr;
 use chrono::{Datelike, Days, NaiveDate, Weekday};
 use fincial_core::{
     CorporateAction, CorporateActionKind, DailyBar, DividendEvent, DividendKind, MonthlyRevenue,
-    StockInstitutional, StockMargin, StockValuation, decimal,
+    StockInstitutional, StockMargin, StockShareholding, StockValuation, decimal,
 };
 use fincial_features::stock::{FEATURE_NAMES, StockInputs, adjust, forward_open_returns, stock_features};
 use rust_decimal::Decimal;
@@ -164,6 +164,14 @@ fn synthetic() -> (Vec<NaiveDate>, Vec<Option<f64>>, StockInputs) {
             short_balance: (rnd() * 500.0) as i64,
             short_limit: if i % 200 < 10 { 0 } else { 50_000 },
             ..Default::default()
+        });
+        inp.shareholding.push(StockShareholding {
+            stock_id: id.into(),
+            date: *date,
+            foreign_shares: 1_000_000,
+            foreign_ratio: 30.0 + rnd() * 5.0,
+            shares_issued: 3_000_000,
+            foreign_limit_ratio: 100.0,
         });
         inp.valuation.push(StockValuation {
             stock_id: id.into(),

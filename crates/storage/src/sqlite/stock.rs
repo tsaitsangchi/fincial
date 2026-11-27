@@ -3,7 +3,7 @@
 use chrono::NaiveDate;
 use fincial_core::{
     CorporateAction, FeatureSetInfo, CorporateActionKind, MonthlyRevenue, StockInstitutional, StockMargin,
-    StockPanelRow, StockValuation, UniverseMember, decimal,
+    StockPanelRow, StockSeriesPoint, StockShareholding, StockValuation, UniverseMember, decimal,
 };
 use rusqlite::{Params, Row, params};
 
@@ -273,6 +273,57 @@ impl StockStorage for SqliteStorage {
         )
     }
 
+    fn upsert_stock_shareholding(&mut self, items: &[StockShareholding]) -> Result<usize> {
+        self.upsert_each(
+            "INSERT OR REPLACE INTO stock_shareholding
+             (stock_id, date, foreign_shares, foreign_ratio, shares_issued, foreign_limit_ratio)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            items,
+            |s, x| {
+                s.execute(params![x.stock_id, date_str(x.date), x.foreign_shares, x.foreign_ratio, x.shares_issued, x.foreign_limit_ratio])
+            },
+        )
+    }
+
+    fn stock_shareholding(
+        &self,
+        stock_id: &str,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Result<Vec<StockShareholding>> {
+        self.query_all(
+            &format!(
+                "SELECT stock_id, date, foreign_shares, foreign_ratio, shares_issued, foreign_limit_ratio
+                 FROM stock_shareholding WHERE {RANGE} ORDER BY date"
+            ),
+            params![stock_id, from.map(date_str), to.map(date_str)],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |(stock_id, date, foreign_shares, foreign_ratio, shares_issued, foreign_limit_ratio)| {
+                Ok(StockShareholding { stock_id, date: parse_date(&date)?, foreign_shares, foreign_ratio, shares_issued, foreign_limit_ratio })
+            },
+        )
+    }
+
+    fn upsert_stock_series(&mut self, items: &[StockSeriesPoint]) -> Result<usize> {
+        self.upsert_each(
+            "INSERT OR REPLACE INTO stock_series (stock_id, series, date, available, value) VALUES (?1, ?2, ?3, ?4, ?5)",
+            items,
+            |s, x| s.execute(params![x.stock_id, x.series, date_str(x.date), date_str(x.available), x.value]),
+        )
+    }
+
+    fn stock_series(&self, stock_id: &str, prefix: &str) -> Result<Vec<StockSeriesPoint>> {
+        self.query_all(
+            "SELECT stock_id, series, date, available, value FROM stock_series
+             WHERE stock_id = ?1 AND substr(series, 1, length(?2)) = ?2 ORDER BY series, date",
+            params![stock_id, prefix],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get(4)?)),
+            |(stock_id, series, date, available, value)| {
+                Ok(StockSeriesPoint { stock_id, series, date: parse_date(&date)?, available: parse_date(&available)?, value })
+            },
+        )
+    }
+
     fn replace_stock_panel(&mut self, info: &FeatureSetInfo, rows: &[StockPanelRow]) -> Result<usize> {
         let valid = |c: &str| !c.is_empty() && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
         if let Some(bad) = info.columns.iter().find(|c| !valid(c)) {
@@ -403,5 +454,27 @@ mod tests {
         assert_eq!(s.feature_set_info("stock").unwrap().unwrap().columns, vec!["ret_20".to_string()]);
         assert!(s.replace_stock_panel(&info(&["Bad-Name"]), &[]).is_err());
         assert!(s.replace_stock_panel(&info(&["a"]), &[row("2330", vec![])]).is_err());
+    }
+
+    #[test]
+    fn shareholding_roundtrip() {
+        let mut s = SqliteStorage::open_in_memory().unwrap();
+        let x = StockShareholding { stock_id: "2330".into(), date: d("2026-11-26"), foreign_shares: 18_000_000_000, foreign_ratio: 69.5, shares_issued: 25_930_000_000, foreign_limit_ratio: 100.0 };
+        s.upsert_stock_shareholding(std::slice::from_ref(&x)).unwrap();
+        s.upsert_stock_shareholding(std::slice::from_ref(&x)).unwrap();
+        assert_eq!(s.stock_shareholding("2330", None, None).unwrap(), vec![x]);
+        assert!(s.stock_shareholding("2330", Some(d("2026-11-27")), None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stock_series_prefix_query() {
+        let mut s = SqliteStorage::open_in_memory().unwrap();
+        let p = |series: &str, date: &str, avail: &str, v: f64| StockSeriesPoint { stock_id: "2330".into(), series: series.into(), date: d(date), available: d(avail), value: v };
+        s.upsert_stock_series(&[p("fs:EPS", "2026-06-30", "2026-08-14", 15.0), p("fs:EPS", "2026-03-31", "2026-05-15", 13.9), p("sbl:balance", "2026-11-26", "2026-11-26", 1e6)]).unwrap();
+        let fs = s.stock_series("2330", "fs:").unwrap();
+        assert_eq!(fs.len(), 2);
+        assert_eq!((fs[0].date, fs[0].available), (d("2026-03-31"), d("2026-05-15")));
+        assert_eq!(s.stock_series("2330", "sbl:").unwrap().len(), 1);
+        assert!(s.stock_series("2317", "fs:").unwrap().is_empty());
     }
 }

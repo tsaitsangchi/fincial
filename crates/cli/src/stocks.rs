@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use fincial_data::stock::is_common_stock_id;
 use fincial_data::sync::{self, StockDataset};
@@ -160,6 +160,7 @@ pub async fn sync_universe(
     client: &FinMindClient,
     store: &mut SqliteStorage,
     current: bool,
+    only: Option<&str>,
     start: NaiveDate,
     today: NaiveDate,
     wait: bool,
@@ -189,10 +190,11 @@ pub async fn sync_universe(
         })
         .collect();
 
-    let mut datasets = StockDataset::DETAIL.to_vec();
-    if current {
-        datasets.insert(0, StockDataset::Price);
-    }
+    let datasets = match only {
+        Some(key) => vec![StockDataset::from_key(key).with_context(|| format!("未知的資料種類 {key}"))?],
+        None if current => std::iter::once(StockDataset::Price).chain(StockDataset::DETAIL).collect(),
+        None => StockDataset::DETAIL.to_vec(),
+    };
     let scope = if current { format!("最新一期（{latest}）候選池") } else { "歷史上曾進入候選池".into() };
     println!("{scope}的股票 {} 檔 × {} 個資料集", targets.len(), datasets.len());
 
@@ -247,6 +249,42 @@ impl DataDates {
             && recent(&self.institutional, RECENT_DAILY_DAYS)
             && recent(&self.revenue_published, RECENT_REVENUE_DAYS)
     }
+}
+
+/// 台指選擇權每日加總，額度用完時可等待後繼續。
+pub async fn sync_options(
+    client: &FinMindClient,
+    store: &mut SqliteStorage,
+    start: NaiveDate,
+    today: NaiveDate,
+    wait: bool,
+) -> Result<()> {
+    for futures in [false, true] {
+        let label = if futures { "台指期加總" } else { "台指選擇權加總" };
+        loop {
+            let progress = |from: NaiveDate, to: NaiveDate, days: usize| println!("  {label} {from} ~ {to}：{days} 個交易日");
+            let result = if futures {
+                fincial_data::options::sync_futures_aggregates(client, store, start, today, progress).await
+            } else {
+                fincial_data::options::sync_option_aggregates(client, store, start, today, progress).await
+            };
+            match result {
+                Err(SyncError::Source(FinMindError::QuotaExceeded)) if wait => {
+                    eprintln!("  額度已用完，{} 分鐘後從中斷處繼續…", QUOTA_WAIT.as_secs() / 60);
+                    tokio::time::sleep(QUOTA_WAIT).await;
+                }
+                Err(SyncError::Source(FinMindError::QuotaExceeded)) => {
+                    bail!("FinMind 額度已用完。稍後再執行會從中斷處接續（或加上 --wait 自動等待）")
+                }
+                other => {
+                    let r = other?;
+                    println!("{label}：寫入 {} 筆，資料到 {}", r.written, r.last_date.map_or("無".into(), |d| d.to_string()));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn build_universe(store: &mut SqliteStorage, size: usize, pool: usize, window: usize) -> Result<()> {

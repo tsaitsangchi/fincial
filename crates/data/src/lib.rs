@@ -2,7 +2,9 @@
 
 pub mod finmind;
 pub mod market;
+pub mod options;
 pub mod stock;
+pub mod stock_series;
 pub mod sync;
 
 pub use finmind::{FinMindClient, FinMindError};

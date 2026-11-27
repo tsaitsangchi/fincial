@@ -3,7 +3,7 @@
 use chrono::{Datelike, Days, NaiveDate};
 use fincial_core::{
     CorporateAction, CorporateActionKind, MonthlyRevenue, StockInstitutional, StockMargin,
-    StockValuation, decimal,
+    StockShareholding, StockValuation, decimal,
 };
 use serde::Deserialize;
 
@@ -15,6 +15,7 @@ pub const DATASET_VALUATION: &str = "TaiwanStockPER";
 pub const DATASET_REVENUE: &str = "TaiwanStockMonthRevenue";
 pub const DATASET_SPLIT: &str = "TaiwanStockSplitPrice";
 pub const DATASET_CAPITAL_REDUCTION: &str = "TaiwanStockCapitalReductionReferencePrice";
+pub const DATASET_SHAREHOLDING: &str = "TaiwanStockShareholding";
 
 /// 月營收的法定公布期限：次月 10 日。
 const REVENUE_DEADLINE_DAY: u32 = 10;
@@ -44,6 +45,22 @@ impl FinMindClient {
     pub async fn monthly_revenue(&self, id: &str, start: NaiveDate, end: NaiveDate) -> Result<Vec<MonthlyRevenue>> {
         let rows: Vec<RevenueRow> = self.fetch(DATASET_REVENUE, Some(id), Some(start), Some(end)).await?;
         rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    pub async fn stock_shareholding(&self, id: &str, start: NaiveDate, end: NaiveDate) -> Result<Vec<StockShareholding>> {
+        let rows: Vec<ShareholdingRow> = self.fetch(DATASET_SHAREHOLDING, Some(id), Some(start), Some(end)).await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(StockShareholding {
+                    date: date(&r.date)?,
+                    stock_id: r.stock_id,
+                    foreign_shares: r.foreign_shares,
+                    foreign_ratio: r.foreign_ratio,
+                    shares_issued: r.shares_issued,
+                    foreign_limit_ratio: r.limit_ratio,
+                })
+            })
+            .collect()
     }
 
     /// 全市場的分割、面額變更（資料量小，一次抓完）。
@@ -117,6 +134,20 @@ struct RevenueRow {
     revenue_month: u32,
     #[serde(default)]
     create_time: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShareholdingRow {
+    date: String,
+    stock_id: String,
+    #[serde(rename = "ForeignInvestmentShares")]
+    foreign_shares: i64,
+    #[serde(rename = "ForeignInvestmentSharesRatio")]
+    foreign_ratio: f64,
+    #[serde(rename = "NumberOfSharesIssued")]
+    shares_issued: i64,
+    #[serde(rename = "ForeignInvestmentUpperLimitRatio")]
+    limit_ratio: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,6 +279,13 @@ mod tests {
         let r: Vec<ReductionRow> = serde_json::from_str(r#"[{"date": "2022-09-19", "stock_id": "2603", "ClosingPriceonTheLastTradingDay": 80.8, "PostReductionReferencePrice": 187.0, "LimitUp": 205.5, "LimitDown": 168.5, "ReasonforCapitalReduction": "Cash refund"}]"#).unwrap();
         let a = CorporateAction::try_from(r.into_iter().next().unwrap()).unwrap();
         assert_eq!((a.before_price.to_string(), a.reference_price.to_string(), a.note.as_str()), ("80.8".into(), "187".into(), "Cash refund"));
+    }
+
+    #[test]
+    fn parses_shareholding_row() {
+        let json = r#"[{"date": "2005-01-03", "stock_id": "2330", "stock_name": "台積電", "InternationalCode": "TW0002330008", "ForeignInvestmentRemainingShares": 9760030569, "ForeignInvestmentShares": 13491846436, "ForeignInvestmentRemainRatio": 41.97, "ForeignInvestmentSharesRatio": 58.02, "ForeignInvestmentUpperLimitRatio": 100.0, "ChineseInvestmentUpperLimitRatio": 0.0, "NumberOfSharesIssued": 23251877005, "RecentlyDeclareDate": "2004-09-07", "note": "4"}]"#;
+        let rows: Vec<ShareholdingRow> = serde_json::from_str(json).unwrap();
+        assert_eq!((rows[0].foreign_shares, rows[0].foreign_ratio, rows[0].shares_issued), (13_491_846_436, 58.02, 23_251_877_005));
     }
 
     #[test]
