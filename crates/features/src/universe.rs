@@ -1,0 +1,248 @@
+//! 依流動性選出的股票範圍（每月調整，避免倖存者偏差）。
+//!
+//! 每個「已結束月份」的最後一個交易日，計算每檔股票過去 `window` 個交易日的
+//! 平均成交金額（停牌日以 0 計），取前 `pool` 名作為候選池，適用到下一個月。
+//! 只用到調整日當天以前的資料，所以已下市的股票在下市前也會被選入。
+//!
+//! 候選池之後再檢查資料完整性（[`select`]），完整的依流動性取前 `size` 名。
+
+use std::collections::HashMap;
+
+use chrono::{Datelike, NaiveDate};
+use fincial_core::{DailyBar, UniverseMember};
+
+/// 平均成交金額視窗（交易日）。
+pub const DEFAULT_WINDOW: usize = 60;
+/// 每月最終選出的股票數。
+pub const DEFAULT_SIZE: usize = 100;
+/// 候選池比最終範圍多留的名額，用來遞補資料不完整的股票。
+pub const DEFAULT_POOL: usize = 150;
+/// 掛牌至少這麼多個交易日才有資格（250 日特徵需要約一年的歷史）。
+pub const MIN_LISTED_DAYS: usize = 250;
+/// 調整日前這麼多個交易日內必須有成交，否則視為停牌或已下市。
+const RECENT_TRADE_DAYS: usize = 5;
+
+/// 已結束月份的最後一個交易日。`calendar` 的最後一個月視為尚未結束。
+pub fn month_end_indices(calendar: &[NaiveDate]) -> Vec<usize> {
+    (0..calendar.len().saturating_sub(1))
+        .filter(|&i| {
+            let (a, b) = (calendar[i], calendar[i + 1]);
+            (a.year(), a.month()) != (b.year(), b.month())
+        })
+        .collect()
+}
+
+/// 逐檔累積各調整日的平均成交金額，最後排名。
+pub struct UniverseBuilder<'a> {
+    calendar: &'a [NaiveDate],
+    index: HashMap<NaiveDate, usize>,
+    month_ends: Vec<usize>,
+    window: usize,
+    min_listed: usize,
+    /// 每個調整日的（股票, 平均成交金額）
+    candidates: Vec<Vec<(String, f64)>>,
+}
+
+impl<'a> UniverseBuilder<'a> {
+    /// `min_listed`：調整日當天至少已掛牌的交易日數（不小於 `window`）。
+    pub fn new(calendar: &'a [NaiveDate], window: usize, min_listed: usize) -> Self {
+        let month_ends = month_end_indices(calendar);
+        Self {
+            calendar,
+            index: calendar.iter().enumerate().map(|(i, d)| (*d, i)).collect(),
+            candidates: vec![Vec::new(); month_ends.len()],
+            month_ends,
+            window,
+            min_listed: min_listed.max(window),
+        }
+    }
+
+    /// 加入一檔股票的日 K（依日期遞增）。
+    pub fn add_stock(&mut self, stock_id: &str, bars: &[DailyBar]) {
+        let n = self.calendar.len();
+        let mut turnover = vec![0.0; n];
+        let mut traded = vec![false; n];
+        let mut first = None;
+        for b in bars {
+            let Some(&i) = self.index.get(&b.date) else { continue };
+            first.get_or_insert(i);
+            if !b.is_untraded() {
+                turnover[i] = b.turnover.max(0) as f64;
+                traded[i] = true;
+            }
+        }
+        let Some(first) = first else { return };
+
+        let mut prefix = vec![0.0; n + 1];
+        for i in 0..n {
+            prefix[i + 1] = prefix[i] + turnover[i];
+        }
+        for (k, &e) in self.month_ends.iter().enumerate() {
+            // 必須已掛牌夠久，而且最近幾天有成交
+            if e + 1 < self.min_listed || first > e + 1 - self.min_listed {
+                continue;
+            }
+            if !traded[e.saturating_sub(RECENT_TRADE_DAYS - 1)..=e].iter().any(|t| *t) {
+                continue;
+            }
+            let avg = (prefix[e + 1] - prefix[e + 1 - self.window]) / self.window as f64;
+            if avg > 0.0 {
+                self.candidates[k].push((stock_id.to_string(), avg));
+            }
+        }
+    }
+
+    /// 每個調整日取前 `pool` 名作為候選池（成交金額相同時依代號排序，結果可重現）。
+    /// 回傳的候選股都還沒有檢查資料完整性（`complete = false`、`rank = None`）。
+    pub fn build(self, pool: usize) -> Vec<UniverseMember> {
+        let mut out = Vec::new();
+        for (k, mut cands) in self.candidates.into_iter().enumerate() {
+            cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let date = self.calendar[self.month_ends[k]];
+            for (i, (stock_id, avg)) in cands.into_iter().take(pool).enumerate() {
+                out.push(UniverseMember {
+                    rebalance_date: date,
+                    stock_id,
+                    liquidity_rank: i as u32 + 1,
+                    avg_turnover: avg,
+                    complete: false,
+                    rank: None,
+                });
+            }
+        }
+        out
+    }
+}
+
+/// 標記資料完整性，並在每個調整日依流動性名次給完整的股票最終名次（前 `size` 名）。
+/// `is_complete(股票, 調整日)` 只能使用調整日當天以前的資料。
+pub fn select(members: &mut [UniverseMember], size: usize, is_complete: impl Fn(&str, NaiveDate) -> bool) {
+    members.sort_by(|a, b| a.rebalance_date.cmp(&b.rebalance_date).then(a.liquidity_rank.cmp(&b.liquidity_rank)));
+    let mut current = None;
+    let mut taken = 0u32;
+    for m in members.iter_mut() {
+        if current != Some(m.rebalance_date) {
+            current = Some(m.rebalance_date);
+            taken = 0;
+        }
+        m.complete = is_complete(&m.stock_id, m.rebalance_date);
+        m.rank = (m.complete && (taken as usize) < size).then(|| {
+            taken += 1;
+            taken
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rust_decimal::Decimal;
+
+    use super::*;
+
+    fn d(s: &str) -> NaiveDate {
+        fincial_core::parse_date(s).unwrap()
+    }
+
+    fn bar(id: &str, date: NaiveDate, turnover: i64) -> DailyBar {
+        DailyBar {
+            stock_id: id.into(),
+            date,
+            open: Decimal::TEN,
+            high: Decimal::TEN,
+            low: Decimal::TEN,
+            close: Decimal::TEN,
+            volume: if turnover > 0 { 1000 } else { 0 },
+            turnover,
+            trades: 1,
+        }
+    }
+
+    /// 2026-09 到 2026-11 的平日
+    fn calendar() -> Vec<NaiveDate> {
+        let mut out = Vec::new();
+        let mut x = d("2026-09-01");
+        while x <= d("2026-11-26") {
+            if x.weekday().number_from_monday() <= 5 {
+                out.push(x);
+            }
+            x = x.succ_opt().unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn month_ends_exclude_unfinished_month() {
+        let cal = calendar();
+        let ends: Vec<_> = month_end_indices(&cal).into_iter().map(|i| cal[i]).collect();
+        assert_eq!(ends, vec![d("2026-09-30"), d("2026-10-30")]);
+    }
+
+    #[test]
+    fn ranks_by_average_turnover_point_in_time() {
+        let cal = calendar();
+        let mut b = UniverseBuilder::new(&cal, 20, 20);
+        let all = |id: &str, t: i64| cal.iter().map(|x| bar(id, *x, t)).collect::<Vec<_>>();
+        b.add_stock("1111", &all("1111", 100));
+        b.add_stock("2222", &all("2222", 300));
+        // 10 月才上市：9 月底視窗內未掛牌，不選；10 月底才有資格
+        let late: Vec<_> = cal.iter().filter(|x| **x >= d("2026-10-01")).map(|x| bar("3333", *x, 1000)).collect();
+        b.add_stock("3333", &late);
+        // 9 月中下市：9 月底最近 5 天沒有成交，不選
+        let gone: Vec<_> = cal.iter().filter(|x| **x <= d("2026-09-15")).map(|x| bar("4444", *x, 5000)).collect();
+        b.add_stock("4444", &gone);
+
+        let u = b.build(2);
+        let pick = |date: &str| u.iter().filter(|m| m.rebalance_date == d(date)).map(|m| m.stock_id.as_str()).collect::<Vec<_>>();
+        assert_eq!(pick("2026-09-30"), ["2222", "1111"]);
+        assert_eq!(pick("2026-10-30"), ["3333", "2222"]);
+        assert_eq!((u[0].liquidity_rank, u[0].rank), (1, None));
+        assert!((u[0].avg_turnover - 300.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn suspended_days_count_as_zero() {
+        let cal = calendar();
+        let mut b = UniverseBuilder::new(&cal, 20, 20);
+        let bars: Vec<_> = cal.iter().enumerate().map(|(i, x)| bar("5555", *x, if i % 2 == 0 { 200 } else { 0 })).collect();
+        b.add_stock("5555", &bars);
+        let u = b.build(10);
+        assert!((u[0].avg_turnover - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn min_listed_days_applies() {
+        let cal = calendar();
+        let mut b = UniverseBuilder::new(&cal, 20, 40);
+        // 2026-09-01 起掛牌：9 月底只有 22 個交易日，未滿 40 天
+        b.add_stock("1111", &cal.iter().map(|x| bar("1111", *x, 100)).collect::<Vec<_>>());
+        let u = b.build(10);
+        assert_eq!(u.iter().map(|m| m.rebalance_date).collect::<Vec<_>>(), vec![d("2026-10-30")]);
+    }
+
+    #[test]
+    fn select_skips_incomplete_and_caps_size() {
+        let m = |date: &str, id: &str, lr| UniverseMember {
+            rebalance_date: d(date),
+            stock_id: id.into(),
+            liquidity_rank: lr,
+            avg_turnover: 1.0,
+            complete: false,
+            rank: None,
+        };
+        let mut u = vec![m("2026-10-30", "A", 1), m("2026-10-30", "B", 2), m("2026-10-30", "C", 3), m("2026-10-30", "D", 4), m("2026-09-30", "B", 1)];
+        // B 在 10 月底資料不完整
+        select(&mut u, 2, |id, date| !(id == "B" && date == d("2026-10-30")));
+        let ranks: Vec<_> = u.iter().map(|x| (x.rebalance_date.to_string(), x.stock_id.as_str(), x.rank)).collect();
+        assert_eq!(
+            ranks,
+            vec![
+                ("2026-09-30".into(), "B", Some(1)),
+                ("2026-10-30".into(), "A", Some(1)),
+                ("2026-10-30".into(), "B", None),
+                ("2026-10-30".into(), "C", Some(2)),
+                ("2026-10-30".into(), "D", None),
+            ]
+        );
+        assert!(u[3].complete && !u[2].complete);
+    }
+}

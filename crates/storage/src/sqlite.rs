@@ -1,0 +1,996 @@
+use std::path::Path;
+
+use chrono::NaiveDate;
+use fincial_core::{
+    DailyBar, Delisting, DividendEvent, DividendKind, FeatureSetInfo, FeatureValue, Market,
+    Security, SeriesInfo, SeriesPoint,
+    decimal,
+};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use rust_decimal::Decimal;
+
+use crate::{Result, Storage, StorageError, StorageStats};
+
+mod stock;
+
+/// 依序套用的 schema 版本，以 `PRAGMA user_version` 記錄目前版本。
+/// 只能在尾端新增，不要修改已發布的項目。
+const MIGRATIONS: &[&str] = &[
+    // v1：證券基本資料、日 K、除權息、同步紀錄
+    r#"
+    CREATE TABLE securities (
+        stock_id  TEXT PRIMARY KEY,
+        name      TEXT NOT NULL,
+        market    TEXT NOT NULL,          -- twse / tpex / emerging
+        info_date TEXT                    -- YYYY-MM-DD；類股指數等可能沒有
+    ) STRICT;
+
+    CREATE TABLE security_industries (
+        stock_id TEXT NOT NULL REFERENCES securities(stock_id) ON DELETE CASCADE,
+        industry TEXT NOT NULL,
+        PRIMARY KEY (stock_id, industry)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE delistings (
+        stock_id TEXT NOT NULL,
+        date     TEXT NOT NULL,
+        name     TEXT NOT NULL,
+        PRIMARY KEY (stock_id, date)
+    ) STRICT, WITHOUT ROWID;
+
+    -- 原始（未還原）價格；同一檔依日期聚集儲存，範圍查詢最快
+    CREATE TABLE daily_bars (
+        stock_id TEXT    NOT NULL,
+        date     TEXT    NOT NULL,
+        open     REAL    NOT NULL,
+        high     REAL    NOT NULL,
+        low      REAL    NOT NULL,
+        close    REAL    NOT NULL,
+        volume   INTEGER NOT NULL,        -- 成交股數
+        turnover INTEGER NOT NULL,        -- 成交金額（元）
+        trades   INTEGER NOT NULL,        -- 成交筆數
+        PRIMARY KEY (stock_id, date)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE INDEX daily_bars_by_date ON daily_bars(date);
+
+    CREATE TABLE dividend_events (
+        stock_id        TEXT NOT NULL,
+        date            TEXT NOT NULL,    -- 除權息交易日
+        before_price    REAL NOT NULL,
+        reference_price REAL NOT NULL,
+        amount          REAL NOT NULL,    -- 權值 + 息值（元／股）
+        kind            TEXT NOT NULL,    -- 息 / 權 / 權息
+        PRIMARY KEY (stock_id, date)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE sync_log (
+        dataset    TEXT NOT NULL,
+        key        TEXT NOT NULL,
+        last_date  TEXT NOT NULL,         -- 已同步到的最後資料日期
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (dataset, key)
+    ) STRICT, WITHOUT ROWID;
+    "#,
+    // v2：大盤層級的數值時間序列（法人、融資融券、期貨籌碼、美股、匯率、報酬指數）
+    r#"
+    CREATE TABLE market_series (
+        series_id TEXT NOT NULL,          -- 來源:實體:欄位，例如 inst:Foreign_Investor:buy
+        date      TEXT NOT NULL,
+        value     REAL NOT NULL,
+        PRIMARY KEY (series_id, date)
+    ) STRICT, WITHOUT ROWID;
+    "#,
+    // v3：計算好的特徵與標籤（長格式：增減特徵不需要改 schema）
+    r#"
+    CREATE TABLE feature_sets (
+        name        TEXT PRIMARY KEY,     -- 例如 market
+        version     INTEGER NOT NULL,     -- 特徵公式版本，公式改變時遞增
+        columns     TEXT NOT NULL,        -- 特徵名稱，依原始順序以逗號分隔
+        computed_at TEXT NOT NULL DEFAULT (datetime('now'))
+    ) STRICT;
+
+    CREATE TABLE feature_values (
+        feature_set TEXT NOT NULL REFERENCES feature_sets(name) ON DELETE CASCADE,
+        date        TEXT NOT NULL,
+        name        TEXT NOT NULL,
+        value       REAL NOT NULL,        -- 缺值不存
+        PRIMARY KEY (feature_set, date, name)
+    ) STRICT, WITHOUT ROWID;
+
+    -- 未來 horizon 個交易日的報酬；最後 horizon 天因為未來未知而沒有資料
+    CREATE TABLE labels (
+        label_set  TEXT    NOT NULL,
+        horizon    INTEGER NOT NULL,
+        date       TEXT    NOT NULL,
+        fwd_return REAL    NOT NULL,
+        PRIMARY KEY (label_set, horizon, date)
+    ) STRICT, WITHOUT ROWID;
+    "#,
+    // v4：個股資料（公司行動、法人、融資融券、估值、月營收）與流動性選股範圍
+    r#"
+    CREATE TABLE corporate_actions (
+        stock_id        TEXT NOT NULL,
+        date            TEXT NOT NULL,    -- 恢復交易日
+        kind            TEXT NOT NULL,    -- split / capital_reduction
+        before_price    REAL NOT NULL,
+        reference_price REAL NOT NULL,
+        note            TEXT NOT NULL,
+        PRIMARY KEY (stock_id, date, kind)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE stock_institutional (
+        stock_id TEXT    NOT NULL,
+        date     TEXT    NOT NULL,
+        investor TEXT    NOT NULL,        -- Foreign_Investor、Investment_Trust…
+        buy      INTEGER NOT NULL,        -- 股
+        sell     INTEGER NOT NULL,
+        PRIMARY KEY (stock_id, date, investor)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE stock_margin (
+        stock_id          TEXT    NOT NULL,
+        date              TEXT    NOT NULL,
+        margin_buy        INTEGER NOT NULL,   -- 張
+        margin_sell       INTEGER NOT NULL,
+        margin_cash_repay INTEGER NOT NULL,
+        margin_balance    INTEGER NOT NULL,
+        margin_limit      INTEGER NOT NULL,
+        short_buy         INTEGER NOT NULL,
+        short_sell        INTEGER NOT NULL,
+        short_cash_repay  INTEGER NOT NULL,
+        short_balance     INTEGER NOT NULL,
+        short_limit       INTEGER NOT NULL,   -- 0 = 當天不能融券
+        offset_qty        INTEGER NOT NULL,   -- 資券相抵
+        PRIMARY KEY (stock_id, date)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE stock_valuation (
+        stock_id       TEXT NOT NULL,
+        date           TEXT NOT NULL,
+        per            REAL NOT NULL,     -- 0 代表虧損或無意義
+        pbr            REAL NOT NULL,
+        dividend_yield REAL NOT NULL,     -- %
+        PRIMARY KEY (stock_id, date)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE monthly_revenue (
+        stock_id  TEXT    NOT NULL,
+        year      INTEGER NOT NULL,
+        month     INTEGER NOT NULL,
+        revenue   INTEGER NOT NULL,       -- 元
+        published TEXT    NOT NULL,       -- 可以開始使用的日期
+        PRIMARY KEY (stock_id, year, month)
+    ) STRICT, WITHOUT ROWID;
+
+    -- 每月最後一個交易日依平均成交金額排名，適用到下個月（衍生資料，可重算）
+    CREATE TABLE universe (
+        rebalance_date TEXT    NOT NULL,
+        stock_id       TEXT    NOT NULL,
+        rank           INTEGER NOT NULL,
+        avg_turnover   REAL    NOT NULL,
+        PRIMARY KEY (rebalance_date, stock_id)
+    ) STRICT, WITHOUT ROWID;
+    "#,
+    // v5：選股範圍分成候選池與最終名次（衍生資料，直接重建）
+    r#"
+    DROP TABLE universe;
+    CREATE TABLE universe (
+        rebalance_date TEXT    NOT NULL,
+        stock_id       TEXT    NOT NULL,
+        liquidity_rank INTEGER NOT NULL,  -- 候選池中的流動性名次
+        avg_turnover   REAL    NOT NULL,
+        complete       INTEGER NOT NULL,  -- 1 = 調整日當時資料齊全
+        rank           INTEGER,           -- 最終名次；NULL = 未入選
+        PRIMARY KEY (rebalance_date, stock_id)
+    ) STRICT, WITHOUT ROWID;
+    "#,
+    // v6：每日風險預測（紙上交易紀錄：之後對照實際結果評估）
+    r#"
+    CREATE TABLE risk_predictions (
+        date          TEXT NOT NULL,      -- 依據的資料日期（t 收盤）
+        scope         TEXT NOT NULL,      -- market / stock
+        id            TEXT NOT NULL,      -- TAIEX 或股票代號
+        metric        TEXT NOT NULL,      -- pred_vol_20、p_extreme_20、p_down_10…
+        value         REAL NOT NULL,
+        model_version TEXT NOT NULL,
+        created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (date, scope, id, metric, model_version)
+    ) STRICT, WITHOUT ROWID;
+    "#,
+];
+
+pub struct SqliteStorage {
+    conn: Connection,
+}
+
+impl SqliteStorage {
+    /// 開啟（或建立）資料庫檔案，並套用尚未執行的 migration。
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| StorageError::Backend(Box::new(e)))?;
+        }
+        Self::init(Connection::open(path).map_err(backend)?)
+    }
+
+    /// 記憶體資料庫，用於測試。
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory().map_err(backend)?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL").map_err(backend)?;
+        conn.pragma_update(None, "foreign_keys", "ON").map_err(backend)?;
+        let mut storage = Self { conn };
+        storage.migrate()?;
+        Ok(storage)
+    }
+
+    pub fn schema_version(&self) -> Result<usize> {
+        let v: i64 = self
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(backend)?;
+        Ok(v as usize)
+    }
+
+    fn migrate(&mut self) -> Result<()> {
+        let current = self.schema_version()?;
+        if current > MIGRATIONS.len() {
+            return Err(StorageError::Decode(format!(
+                "資料庫版本 {current} 比程式支援的 {} 還新",
+                MIGRATIONS.len()
+            )));
+        }
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
+            let tx = self.conn.transaction().map_err(backend)?;
+            tx.execute_batch(sql).map_err(backend)?;
+            tx.pragma_update(None, "user_version", (i + 1) as i64).map_err(backend)?;
+            tx.commit().map_err(backend)?;
+        }
+        Ok(())
+    }
+
+    fn industries(&self, stock_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT industry FROM security_industries WHERE stock_id = ?1 ORDER BY industry",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([stock_id], |r| r.get(0))
+            .map_err(backend)?
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .map_err(backend)?;
+        Ok(rows)
+    }
+
+    fn count(&self, table: &str) -> Result<u64> {
+        let n: i64 = self
+            .conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .map_err(backend)?;
+        Ok(n as u64)
+    }
+}
+
+impl Storage for SqliteStorage {
+    fn upsert_securities(&mut self, items: &[Security]) -> Result<usize> {
+        let tx = self.conn.transaction().map_err(backend)?;
+        {
+            let mut upsert = tx
+                .prepare_cached(
+                    "INSERT INTO securities (stock_id, name, market, info_date)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(stock_id) DO UPDATE SET
+                        name = excluded.name,
+                        market = excluded.market,
+                        info_date = excluded.info_date",
+                )
+                .map_err(backend)?;
+            let mut clear = tx
+                .prepare_cached("DELETE FROM security_industries WHERE stock_id = ?1")
+                .map_err(backend)?;
+            let mut add = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO security_industries (stock_id, industry) VALUES (?1, ?2)",
+                )
+                .map_err(backend)?;
+            for s in items {
+                upsert
+                    .execute(params![
+                        s.stock_id,
+                        s.name,
+                        s.market.as_str(),
+                        s.info_date.map(date_str)
+                    ])
+                    .map_err(backend)?;
+                clear.execute([&s.stock_id]).map_err(backend)?;
+                for ind in &s.industries {
+                    add.execute(params![s.stock_id, ind]).map_err(backend)?;
+                }
+            }
+        }
+        tx.commit().map_err(backend)?;
+        Ok(items.len())
+    }
+
+    fn upsert_delistings(&mut self, items: &[Delisting]) -> Result<usize> {
+        let tx = self.conn.transaction().map_err(backend)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO delistings (stock_id, date, name) VALUES (?1, ?2, ?3)",
+                )
+                .map_err(backend)?;
+            for d in items {
+                stmt.execute(params![d.stock_id, date_str(d.date), d.name])
+                    .map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)?;
+        Ok(items.len())
+    }
+
+    fn upsert_daily_bars(&mut self, items: &[DailyBar]) -> Result<usize> {
+        let tx = self.conn.transaction().map_err(backend)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO daily_bars
+                     (stock_id, date, open, high, low, close, volume, turnover, trades)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .map_err(backend)?;
+            for b in items {
+                stmt.execute(params![
+                    b.stock_id,
+                    date_str(b.date),
+                    decimal::to_f64(b.open),
+                    decimal::to_f64(b.high),
+                    decimal::to_f64(b.low),
+                    decimal::to_f64(b.close),
+                    b.volume,
+                    b.turnover,
+                    b.trades,
+                ])
+                .map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)?;
+        Ok(items.len())
+    }
+
+    fn upsert_dividend_events(&mut self, items: &[DividendEvent]) -> Result<usize> {
+        let tx = self.conn.transaction().map_err(backend)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO dividend_events
+                     (stock_id, date, before_price, reference_price, amount, kind)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(backend)?;
+            for d in items {
+                stmt.execute(params![
+                    d.stock_id,
+                    date_str(d.date),
+                    decimal::to_f64(d.before_price),
+                    decimal::to_f64(d.reference_price),
+                    decimal::to_f64(d.amount),
+                    d.kind.as_str(),
+                ])
+                .map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)?;
+        Ok(items.len())
+    }
+
+    fn security(&self, stock_id: &str) -> Result<Option<Security>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT stock_id, name, market, info_date FROM securities WHERE stock_id = ?1",
+                [stock_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(backend)?;
+        match row {
+            None => Ok(None),
+            Some((id, name, market, info_date)) => Ok(Some(Security {
+                industries: self.industries(&id)?,
+                stock_id: id,
+                name,
+                market: Market::from(market.as_str()),
+                info_date: info_date.as_deref().map(parse_date).transpose()?,
+            })),
+        }
+    }
+
+    fn securities(&self) -> Result<Vec<Security>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT s.stock_id, s.name, s.market, s.info_date, group_concat(i.industry, char(31))
+                 FROM securities s
+                 LEFT JOIN security_industries i ON i.stock_id = s.stock_id
+                 GROUP BY s.stock_id
+                 ORDER BY s.stock_id",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .map_err(backend)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (stock_id, name, market, info_date, industries) = row.map_err(backend)?;
+            let mut industries: Vec<String> = industries
+                .map(|s| s.split('\u{1f}').map(str::to_string).collect())
+                .unwrap_or_default();
+            industries.sort();
+            out.push(Security {
+                stock_id,
+                name,
+                market: Market::from(market.as_str()),
+                industries,
+                info_date: info_date.as_deref().map(parse_date).transpose()?,
+            });
+        }
+        Ok(out)
+    }
+
+    fn delistings(&self) -> Result<Vec<Delisting>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT stock_id, date, name FROM delistings ORDER BY date, stock_id")
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })
+            .map_err(backend)?;
+        rows.map(|row| {
+            let (stock_id, date, name) = row.map_err(backend)?;
+            Ok(Delisting { stock_id, name, date: parse_date(&date)? })
+        })
+        .collect()
+    }
+
+    fn daily_bars(
+        &self,
+        stock_id: &str,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Result<Vec<DailyBar>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT stock_id, date, open, high, low, close, volume, turnover, trades
+                 FROM daily_bars
+                 WHERE stock_id = ?1
+                   AND (?2 IS NULL OR date >= ?2)
+                   AND (?3 IS NULL OR date <= ?3)
+                 ORDER BY date",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![stock_id, from.map(date_str), to.map(date_str)], raw_bar)
+            .map_err(backend)?;
+        rows.map(|row| {
+            let r = row.map_err(backend)?;
+            Ok(DailyBar {
+                date: parse_date(&r.date)?,
+                open: to_decimal(r.open, "open")?,
+                high: to_decimal(r.high, "high")?,
+                low: to_decimal(r.low, "low")?,
+                close: to_decimal(r.close, "close")?,
+                stock_id: r.stock_id,
+                volume: r.volume,
+                turnover: r.turnover,
+                trades: r.trades,
+            })
+        })
+        .collect()
+    }
+
+    fn dividend_events(&self, stock_id: &str) -> Result<Vec<DividendEvent>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT stock_id, date, before_price, reference_price, amount, kind
+                 FROM dividend_events WHERE stock_id = ?1 ORDER BY date",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([stock_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, f64>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(backend)?;
+        rows.map(|row| {
+            let (stock_id, date, before, reference, amount, kind) = row.map_err(backend)?;
+            Ok(DividendEvent {
+                stock_id,
+                date: parse_date(&date)?,
+                before_price: to_decimal(before, "before_price")?,
+                reference_price: to_decimal(reference, "reference_price")?,
+                amount: to_decimal(amount, "amount")?,
+                kind: DividendKind::from(kind.as_str()),
+            })
+        })
+        .collect()
+    }
+
+    fn upsert_series(&mut self, items: &[SeriesPoint]) -> Result<usize> {
+        let tx = self.conn.transaction().map_err(backend)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO market_series (series_id, date, value) VALUES (?1, ?2, ?3)",
+                )
+                .map_err(backend)?;
+            for p in items {
+                stmt.execute(params![p.series_id, date_str(p.date), p.value]).map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)?;
+        Ok(items.len())
+    }
+
+    fn series(
+        &self,
+        series_id: &str,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Result<Vec<(NaiveDate, f64)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT date, value FROM market_series
+                 WHERE series_id = ?1
+                   AND (?2 IS NULL OR date >= ?2)
+                   AND (?3 IS NULL OR date <= ?3)
+                 ORDER BY date",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![series_id, from.map(date_str), to.map(date_str)], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+            })
+            .map_err(backend)?;
+        rows.map(|row| {
+            let (date, value) = row.map_err(backend)?;
+            Ok((parse_date(&date)?, value))
+        })
+        .collect()
+    }
+
+    fn series_catalog(&self) -> Result<Vec<SeriesInfo>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT series_id, COUNT(*), MIN(date), MAX(date)
+                 FROM market_series GROUP BY series_id ORDER BY series_id",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(backend)?;
+        rows.map(|row| {
+            let (series_id, count, first, last) = row.map_err(backend)?;
+            Ok(SeriesInfo {
+                series_id,
+                count: count as u64,
+                first: parse_date(&first)?,
+                last: parse_date(&last)?,
+            })
+        })
+        .collect()
+    }
+
+    fn replace_feature_set(&mut self, info: &FeatureSetInfo, values: &[FeatureValue]) -> Result<usize> {
+        if let Some(bad) = info.columns.iter().find(|c| c.contains(',')) {
+            return Err(StorageError::Decode(format!("特徵名稱不可含逗號：{bad}")));
+        }
+        let tx = self.conn.transaction().map_err(backend)?;
+        // ON DELETE CASCADE 會一併刪除舊的特徵值
+        tx.execute("DELETE FROM feature_sets WHERE name = ?1", [&info.name]).map_err(backend)?;
+        tx.execute(
+            "INSERT INTO feature_sets (name, version, columns) VALUES (?1, ?2, ?3)",
+            params![info.name, info.version, info.columns.join(",")],
+        )
+        .map_err(backend)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO feature_values (feature_set, date, name, value) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(backend)?;
+            for v in values {
+                stmt.execute(params![info.name, date_str(v.date), v.name, v.value]).map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)?;
+        Ok(values.len())
+    }
+
+    fn feature_set_info(&self, name: &str) -> Result<Option<FeatureSetInfo>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT name, version, columns, computed_at FROM feature_sets WHERE name = ?1",
+                [name],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, u32>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(backend)?;
+        Ok(row.map(|(name, version, columns, computed_at)| FeatureSetInfo {
+            name,
+            version,
+            columns: columns.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect(),
+            computed_at: Some(computed_at),
+        }))
+    }
+
+    fn feature_values(
+        &self,
+        name: &str,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Result<Vec<FeatureValue>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT date, name, value FROM feature_values
+                 WHERE feature_set = ?1
+                   AND (?2 IS NULL OR date >= ?2)
+                   AND (?3 IS NULL OR date <= ?3)
+                 ORDER BY date, name",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![name, from.map(date_str), to.map(date_str)], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
+            })
+            .map_err(backend)?;
+        rows.map(|row| {
+            let (date, name, value) = row.map_err(backend)?;
+            Ok(FeatureValue { date: parse_date(&date)?, name, value })
+        })
+        .collect()
+    }
+
+    fn replace_labels(&mut self, label_set: &str, horizon: u32, values: &[(NaiveDate, f64)]) -> Result<usize> {
+        let tx = self.conn.transaction().map_err(backend)?;
+        tx.execute(
+            "DELETE FROM labels WHERE label_set = ?1 AND horizon = ?2",
+            params![label_set, horizon],
+        )
+        .map_err(backend)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO labels (label_set, horizon, date, fwd_return) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(backend)?;
+            for (date, r) in values {
+                stmt.execute(params![label_set, horizon, date_str(*date), r]).map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)?;
+        Ok(values.len())
+    }
+
+    fn labels(&self, label_set: &str, horizon: u32) -> Result<Vec<(NaiveDate, f64)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT date, fwd_return FROM labels WHERE label_set = ?1 AND horizon = ?2 ORDER BY date",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![label_set, horizon], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+            })
+            .map_err(backend)?;
+        rows.map(|row| {
+            let (date, r) = row.map_err(backend)?;
+            Ok((parse_date(&date)?, r))
+        })
+        .collect()
+    }
+
+    fn last_synced(&self, dataset: &str, key: &str) -> Result<Option<NaiveDate>> {
+        let date: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT last_date FROM sync_log WHERE dataset = ?1 AND key = ?2",
+                [dataset, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(backend)?;
+        date.map(|d| parse_date(&d)).transpose()
+    }
+
+    fn set_last_synced(&mut self, dataset: &str, key: &str, date: NaiveDate) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO sync_log (dataset, key, last_date) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(dataset, key) DO UPDATE SET
+                    last_date = excluded.last_date,
+                    updated_at = datetime('now')",
+                params![dataset, key, date_str(date)],
+            )
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    fn stats(&self) -> Result<StorageStats> {
+        Ok(StorageStats {
+            securities: self.count("securities")?,
+            delistings: self.count("delistings")?,
+            daily_bars: self.count("daily_bars")?,
+            dividend_events: self.count("dividend_events")?,
+            series_points: self.count("market_series")?,
+            feature_values: self.count("feature_values")?,
+            labels: self.count("labels")?,
+        })
+    }
+}
+
+struct RawBar {
+    stock_id: String,
+    date: String,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: i64,
+    turnover: i64,
+    trades: i64,
+}
+
+fn raw_bar(r: &Row<'_>) -> rusqlite::Result<RawBar> {
+    Ok(RawBar {
+        stock_id: r.get(0)?,
+        date: r.get(1)?,
+        open: r.get(2)?,
+        high: r.get(3)?,
+        low: r.get(4)?,
+        close: r.get(5)?,
+        volume: r.get(6)?,
+        turnover: r.get(7)?,
+        trades: r.get(8)?,
+    })
+}
+
+fn backend(e: impl std::error::Error + Send + Sync + 'static) -> StorageError {
+    StorageError::Backend(Box::new(e))
+}
+
+fn date_str(d: NaiveDate) -> String {
+    d.format("%Y-%m-%d").to_string()
+}
+
+fn parse_date(s: &str) -> Result<NaiveDate> {
+    fincial_core::parse_date(s).map_err(|e| StorageError::Decode(format!("日期 {s:?}：{e}")))
+}
+
+fn to_decimal(x: f64, field: &str) -> Result<Decimal> {
+    decimal::from_f64(x).ok_or_else(|| StorageError::Decode(format!("{field} 不是有效數值：{x}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::*;
+
+    fn d(s: &str) -> NaiveDate {
+        NaiveDate::from_str(s).unwrap()
+    }
+
+    fn dec(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn bar(date: &str, close: &str) -> DailyBar {
+        DailyBar {
+            stock_id: "0050".into(),
+            date: d(date),
+            open: dec("47.5"),
+            high: dec("47.72"),
+            low: dec("47.14"),
+            close: dec(close),
+            volume: 252_639_825,
+            turnover: 12_002_805_591,
+            trades: 197_610,
+        }
+    }
+
+    #[test]
+    fn migrations_are_idempotent() {
+        let dir = std::env::temp_dir().join(format!("fincial-test-{}", std::process::id()));
+        let path = dir.join("m.db");
+        let _ = std::fs::remove_file(&path);
+        let v1 = SqliteStorage::open(&path).unwrap().schema_version().unwrap();
+        let v2 = SqliteStorage::open(&path).unwrap().schema_version().unwrap();
+        assert_eq!(v1, MIGRATIONS.len());
+        assert_eq!(v1, v2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn daily_bars_roundtrip_exact_and_upsert() {
+        let mut s = SqliteStorage::open_in_memory().unwrap();
+        s.upsert_daily_bars(&[bar("2025-06-18", "47.57"), bar("2025-06-17", "47.3")])
+            .unwrap();
+        // 同一主鍵再寫一次：覆蓋，不重複
+        s.upsert_daily_bars(&[bar("2025-06-18", "47.58")]).unwrap();
+
+        let bars = s.daily_bars("0050", None, None).unwrap();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].date, d("2025-06-17"), "依日期遞增");
+        assert_eq!(bars[0].close, dec("47.3"));
+        assert_eq!(bars[1].close, dec("47.58"));
+        assert_eq!(bars[1].high, dec("47.72"));
+        assert_eq!(bars[1].turnover, 12_002_805_591);
+
+        let ranged = s.daily_bars("0050", Some(d("2025-06-18")), None).unwrap();
+        assert_eq!(ranged.len(), 1);
+        assert!(s.daily_bars("2330", None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn securities_replace_industries() {
+        let mut s = SqliteStorage::open_in_memory().unwrap();
+        let mut tsmc = Security {
+            stock_id: "2330".into(),
+            name: "台積電".into(),
+            market: Market::Twse,
+            industries: vec!["半導體業".into(), "電子工業".into()],
+            info_date: Some(d("2026-11-26")),
+        };
+        s.upsert_securities(&[tsmc.clone()]).unwrap();
+        assert_eq!(s.security("2330").unwrap(), Some(tsmc.clone()));
+
+        tsmc.industries = vec!["半導體業".into()];
+        s.upsert_securities(&[tsmc.clone()]).unwrap();
+        assert_eq!(s.securities().unwrap(), vec![tsmc]);
+        assert_eq!(s.security("9999").unwrap(), None);
+    }
+
+    #[test]
+    fn dividends_and_sync_log() {
+        let mut s = SqliteStorage::open_in_memory().unwrap();
+        let ev = DividendEvent {
+            stock_id: "0050".into(),
+            date: d("2024-01-17"),
+            before_price: dec("131.65"),
+            reference_price: dec("128.65"),
+            amount: dec("3"),
+            kind: DividendKind::Cash,
+        };
+        s.upsert_dividend_events(std::slice::from_ref(&ev)).unwrap();
+        assert_eq!(s.dividend_events("0050").unwrap(), vec![ev]);
+
+        assert_eq!(s.last_synced("TaiwanStockPrice", "0050").unwrap(), None);
+        s.set_last_synced("TaiwanStockPrice", "0050", d("2025-06-17")).unwrap();
+        s.set_last_synced("TaiwanStockPrice", "0050", d("2025-06-18")).unwrap();
+        assert_eq!(
+            s.last_synced("TaiwanStockPrice", "0050").unwrap(),
+            Some(d("2025-06-18"))
+        );
+        assert_eq!(s.stats().unwrap().dividend_events, 1);
+    }
+
+    #[test]
+    fn market_series_roundtrip_and_catalog() {
+        let mut s = SqliteStorage::open_in_memory().unwrap();
+        let p = |id: &str, date: &str, value: f64| SeriesPoint {
+            series_id: id.into(),
+            date: d(date),
+            value,
+        };
+        s.upsert_series(&[
+            p("inst:Foreign_Investor:buy", "2026-11-25", 457_832_326_822.0),
+            p("inst:Foreign_Investor:buy", "2026-11-24", 1.5),
+            p("us:^GSPC:Close", "2026-11-23", 7237.17),
+        ])
+        .unwrap();
+        // 覆蓋同一天
+        s.upsert_series(&[p("inst:Foreign_Investor:buy", "2026-11-24", 2.5)]).unwrap();
+
+        let v = s.series("inst:Foreign_Investor:buy", None, None).unwrap();
+        assert_eq!(v, vec![(d("2026-11-24"), 2.5), (d("2026-11-25"), 457_832_326_822.0)]);
+        let v = s.series("inst:Foreign_Investor:buy", None, Some(d("2026-11-24"))).unwrap();
+        assert_eq!(v.len(), 1);
+
+        let cat = s.series_catalog().unwrap();
+        assert_eq!(cat.len(), 2);
+        assert_eq!(cat[0].series_id, "inst:Foreign_Investor:buy");
+        assert_eq!((cat[0].count, cat[0].first, cat[0].last), (2, d("2026-11-24"), d("2026-11-25")));
+        assert_eq!(s.stats().unwrap().series_points, 3);
+    }
+
+    #[test]
+    fn feature_set_is_replaced_atomically() {
+        let mut s = SqliteStorage::open_in_memory().unwrap();
+        let fv = |date: &str, name: &str, value: f64| FeatureValue { date: d(date), name: name.into(), value };
+        let info = |version, cols: &[&str]| FeatureSetInfo {
+            name: "market".into(),
+            version,
+            columns: cols.iter().map(|c| c.to_string()).collect(),
+            computed_at: None,
+        };
+
+        s.replace_feature_set(
+            &info(1, &["b_old", "a"]),
+            &[fv("2026-11-24", "a", 1.0), fv("2026-11-24", "b_old", 2.0), fv("2026-11-25", "a", 3.0)],
+        )
+        .unwrap();
+        // 新版本：舊特徵 b_old 必須完全消失
+        s.replace_feature_set(&info(2, &["z", "a"]), &[fv("2026-11-25", "a", 4.0), fv("2026-11-25", "z", 5.0)])
+            .unwrap();
+
+        let got = s.feature_set_info("market").unwrap().unwrap();
+        assert_eq!((got.version, got.columns.clone()), (2, vec!["z".to_string(), "a".to_string()]));
+        assert!(got.computed_at.is_some());
+        let vals = s.feature_values("market", None, None).unwrap();
+        assert_eq!(vals, vec![fv("2026-11-25", "a", 4.0), fv("2026-11-25", "z", 5.0)]);
+        assert_eq!(s.feature_values("market", Some(d("2026-11-26")), None).unwrap(), vec![]);
+        assert_eq!(s.feature_set_info("other").unwrap(), None);
+        assert!(s.replace_feature_set(&info(3, &["x,y"]), &[]).is_err());
+    }
+
+    #[test]
+    fn labels_replace_per_horizon() {
+        let mut s = SqliteStorage::open_in_memory().unwrap();
+        s.replace_labels("market", 10, &[(d("2026-11-10"), 0.01), (d("2026-11-11"), -0.02)]).unwrap();
+        s.replace_labels("market", 5, &[(d("2026-11-10"), 0.03)]).unwrap();
+        s.replace_labels("market", 10, &[(d("2026-11-11"), -0.05)]).unwrap();
+        assert_eq!(s.labels("market", 10).unwrap(), vec![(d("2026-11-11"), -0.05)]);
+        assert_eq!(s.labels("market", 5).unwrap(), vec![(d("2026-11-10"), 0.03)]);
+        assert_eq!(s.stats().unwrap().labels, 2);
+    }
+}

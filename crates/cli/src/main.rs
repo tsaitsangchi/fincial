@@ -1,0 +1,332 @@
+use std::path::PathBuf;
+
+mod stocks;
+
+use anyhow::{Context, Result};
+use chrono::{FixedOffset, NaiveDate, Utc};
+use clap::{Parser, Subcommand};
+use fincial_data::{FinMindClient, SyncReport, market, sync};
+use fincial_storage::{SqliteStorage, Storage};
+
+/// 台股資料與回測工具
+#[derive(Parser)]
+#[command(name = "fincial", version)]
+struct Cli {
+    /// SQLite 資料庫路徑
+    #[arg(long, global = true, env = "FINCIAL_DB", default_value = "data/fincial.db")]
+    db: PathBuf,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 從 FinMind 同步資料到本機資料庫
+    #[command(subcommand)]
+    Sync(SyncCommand),
+    /// 顯示某檔股票最近的日 K 與除權息紀錄
+    Show {
+        stock_id: String,
+        /// 顯示最近幾個交易日
+        #[arg(long, default_value_t = 10)]
+        last: usize,
+    },
+    /// 列出大盤序列的筆數與日期範圍
+    Series {
+        /// 只顯示 series_id 含有此字串的序列，例如 inst、us:^GSPC
+        filter: Option<String>,
+    },
+    /// 計算大盤特徵與未來 N 日報酬標籤，寫入資料庫（feature_values、labels 資料表）
+    MarketFeatures {
+        /// 要產生標籤的預測天數（交易日）
+        #[arg(long, value_delimiter = ',', default_value = "1,5,10,20,40")]
+        horizons: Vec<usize>,
+        /// 另外匯出 CSV（以第一個預測天數為標籤），方便用試算表檢視
+        #[arg(long)]
+        csv: Option<PathBuf>,
+    },
+    /// 建立每月的選股範圍：依過去成交金額選出候選池，資料完整的取前 N 名
+    /// （需要先執行 sync all-prices；明細資料用 sync universe 補齊後再執行一次）
+    Universe {
+        /// 每月最終選出的股票數
+        #[arg(long, default_value_t = fincial_features::universe::DEFAULT_SIZE)]
+        size: usize,
+        /// 候選池大小（多留的名額用來遞補資料不完整的股票）
+        #[arg(long, default_value_t = fincial_features::universe::DEFAULT_POOL)]
+        pool: usize,
+        /// 平均成交金額的視窗（交易日）
+        #[arg(long, default_value_t = fincial_features::universe::DEFAULT_WINDOW)]
+        window: usize,
+    },
+    /// 建立個股面板：選股範圍內每檔、每日的特徵與 10／20／40 日標籤（寫入 stock_panel 資料表）
+    StockFeatures,
+    /// 顯示資料庫各資料表筆數
+    Status,
+}
+
+#[derive(Subcommand)]
+enum SyncCommand {
+    /// 證券基本資料與下市名單（全量）
+    Securities,
+    /// 指定股票的日 K 與除權息結果（增量）
+    Stock {
+        /// 股票代號，可多個，例如 0050 2330
+        #[arg(required = true)]
+        stock_ids: Vec<String>,
+        /// 第一次同步時的起始日
+        #[arg(long, default_value = "1990-01-01")]
+        start: NaiveDate,
+    },
+    /// 判斷大盤多空用的資料：加權與櫃買指數、報酬指數、法人、融資融券、
+    /// 台指期籌碼、美股、匯率（增量）
+    Market {
+        /// 第一次同步時的起始日
+        #[arg(long, default_value = "2000-01-01")]
+        start: NaiveDate,
+    },
+    /// 所有上市櫃普通股（含已下市）的日 K，用來建立流動性選股範圍（約 2,800 次請求）
+    AllPrices {
+        #[arg(long, default_value = stocks::DEFAULT_START)]
+        start: NaiveDate,
+        /// 額度用完時等待後自動繼續，而不是停止
+        #[arg(long)]
+        wait: bool,
+    },
+    /// 候選池股票的除權息、法人、融資融券、本益比、月營收、減資，以及全市場分割
+    Universe {
+        /// 只同步最新一期選股範圍（每日更新用，含日 K）；預設為歷史上曾入選的全部股票
+        #[arg(long)]
+        current: bool,
+        #[arg(long, default_value = stocks::DEFAULT_START)]
+        start: NaiveDate,
+        /// 額度用完時等待後自動繼續，而不是停止
+        #[arg(long)]
+        wait: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let mut store = SqliteStorage::open(&cli.db)
+        .with_context(|| format!("無法開啟資料庫 {}", cli.db.display()))?;
+
+    match cli.command {
+        Command::Sync(cmd) => {
+            let client = FinMindClient::from_env()?;
+            if !client.has_token() {
+                eprintln!("提示：未設定 FINMIND_TOKEN，使用免登入額度。");
+            }
+            match cmd {
+                SyncCommand::Securities => {
+                    let (n, m) = sync::sync_securities(&client, &mut store).await?;
+                    println!("證券基本資料 {n} 檔，下市紀錄 {m} 筆");
+                }
+                SyncCommand::Stock { stock_ids, start } => {
+                    let today = taiwan_today();
+                    for id in &stock_ids {
+                        let bars =
+                            sync::sync_daily_bars(&client, &mut store, id, start, today).await?;
+                        print_report("日 K", &bars);
+                        let divs =
+                            sync::sync_dividend_events(&client, &mut store, id, start, today)
+                                .await?;
+                        print_report("除權息", &divs);
+                    }
+                }
+                SyncCommand::Market { start } => sync_market(&client, &mut store, start).await?,
+                SyncCommand::AllPrices { start, wait } => {
+                    stocks::sync_all_prices(&client, &mut store, start, taiwan_today(), wait).await?
+                }
+                SyncCommand::Universe { current, start, wait } => {
+                    stocks::sync_universe(&client, &mut store, current, start, taiwan_today(), wait)
+                        .await?
+                }
+            }
+        }
+        Command::Universe { size, pool, window } => stocks::build_universe(&mut store, size, pool, window)?,
+        Command::StockFeatures => stocks::build_stock_panel(&mut store)?,
+        Command::MarketFeatures { horizons, csv } => market_features(&mut store, &horizons, csv.as_deref())?,
+        Command::Series { filter } => {
+            let catalog = store.series_catalog()?;
+            let shown: Vec<_> = catalog
+                .iter()
+                .filter(|s| filter.as_deref().is_none_or(|f| s.series_id.contains(f)))
+                .collect();
+            for s in &shown {
+                println!("{:<62} {:>6} 筆  {} ~ {}", s.series_id, s.count, s.first, s.last);
+            }
+            println!("共 {} 條序列", shown.len());
+        }
+        Command::Show { stock_id, last } => show(&store, &stock_id, last)?,
+        Command::Status => {
+            let s = store.stats()?;
+            println!("資料庫：{}", cli.db.display());
+            println!("  證券基本資料 {:>10}", s.securities);
+            println!("  下市紀錄     {:>10}", s.delistings);
+            println!("  日 K         {:>10}", s.daily_bars);
+            println!("  除權息       {:>10}", s.dividend_events);
+            println!("  大盤序列點   {:>10}", s.series_points);
+            println!("  特徵值       {:>10}", s.feature_values);
+            println!("  標籤         {:>10}", s.labels);
+        }
+    }
+    Ok(())
+}
+
+/// 逐一同步大盤資料；單一資料集失敗時繼續處理其他資料集，最後回報失敗清單。
+async fn sync_market(
+    client: &FinMindClient,
+    store: &mut SqliteStorage,
+    start: NaiveDate,
+) -> Result<()> {
+    let today = taiwan_today();
+    let mut failed = Vec::new();
+    for id in market::MARKET_INDEX_IDS {
+        match sync::sync_daily_bars(client, store, id, start, today).await {
+            Ok(r) => print_report("指數日 K", &r),
+            Err(e) => {
+                eprintln!("{id} 指數日 K 失敗：{e}");
+                failed.push(id.to_string());
+            }
+        }
+    }
+    for spec in market::MARKET_SPECS {
+        match sync::sync_series(client, store, spec, start, today).await {
+            Ok(r) => print_report(spec.dataset, &r),
+            Err(e) => {
+                eprintln!("{} 失敗：{e}", spec.label());
+                failed.push(spec.label());
+            }
+        }
+    }
+    anyhow::ensure!(failed.is_empty(), "{} 個資料集同步失敗：{}", failed.len(), failed.join("、"));
+    Ok(())
+}
+
+fn market_features(
+    store: &mut SqliteStorage,
+    horizons: &[usize],
+    csv: Option<&std::path::Path>,
+) -> Result<()> {
+    use fincial_features::{FEATURE_SET, FEATURE_VERSION};
+    anyhow::ensure!(!horizons.is_empty() && horizons.iter().all(|h| *h > 0), "預測天數必須大於 0");
+    let inputs = fincial_features::MarketInputs::load(store)?;
+    anyhow::ensure!(
+        !inputs.calendar.is_empty(),
+        "沒有加權指數資料，請先執行：fincial sync market"
+    );
+    if inputs.tsmc.is_empty() {
+        eprintln!("提示：沒有 2330 日 K，tsm_adr_premium 會是空值（fincial sync stock 2330）");
+    }
+    let table = fincial_features::market_features(&inputs, horizons[0]);
+    let values = table.to_feature_values();
+    store.replace_feature_set(&table.info(FEATURE_SET, FEATURE_VERSION), &values)?;
+
+    let s = table.summary();
+    let range = |d: Option<NaiveDate>| d.map(|d| d.to_string()).unwrap_or_else(|| "-".into());
+    println!(
+        "特徵組 {FEATURE_SET} v{FEATURE_VERSION}：{} 個交易日（{} ~ {}）× {} 個特徵，寫入 {} 個值",
+        s.rows,
+        range(s.first),
+        range(s.last),
+        s.coverage.len(),
+        values.len()
+    );
+    for &h in horizons {
+        let labels: Vec<(NaiveDate, f64)> = inputs
+            .calendar
+            .iter()
+            .zip(fincial_features::market_labels(&inputs, h))
+            .filter_map(|(d, r)| r.map(|r| (*d, r)))
+            .collect();
+        store.replace_labels(FEATURE_SET, h as u32, &labels)?;
+        let up = labels.iter().filter(|(_, r)| *r > 0.0).count() as f64 / labels.len().max(1) as f64;
+        println!("  標籤 {h:>2} 日：{} 列，上漲 {:.1}%、下跌 {:.1}%", labels.len(), up * 100.0, (1.0 - up) * 100.0);
+    }
+
+    if let Some(out) = csv {
+        if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file =
+            std::fs::File::create(out).with_context(|| format!("無法寫入 {}", out.display()))?;
+        table.write_csv(std::io::BufWriter::new(file))?;
+        println!("另外匯出 CSV：{}（標籤為 {} 日）", out.display(), horizons[0]);
+    }
+    println!("\n{:<26} {:>10} {:>8} {:>8}", "特徵", "起始日", "有值", "缺漏");
+    for c in &s.coverage {
+        println!(
+            "{:<26} {:>10} {:>8} {:>8}",
+            c.name,
+            range(c.first),
+            c.present,
+            c.since_first - c.present
+        );
+    }
+    Ok(())
+}
+
+/// 台灣時間（UTC+8）的今天，避免系統時區造成日期差一天。
+fn taiwan_today() -> NaiveDate {
+    let tw = FixedOffset::east_opt(8 * 3600).expect("固定時區");
+    Utc::now().with_timezone(&tw).date_naive()
+}
+
+fn print_report(label: &str, r: &SyncReport) {
+    let key = if r.key == "*" { "全市場" } else { r.key.as_str() };
+    let last = r.last_date.map(|d| d.to_string()).unwrap_or_else(|| "無資料".into());
+    match r.requested {
+        None => println!("{key} {label}：已是最新（資料到 {last}）"),
+        Some((from, to)) => {
+            println!("{key} {label}：{from} ~ {to} 寫入 {} 筆，資料到 {last}", r.written)
+        }
+    }
+}
+
+fn show(store: &SqliteStorage, stock_id: &str, last: usize) -> Result<()> {
+    let name = store.security(stock_id)?.map(|s| s.name).unwrap_or_default();
+    let bars = store.daily_bars(stock_id, None, None)?;
+    if bars.is_empty() {
+        println!("{stock_id} 沒有資料，請先執行：fincial sync stock {stock_id}");
+        return Ok(());
+    }
+    println!(
+        "{stock_id} {name}  共 {} 個交易日（{} ~ {}）",
+        bars.len(),
+        bars[0].date,
+        bars[bars.len() - 1].date
+    );
+    println!(
+        "{:<10} {:>9} {:>9} {:>9} {:>9} {:>14}",
+        "日期", "開", "高", "低", "收", "成交股數"
+    );
+    for b in &bars[bars.len().saturating_sub(last)..] {
+        println!(
+            "{:<10} {:>9} {:>9} {:>9} {:>9} {:>14}",
+            b.date.to_string(),
+            b.open,
+            b.high,
+            b.low,
+            b.close,
+            b.volume
+        );
+    }
+
+    let divs = store.dividend_events(stock_id)?;
+    if !divs.is_empty() {
+        println!("\n最近除權息：");
+        for d in divs.iter().rev().take(5) {
+            println!(
+                "  {}  {:<4} {:>8} 元  前收 {} → 參考價 {}",
+                d.date,
+                d.kind.as_str(),
+                d.amount,
+                d.before_price,
+                d.reference_price
+            );
+        }
+    }
+    Ok(())
+}

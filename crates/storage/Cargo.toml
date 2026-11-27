@@ -1,0 +1,11 @@
+[package]
+name = "fincial-storage"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chrono = "0.4.45"
+fincial-core = { version = "0.1.0", path = "../core" }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+rust_decimal = "1.43.0"
+thiserror = "2.0.21"

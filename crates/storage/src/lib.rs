@@ -1,0 +1,134 @@
+//! 儲存層：`Storage` trait 與 SQLite 實作。
+//!
+//! 回測引擎只依賴 `Storage` trait；之後要換成其他資料庫（例如 SaaS 用的
+//! PostgreSQL），只需新增一個實作。
+
+use chrono::NaiveDate;
+use fincial_core::{
+    CorporateAction, DailyBar, Delisting, DividendEvent, FeatureSetInfo, FeatureValue,
+    MonthlyRevenue, Security, SeriesInfo, SeriesPoint, StockInstitutional, StockMargin, StockPanelRow,
+    StockValuation, UniverseMember,
+};
+
+mod sqlite;
+
+pub use sqlite::SqliteStorage;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("資料庫錯誤：{0}")]
+    Backend(Box<dyn std::error::Error + Send + Sync>),
+    #[error("資料格式錯誤：{0}")]
+    Decode(String),
+}
+
+pub type Result<T> = std::result::Result<T, StorageError>;
+
+/// 個股層級的資料（法人、融資融券、估值、月營收、公司行動、選股範圍）。
+/// 所有 upsert 以主鍵覆蓋，重複寫入結果相同；讀取依日期遞增。
+pub trait StockStorage: Storage {
+    fn upsert_corporate_actions(&mut self, items: &[CorporateAction]) -> Result<usize>;
+    fn corporate_actions(&self, stock_id: &str) -> Result<Vec<CorporateAction>>;
+
+    fn upsert_stock_institutional(&mut self, items: &[StockInstitutional]) -> Result<usize>;
+    fn stock_institutional(
+        &self,
+        stock_id: &str,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Result<Vec<StockInstitutional>>;
+
+    fn upsert_stock_margin(&mut self, items: &[StockMargin]) -> Result<usize>;
+    fn stock_margin(
+        &self,
+        stock_id: &str,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Result<Vec<StockMargin>>;
+
+    fn upsert_stock_valuation(&mut self, items: &[StockValuation]) -> Result<usize>;
+    fn stock_valuation(
+        &self,
+        stock_id: &str,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Result<Vec<StockValuation>>;
+
+    fn upsert_monthly_revenue(&mut self, items: &[MonthlyRevenue]) -> Result<usize>;
+    /// 依年月遞增。
+    fn monthly_revenue(&self, stock_id: &str) -> Result<Vec<MonthlyRevenue>>;
+
+    /// 整組取代選股範圍。
+    fn replace_universe(&mut self, members: &[UniverseMember]) -> Result<usize>;
+    /// 依調整日、名次排序。
+    fn universe(&self) -> Result<Vec<UniverseMember>>;
+
+    /// 整組取代個股面板（`stock_panel` 資料表依 `info.columns` 重建）。
+    /// 欄位名稱只能包含小寫英文、數字與底線。
+    fn replace_stock_panel(&mut self, info: &FeatureSetInfo, rows: &[StockPanelRow]) -> Result<usize>;
+}
+
+/// 各資料表的筆數，用於檢視資料庫狀態。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StorageStats {
+    pub securities: u64,
+    pub delistings: u64,
+    pub daily_bars: u64,
+    pub dividend_events: u64,
+    pub series_points: u64,
+    pub feature_values: u64,
+    pub labels: u64,
+}
+
+/// 所有寫入都是 upsert（以主鍵覆蓋），重複寫入同一批資料結果相同。
+pub trait Storage {
+    fn upsert_securities(&mut self, items: &[Security]) -> Result<usize>;
+    fn upsert_delistings(&mut self, items: &[Delisting]) -> Result<usize>;
+    fn upsert_daily_bars(&mut self, items: &[DailyBar]) -> Result<usize>;
+    fn upsert_dividend_events(&mut self, items: &[DividendEvent]) -> Result<usize>;
+
+    fn security(&self, stock_id: &str) -> Result<Option<Security>>;
+    fn securities(&self) -> Result<Vec<Security>>;
+    fn delistings(&self) -> Result<Vec<Delisting>>;
+    /// 依日期遞增排序；`from`、`to` 皆為包含。
+    fn daily_bars(
+        &self,
+        stock_id: &str,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Result<Vec<DailyBar>>;
+    /// 依日期遞增排序。
+    fn dividend_events(&self, stock_id: &str) -> Result<Vec<DividendEvent>>;
+
+    /// 某資料集（`dataset`）在某個鍵（通常是股票代號）已同步到的最後資料日期。
+    fn upsert_series(&mut self, items: &[SeriesPoint]) -> Result<usize>;
+    /// 依日期遞增排序；`from`、`to` 皆為包含。
+    fn series(
+        &self,
+        series_id: &str,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Result<Vec<(NaiveDate, f64)>>;
+    /// 所有序列的筆數與日期範圍，依 `series_id` 排序。
+    fn series_catalog(&self) -> Result<Vec<SeriesInfo>>;
+
+    /// 整組取代某個特徵組（同一個交易內先刪後寫，不會留下新舊混合的資料）。
+    fn replace_feature_set(&mut self, info: &FeatureSetInfo, values: &[FeatureValue]) -> Result<usize>;
+    fn feature_set_info(&self, name: &str) -> Result<Option<FeatureSetInfo>>;
+    /// 依日期、特徵名稱排序；`from`、`to` 皆為包含。
+    fn feature_values(
+        &self,
+        name: &str,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Result<Vec<FeatureValue>>;
+    /// 整組取代某個標籤組在某個預測天數的未來報酬。
+    fn replace_labels(&mut self, label_set: &str, horizon: u32, values: &[(NaiveDate, f64)]) -> Result<usize>;
+    /// 依日期排序。
+    fn labels(&self, label_set: &str, horizon: u32) -> Result<Vec<(NaiveDate, f64)>>;
+
+    fn last_synced(&self, dataset: &str, key: &str) -> Result<Option<NaiveDate>>;
+    fn set_last_synced(&mut self, dataset: &str, key: &str, date: NaiveDate) -> Result<()>;
+
+    fn stats(&self) -> Result<StorageStats>;
+}

@@ -1,0 +1,319 @@
+//! 增量同步：從 FinMind 抓取資料寫入 `Storage`。
+//!
+//! 每個（資料集, 股票）在 `sync_log` 記錄「已同步到的最後資料日期」。下次只抓
+//! 該日期之後的資料；寫入是 upsert，所以中途失敗重跑也不會產生重複資料。
+//! 記錄的是實際拿到的最後一筆資料日期，而不是請求的結束日，避免在當天收盤資料
+//! 尚未公布時就把今天標記為已同步。
+
+use chrono::{Days, NaiveDate};
+use fincial_storage::{StockStorage, Storage, StorageError};
+
+use crate::finmind::{self, FinMindClient, FinMindError};
+use crate::market::SeriesSpec;
+use crate::stock;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    #[error(transparent)]
+    Source(#[from] FinMindError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+pub type Result<T> = std::result::Result<T, SyncError>;
+
+/// 單次同步的結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncReport {
+    pub dataset: &'static str,
+    pub key: String,
+    /// 本次請求的區間；`None` 表示已是最新，沒有發出請求。
+    pub requested: Option<(NaiveDate, NaiveDate)>,
+    /// 寫入的筆數
+    pub written: usize,
+    /// 同步後已涵蓋到的最後資料日期
+    pub last_date: Option<NaiveDate>,
+}
+
+/// 證券基本資料與下市名單（全量覆蓋）。回傳（證券數, 下市筆數）。
+pub async fn sync_securities(
+    client: &FinMindClient,
+    store: &mut impl Storage,
+) -> Result<(usize, usize)> {
+    let securities = client.securities().await?;
+    let delistings = client.delistings().await?;
+    let n = store.upsert_securities(&securities)?;
+    let m = store.upsert_delistings(&delistings)?;
+    Ok((n, m))
+}
+
+/// 決定增量請求的起始日：已同步過就從下一天開始，否則從 `default_start`。
+/// 回傳 `None` 表示已同步到 `today`，不需要請求。
+pub fn next_range(
+    last_synced: Option<NaiveDate>,
+    default_start: NaiveDate,
+    today: NaiveDate,
+) -> Option<(NaiveDate, NaiveDate)> {
+    let start = match last_synced {
+        Some(d) => d.checked_add_days(Days::new(1))?,
+        None => default_start,
+    };
+    (start <= today).then_some((start, today))
+}
+
+/// 同步單一股票的日 K。
+pub async fn sync_daily_bars(
+    client: &FinMindClient,
+    store: &mut impl Storage,
+    stock_id: &str,
+    default_start: NaiveDate,
+    today: NaiveDate,
+) -> Result<SyncReport> {
+    let dataset = finmind::DATASET_PRICE;
+    let last = store.last_synced(dataset, stock_id)?;
+    let Some((start, end)) = next_range(last, default_start, today) else {
+        return Ok(SyncReport::up_to_date(dataset, stock_id, last));
+    };
+    let bars = client.daily_bars(stock_id, start, end).await?;
+    let written = store.upsert_daily_bars(&bars)?;
+    let last_date = bars.iter().map(|b| b.date).max();
+    if let Some(d) = last_date {
+        store.set_last_synced(dataset, stock_id, d)?;
+    }
+    Ok(SyncReport {
+        dataset,
+        key: stock_id.to_string(),
+        requested: Some((start, end)),
+        written,
+        last_date: last_date.or(last),
+    })
+}
+
+/// 同步單一股票的除權息結果。
+pub async fn sync_dividend_events(
+    client: &FinMindClient,
+    store: &mut impl Storage,
+    stock_id: &str,
+    default_start: NaiveDate,
+    today: NaiveDate,
+) -> Result<SyncReport> {
+    let dataset = finmind::DATASET_DIVIDEND_RESULT;
+    let last = store.last_synced(dataset, stock_id)?;
+    let Some((start, end)) = next_range(last, default_start, today) else {
+        return Ok(SyncReport::up_to_date(dataset, stock_id, last));
+    };
+    let events = client.dividend_events(stock_id, start, end).await?;
+    let written = store.upsert_dividend_events(&events)?;
+    let last_date = events.iter().map(|e| e.date).max();
+    if let Some(d) = last_date {
+        store.set_last_synced(dataset, stock_id, d)?;
+    }
+    Ok(SyncReport {
+        dataset,
+        key: stock_id.to_string(),
+        requested: Some((start, end)),
+        written,
+        last_date: last_date.or(last),
+    })
+}
+
+/// 同步一個大盤層級的序列資料集。
+pub async fn sync_series(
+    client: &FinMindClient,
+    store: &mut impl Storage,
+    spec: &SeriesSpec,
+    default_start: NaiveDate,
+    today: NaiveDate,
+) -> Result<SyncReport> {
+    let key = spec.sync_key();
+    let last = store.last_synced(spec.dataset, key)?;
+    let Some((start, end)) = next_range(last, default_start, today) else {
+        return Ok(SyncReport::up_to_date(spec.dataset, key, last));
+    };
+    let rows: Vec<serde_json::Map<String, serde_json::Value>> =
+        client.fetch(spec.dataset, spec.data_id, Some(start), Some(end)).await?;
+    let points = spec.to_points(&rows)?;
+    let written = store.upsert_series(&points)?;
+    let last_date = points.iter().map(|p| p.date).max();
+    if let Some(d) = last_date {
+        store.set_last_synced(spec.dataset, key, d)?;
+    }
+    Ok(SyncReport {
+        dataset: spec.dataset,
+        key: key.to_string(),
+        requested: Some((start, end)),
+        written,
+        last_date: last_date.or(last),
+    })
+}
+
+/// 個股資料集。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StockDataset {
+    Price,
+    Dividend,
+    Institutional,
+    Margin,
+    Valuation,
+    Revenue,
+    CapitalReduction,
+}
+
+impl StockDataset {
+    /// 選股範圍內的股票需要的全部資料集（日 K 另外處理）。
+    pub const DETAIL: [StockDataset; 6] = [
+        StockDataset::Dividend,
+        StockDataset::Institutional,
+        StockDataset::Margin,
+        StockDataset::Valuation,
+        StockDataset::Revenue,
+        StockDataset::CapitalReduction,
+    ];
+
+    pub fn dataset(self) -> &'static str {
+        match self {
+            StockDataset::Price => finmind::DATASET_PRICE,
+            StockDataset::Dividend => finmind::DATASET_DIVIDEND_RESULT,
+            StockDataset::Institutional => stock::DATASET_INSTITUTIONAL,
+            StockDataset::Margin => stock::DATASET_MARGIN,
+            StockDataset::Valuation => stock::DATASET_VALUATION,
+            StockDataset::Revenue => stock::DATASET_REVENUE,
+            StockDataset::CapitalReduction => stock::DATASET_CAPITAL_REDUCTION,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StockDataset::Price => "日 K",
+            StockDataset::Dividend => "除權息",
+            StockDataset::Institutional => "法人",
+            StockDataset::Margin => "融資融券",
+            StockDataset::Valuation => "本益比",
+            StockDataset::Revenue => "月營收",
+            StockDataset::CapitalReduction => "減資",
+        }
+    }
+}
+
+/// 同步單一股票的一個資料集（增量）。
+///
+/// `delisted_on`：已下市股票的下市日。下市股票不會再有新資料，同步過一次後
+/// 就把同步紀錄設為下市日，之後直接略過，不再浪費請求額度。
+pub async fn sync_stock_dataset(
+    client: &FinMindClient,
+    store: &mut impl StockStorage,
+    ds: StockDataset,
+    stock_id: &str,
+    default_start: NaiveDate,
+    today: NaiveDate,
+    delisted_on: Option<NaiveDate>,
+) -> Result<SyncReport> {
+    let dataset = ds.dataset();
+    let last = store.last_synced(dataset, stock_id)?;
+    if let (Some(delisted), Some(last)) = (delisted_on, last)
+        && last >= delisted
+    {
+        return Ok(SyncReport::up_to_date(dataset, stock_id, Some(last)));
+    }
+    let end = delisted_on.map_or(today, |d| d.min(today));
+    let Some((start, end)) = next_range(last, default_start, end) else {
+        return Ok(SyncReport::up_to_date(dataset, stock_id, last));
+    };
+
+    let (written, last_date) = match ds {
+        StockDataset::Price => {
+            let v = client.daily_bars(stock_id, start, end).await?;
+            (store.upsert_daily_bars(&v)?, v.iter().map(|x| x.date).max())
+        }
+        StockDataset::Dividend => {
+            let v = client.dividend_events(stock_id, start, end).await?;
+            (store.upsert_dividend_events(&v)?, v.iter().map(|x| x.date).max())
+        }
+        StockDataset::Institutional => {
+            let v = client.stock_institutional(stock_id, start, end).await?;
+            (store.upsert_stock_institutional(&v)?, v.iter().map(|x| x.date).max())
+        }
+        StockDataset::Margin => {
+            let v = client.stock_margin(stock_id, start, end).await?;
+            (store.upsert_stock_margin(&v)?, v.iter().map(|x| x.date).max())
+        }
+        StockDataset::Valuation => {
+            let v = client.stock_valuation(stock_id, start, end).await?;
+            (store.upsert_stock_valuation(&v)?, v.iter().map(|x| x.date).max())
+        }
+        StockDataset::Revenue => {
+            let v = client.monthly_revenue(stock_id, start, end).await?;
+            // FinMind 以「營收月份的次月 1 日」為日期；同步進度用這個日期記錄
+            let marks = v.iter().filter_map(|r| {
+                NaiveDate::from_ymd_opt(r.year, r.month, 1)?.checked_add_months(chrono::Months::new(1))
+            });
+            (store.upsert_monthly_revenue(&v)?, marks.max())
+        }
+        StockDataset::CapitalReduction => {
+            let v = client.capital_reductions(stock_id, start, end).await?;
+            // 減資很少發生：沒有資料時仍記錄已檢查到哪一天，避免每次從頭重抓
+            (store.upsert_corporate_actions(&v)?, v.iter().map(|x| x.date).max().or(Some(end)))
+        }
+    };
+
+    // 下市股票：記錄到下市日為止，之後不再請求
+    let mark = match (last_date, delisted_on) {
+        (_, Some(d)) => Some(last_date.map_or(d, |x| x.max(d))),
+        (Some(x), None) => Some(x),
+        (None, None) => None,
+    };
+    if let Some(m) = mark {
+        store.set_last_synced(dataset, stock_id, m)?;
+    }
+    Ok(SyncReport {
+        dataset,
+        key: stock_id.to_string(),
+        requested: Some((start, end)),
+        written,
+        last_date: last_date.or(last),
+    })
+}
+
+/// 全市場分割資料（一次抓完，全量覆蓋）。
+pub async fn sync_splits(client: &FinMindClient, store: &mut impl StockStorage) -> Result<usize> {
+    let v = client.splits().await?;
+    Ok(store.upsert_corporate_actions(&v)?)
+}
+
+impl SyncReport {
+    fn up_to_date(dataset: &'static str, key: &str, last: Option<NaiveDate>) -> Self {
+        Self { dataset, key: key.to_string(), requested: None, written: 0, last_date: last }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::*;
+
+    fn d(s: &str) -> NaiveDate {
+        NaiveDate::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn first_sync_starts_from_default() {
+        assert_eq!(
+            next_range(None, d("2000-01-01"), d("2026-11-26")),
+            Some((d("2000-01-01"), d("2026-11-26")))
+        );
+    }
+
+    #[test]
+    fn incremental_sync_starts_after_last_date() {
+        assert_eq!(
+            next_range(Some(d("2026-11-20")), d("2000-01-01"), d("2026-11-26")),
+            Some((d("2026-11-21"), d("2026-11-26")))
+        );
+    }
+
+    #[test]
+    fn already_up_to_date_makes_no_request() {
+        assert_eq!(next_range(Some(d("2026-11-26")), d("2000-01-01"), d("2026-11-26")), None);
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "fincial-cli"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.45"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+fincial-core = { version = "0.1.0", path = "../core" }
+fincial-data = { version = "0.1.0", path = "../data" }
+fincial-features = { version = "0.1.0", path = "../features" }
+fincial-storage = { version = "0.1.0", path = "../storage" }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+
+[[bin]]
+name = "fincial"
+path = "src/main.rs"

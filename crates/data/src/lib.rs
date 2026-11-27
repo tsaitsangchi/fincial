@@ -1,0 +1,9 @@
+//! 資料來源：FinMind API 客戶端，以及寫入 `Storage` 的增量同步。
+
+pub mod finmind;
+pub mod market;
+pub mod stock;
+pub mod sync;
+
+pub use finmind::{FinMindClient, FinMindError};
+pub use sync::{StockDataset, SyncError, SyncReport};

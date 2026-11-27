@@ -1,0 +1,13 @@
+[package]
+name = "fincial-features"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono = "0.4.45"
+fincial-core = { version = "0.1.0", path = "../core" }
+fincial-storage = { version = "0.1.0", path = "../storage" }
+rust_decimal = "1.43.0"
+
+[dev-dependencies]
+rust_decimal = "1.43.0"
