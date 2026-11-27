@@ -13,7 +13,7 @@ use crate::stock::{self, FEATURE_NAMES, StockInputs};
 
 pub const FEATURE_SET: &str = "stock";
 /// 面板定義版本；特徵或標籤的計算方式改變時遞增。
-pub const PANEL_VERSION: u32 = 3; // v3：加入 1 日標籤（t+1 開盤到 t+2 開盤），供每日調整的組合模擬
+pub const PANEL_VERSION: u32 = 4; // v4：加入技術指標（ta_*）
 /// 標籤的持有天數（交易日）。
 pub const LABEL_HORIZONS: [usize; 4] = [1, 10, 20, 40];
 /// 同產業至少要有幾檔，才計算產業相對強弱。

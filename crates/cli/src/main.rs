@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+mod risk;
 mod stocks;
 
 use anyhow::{Context, Result};
@@ -61,6 +62,12 @@ enum Command {
     },
     /// 建立個股面板：選股範圍內每檔、每日的特徵與 10／20／40 日標籤（寫入 stock_panel 資料表）
     StockFeatures,
+    /// 每日風險報告：讀取 risk_models 的係數計算風險，寫入 risk_predictions
+    Risk {
+        /// 使用指定的模型版本（預設為最新訓練的版本）
+        #[arg(long)]
+        model_version: Option<String>,
+    },
     /// 顯示資料庫各資料表筆數
     Status,
 }
@@ -147,6 +154,7 @@ async fn main() -> Result<()> {
         }
         Command::Universe { size, pool, window } => stocks::build_universe(&mut store, size, pool, window)?,
         Command::StockFeatures => stocks::build_stock_panel(&mut store)?,
+        Command::Risk { model_version } => risk::report(&mut store, model_version.as_deref())?,
         Command::MarketFeatures { horizons, csv } => market_features(&mut store, &horizons, csv.as_deref())?,
         Command::Series { filter } => {
             let catalog = store.series_catalog()?;

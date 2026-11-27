@@ -8,9 +8,11 @@ use std::io::{self, Write};
 use chrono::NaiveDate;
 use fincial_core::{FeatureSetInfo, FeatureValue};
 
+pub mod indicators;
 pub mod market;
 pub mod ops;
 pub mod panel;
+pub mod risk;
 pub mod stock;
 pub mod universe;
 

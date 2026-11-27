@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use chrono::{Datelike, NaiveDate};
 use fincial_core::{DailyBar, decimal};
+use rust_decimal::Decimal;
 use fincial_storage::Storage;
 
 use crate::ops::{self, Col, Points};
@@ -18,7 +19,7 @@ pub const DEFAULT_HORIZON: usize = 10;
 pub const FEATURE_SET: &str = "market";
 /// 特徵公式版本。修改任何特徵的計算方式（名稱不變）時要遞增，
 /// 讓讀取端知道資料庫裡的特徵是哪一版公式算出來的。
-pub const FEATURE_VERSION: u32 = 1;
+pub const FEATURE_VERSION: u32 = 2; // v2：加入技術指標（ta_*）
 
 /// 交易日曆所用的指數。
 const CALENDAR_ID: &str = "TAIEX";
@@ -224,7 +225,7 @@ pub fn market_features(inp: &MarketInputs, horizon: usize) -> FeatureTable {
         ops::zip_with(&usd_cash, &inp.asof(&id, inp.s(&id)), |u, x| u / x)
     };
 
-    let features: Vec<(&'static str, Col)> = vec![
+    let mut features: Vec<(&'static str, Col)> = vec![
         // 大盤動能與趨勢（含息報酬指數）
         ("twii_ret_1", ops::pct_change(&tri, 1)),
         ("twii_ret_5", ops::pct_change(&tri, 5)),
@@ -286,6 +287,10 @@ pub fn market_features(inp: &MarketInputs, horizon: usize) -> FeatureTable {
         ("cal_month", inp.calendar.iter().map(|d| Some(f64::from(d.month()))).collect()),
         ("cal_tdom", trading_day_of_month(&inp.calendar)),
     ];
+
+    // 技術指標：以加權指數（價格指數）的開高低收計算
+    let px = |f: fn(&DailyBar) -> Decimal| -> Col { inp.taiex.iter().map(|b| Some(decimal::to_f64(f(b)))).collect() };
+    features.extend(crate::indicators::indicator_set(&px(|b| b.high), &px(|b| b.low), &px(|b| b.close)));
 
     let forward_return = forward_returns(&tri, horizon);
     FeatureTable { dates: inp.calendar.clone(), features, horizon, forward_return }

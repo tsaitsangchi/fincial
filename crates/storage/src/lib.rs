@@ -6,7 +6,7 @@
 use chrono::NaiveDate;
 use fincial_core::{
     CorporateAction, DailyBar, Delisting, DividendEvent, FeatureSetInfo, FeatureValue,
-    MonthlyRevenue, Security, SeriesInfo, SeriesPoint, StockInstitutional, StockMargin, StockPanelRow,
+    MonthlyRevenue, RiskModelRow, RiskPrediction, Security, SeriesInfo, SeriesPoint, StockInstitutional, StockMargin, StockPanelRow,
     StockValuation, UniverseMember,
 };
 
@@ -66,6 +66,17 @@ pub trait StockStorage: Storage {
     /// 整組取代個股面板（`stock_panel` 資料表依 `info.columns` 重建）。
     /// 欄位名稱只能包含小寫英文、數字與底線。
     fn replace_stock_panel(&mut self, info: &FeatureSetInfo, rows: &[StockPanelRow]) -> Result<usize>;
+}
+
+/// 風險工具：模型係數、每日預測，以及讀取個股面板。
+pub trait RiskStorage: Storage {
+    /// 某版本（`None` = 最新建立的版本）的全部模型。
+    fn risk_models(&self, version: Option<&str>) -> Result<Vec<RiskModelRow>>;
+    fn upsert_risk_predictions(&mut self, rows: &[RiskPrediction]) -> Result<usize>;
+    /// 個股面板最新的日期。
+    fn latest_panel_date(&self) -> Result<Option<NaiveDate>>;
+    /// 某一天的個股面板：欄位名稱（不含 date、stock_id、industry）與各列。
+    fn stock_panel_on(&self, date: NaiveDate) -> Result<(Vec<String>, Vec<StockPanelRow>)>;
 }
 
 /// 各資料表的筆數，用於檢視資料庫狀態。

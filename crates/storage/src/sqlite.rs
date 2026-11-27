@@ -11,6 +11,7 @@ use rust_decimal::Decimal;
 
 use crate::{Result, Storage, StorageError, StorageStats};
 
+mod risk;
 mod stock;
 
 /// 依序套用的 schema 版本，以 `PRAGMA user_version` 記錄目前版本。
@@ -196,6 +197,17 @@ const MIGRATIONS: &[&str] = &[
         model_version TEXT NOT NULL,
         created_at    TEXT NOT NULL DEFAULT (datetime('now')),
         PRIMARY KEY (date, scope, id, metric, model_version)
+    ) STRICT, WITHOUT ROWID;
+    "#,
+    // v7：風險模型係數（Python 訓練後寫入，Rust 讀取做每日推論）
+    r#"
+    CREATE TABLE risk_models (
+        model_version   TEXT NOT NULL,
+        name            TEXT NOT NULL,    -- market_vol、market_p_up、stock_vol…
+        trained_through TEXT NOT NULL,    -- 訓練資料的最後日期
+        spec            TEXT NOT NULL,    -- JSON：截距、各特徵的轉換與係數
+        created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (model_version, name)
     ) STRICT, WITHOUT ROWID;
     "#,
 ];

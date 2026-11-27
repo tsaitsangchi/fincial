@@ -309,6 +309,29 @@ pub struct StockPanelRow {
     pub values: Vec<Option<f64>>,
 }
 
+/// 一筆風險預測（紙上交易紀錄）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RiskPrediction {
+    /// 依據的資料日期（t 收盤）
+    pub date: NaiveDate,
+    /// `market` 或 `stock`
+    pub scope: String,
+    /// `TAIEX` 或股票代號
+    pub id: String,
+    pub metric: String,
+    pub value: f64,
+    pub model_version: String,
+}
+
+/// 一個已訓練的風險模型（係數以 JSON 描述）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiskModelRow {
+    pub model_version: String,
+    pub name: String,
+    pub trained_through: NaiveDate,
+    pub spec: String,
+}
+
 /// 解析 `YYYY-MM-DD`。
 pub fn parse_date(s: &str) -> Result<NaiveDate, chrono::ParseError> {
     NaiveDate::from_str(s)

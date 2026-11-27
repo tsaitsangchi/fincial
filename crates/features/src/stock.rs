@@ -76,8 +76,10 @@ pub struct Adjusted {
     pub close: Col,
     /// 總報酬指數（第一個交易日 = 1）
     pub total_return: Col,
-    /// 以同日還原因子換算的開盤價（與 `total_return` 同一尺度）
+    /// 以同日還原因子換算的開盤價、最高價、最低價（與 `total_return` 同一尺度）
     pub adj_open: Col,
+    pub adj_high: Col,
+    pub adj_low: Col,
     /// 每日總報酬
     pub daily_return: Col,
     /// 成交股數、成交金額
@@ -115,6 +117,8 @@ pub fn adjust(calendar: &[NaiveDate], inp: &StockInputs) -> Adjusted {
         close: vec![None; n],
         total_return: vec![None; n],
         adj_open: vec![None; n],
+        adj_high: vec![None; n],
+        adj_low: vec![None; n],
         daily_return: vec![None; n],
         volume: vec![None; n],
         turnover: vec![None; n],
@@ -152,6 +156,8 @@ pub fn adjust(calendar: &[NaiveDate], inp: &StockInputs) -> Adjusted {
         out.close[i] = Some(close);
         out.total_return[i] = Some(tr);
         out.adj_open[i] = Some(decimal::to_f64(b.open) * tr / close);
+        out.adj_high[i] = Some(decimal::to_f64(b.high) * tr / close);
+        out.adj_low[i] = Some(decimal::to_f64(b.low) * tr / close);
         out.volume[i] = Some(b.volume as f64);
         out.turnover[i] = Some(b.turnover as f64);
         prev = Some((b.close, tr));
@@ -190,6 +196,9 @@ pub const FEATURE_NAMES: &[&str] = &[
     "trust_streak", "margin_chg_5", "margin_chg_20", "short_chg_20", "short_margin_ratio", "margin_util",
     "shortable", "ep", "is_loss", "bp", "dividend_yield", "rev_yoy", "rev_yoy_3m", "rev_mom", "rev_accel",
     "rev_days_since",
+    // 技術指標（以還原後的開高低收計算）
+    "ta_rsi_6", "ta_rsi_12", "ta_rsi_20", "ta_rsi_40", "ta_k_9", "ta_d_9", "ta_kd_diff_9", "ta_k_40",
+    "ta_kd_diff_40", "ta_macd_hist", "ta_boll_b_20", "ta_boll_b_60", "ta_willr_14",
 ];
 
 /// 計算單一股票在每個交易日的特徵；`market_return` 為大盤每日報酬（算 β 用）。
@@ -209,7 +218,7 @@ pub fn stock_features(calendar: &[NaiveDate], market_return: &[Option<f64>], inp
     let val = valuation_columns(calendar, &inp.valuation);
     let rev = revenue_columns(calendar, &inp.revenue);
 
-    let cols: Vec<(&'static str, Col)> = vec![
+    let mut cols: Vec<(&'static str, Col)> = vec![
         ("ret_5", ops::pct_change(tr, 5)),
         ("ret_20", ops::pct_change(tr, 20)),
         ("ret_60", ops::pct_change(tr, 60)),
@@ -249,6 +258,8 @@ pub fn stock_features(calendar: &[NaiveDate], market_return: &[Option<f64>], inp
         ("rev_accel", rev.accel),
         ("rev_days_since", rev.days_since),
     ];
+    // 技術指標：停牌日沿用前值，避免視窗型指標整段消失
+    cols.extend(crate::indicators::indicator_set(&ops::ffill(&adj.adj_high), &ops::ffill(&adj.adj_low), tr));
     debug_assert_eq!(cols.iter().map(|c| c.0).collect::<Vec<_>>(), FEATURE_NAMES);
     cols
 }
