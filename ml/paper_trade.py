@@ -1,0 +1,234 @@
+"""紙上交易：每天依規則產生股票期貨策略的名單，之後自動對照實際結果、更新可行機率。
+
+策略（規則與 ml/futures_strategies.py 相同，不再調整）：
+- A：GBDT 分數（平滑 5 日）做多前 10、做空後 10，每 10 個交易日換股（緩衝前 30 名）
+- A2：同 A，但每月股票期貨到期日後的第一個交易日換股，持有到下次換股
+- B：大盤高波動時期（20 日波動 ≥ 前 5 年 80 百分位）買進過去 5 日跌最多 10 檔，持有 5 日，台指期對沖
+
+名單存在資料庫 paper_signals（寫入後不修改），以 t 日收盤後的資料產生，t+1 開盤進場。
+評估用個股面板的開盤到開盤報酬，成本用股票期貨（價差 1 跳動、轉倉用價差單）。
+可行機率只用紙上交易本身的結果（往後的新資料），不混入回測。
+
+用法：ml/.venv/bin/python ml/paper_trade.py            # 產生今天的名單並評估已完成的部位
+      ml/.venv/bin/python ml/paper_trade.py --report   # 只評估
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pickle
+import sqlite3
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+import futures_strategies as fs
+import market_model as mm
+import reversal_high_vol as rv
+import stock_model as s1
+
+OUT = Path("data/paper_trading.json")
+MODEL = Path("data/paper_gbdt.pkl")
+HOLD_A = 10
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS paper_signals (
+    strategy    TEXT NOT NULL,      -- A／A2／B
+    signal_date TEXT NOT NULL,      -- t 日（t+1 開盤進場）
+    stock_id    TEXT NOT NULL,
+    side        TEXT NOT NULL,      -- long／short
+    rank        INTEGER NOT NULL,
+    score       REAL,
+    ref_price   REAL,               -- t 日收盤（估成本用）
+    hold_days   INTEGER NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (strategy, signal_date, stock_id, side)
+)
+"""
+
+
+def connect() -> sqlite3.Connection:
+    con = sqlite3.connect(s1.DB, timeout=120)
+    con.execute(SCHEMA)
+    return con
+
+
+def last_signal(con, strategy: str) -> tuple[str | None, set[str], set[str]]:
+    d = con.execute("SELECT MAX(signal_date) FROM paper_signals WHERE strategy = ?", (strategy,)).fetchone()[0]
+    if d is None:
+        return None, set(), set()
+    rows = con.execute("SELECT stock_id, side FROM paper_signals WHERE strategy = ? AND signal_date = ?", (strategy, d)).fetchall()
+    return d, {s for s, side in rows if side == "long"}, {s for s, side in rows if side == "short"}
+
+
+def allowed_ids() -> set[str] | None:
+    if fs.CHECK.exists():
+        rows = json.loads(fs.CHECK.read_text())["rows"]
+        return {r["stock_id"] for r in rows if (r.get("日均成交金額(百萬)") or 0) >= 50}
+    return None
+
+
+def scores_today(raw: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
+    """最近 5 個交易日的 GBDT 分數（每月重新訓練一次，訓練資料與最後一天間隔 purge 天數）。"""
+    data = s1.prepare(raw, feats)
+    last_day = data["day"].max()
+    key = (str(data["date"].max().to_period("M")), len(feats))
+    model = None
+    if MODEL.exists():
+        k, m = pickle.loads(MODEL.read_bytes())
+        if k == key:
+            model = m
+    cols = [f"r_{f}" for f in feats]
+    if model is None:
+        from sklearn.ensemble import HistGradientBoostingClassifier
+
+        tr = data[(data["day"] < last_day - s1.PURGE_DAYS)].dropna(subset=["beat"])
+        model = HistGradientBoostingClassifier(max_depth=4, learning_rate=0.05, max_iter=300, min_samples_leaf=500,
+                                               l2_regularization=1.0, early_stopping=False, random_state=0).fit(tr[cols], tr["beat"])
+        MODEL.write_bytes(pickle.dumps((key, model)))
+    recent = data[data["day"] > last_day - 5].copy()
+    recent["score"] = model.predict_proba(recent[cols])[:, 1]
+    smooth = recent.groupby("stock_id")["score"].mean()
+    today = data[data["day"] == last_day][["stock_id"]].copy()
+    today["score"] = today["stock_id"].map(smooth)
+    return today.dropna(subset=["score"])
+
+
+def generate(con, raw, feats, dates: np.ndarray, prices: dict) -> list[str]:
+    today = pd.Timestamp(dates[-1])
+    ds = str(today.date())
+    allowed = allowed_ids()
+    msgs = []
+
+    def insert(strategy, side_name, ids, scores, hold):
+        con.executemany(
+            "INSERT OR IGNORE INTO paper_signals (strategy, signal_date, stock_id, side, rank, score, ref_price, hold_days) VALUES (?,?,?,?,?,?,?,?)",
+            [(strategy, ds, s, side_name, k + 1, float(scores.get(s, np.nan)), prices.get((today, s)), hold) for k, s in enumerate(ids)],
+        )
+
+    # A／A2
+    sc = scores_today(raw, feats)
+    if allowed is not None:
+        sc = sc[sc["stock_id"].isin(allowed)]
+    score_map = dict(zip(sc["stock_id"], sc["score"]))
+    idx = {d: i for i, d in enumerate(dates)}
+    for strategy in ("A", "A2"):
+        last, prev_l, prev_s = last_signal(con, strategy)
+        if last == ds:
+            continue
+        if strategy == "A":
+            due = last is None or idx[today] - idx.get(pd.Timestamp(last), -10**9) >= HOLD_A
+            hold = HOLD_A
+        else:
+            exp = [e for e in fs.EXPIRIES if e < today]
+            prev_trading = dates[-2] if len(dates) > 1 else today
+            due = bool(exp) and pd.Timestamp(prev_trading) <= exp[-1] < today  # 今天是到期後第一個交易日
+            nxt = [e for e in fs.EXPIRIES if e >= today]
+            hold = int(np.busday_count(today.date(), nxt[0].date())) + 1 if nxt else 20
+        if not due:
+            continue
+        longs = s1.pick(sc, prev_l, fs.N_SIDE, 30, ascending=False)["stock_id"].tolist()
+        shorts = s1.pick(sc, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
+        insert(strategy, "long", longs, score_map, hold)
+        insert(strategy, "short", shorts, score_map, hold)
+        msgs.append(f"{strategy}：做多 {'、'.join(longs)}｜做空 {'、'.join(shorts)}（持有 {hold} 日）")
+
+    # B
+    m, _, _ = mm.load(mm.DB, 1)
+    regime = rv.high_vol_regime(m["twii_vol_20"])
+    last, _, _ = last_signal(con, "B")
+    open_b = last is not None and idx[today] - idx.get(pd.Timestamp(last), -10**9) < rv.HOLD
+    if bool(regime.get(today, False)) and not open_b:
+        day = raw[raw["date"] == today]
+        if allowed is not None:
+            day = day[day["stock_id"].isin(allowed)]
+        losers = day.dropna(subset=["ret_5"]).nsmallest(rv.TOP_N, "ret_5")
+        insert("B", "long", losers["stock_id"].tolist(), dict(zip(losers["stock_id"], losers["ret_5"])), rv.HOLD)
+        msgs.append(f"B（高波動）：做多 {'、'.join(losers['stock_id'])}，台指期對沖（持有 {rv.HOLD} 日）")
+    elif not bool(regime.get(today, False)):
+        msgs.append("B：目前不是高波動時期，不交易")
+    con.commit()
+    return msgs
+
+
+def evaluate(con, raw, dates: np.ndarray, prices: dict) -> dict:
+    sig = pd.read_sql("SELECT * FROM paper_signals", con)
+    if sig.empty:
+        return {}
+    mk = fs.Market(raw, prices)
+    idx = {d: i for i, d in enumerate(mk.dates)}
+    bench_cache = {}
+    out = {}
+    for strategy, g in sig.groupby("strategy"):
+        periods = []
+        prev = {"long": set(), "short": set()}
+        for d, batch in g.groupby("signal_date"):
+            t = pd.Timestamp(d)
+            if t not in idx:
+                continue
+            i, hold = idx[t], int(batch["hold_days"].iloc[0])
+            if i + hold >= len(mk.dates):
+                periods.append({"date": d, "status": "持有中"})
+                continue
+            rolls = 0 if strategy == "A2" else mk.rolls(i, hold)
+            net = 0.0
+            for side_name, sign in (("long", 1), ("short", -1)):
+                ids = batch[batch["side"] == side_name].sort_values("rank")["stock_id"].tolist()
+                if not ids:
+                    continue
+                gr, c, inv, held = fs.side(mk, ids, i, hold, prev[side_name] if strategy != "B" else set(), None, 1, False, rolls)
+                prev[side_name] = held
+                if np.isnan(gr):
+                    continue
+                net += sign * gr - c
+                if strategy == "B":
+                    if i not in bench_cache:
+                        b = [mk.hold(s, i, hold) for s in raw[raw["date"] == t]["stock_id"]]
+                        bench_cache[i] = float(np.nanmean(b)) if b else 0.0
+                    net -= inv * (bench_cache[i] + fs.HEDGE)
+            periods.append({"date": d, "status": "已完成", "net": float(net)})
+        done = np.array([p["net"] for p in periods if p["status"] == "已完成"])
+        out[strategy] = {
+            "已完成期數": int(len(done)),
+            "持有中": int(sum(p["status"] == "持有中" for p in periods)),
+            "累計淨報酬": float(np.prod(1 + done) - 1) if len(done) else 0.0,
+            "每期平均": float(done.mean()) if len(done) else None,
+            "可行機率": fs.boot_p(done) if len(done) >= 10 else None,
+            "各期": periods[-24:],
+        }
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--report", action="store_true")
+    args = ap.parse_args()
+    raw, feats = s1.load_panel()
+    dates = np.array(sorted(raw["date"].unique()))
+    con = connect()
+    ids = sorted(raw["stock_id"].unique())
+    px = pd.read_sql(f"SELECT date, stock_id, close FROM daily_bars WHERE stock_id IN ({','.join('?' * len(ids))}) AND date >= '2025-01-01'", con, params=ids)
+    px["date"] = pd.to_datetime(px["date"])
+    prices = dict(zip(zip(px["date"], px["stock_id"]), px["close"]))
+    msgs = [] if args.report else generate(con, raw, feats, dates, prices)
+    ev = evaluate(con, raw, dates, prices)
+    latest = {}
+    for strategy in ("A", "A2", "B"):
+        d, L, S = last_signal(con, strategy)
+        if d:
+            latest[strategy] = {"signal_date": d, "long": sorted(L), "short": sorted(S)}
+    con.close()
+    OUT.write_text(json.dumps({"as_of": str(pd.Timestamp(dates[-1]).date()), "today": msgs, "latest": latest, "results": ev},
+                              ensure_ascii=False, indent=1, default=str))
+    print(f"# 紙上交易（資料到 {pd.Timestamp(dates[-1]).date()}；股票期貨成本：價差 1 跳動、轉倉價差單）")
+    for line in msgs:
+        print(f"- {line}")
+    for strategy, r in ev.items():
+        p = "累積不足 10 期" if r["可行機率"] is None else f"{r['可行機率']:.0%}"
+        avg = "-" if r["每期平均"] is None else f"{r['每期平均']:+.2%}"
+        print(f"- {strategy}：已完成 {r['已完成期數']} 期、持有中 {r['持有中']} 期，累計 {r['累計淨報酬']:+.2%}，每期平均 {avg}，可行機率 {p}")
+
+
+if __name__ == "__main__":
+    main()

@@ -31,6 +31,7 @@ import reversal_high_vol as rv
 import stock_model as s1
 
 CHECK = Path("data/stock_futures_check.json")
+MARKET = None
 OUT = Path("data/reversal_futures.json")
 SHARES = 2000
 FUT_TAX = 0.00002
@@ -55,8 +56,7 @@ def trades_with_prices(panel: pd.DataFrame, regime: pd.Series, prices: pd.DataFr
     if allowed is not None:
         panel = panel[panel["stock_id"].isin(allowed)]
     dates = np.array(sorted(panel["date"].unique()))
-    fwd = panel.pivot(index="date", columns="stock_id", values="fwd_ret_1").reindex(dates)
-    fwd_np, col = fwd.to_numpy(), {s: j for j, s in enumerate(fwd.columns)}
+    mk = MARKET  # 完整持有期報酬（ml/returns.py），選股時不看未來
     by_date = {d: g for d, g in panel.groupby("date")}
     full = {d: g for d, g in panel.groupby("date")}
     reg = regime.reindex(dates).fillna(False).to_numpy()
@@ -67,14 +67,13 @@ def trades_with_prices(panel: pd.DataFrame, regime: pd.Series, prices: pd.DataFr
             continue
         day = by_date[dates[i]]
         losers = day.dropna(subset=["ret_5"]).query("entry_blocked_long != 1").nsmallest(rv.TOP_N, "ret_5")
-        window = fwd_np[i : i + rv.HOLD]
         picks = []
         for s in losers["stock_id"]:
-            r = rv.hold_return(window[:, col[s]])
+            r = mk.hold(s, i, rv.HOLD)
             p = prices.get((dates[i], s))
             if not np.isnan(r) and p is not None and p > 0:
                 picks.append((r, p))
-        bench = [rv.hold_return(window[:, col[s]]) for s in full[dates[i]]["stock_id"]]
+        bench = [mk.hold(s, i, rv.HOLD) for s in full[dates[i]]["stock_id"]]
         bench = [x for x in bench if not np.isnan(x)]
         if len(picks) >= rv.TOP_N // 2 and bench:
             out.append({"date": dates[i], "gross": float(np.mean([r for r, _ in picks]) - np.mean(bench)), "prices": [p for _, p in picks]})
@@ -92,7 +91,11 @@ def feasibility(t: pd.DataFrame, cost_fn) -> dict:
 
 
 def main() -> None:
+    global MARKET
+    import futures_strategies as fs
+
     raw, _ = s1.load_panel()
+    MARKET = fs.Market(raw, {})
     panel = raw[["date", "stock_id", "ret_5", "fwd_ret_1", "entry_blocked_long"]].copy()
     m, _, _ = mm.load(mm.DB, 1)
     regime = rv.high_vol_regime(m["twii_vol_20"])

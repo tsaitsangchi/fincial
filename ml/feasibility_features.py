@@ -97,8 +97,23 @@ def daily_ic_matrix(raw: pd.DataFrame, feats: list[str], target: str) -> pd.Data
 
 
 def stock_features() -> dict:
+    import sqlite3
+
+    from returns import Returns
+
     raw, feats = s1.load_panel()
     raw = raw[raw["date"] >= "2012-07-01"]
+    all_dates = np.array(sorted(raw["date"].unique()))
+    con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+    R = Returns(con, sorted(raw["stock_id"].unique()), all_dates)
+    con.close()
+    pos = {d: i for i, d in enumerate(all_dates)}
+
+    def hold(s, t, h):
+        # 選股時不看未來；持有期間停牌或斷點無法計算時視為 0
+        r = R.hold(s, pos[t], h)
+        return 0.0 if np.isnan(r) else r
+
     out = {}
     for h in (10, 20, 40):
         target, fwd = f"excess_{h}", f"fwd_ret_{h}"
@@ -116,16 +131,19 @@ def stock_features() -> dict:
                 if len(past_ic) < MIN_HISTORY_PERIODS:
                     continue
                 sign = np.sign(past_ic.mean())
-                day = by_date[t].dropna(subset=[f, fwd])
-                if sign == 0 or len(day) < 2 * BASKET:
+                day = by_date[t].dropna(subset=[f])  # 不要求未來報酬已知（那是偷看未來）
+                if sign == 0 or len(day) < 2 * BASKET or pos[t] + 1 + h >= len(all_dates):
                     continue
                 ordered = day.sort_values(f, ascending=sign < 0)
                 L, S = ordered.head(BASKET), ordered.tail(BASKET)
                 ls, ss = set(L["stock_id"]), set(S["stock_id"])
                 tl = 1.0 if not prev_l else len(ls - prev_l) / BASKET
                 ts = 1.0 if not prev_s else len(ss - prev_s) / BASKET
-                gross = L[fwd].mean() - S[fwd].mean()
-                long_ex = L[fwd].mean() - day[fwd].mean()
+                rl = np.mean([hold(x, t, h) for x in L["stock_id"]])
+                rs = np.mean([hold(x, t, h) for x in S["stock_id"]])
+                bench = np.mean([hold(x, t, h) for x in day["stock_id"]])
+                gross = rl - rs
+                long_ex = rl - bench
                 for k, c in STOCK_COSTS.items():
                     nets[k].append(gross - (tl + ts) * c)
                     longs[k].append(long_ex - tl * c)
@@ -156,7 +174,10 @@ def summarize(res: dict, key: str, label: str) -> None:
 
 
 def main() -> None:
-    m = market_features()
+    import sys
+
+    prev = json.loads(OUT.read_text()) if OUT.exists() else {}
+    m = prev.get("market") if "--stocks-only" in sys.argv and prev.get("market") else market_features()
     s = stock_features()
     OUT.write_text(json.dumps({"market": m, "stocks": s}, ensure_ascii=False, indent=1, default=float))
     summarize(m, "持有空手可行機率", "大盤")
