@@ -1,0 +1,18 @@
+[package]
+name = "fincial-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "fincial 桌面版（Tauri）：風險報告與持股建議"
+
+# 獨立的 workspace：主專案的 cargo test --workspace 與 Windows／Android 檢查不需要 GUI 的系統函式庫
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+fincial-app = { path = "../../crates/app" }
+fincial-storage = { path = "../../crates/storage" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tauri = { version = "2.13.0", features = [] }

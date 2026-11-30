@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "主視窗：只需要核心功能與本程式的指令",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

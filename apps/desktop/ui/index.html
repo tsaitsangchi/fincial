@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>fincial 風險工具</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="icon.png" alt="" width="28" height="28">
+      <div>
+        <h1>fincial 風險工具</h1>
+        <p id="meta" class="muted">載入中…</p>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="risk" aria-selected="true">今日風險</button>
+      <button role="tab" data-tab="holdings" aria-selected="false">我的持股</button>
+      <button role="tab" data-tab="eval" aria-selected="false">紙上交易評估</button>
+    </nav>
+  </header>
+
+  <main>
+    <div id="error" class="error" hidden></div>
+
+    <section id="tab-risk" class="tab">
+      <div class="card market">
+        <div class="market-head">
+          <h2>大盤</h2>
+          <span id="state" class="badge">—</span>
+        </div>
+        <div class="metrics">
+          <div><span class="label">預測未來 20 日波動</span><span id="m-vol" class="value">—</span><span id="m-past" class="hint"></span></div>
+          <div><span class="label">10 日大漲 &gt; +3% 機率</span><span id="m-up" class="value">—</span><span class="hint">歷史平均約 22%</span></div>
+          <div><span class="label">10 日大跌 &lt; −5% 機率</span><span id="m-down" class="value">—</span><span class="hint">未通過驗證，只作參考</span></div>
+          <div><span class="label">維持 15% 波動的持股比例</span><span id="m-exp" class="value">—</span><span class="hint">風險控制用，不會提高報酬</span></div>
+        </div>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <h2>高風險 10 檔 <span class="muted small">容易暴漲暴跌：部位要小、避免放空</span></h2>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>產業</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="high"></tbody></table>
+        </div>
+        <div class="card">
+          <h2>低風險 10 檔</h2>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>產業</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="low"></tbody></table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row-between">
+          <h2>查詢個股</h2>
+          <input id="search" type="search" placeholder="代號或名稱，例如 2330 或 台積電" autocomplete="off">
+        </div>
+        <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>產業</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="found"></tbody></table>
+        <p class="muted small">極端漲跌 = 未來 20 日超額報酬落在前後 10%（基準 10%）；高風險股大漲與大跌的機率都高，不代表方向。</p>
+      </div>
+    </section>
+
+    <section id="tab-holdings" class="tab" hidden>
+      <div class="card">
+        <h2>輸入持股</h2>
+        <form id="hold-form" class="hold-form" onsubmit="return false">
+          <label class="grow">股票代號（逗號或空白分隔）
+            <input id="holdings" type="text" placeholder="例如 2330, 2317, 2454" autocomplete="off">
+          </label>
+          <label>目標年化波動
+            <span class="with-unit"><input id="target" type="number" min="1" max="100" step="1" value="15"><span>%</span></span>
+          </label>
+          <button id="calc" type="button" class="primary">計算</button>
+        </form>
+        <p class="muted small">本工具不預測漲跌：只依已驗證的風險預測決定「分散、權重、整體風險」。留空則以整個選股範圍示範。</p>
+      </div>
+      <div id="decision" hidden>
+        <div class="card">
+          <div class="summary" id="summary"></div>
+          <div id="warnings"></div>
+        </div>
+        <div class="card">
+          <h2>每檔建議權重 <span class="muted small">股票部位內；波動越高權重越低，預測波動 ≥ 80% 上限減半</span></h2>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>權重</th><th class="num">預測波動</th><th class="num">極端漲跌</th><th></th></tr></thead><tbody id="positions"></tbody></table>
+          <p id="missing" class="muted small"></p>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-eval" class="tab" hidden>
+      <div class="card">
+        <h2>紙上交易評估</h2>
+        <p class="muted small">每個模型版本分開計算，只用結果已經實現的預測（大盤 10 日、個股 20 日後）。</p>
+        <div id="eval-list"><p class="muted">載入中…</p></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="muted small">驗證只代表歷史上成立，不是保證。資料：FinMind；計算與 CLI（fincial）相同。</footer>
+  <script src="app.js"></script>
+</body>
+</html>

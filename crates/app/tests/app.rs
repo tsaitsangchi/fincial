@@ -1,7 +1,7 @@
 //! 應用層的整合測試：在記憶體資料庫放入少量合成資料，檢查回傳的結構。
 
 use chrono::{Datelike, NaiveDate, Weekday};
-use fincial_app::{decision_report, evaluate, risk_report};
+use fincial_app::{decision_report, evaluate, latest_risk, risk_report};
 use fincial_core::{DailyBar, FeatureSetInfo, FeatureValue, Market, RiskModelRow, Security, StockPanelRow};
 use fincial_storage::{RiskStorage, SqliteStorage, StockStorage, Storage};
 use rust_decimal::Decimal;
@@ -193,4 +193,14 @@ fn catch_up_skips_days_before_training_cutoff() {
     s.upsert_risk_predictions(&[old]).unwrap();
     let r = risk_report(&mut s, None, None, true).unwrap();
     assert_eq!(r.caught_up, vec![dates[DAYS - 3], dates[DAYS - 2]]);
+}
+
+#[test]
+fn latest_risk_does_not_write() {
+    let (s, dates) = fixture(false);
+    let r = latest_risk(&s).unwrap();
+    assert_eq!((r.market_date, r.panel_date), (dates[DAYS - 1], dates[DAYS - 1]));
+    assert_eq!(r.stocks.len(), STOCKS);
+    assert_eq!(r.stocks[0].name, "測試1001");
+    assert!(s.risk_prediction_versions().unwrap().is_empty(), "檢視用的報告不可寫入紙上交易紀錄");
 }

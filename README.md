@@ -20,6 +20,7 @@
 | `crates/data` | FinMind 客戶端、增量同步（`sync_log`）、額度用完時等待 |
 | `crates/features` | 含息還原、大盤特徵、個股面板、財報特徵、技術指標、風險推論、決策模型 |
 | `crates/app` | 應用層：風險報告、決策建議等計算，回傳結構化結果（可序列化成 JSON），給 CLI 與之後的 GUI／手機 app 共用 |
+| `apps/desktop` | 桌面版（Tauri 2）：今日風險、我的持股、紙上交易評估 |
 | `crates/cli` | `fincial` 指令（只負責排版；`risk`、`decide` 加 `--json` 輸出結構化結果） |
 | `ml/` | Python（只用於研究、驗證與一致性比對；日常使用不需要） |
 | `scripts/` | 每日更新與排程 |
@@ -166,7 +167,30 @@ cargo build --release -p fincial-cli --target x86_64-pc-windows-gnu
 
 已在 Windows 上實際執行並比對：同一份資料庫，`fincial.exe decide` 與 Linux 版輸出完全相同。
 資料庫請放在 Windows 本機磁碟（不要透過 `\\wsl$` 網路路徑開啟，WAL 模式在網路檔案系統上不安全）。
-Android 需要 Android NDK（`aarch64-linux-android`）。
+Android（NDK r27c，aarch64、API 24 以上；2026-11-30 已可編譯，SQLite 與 TLS 的 C 程式碼都能以 NDK 編譯，尚未在實機執行）：
+
+```bash
+scripts/build_android.sh          # NDK 位置：ANDROID_NDK_HOME（預設 ~/Android/android-ndk-r27c）
+```
+
+## 桌面版（Tauri）
+
+`apps/desktop`：三個分頁——今日風險（大盤狀態、高／低風險個股、查詢）、我的持股（權重、整體風險、波動急升與分散度提醒）、紙上交易評估。
+計算全部呼叫 `crates/app`（與 CLI 相同）；**只讀取資料、不寫入紙上交易紀錄**（那由 `fincial daily` 負責）。
+資料庫位置：環境變數 `FINCIAL_DB`，沒有時從目前目錄與執行檔目錄往上找 `data/fincial.db`。
+
+```bash
+# Windows 版（在 WSL／Linux 交叉編譯，Windows 內建 WebView2）
+cd apps/desktop && cargo build --release --target x86_64-pc-windows-gnu
+# → apps/desktop/target/x86_64-pc-windows-gnu/release/fincial-desktop.exe
+
+# Linux 版需要系統函式庫
+sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev
+cd apps/desktop && cargo run --release
+```
+
+2026-11-30 已在 Windows 實際執行三個分頁，數字與 CLI 相同。`apps/desktop` 是獨立的 Cargo workspace，主專案的測試與 Windows／Android 檢查不需要 GUI 函式庫。
+Android app（Tauri mobile）另需 JDK 與 Android SDK，尚未設定。
 
 ## 測試
 

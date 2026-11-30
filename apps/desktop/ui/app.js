@@ -1,0 +1,268 @@
+"use strict";
+
+// 診斷：把前端錯誤與頁面載入送到 Rust 端的紀錄（除錯版會印在主控台）
+const uiLog = (message) => window.__TAURI__?.core.invoke("ui_log", { message: String(message) }).catch(() => {});
+window.addEventListener("error", (e) => uiLog(`error: ${e.message} @ ${e.filename}:${e.lineno}`));
+window.addEventListener("unhandledrejection", (e) => uiLog(`unhandled: ${e.reason}`));
+uiLog(`load ${location.href}`);
+
+const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+const $ = (id) => document.getElementById(id);
+const pct = (x, digits = 0) => (x == null || Number.isNaN(x) ? "—" : `${(x * 100).toFixed(digits)}%`);
+const num = (x, digits = 3, sign = false) =>
+  x == null || Number.isNaN(x) ? "—" : `${sign && x >= 0 ? "+" : ""}${x.toFixed(digits)}`;
+const STATE_LABEL = { Normal: "正常", Elevated: "偏高", Extreme: "極端" };
+const HOLDINGS_KEY = "fincial.holdings";
+const TARGET_KEY = "fincial.target";
+
+let riskReport = null;
+
+function showError(err) {
+  const box = $("error");
+  box.textContent = String(err);
+  box.hidden = false;
+}
+
+function clearError() {
+  $("error").hidden = true;
+}
+
+function cell(text, cls) {
+  const td = document.createElement("td");
+  td.textContent = text;
+  if (cls) td.className = cls;
+  return td;
+}
+
+function stockRow(s) {
+  const tr = document.createElement("tr");
+  tr.append(cell(s.stock_id), cell(s.name), cell(s.industry), cell(pct(s.pred_vol), "num"), cell(pct(s.p_extreme), "num"));
+  return tr;
+}
+
+function fillStocks(tbody, list) {
+  tbody.replaceChildren(...list.map(stockRow));
+}
+
+// ---------------------------------------------------------------- 今日風險
+
+async function loadRisk() {
+  const r = await invoke("risk");
+  riskReport = r;
+  $("meta").textContent = `大盤資料到 ${r.market_date}・個股資料到 ${r.panel_date}・模型 ${r.model_version}`;
+  const m = r.market;
+  const state = $("state");
+  state.textContent = STATE_LABEL[m.state] ?? m.state;
+  state.className = `badge ${m.state}`;
+  $("m-vol").textContent = pct(m.pred_vol);
+  $("m-past").textContent = `過去 20 日 ${pct(m.past_vol)}；平常約 15–20%`;
+  $("m-up").textContent = pct(m.p_up);
+  $("m-down").textContent = pct(m.p_down);
+  $("m-exp").textContent = pct(m.exposure);
+
+  const sorted = [...r.stocks].sort((a, b) => b.pred_vol - a.pred_vol);
+  fillStocks($("high"), sorted.slice(0, 10));
+  fillStocks($("low"), sorted.slice(-10).reverse());
+  search();
+}
+
+function search() {
+  if (!riskReport) return;
+  const q = $("search").value.trim();
+  const list = q ? riskReport.stocks.filter((s) => s.stock_id.includes(q) || s.name.includes(q)) : [];
+  fillStocks($("found"), list.slice(0, 20));
+}
+
+// ---------------------------------------------------------------- 我的持股
+
+function parseHoldings(text) {
+  return text.split(/[\s,，、]+/).map((s) => s.trim()).filter(Boolean);
+}
+
+function summaryItem(label, value, hint) {
+  const div = document.createElement("div");
+  const l = document.createElement("span");
+  l.className = "label";
+  l.textContent = label;
+  const v = document.createElement("span");
+  v.className = "value";
+  v.textContent = value;
+  div.append(l, v);
+  if (hint) {
+    const h = document.createElement("span");
+    h.className = "hint";
+    h.textContent = hint;
+    div.append(h);
+  }
+  return div;
+}
+
+function note(text, info = false) {
+  const p = document.createElement("p");
+  p.className = info ? "note info" : "note";
+  p.textContent = text;
+  return p;
+}
+
+async function runDecision() {
+  clearError();
+  const text = $("holdings").value;
+  const target = Number($("target").value) / 100;
+  try {
+    localStorage.setItem(HOLDINGS_KEY, text);
+    localStorage.setItem(TARGET_KEY, $("target").value);
+  } catch (_) {
+    /* 無法儲存時略過 */
+  }
+  const button = $("calc");
+  button.disabled = true;
+  button.textContent = "計算中…";
+  try {
+    const r = await invoke("decision", { holdings: parseHoldings(text), targetVol: target });
+    renderDecision(r);
+  } catch (err) {
+    showError(err);
+  } finally {
+    button.disabled = false;
+    button.textContent = "計算";
+  }
+}
+
+function renderDecision(r) {
+  $("decision").hidden = false;
+  const n = r.positions.length;
+  $("summary").replaceChildren(
+    summaryItem("大盤", STATE_LABEL[r.market.state] ?? r.market.state, `預測 20 日波動 ${pct(r.market.pred_vol)}`),
+    summaryItem("持股檔數", `${n} 檔`, r.holdings_given ? "" : "以整個選股範圍示範"),
+    summaryItem("股票間平均相關", pct(r.rho), `20 日 ${pct(r.rho_20)}、60 日 ${pct(r.rho_60)}，取較大者`),
+    summaryItem("全額持有預估波動", pct(r.portfolio_vol), `回測中實際約為預估的 ${r.vol_ratio_q25}–${r.vol_ratio_q75} 倍`),
+    summaryItem(`達到 ${pct(r.target_vol)} 的股票部位`, pct(r.exposure), "其餘為現金，每月調整一次即可"),
+  );
+
+  const warnings = [];
+  if (r.spike_exposure != null) {
+    warnings.push(note(
+      `⚠ 這組持股最近 20 日的實際波動是 ${pct(r.realized_vol)}，明顯高於預估的 ${pct(r.portfolio_vol)}：` +
+      `波動正在急升，預估可能偏低；保守做法是依實際波動，股票部位約 ${pct(r.spike_exposure)}。`));
+  } else if (r.realized_vol != null) {
+    warnings.push(note(`這組持股最近 20 日的實際波動是 ${pct(r.realized_vol)}，與預估相近。`, true));
+  }
+  if (r.breadth_warning) {
+    const w = r.breadth_warning;
+    warnings.push(note(
+      `持股少於 30 檔：歷史上隨機持有約 ${w.sample_size} 檔一年，有 ${pct(w.p_lag_10pct)} 的機率落後 100 檔等權重超過 10%，` +
+      `${pct(w.p_miss_top10)} 的機率完全錯過前 10% 的大漲股。報酬集中在少數股票，挑不出是哪些時，分散或以 ETF 為主較安全。`));
+  }
+  if (!r.caps_apply) {
+    warnings.push(note("檔數太少，單檔上限（15%、高風險股減半）無法同時滿足；權重只依波動倒數分配。", true));
+  }
+  warnings.push(note("換股原則：權重變動小於 2 個百分點、或持股比例變動小於 10 個百分點時不必調整（成本是確定的）。", true));
+  $("warnings").replaceChildren(...warnings);
+
+  const maxW = Math.max(...r.positions.map((p) => p.weight));
+  const shown = r.holdings_given ? r.positions : r.positions.slice(0, 15);
+  $("positions").replaceChildren(...shown.map((p) => {
+    const tr = document.createElement("tr");
+    const w = document.createElement("td");
+    const wrap = document.createElement("div");
+    wrap.className = "weight";
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    bar.style.width = `${Math.max(2, (p.weight / maxW) * 140)}px`;
+    const label = document.createElement("span");
+    label.textContent = pct(p.weight, 1);
+    wrap.append(label, bar);
+    w.append(wrap);
+    const flag = document.createElement("td");
+    if (p.high_risk) {
+      const tag = document.createElement("span");
+      tag.className = "tag";
+      tag.textContent = "高風險：不建議放空";
+      flag.append(tag);
+    }
+    tr.append(cell(p.stock_id), cell(p.name), w, cell(pct(p.pred_vol), "num"), cell(pct(p.p_extreme), "num"), flag);
+    return tr;
+  }));
+  const extra = !r.holdings_given && n > 15 ? `…（以整個選股範圍 ${n} 檔示範，只列權重最高的 15 檔）` : "";
+  const missing = r.missing.length ? `不在選股範圍、沒有風險預測：${r.missing.join("、")}` : "";
+  $("missing").textContent = [extra, missing].filter(Boolean).join("　");
+}
+
+// ---------------------------------------------------------------- 紙上交易評估
+
+function dl(pairs) {
+  const d = document.createElement("dl");
+  for (const [k, v] of pairs) {
+    const dt = document.createElement("dt");
+    dt.textContent = k;
+    const dd = document.createElement("dd");
+    dd.textContent = v;
+    d.append(dt, dd);
+  }
+  return d;
+}
+
+let evalLoaded = false;
+async function loadEvaluation() {
+  if (evalLoaded) return;
+  const list = await invoke("evaluation");
+  evalLoaded = true;
+  $("eval-list").replaceChildren(...list.map((v) => {
+    const div = document.createElement("div");
+    div.className = "eval";
+    const h = document.createElement("h3");
+    h.textContent = `${v.model_version}（${v.first} ~ ${v.last}）`;
+    div.append(h);
+    const pairs = [];
+    if (v.market) {
+      const m = v.market;
+      pairs.push(["大盤", `${m.days} 天；波動已實現 ${m.vol_realized_days} 天、10 日報酬已實現 ${m.tail_realized_days} 天`]);
+      if (m.vol_rmse) pairs.push(["波動 log 誤差", `模型 ${num(m.vol_rmse[0])}、過去 20 日波動 ${num(m.vol_rmse[1])}（越小越好）`]);
+      if (m.tail_bss) pairs.push(["極端行情 BSS", `大漲 ${num(m.tail_bss[0], 3, true)}；大跌 ${num(m.tail_bss[1], 3, true)}（> 0 優於歷史頻率）`]);
+    }
+    if (v.stock) {
+      const s = v.stock;
+      pairs.push(["個股", `${s.rows.toLocaleString()} 筆；已實現 ${s.realized_rows.toLocaleString()} 筆`]);
+      if (s.rank_corr) pairs.push(["波動排名相關", `模型 ${num(s.rank_corr[0], 3, true)}、過去 60 日波動 ${num(s.rank_corr[1], 3, true)}`]);
+      if (s.extreme_bss != null) pairs.push(["極端漲跌 BSS", num(s.extreme_bss, 3, true)]);
+    }
+    if (!pairs.some(([k]) => k !== "大盤" && k !== "個股")) pairs.push(["", "結果尚未實現（大盤 10 日、個股 20 日後才能評估）"]);
+    div.append(dl(pairs));
+    return div;
+  }));
+}
+
+// ---------------------------------------------------------------- 分頁
+
+function selectTab(name) {
+  for (const b of document.querySelectorAll(".tabs button")) {
+    b.setAttribute("aria-selected", String(b.dataset.tab === name));
+  }
+  for (const s of document.querySelectorAll(".tab")) {
+    s.hidden = s.id !== `tab-${name}`;
+  }
+  if (name === "eval") loadEvaluation().catch(showError);
+}
+
+window.addEventListener("DOMContentLoaded", () => {
+  for (const b of document.querySelectorAll(".tabs button")) {
+    b.addEventListener("click", () => selectTab(b.dataset.tab));
+  }
+  $("search").addEventListener("input", search);
+  $("calc").addEventListener("click", runDecision);
+  for (const id of ["holdings", "target"]) {
+    $(id).addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        runDecision();
+      }
+    });
+  }
+  try {
+    $("holdings").value = localStorage.getItem(HOLDINGS_KEY) ?? "";
+    $("target").value = localStorage.getItem(TARGET_KEY) ?? "15";
+  } catch (_) {
+    /* 無法讀取時使用預設值 */
+  }
+  loadRisk().catch(showError);
+});

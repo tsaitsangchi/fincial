@@ -9,4 +9,4 @@ pub mod risk;
 
 pub use decision::{DecisionReport, decision_report};
 pub use evaluate::{VersionEvaluation, evaluate};
-pub use risk::{RiskReport, risk_report};
+pub use risk::{RiskReport, latest_risk, risk_report};
