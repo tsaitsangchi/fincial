@@ -146,8 +146,11 @@ function renderDecision(r) {
   $("summary").replaceChildren(
     summaryItem("大盤", STATE_LABEL[r.market.state] ?? r.market.state, `預測 20 日波動 ${pct(r.market.pred_vol)}`),
     summaryItem("持股檔數", `${n} 檔`, r.holdings_given ? "" : "以整個選股範圍示範"),
-    summaryItem("股票間平均相關", pct(r.rho), `20 日 ${pct(r.rho_20)}、60 日 ${pct(r.rho_60)}，取較大者`),
-    summaryItem("全額持有預估波動", pct(r.portfolio_vol), `回測中實際約為預估的 ${r.vol_ratio_q25}–${r.vol_ratio_q75} 倍`),
+    r.vol_method === "equicorr"
+      ? summaryItem("股票間平均相關", pct(r.rho), `20 日 ${pct(r.rho_20)}、60 日 ${pct(r.rho_60)}，取較大者`)
+      : summaryItem("組合波動算法", "實際相關", "有選股範圍以外的持股：用持股之間 60 日的實際相關（未經驗證）"),
+    summaryItem("全額持有預估波動", pct(r.portfolio_vol),
+      r.vol_method === "equicorr" ? `回測中實際約為預估的 ${r.vol_ratio_q25}–${r.vol_ratio_q75} 倍` : "只作參考"),
     summaryItem(`達到 ${pct(r.target_vol)} 的股票部位`, pct(r.exposure), "其餘為現金，每月調整一次即可"),
   );
 
@@ -167,6 +170,9 @@ function renderDecision(r) {
   }
   if (!r.caps_apply) {
     warnings.push(note("檔數太少，單檔上限（15%、高風險股減半）無法同時滿足；權重只依波動倒數分配。", true));
+  }
+  if (r.vol_method !== "equicorr") {
+    warnings.push(note("含選股範圍以外的持股時，組合波動的估計方法未經驗證，只作參考。", true));
   }
   warnings.push(note("換股原則：權重變動小於 2 個百分點、或持股比例變動小於 10 個百分點時不必調整（成本是確定的）。", true));
   $("warnings").replaceChildren(...warnings);
@@ -192,12 +198,24 @@ function renderDecision(r) {
       tag.textContent = "高風險：不建議放空";
       flag.append(tag);
     }
-    tr.append(cell(p.stock_id), cell(p.name), w, cell(pct(p.pred_vol), "num"), cell(pct(p.p_extreme), "num"), flag);
+    const est = p.source === "realized" ? "（估計）" : "";
+    tr.append(cell(p.stock_id), cell(p.name), w, cell(pct(p.pred_vol) + est, "num"), cell(pct(p.p_extreme), "num"), flag);
     return tr;
   }));
+  const hedgeCard = $("hedges-card");
+  hedgeCard.hidden = r.hedges.length === 0;
+  const sign = (x) => (x == null ? "—" : `${x >= 0 ? "+" : ""}${x.toFixed(2)}`);
+  $("hedges").replaceChildren(...r.hedges.map((h) => {
+    const tr = document.createElement("tr");
+    tr.append(cell(h.stock_id), cell(h.name), cell(h.kind === "inverse" ? "反向" : "槓桿"),
+      cell(pct(h.vol_60), "num"), cell(sign(h.corr_to_stocks), "num"), cell(sign(h.beta_to_stocks), "num"));
+    return tr;
+  }));
+  const estimated = r.positions.some((p) => p.source === "realized")
+    ? "（估計）＝不在選股範圍、沒有模型預測：用最近 60 日的實際波動，未經驗證。" : "";
   const extra = !r.holdings_given && n > 15 ? `…（以整個選股範圍 ${n} 檔示範，只列權重最高的 15 檔）` : "";
-  const missing = r.missing.length ? `不在選股範圍、沒有風險預測：${r.missing.join("、")}` : "";
-  $("missing").textContent = [extra, missing].filter(Boolean).join("　");
+  const missing = r.missing.length ? `沒有資料（請先加入自選清單並同步日 K）：${r.missing.join("、")}` : "";
+  $("missing").textContent = [estimated, extra, missing].filter(Boolean).join("　");
 }
 
 // ---------------------------------------------------------------- 紙上交易評估

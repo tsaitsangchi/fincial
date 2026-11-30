@@ -91,6 +91,11 @@
           <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>權重</th><th class="num">預測波動</th><th class="num">極端漲跌</th><th></th></tr></thead><tbody id="positions"></tbody></table>
           <p id="missing" class="muted small"></p>
         </div>
+        <div class="card" id="hedges-card" hidden>
+          <h2>反向／槓桿 ETF <span class="muted small">不放進權重；本工具不建議避險比例（那等於預測方向）</span></h2>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>類型</th><th class="num">近 60 日波動</th><th class="num">與股票部位相關</th><th class="num">β</th></tr></thead><tbody id="hedges"></tbody></table>
+          <p class="muted small">β：股票部位漲跌 1% 時，它約變動 β%；反向 ETF 的 β 為負，可降低整體波動。反向與槓桿 ETF 每日重設，持有超過一天後報酬會偏離指數倍數，盤勢震盪時偏離更大，較適合短期避險。</p>
+        </div>
       </div>
     </section>
 

@@ -1,7 +1,7 @@
 //! `fincial decide`：決策建議的排版（計算在 `fincial_app::decision`）。
 
 use anyhow::Result;
-use fincial_app::decision::{DecisionReport, MIN_RECOMMENDED, decision_report};
+use fincial_app::decision::{DecisionReport, EtfKind, MIN_RECOMMENDED, RiskSource, VolMethod, decision_report};
 use fincial_features::decision::HIGH_RISK_VOL;
 use fincial_storage::SqliteStorage;
 
@@ -46,24 +46,64 @@ fn print(r: &DecisionReport) {
     let shown = if r.holdings_given { n } else { DEMO_ROWS.min(n) };
     for p in &r.positions[..shown] {
         let flag = if p.high_risk { "  高風險：不建議放空" } else { "" };
-        println!("  {:<6} {:<8} 權重 {:>6.2}%  預測波動 {:>4}  極端漲跌 {:>4}{flag}", p.stock_id, p.name, p.weight * 100.0, pct(p.pred_vol), pct(p.p_extreme));
+        let est = if p.source == RiskSource::Realized { "（估計）" } else { "" };
+        println!(
+            "  {:<6} {:<8} 權重 {:>6.2}%  預測波動 {:>4}{est}  極端漲跌 {:>4}{flag}",
+            p.stock_id,
+            p.name,
+            p.weight * 100.0,
+            pct(p.pred_vol),
+            p.p_extreme.map_or("-".into(), pct)
+        );
+    }
+    if r.positions.iter().any(|p| p.source == RiskSource::Realized) {
+        println!("  （估計）＝不在選股範圍、沒有模型預測：用最近 60 日的實際波動，未經驗證");
     }
     if !r.holdings_given && n > DEMO_ROWS {
         println!("  …（以整個選股範圍 {n} 檔示範；用 --holdings 指定自己的持股）");
     }
     if !r.missing.is_empty() {
-        println!("  不在選股範圍、沒有風險預測：{}", r.missing.join("、"));
+        println!("  沒有資料（先 fincial watch add 代號，並同步日 K）：{}", r.missing.join("、"));
+    }
+    if !r.hedges.is_empty() {
+        println!("\n## 反向／槓桿 ETF（不放進權重；本工具不建議避險比例，因為那等於預測方向）");
+        for h in &r.hedges {
+            let kind = match h.kind {
+                EtfKind::Inverse => "反向",
+                EtfKind::Leveraged => "槓桿",
+            };
+            println!(
+                "  {:<7} {:<10} {kind}  近 60 日波動 {:>4}  與股票部位相關 {:>5}  β {:>5}",
+                h.stock_id,
+                h.name,
+                h.vol_60.map_or("-".into(), pct),
+                h.corr_to_stocks.map_or("-".into(), |c| format!("{c:+.2}")),
+                h.beta_to_stocks.map_or("-".into(), |b| format!("{b:+.2}"))
+            );
+        }
+        println!("  β 的意思：股票部位漲跌 1% 時，它約變動 β%。反向 ETF 的 β 為負，可降低整體波動");
+        println!("  注意：反向與槓桿 ETF 每日重設，持有超過一天後報酬會偏離指數倍數，盤勢震盪時偏離更大；較適合短期避險");
+        if r.hedges.iter().any(|h| h.vol_60.is_none()) {
+            println!("  沒有近期日 K 的請先：fincial watch add 代號（每日排程會同步）");
+        }
     }
 
     println!("\n## 4. 整體風險（目標年化波動 {}）", pct(r.target_vol));
-    println!("- 股票之間的平均相關：{}（20 日 {}、60 日 {}，取較大者）", pct(r.rho), r.rho_20.map_or("-".into(), pct), r.rho_60.map_or("-".into(), pct));
-    println!(
-        "- 這組股票全額持有時，預估年化波動約 {}（回測中實際約為預估的 {}–{} 倍，中位數 {:.2}）",
-        pct(r.portfolio_vol),
-        r.vol_ratio_q25,
-        r.vol_ratio_q75,
-        r.vol_ratio_median
-    );
+    match r.vol_method {
+        VolMethod::Equicorr => println!("- 股票之間的平均相關：{}（20 日 {}、60 日 {}，取較大者）", pct(r.rho), r.rho_20.map_or("-".into(), pct), r.rho_60.map_or("-".into(), pct)),
+        VolMethod::SampleCorr => println!("- 有選股範圍以外的持股：組合波動改用持股之間實際的 60 日相關（未經驗證；選股範圍平均相關 {}）", pct(r.rho)),
+    }
+    if r.vol_method == VolMethod::Equicorr {
+        println!(
+            "- 這組股票全額持有時，預估年化波動約 {}（回測中實際約為預估的 {}–{} 倍，中位數 {:.2}）",
+            pct(r.portfolio_vol),
+            r.vol_ratio_q25,
+            r.vol_ratio_q75,
+            r.vol_ratio_median
+        );
+    } else {
+        println!("- 這組股票全額持有時，預估年化波動約 {}", pct(r.portfolio_vol));
+    }
     println!("- 要接近目標波動，股票部位約 {}，其餘為現金（每月調整一次即可）", pct(r.exposure));
     if let Some(rv) = r.realized_vol {
         match r.spike_exposure {
@@ -76,6 +116,9 @@ fn print(r: &DecisionReport) {
             None => println!("- 這組持股最近 20 日的實際波動是 {}，與預估相近", pct(rv)),
         }
     }
-    println!("- 驗證：每月依此調整，實際波動落在目標 ±25% 的年份為 2015–2022 年 7/8、2023–2026 年 3/4；仍不是保證");
+    match r.vol_method {
+        VolMethod::Equicorr => println!("- 驗證：每月依此調整，實際波動落在目標 ±25% 的年份為 2015–2022 年 7/8、2023–2026 年 3/4；仍不是保證"),
+        VolMethod::SampleCorr => println!("- 含選股範圍以外的持股時，這個估計方法未經驗證，只作參考"),
+    }
     println!("- 換股原則：權重變動小於 2 個百分點、或持股比例變動小於 10 個百分點時不必調整（成本是確定的）");
 }

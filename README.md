@@ -92,6 +92,7 @@ fincial risk                                   # 最新一天的風險報告
 fincial risk --date 2026-11-27                 # 指定日期
 fincial decide --holdings 2330,2317,2454 --target-vol 0.15
 fincial decide --holdings 2330,2454 --json     # JSON 輸出（給其他程式或 app）
+fincial watch add 00632R 0050                  # 自選清單：選股範圍以外也要每天同步的股票或 ETF
 fincial evaluate                               # 紙上交易評估（每個模型版本：預測 vs 已實現結果）
 fincial status                                 # 各資料表筆數
 fincial show 2330 --last 20                    # 最近 20 日 K 與除權息
@@ -120,6 +121,12 @@ ml/.venv/bin/python ml/train_parity.py
 2026-11-30 檢查：最小平方法係數相對誤差約 1e-14；邏輯迴歸與收緊收斂條件的 scikit-learn 相差 < 1e-4。
 scikit-learn 預設設定（lbfgs、tol 1e-4）其實沒有收斂（同一目標函數下 Rust 的值較低、梯度約 1e-7），
 收斂後的解在驗證期的個股極端漲跌 BSS 為 +0.0395（原本 +0.0393），8/8 年為正。
+
+### 選股範圍以外的持股（ETF、反向 ETF）
+
+- 先加入自選清單（`fincial watch add 0050 00632R`），每日排程會同步它們的日 K。
+- 一般股票與 ETF：沒有模型預測，用最近 60 日的實際波動估計（標示「估計」），組合波動改用持股之間實際的 60 日相關；**未經驗證**。
+- 反向／槓桿 ETF（代號 00…R／00…L）：不放進權重，另外列出近 60 日波動、與股票部位的相關與 β。本工具不建議避險比例（那等於預測方向）。反向與槓桿 ETF 每日重設，長期持有會偏離指數倍數。
 
 ## 已驗證與未驗證
 

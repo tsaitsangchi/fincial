@@ -283,6 +283,47 @@ impl SqliteStorage {
         Ok(rows.join("; "))
     }
 
+    /// 自選清單（選股範圍以外也要每天同步的股票，例如 0050、00632R）。
+    /// 表格在第一次使用時建立，不改變 schema 版本，舊版程式開啟同一個資料庫不受影響。
+    fn ensure_watchlist(&self) -> Result<()> {
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS watchlist (
+                    stock_id TEXT PRIMARY KEY,
+                    added_at TEXT NOT NULL DEFAULT (datetime('now'))
+                 ) STRICT, WITHOUT ROWID;",
+            )
+            .map_err(backend)
+    }
+
+    pub fn watchlist(&self) -> Result<Vec<String>> {
+        let exists: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'watchlist'", [], |r| r.get(0))
+            .map_err(backend)?;
+        if exists == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare("SELECT stock_id FROM watchlist ORDER BY stock_id").map_err(backend)?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(backend)?;
+        rows.collect::<rusqlite::Result<Vec<String>>>().map_err(backend)
+    }
+
+    /// 加入自選清單；回傳實際新增的數量。
+    pub fn watch_add(&mut self, ids: &[String]) -> Result<usize> {
+        self.ensure_watchlist()?;
+        let mut n = 0;
+        for id in ids {
+            n += self.conn.execute("INSERT OR IGNORE INTO watchlist (stock_id) VALUES (?1)", [id]).map_err(backend)?;
+        }
+        Ok(n)
+    }
+
+    pub fn watch_remove(&mut self, id: &str) -> Result<bool> {
+        self.ensure_watchlist()?;
+        Ok(self.conn.execute("DELETE FROM watchlist WHERE stock_id = ?1", [id]).map_err(backend)? > 0)
+    }
+
     pub fn schema_version(&self) -> Result<usize> {
         let v: i64 = self
             .conn
@@ -888,6 +929,18 @@ mod tests {
 
     fn dec(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn watchlist_add_list_remove() {
+        let mut s = SqliteStorage::open_in_memory().unwrap();
+        assert!(s.watchlist().unwrap().is_empty(), "沒有表格時回傳空清單");
+        assert_eq!(s.watch_add(&["00632R".into(), "0050".into(), "00632R".into()]).unwrap(), 2);
+        assert_eq!(s.watchlist().unwrap(), vec!["0050", "00632R"]);
+        assert!(s.watch_remove("0050").unwrap());
+        assert!(!s.watch_remove("0050").unwrap());
+        assert_eq!(s.watchlist().unwrap(), vec!["00632R"]);
+        assert_eq!(s.schema_version().unwrap(), MIGRATIONS.len(), "不改變 schema 版本");
     }
 
     #[test]

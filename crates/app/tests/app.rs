@@ -60,6 +60,16 @@ fn fixture(wild: bool) -> (SqliteStorage, Vec<NaiveDate>) {
             bars.push(bar(id, *d, px));
         }
     }
+    // 選股範圍以外：0050（跟著共同因子）與 00632R（共同因子的反向）
+    let (mut etf, mut inv) = (100.0, 20.0);
+    for (t, d) in dates.iter().enumerate() {
+        let common = if t % 2 == 0 { 0.004 } else { -0.004 };
+        let wiggle = (((t * 5) % 7) as f64 - 3.0) / 2000.0;
+        etf *= 1.0 + common + wiggle;
+        inv *= 1.0 - common;
+        bars.push(bar("0050", *d, etf));
+        bars.push(bar("00632R", *d, inv));
+    }
     s.upsert_daily_bars(&bars).unwrap();
 
     let info = FeatureSetInfo { name: "market".into(), version: 1, columns: vec!["twii_vol_20".into()], computed_at: None };
@@ -111,6 +121,8 @@ fn decision_report_weights_missing_and_breadth() {
     assert!((a.weight + b.weight - 1.0).abs() < 1e-12);
     assert!((a.weight / b.weight - b.pred_vol / a.pred_vol).abs() < 1e-9);
     assert_eq!(a.name, "測試1001");
+    assert!(a.p_extreme.is_some() && a.source == fincial_app::decision::RiskSource::Model);
+    assert_eq!(r.vol_method, fincial_app::decision::VolMethod::Equicorr);
     // 2 檔：上限無法同時滿足、分散度提醒取 5 檔那一列
     assert!(!r.caps_apply);
     assert_eq!(r.breadth_warning.as_ref().map(|w| w.sample_size), Some(5));
@@ -203,4 +215,28 @@ fn latest_risk_does_not_write() {
     assert_eq!(r.stocks.len(), STOCKS);
     assert_eq!(r.stocks[0].name, "測試1001");
     assert!(s.risk_prediction_versions().unwrap().is_empty(), "檢視用的報告不可寫入紙上交易紀錄");
+}
+
+#[test]
+fn holdings_outside_universe_and_inverse_etf() {
+    use fincial_app::decision::{EtfKind, RiskSource, VolMethod};
+    let (s, _) = fixture(false);
+    let r = decision_report(&s, 0.15, &["1001".into(), "0050".into(), "00632R".into(), "9999".into()]).unwrap();
+    // 0050 用實際波動估計，放進權重；00632R 另外列出；9999 沒有資料
+    let ids: Vec<&str> = r.positions.iter().map(|p| p.stock_id.as_str()).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&"1001") && ids.contains(&"0050"));
+    let etf = r.positions.iter().find(|p| p.stock_id == "0050").unwrap();
+    assert_eq!((etf.source, etf.p_extreme), (RiskSource::Realized, None));
+    assert!(etf.pred_vol > 0.0);
+    assert_eq!(r.vol_method, VolMethod::SampleCorr);
+    assert_eq!(r.missing, vec!["9999".to_string()]);
+    let h = &r.hedges[0];
+    assert_eq!((h.stock_id.as_str(), h.kind), ("00632R", EtfKind::Inverse));
+    assert!(h.corr_to_stocks.unwrap() < -0.5, "反向 ETF 與股票部位負相關：{:?}", h.corr_to_stocks);
+    assert!(h.beta_to_stocks.unwrap() < 0.0);
+    assert!(h.vol_60.unwrap() > 0.0);
+    // 只有反向 ETF：拒絕並說明
+    let err = decision_report(&s, 0.15, &["00632R".into()]).unwrap_err().to_string();
+    assert!(err.contains("反向"), "{err}");
 }

@@ -126,6 +126,9 @@ enum Command {
         #[arg(long)]
         skip_sync: bool,
     },
+    /// 自選清單：選股範圍以外也要每天同步的股票或 ETF（例如 0050、00632R）
+    #[command(subcommand)]
+    Watch(WatchCommand),
     /// 網頁版（iPhone／任何瀏覽器）：唯讀的今日風險、持股建議、紙上交易評估
     Serve {
         /// 監聽位址；給區域網路上的手機用時設為 0.0.0.0:8787（需要密碼）
@@ -144,6 +147,19 @@ enum Command {
         #[arg(long, default_value_t = 3)]
         keep: usize,
     },
+}
+
+#[derive(Subcommand)]
+enum WatchCommand {
+    /// 加入自選清單（每日排程會同步它們的日 K 與除權息）
+    Add {
+        #[arg(required = true)]
+        stock_ids: Vec<String>,
+    },
+    /// 從自選清單移除
+    Remove { stock_id: String },
+    /// 列出自選清單
+    List,
 }
 
 #[derive(Subcommand)]
@@ -261,6 +277,33 @@ async fn main() -> Result<()> {
             let dir = dir.unwrap_or_else(|| daily::data_dir(&cli.db).join("backups"));
             backup(&store, &dir, keep)?
         }
+        Command::Watch(cmd) => match cmd {
+            WatchCommand::Add { stock_ids } => {
+                for id in &stock_ids {
+                    if store.security(id)?.is_none() {
+                        eprintln!("提示：證券清單裡沒有 {id}，請確認代號（或先執行 fincial sync securities）");
+                    }
+                }
+                let n = store.watch_add(&stock_ids)?;
+                println!("新增 {n} 檔；自選清單：{}", store.watchlist()?.join("、"));
+                println!("每日排程會同步它們的資料；要立刻同步：fincial sync stock {}", stock_ids.join(" "));
+            }
+            WatchCommand::Remove { stock_id } => {
+                let removed = store.watch_remove(&stock_id)?;
+                println!("{}；自選清單：{}", if removed { "已移除" } else { "清單中沒有這檔" }, store.watchlist()?.join("、"));
+            }
+            WatchCommand::List => {
+                let list = store.watchlist()?;
+                if list.is_empty() {
+                    println!("自選清單是空的（fincial watch add 00632R 加入）");
+                }
+                for id in list {
+                    let name = store.security(&id)?.map(|s| s.name).unwrap_or_default();
+                    let last = store.daily_bars(&id, None, None)?.last().map(|b| b.date.to_string()).unwrap_or_else(|| "尚無資料".into());
+                    println!("{id:<8} {name:<12} 日 K 到 {last}");
+                }
+            }
+        },
         Command::Serve { bind, password } => serve::run(serve::Config { db: cli.db.clone(), password }, &bind)?,
         Command::Evaluate { json } => evaluate::report(&store, json)?,
         Command::Train { dry_run, out } => train::run(&mut store, dry_run, out.as_deref())?,
