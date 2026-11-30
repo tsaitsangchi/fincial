@@ -95,6 +95,10 @@ pub trait RiskStorage: Storage {
     fn replace_risk_models(&mut self, version: &str, rows: &[RiskModelRow]) -> Result<usize>;
     /// 個股面板 `from`（含）以後的全部列，只讀取指定欄位（依日期、代號排序；`values` 與 `columns` 同序）。
     fn stock_panel_columns(&self, columns: &[&str], from: NaiveDate) -> Result<Vec<StockPanelRow>>;
+    /// 預測紀錄中的每個模型版本與日期範圍（依版本名稱排序）。
+    fn risk_prediction_versions(&self) -> Result<Vec<(String, NaiveDate, NaiveDate)>>;
+    /// 逐筆讀取某版本、某範圍的預測（不一次載入全部）：`f(date, id, metric, value)`。
+    fn for_each_risk_prediction(&self, version: &str, scope: &str, f: &mut dyn FnMut(NaiveDate, &str, &str, f64)) -> Result<()>;
 }
 
 /// 各資料表的筆數，用於檢視資料庫狀態。

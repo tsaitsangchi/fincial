@@ -383,6 +383,7 @@ dependencies = [
  "fincial-core",
  "fincial-features",
  "fincial-storage",
+ "rust_decimal",
  "serde",
 ]
 

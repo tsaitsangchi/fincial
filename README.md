@@ -73,7 +73,7 @@ scripts/install_cron.sh             # Linux／WSL：平日 22:30 執行 scripts/
 - 每一步是獨立的子程序：某步失敗（例如額度用完）會繼續，用已有資料產生報告，下次自動補齊
 - 同一時間只會跑一個（`data/logs/daily.lock` 檔案鎖，最多等 4 小時）
 - 紀錄：`data/logs/daily_YYYY-MM-DD.log`；報告：`data/risk_report_YYYY-MM-DD.txt`（都放在資料庫所在目錄）
-- 環境變數：`FINCIAL_HOLDINGS="2330,2317,2454"`（逗號分隔）會對自己的持股產生決策建議（`data/decision_YYYY-MM-DD.txt`）；`FINCIAL_TARGET_VOL`（預設 0.15）；`FINCIAL_BACKUP_DIR`；`FINCIAL_PYTHON`（一致性比對與紙上交易評估用，預設 `ml/.venv`；沒有時略過這兩步）
+- 環境變數：`FINCIAL_HOLDINGS="2330,2317,2454"`（逗號分隔）會對自己的持股產生決策建議（`data/decision_YYYY-MM-DD.txt`）；`FINCIAL_TARGET_VOL`（預設 0.15）；`FINCIAL_BACKUP_DIR`；`FINCIAL_PYTHON`（選用：與 scikit-learn 比對訓練結果，預設 `ml/.venv`；沒有時略過比對）
 
 Windows 工作排程器（在命令提示字元執行一次；FinMind token 用 `setx FINMIND_TOKEN ...` 設為使用者環境變數）：
 
@@ -88,6 +88,7 @@ fincial risk                                   # 最新一天的風險報告
 fincial risk --date 2026-11-27                 # 指定日期
 fincial decide --holdings 2330,2317,2454 --target-vol 0.15
 fincial decide --holdings 2330,2454 --json     # JSON 輸出（給其他程式或 app）
+fincial evaluate                               # 紙上交易評估（每個模型版本：預測 vs 已實現結果）
 fincial status                                 # 各資料表筆數
 fincial show 2330 --last 20                    # 最近 20 日 K 與除權息
 ```

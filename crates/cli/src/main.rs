@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 mod daily;
 mod decide;
+mod evaluate;
 mod risk;
 mod stocks;
 mod train;
@@ -94,6 +95,12 @@ enum Command {
     },
     /// 顯示資料庫各資料表筆數
     Status,
+    /// 紙上交易評估：risk_predictions 的預測對照已實現的結果（每個模型版本分開）
+    Evaluate {
+        /// 以 JSON 輸出
+        #[arg(long)]
+        json: bool,
+    },
     /// 訓練風險模型（大盤波動、極端行情、個股波動、極端漲跌）並寫入 risk_models
     Train {
         /// 只試算、不寫入資料庫
@@ -105,7 +112,7 @@ enum Command {
     },
     /// 每日更新：同步 → 特徵 → （必要時）重新訓練 → 風險報告 → 決策建議 → 備份（排程用，Windows 也適用）
     Daily {
-        /// 一致性比對與紙上交易評估用的 Python（預設為 ml/.venv）；沒有時略過（訓練本身不需要 Python）
+        /// 與 scikit-learn 比對訓練結果用的 Python（選用，預設為 ml/.venv）；沒有時略過比對
         #[arg(long, env = "FINCIAL_PYTHON")]
         python: Option<PathBuf>,
         /// 對這些持股產生決策建議，逗號分隔
@@ -244,6 +251,7 @@ async fn main() -> Result<()> {
             let dir = dir.unwrap_or_else(|| daily::data_dir(&cli.db).join("backups"));
             backup(&store, &dir, keep)?
         }
+        Command::Evaluate { json } => evaluate::report(&store, json)?,
         Command::Train { dry_run, out } => train::run(&mut store, dry_run, out.as_deref())?,
         Command::Daily { python, holdings, target_vol, skip_sync } => {
             let opts = daily::Options { db: cli.db.clone(), python: python.or_else(daily::default_python), holdings, target_vol, skip_sync };

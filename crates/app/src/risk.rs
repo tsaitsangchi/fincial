@@ -56,6 +56,14 @@ pub fn risk_report(store: &mut SqliteStorage, version: Option<&str>, date: Optio
         Some(d) => bail!("{d} 不是交易日或沒有加權指數資料"),
         None => *calendar.last().context("沒有加權指數資料")?,
     };
+    // 模型看過訓練期的結果：用它預測更早的日期等於偷看未來，會污染紙上交易紀錄
+    if target < models.trained_through {
+        bail!(
+            "模型 {} 的訓練資料到 {}，不能用來產生 {target} 的預測（會偷看未來）；請用 --model-version 指定當時的模型",
+            models.version,
+            models.trained_through
+        );
+    }
 
     let mut caught_up = Vec::new();
     if catch_up {
@@ -63,7 +71,7 @@ pub fn risk_report(store: &mut SqliteStorage, version: Option<&str>, date: Optio
         let missed: Vec<NaiveDate> = calendar
             .iter()
             .copied()
-            .filter(|d| last.is_some_and(|l| *d > l) && *d < target && *d <= latest_panel)
+            .filter(|d| last.is_some_and(|l| *d > l) && *d >= models.trained_through && *d < target && *d <= latest_panel)
             .collect();
         for d in &missed {
             compute(store, &models, *d, *d)?;

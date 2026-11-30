@@ -2,43 +2,19 @@
 //!
 //! `--out` 另外寫出模型規格與最新一天的預測（JSON），供 `ml/train_parity.py` 與 scikit-learn 比對。
 
-use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use fincial_core::RiskModelRow;
 use fincial_features::risk::ModelSpec;
-use fincial_features::train::{self, MarketData};
-use fincial_storage::{RiskStorage, SqliteStorage, Storage};
+use fincial_features::train;
+use fincial_storage::{RiskStorage, SqliteStorage};
 use serde_json::json;
-
-fn market_data(store: &SqliteStorage) -> Result<MarketData> {
-    let values = store.feature_values(fincial_features::FEATURE_SET, Some(train::MARKET_START), None)?;
-    let mut by_date: BTreeMap<NaiveDate, Vec<(String, f64)>> = BTreeMap::new();
-    for v in values {
-        by_date.entry(v.date).or_default().push((v.name, v.value));
-    }
-    let dates: Vec<NaiveDate> = by_date.keys().copied().collect();
-    let mut features: HashMap<String, Vec<Option<f64>>> = HashMap::new();
-    for (i, vals) in by_date.into_values().enumerate() {
-        for (name, value) in vals {
-            features.entry(name).or_insert_with(|| vec![None; dates.len()])[i] = Some(value);
-        }
-    }
-    let label = |h: u32| -> Result<Vec<Option<f64>>> {
-        let map: HashMap<NaiveDate, f64> = store.labels(fincial_features::FEATURE_SET, h)?.into_iter().collect();
-        anyhow::ensure!(!map.is_empty(), "沒有 {h} 日標籤，請先執行：fincial market-features");
-        Ok(dates.iter().map(|d| map.get(d).copied()).collect())
-    };
-    let fwd_10 = label(10)?;
-    let ret_next = label(1)?;
-    Ok(MarketData { dates, features, fwd_10, ret_next })
-}
 
 pub fn run(store: &mut SqliteStorage, dry_run: bool, out: Option<&Path>) -> Result<()> {
     let started = std::time::Instant::now();
-    let market = market_data(store)?;
+    let market = fincial_app::data::market_data(store)?;
     let market_date = *market.dates.last().context("沒有大盤特徵，請先執行：fincial market-features")?;
     let market_specs = train::market_models(&market).map_err(anyhow::Error::msg)?;
 

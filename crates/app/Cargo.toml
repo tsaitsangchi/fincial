@@ -11,3 +11,6 @@ fincial-core = { version = "0.1.0", path = "../core" }
 fincial-features = { version = "0.1.0", path = "../features" }
 fincial-storage = { version = "0.1.0", path = "../storage" }
 serde = { version = "1.0.229", features = ["derive"] }
+
+[dev-dependencies]
+rust_decimal = "1.43.0"

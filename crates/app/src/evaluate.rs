@@ -1,0 +1,247 @@
+//! 紙上交易評估：`risk_predictions` 裡的預測對照已實現的結果（取代 `ml/risk_evaluate.py` 的評估部分）。
+//!
+//! 每個模型版本分開計算，只用「結果已經實現」的預測（大盤 10 日、個股 20 日後）：
+//! - 大盤波動：log 波動誤差（RMSE），與「過去 20 日波動」比較
+//! - 大盤大漲／大跌機率：BSS（與歷史頻率比較）
+//! - 個股波動：每日橫斷面 Spearman(預測, 實際) 的平均，與「過去 60 日波動」比較
+//! - 個股極端漲跌機率：BSS（基準 10%）
+
+use std::collections::{BTreeMap, HashMap};
+
+use anyhow::Result;
+use chrono::{Datelike, NaiveDate};
+use fincial_features::train;
+use fincial_storage::{RiskStorage, SqliteStorage};
+use serde::Serialize;
+
+/// 大漲 > +3%、大跌 < −5% 的歷史頻率（2010 起），作為 BSS 的基準。
+pub const UP_BASE: f64 = 0.215;
+pub const DOWN_BASE: f64 = 0.05;
+pub const EXTREME_BASE: f64 = 0.1;
+/// 至少要有這麼多已實現的天數才計算大盤指標。
+const MIN_MARKET_DAYS: usize = 20;
+/// 至少要有這麼多已實現的日期才計算個股指標。
+const MIN_STOCK_DATES: usize = 5;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MarketEvaluation {
+    pub days: usize,
+    pub vol_realized_days: usize,
+    pub tail_realized_days: usize,
+    /// (模型, 過去 20 日波動) 的 log 波動 RMSE
+    pub vol_rmse: Option<(f64, f64)>,
+    /// (大漲 > +3%, 大跌 < −5%) 機率的 BSS
+    pub tail_bss: Option<(f64, f64)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StockEvaluation {
+    pub rows: usize,
+    pub realized_rows: usize,
+    /// 每日 Spearman 的平均：(模型, 過去 60 日波動)
+    pub rank_corr: Option<(f64, f64)>,
+    /// 各年的 (年, 模型, 過去 60 日波動)
+    pub rank_corr_by_year: Vec<(i32, f64, f64)>,
+    pub extreme_bss: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VersionEvaluation {
+    pub model_version: String,
+    pub first: NaiveDate,
+    pub last: NaiveDate,
+    pub market: Option<MarketEvaluation>,
+    pub stock: Option<StockEvaluation>,
+}
+
+fn mean(v: impl Iterator<Item = f64>) -> f64 {
+    let (s, n) = v.fold((0.0, 0usize), |(s, n), x| (s + x, n + 1));
+    if n == 0 { f64::NAN } else { s / n as f64 }
+}
+
+/// 略過 NaN 的平均（pandas 的 mean）。
+fn nanmean(v: impl Iterator<Item = f64>) -> f64 {
+    mean(v.filter(|x| !x.is_nan()))
+}
+
+/// 平均名次（同值取平均，與 pandas 的 rank 相同）。
+fn ranks(v: &[f64]) -> Vec<f64> {
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    idx.sort_by(|a, b| v[*a].total_cmp(&v[*b]));
+    let mut r = vec![0.0; v.len()];
+    let mut i = 0;
+    while i < idx.len() {
+        let mut j = i;
+        while j + 1 < idx.len() && v[idx[j + 1]] == v[idx[i]] {
+            j += 1;
+        }
+        let avg = (i + j) as f64 / 2.0 + 1.0;
+        for k in &idx[i..=j] {
+            r[*k] = avg;
+        }
+        i = j + 1;
+    }
+    r
+}
+
+fn pearson(a: &[f64], b: &[f64]) -> f64 {
+    let (ma, mb) = (mean(a.iter().copied()), mean(b.iter().copied()));
+    let cov: f64 = a.iter().zip(b).map(|(x, y)| (x - ma) * (y - mb)).sum();
+    let va: f64 = a.iter().map(|x| (x - ma).powi(2)).sum();
+    let vb: f64 = b.iter().map(|y| (y - mb).powi(2)).sum();
+    if va == 0.0 || vb == 0.0 { f64::NAN } else { cov / (va * vb).sqrt() }
+}
+
+/// Spearman 相關：只用兩邊都有值的配對；少於 2 對時為 NaN。
+pub fn spearman(pairs: &[(Option<f64>, Option<f64>)]) -> f64 {
+    let (a, b): (Vec<f64>, Vec<f64>) = pairs.iter().filter_map(|(x, y)| Some(((*x)?, (*y)?))).unzip();
+    if a.len() < 2 { f64::NAN } else { pearson(&ranks(&a), &ranks(&b)) }
+}
+
+/// BSS：分子只用有預測的列，分母用全部列（與 pandas 略過 NaN 的平均相同）。
+fn bss(rows: &[(Option<f64>, f64)], base: f64) -> f64 {
+    let model = nanmean(rows.iter().map(|(p, y)| p.map_or(f64::NAN, |p| (p - y).powi(2))));
+    let clim = mean(rows.iter().map(|(_, y)| (base - y).powi(2)));
+    1.0 - model / clim
+}
+
+/// 已實現的 (未來 20 日波動, 10 日報酬或極端漲跌)。
+type Outcome = (Option<f64>, Option<f64>);
+
+#[derive(Default, Clone, Copy)]
+struct MarketPred {
+    pred_vol: Option<f64>,
+    past_vol: Option<f64>,
+    p_down: Option<f64>,
+    p_up: Option<f64>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct StockPred {
+    pred_vol: Option<f64>,
+    p_extreme: Option<f64>,
+    vol_60: Option<f64>,
+}
+
+/// 評估所有模型版本（依版本名稱排序）。
+pub fn evaluate(store: &SqliteStorage) -> Result<Vec<VersionEvaluation>> {
+    let versions = store.risk_prediction_versions()?;
+    anyhow::ensure!(!versions.is_empty(), "risk_predictions 沒有資料：先執行 fincial risk");
+
+    // 已實現的結果
+    let market = crate::data::market_data(store)?;
+    let future_vol = market.future_vol();
+    let market_outcome: HashMap<NaiveDate, Outcome> =
+        market.dates.iter().enumerate().map(|(i, d)| (*d, (future_vol[i], market.fwd_10[i]))).collect();
+    let rows = store.stock_panel_columns(&train::stock_columns(), train::STOCK_START)?;
+    let outcomes = train::stock_outcomes(&rows);
+    let stock_outcome: HashMap<(NaiveDate, &str), Outcome> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| ((r.date, r.stock_id.as_str()), (outcomes.future_vol[i], outcomes.extreme[i])))
+        .collect();
+
+    let mut out = Vec::new();
+    for (version, first, last) in versions {
+        let mut m: BTreeMap<NaiveDate, MarketPred> = BTreeMap::new();
+        store.for_each_risk_prediction(&version, "market", &mut |date, _, metric, value| {
+            let e = m.entry(date).or_default();
+            match metric {
+                "pred_vol_20" => e.pred_vol = Some(value),
+                "past_vol_20" => e.past_vol = Some(value),
+                "p_down5_10" => e.p_down = Some(value),
+                "p_up3_10" => e.p_up = Some(value),
+                _ => {}
+            }
+        })?;
+        let market_eval = (!m.is_empty()).then(|| {
+            let joined: Vec<(MarketPred, Option<f64>, Option<f64>)> =
+                m.iter().map(|(d, p)| (*p, market_outcome.get(d).and_then(|o| o.0), market_outcome.get(d).and_then(|o| o.1))).collect();
+            let vol_done: Vec<_> = joined.iter().filter_map(|(p, fv, _)| Some((p.pred_vol?, p.past_vol, (*fv)?))).collect();
+            let tail_done: Vec<_> = joined.iter().filter_map(|(p, _, f10)| Some((*p, (*f10)?))).collect();
+            let vol_rmse = (vol_done.len() >= MIN_MARKET_DAYS).then(|| {
+                let model = mean(vol_done.iter().map(|(p, _, fv)| (p.ln() - fv.ln()).powi(2))).sqrt();
+                let naive = mean(vol_done.iter().filter_map(|(_, past, fv)| Some(((*past)?.ln() - fv.ln()).powi(2)))).sqrt();
+                (model, naive)
+            });
+            let tail_bss = (tail_done.len() >= MIN_MARKET_DAYS).then(|| {
+                let up: Vec<_> = tail_done.iter().map(|(p, r)| (p.p_up, if *r > 0.03 { 1.0 } else { 0.0 })).collect();
+                let down: Vec<_> = tail_done.iter().map(|(p, r)| (p.p_down, if *r < -0.05 { 1.0 } else { 0.0 })).collect();
+                (bss(&up, UP_BASE), bss(&down, DOWN_BASE))
+            });
+            MarketEvaluation { days: m.len(), vol_realized_days: vol_done.len(), tail_realized_days: tail_done.len(), vol_rmse, tail_bss }
+        });
+
+        let mut s: HashMap<(NaiveDate, String), StockPred> = HashMap::new();
+        let mut has_vol_60 = false;
+        store.for_each_risk_prediction(&version, "stock", &mut |date, id, metric, value| {
+            let e = s.entry((date, id.to_string())).or_default();
+            match metric {
+                "pred_vol_20" => e.pred_vol = Some(value),
+                "p_extreme_20" => e.p_extreme = Some(value),
+                "vol_60" => {
+                    e.vol_60 = Some(value);
+                    has_vol_60 = true;
+                }
+                _ => {}
+            }
+        })?;
+        let stock_eval = (!s.is_empty()).then(|| {
+            // 已實現：未來 20 日波動有值
+            let mut by_date: BTreeMap<NaiveDate, Vec<(StockPred, f64, Option<f64>)>> = BTreeMap::new();
+            for ((date, id), p) in &s {
+                if let Some(&(Some(fv), ext)) = stock_outcome.get(&(*date, id.as_str())) {
+                    by_date.entry(*date).or_default().push((*p, fv, ext));
+                }
+            }
+            let realized_rows: usize = by_date.values().map(Vec::len).sum();
+            let (mut rank_corr, mut rank_corr_by_year, mut extreme_bss) = (None, Vec::new(), None);
+            if by_date.len() >= MIN_STOCK_DATES {
+                let daily: Vec<(NaiveDate, f64, f64)> = by_date
+                    .iter()
+                    .map(|(d, xs)| {
+                        let model = spearman(&xs.iter().map(|(p, fv, _)| (p.pred_vol, Some(*fv))).collect::<Vec<_>>());
+                        let naive = if has_vol_60 { spearman(&xs.iter().map(|(p, fv, _)| (p.vol_60, Some(*fv))).collect::<Vec<_>>()) } else { f64::NAN };
+                        (*d, model, naive)
+                    })
+                    .collect();
+                rank_corr = Some((nanmean(daily.iter().map(|x| x.1)), nanmean(daily.iter().map(|x| x.2))));
+                let mut years: BTreeMap<i32, Vec<(f64, f64)>> = BTreeMap::new();
+                for (d, a, b) in &daily {
+                    years.entry(d.year()).or_default().push((*a, *b));
+                }
+                rank_corr_by_year = years
+                    .into_iter()
+                    .map(|(y, v)| (y, nanmean(v.iter().map(|x| x.0)), nanmean(v.iter().map(|x| x.1))))
+                    .collect();
+                let e: Vec<(Option<f64>, f64)> =
+                    by_date.values().flatten().filter_map(|(p, _, ext)| Some((Some(p.p_extreme?), (*ext)?))).collect();
+                extreme_bss = Some(bss(&e, EXTREME_BASE));
+            }
+            StockEvaluation { rows: s.len(), realized_rows, rank_corr, rank_corr_by_year, extreme_bss }
+        });
+
+        out.push(VersionEvaluation { model_version: version, first, last, market: market_eval, stock: stock_eval });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spearman_with_ties_and_missing() {
+        // pandas：Series([1, 2, 2, 4]).corr(Series([10, 20, 30, 40]), method="spearman") = 0.9486832980505138
+        let pairs = [(Some(1.0), Some(10.0)), (Some(2.0), Some(20.0)), (Some(2.0), Some(30.0)), (Some(4.0), Some(40.0)), (None, Some(5.0))];
+        assert!((spearman(&pairs) - 0.948_683_298_050_513_8).abs() < 1e-12);
+        assert!(spearman(&[(Some(1.0), Some(2.0))]).is_nan());
+    }
+
+    #[test]
+    fn bss_skips_missing_predictions_in_numerator_only() {
+        let rows = [(Some(1.0), 1.0), (None, 0.0), (Some(0.0), 0.0)];
+        // 分子：(0 + 0) / 2 = 0；分母：((0.5−1)² + 0.5² + 0.5²) / 3 = 0.25 → BSS 1
+        assert!((bss(&rows, 0.5) - 1.0).abs() < 1e-12);
+    }
+}

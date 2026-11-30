@@ -381,23 +381,28 @@ pub fn market_models(m: &MarketData) -> Result<Vec<(String, ModelSpec)>, String>
 
 // ---------------------------------------------------------------- 個股
 
-/// 個股的兩個模型（stock_vol、stock_extreme）。`rows` 依日期、代號排序，欄位依 `stock_columns()`。
-/// 回傳 (最新日期, 模型)。
-pub fn stock_models(rows: &[StockPanelRow]) -> Result<(NaiveDate, Vec<(String, ModelSpec)>), String> {
+/// 個股的已實現結果（與面板列一一對應）。
+#[derive(Debug, Clone)]
+pub struct StockOutcomes {
+    /// 交易日序號（面板日期的 dense rank）
+    pub day: Vec<i64>,
+    /// 未來 20 日已實現波動：同一檔、連續 20 個成員交易日的 1 日報酬
+    pub future_vol: Vec<Option<f64>>,
+    /// |20 日超額報酬| 是否落在當天前 10%（1／0）
+    pub extreme: Vec<Option<f64>>,
+}
+
+/// 由個股面板（依日期、代號排序；欄位依 `stock_columns()`）計算每列的已實現結果。
+pub fn stock_outcomes(rows: &[StockPanelRow]) -> StockOutcomes {
     let cols = stock_columns();
     let idx = |name: &str| cols.iter().position(|c| *c == name).expect("固定欄位");
     let (i_ret1, i_exc) = (idx("fwd_ret_1"), idx("excess_20"));
     let n = rows.len();
-    if n == 0 {
-        return Err("沒有個股面板".into());
-    }
-    // 交易日序號（面板日期的 dense rank）
     let mut day = vec![0i64; n];
     for i in 1..n {
         day[i] = day[i - 1] + i64::from(rows[i].date != rows[i - 1].date);
     }
 
-    // 未來 20 日波動：同一檔、連續 20 個成員交易日的 1 日報酬
     let mut by_stock: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, r) in rows.iter().enumerate() {
         by_stock.entry(r.stock_id.as_str()).or_default().push(i);
@@ -414,7 +419,6 @@ pub fn stock_models(rows: &[StockPanelRow]) -> Result<(NaiveDate, Vec<(String, M
         }
     }
 
-    // 極端漲跌：|20 日超額報酬| 落在當天前 10%
     let mut extreme: Vec<Option<f64>> = vec![None; n];
     let mut start = 0;
     while start < n {
@@ -431,6 +435,19 @@ pub fn stock_models(rows: &[StockPanelRow]) -> Result<(NaiveDate, Vec<(String, M
         }
         start = end;
     }
+    StockOutcomes { day, future_vol, extreme }
+}
+
+/// 個股的兩個模型（stock_vol、stock_extreme）。`rows` 依日期、代號排序，欄位依 `stock_columns()`。
+/// 回傳 (最新日期, 模型)。
+pub fn stock_models(rows: &[StockPanelRow]) -> Result<(NaiveDate, Vec<(String, ModelSpec)>), String> {
+    let cols = stock_columns();
+    let idx = |name: &str| cols.iter().position(|c| *c == name).expect("固定欄位");
+    let n = rows.len();
+    if n == 0 {
+        return Err("沒有個股面板".into());
+    }
+    let StockOutcomes { day, future_vol, extreme } = stock_outcomes(rows);
 
     let last = rows[n - 1].date;
     let today_day = day[n - 1];

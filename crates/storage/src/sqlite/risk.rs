@@ -132,6 +132,37 @@ impl RiskStorage for SqliteStorage {
         Ok(rows.len())
     }
 
+    fn risk_prediction_versions(&self) -> Result<Vec<(String, NaiveDate, NaiveDate)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT model_version, MIN(date), MAX(date) FROM risk_predictions GROUP BY model_version ORDER BY model_version")
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .map_err(backend)?;
+        rows.map(|row| {
+            let (v, a, b) = row.map_err(backend)?;
+            Ok((v, parse_date(&a)?, parse_date(&b)?))
+        })
+        .collect()
+    }
+
+    fn for_each_risk_prediction(&self, version: &str, scope: &str, f: &mut dyn FnMut(NaiveDate, &str, &str, f64)) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT date, id, metric, value FROM risk_predictions WHERE model_version = ?1 AND scope = ?2")
+            .map_err(backend)?;
+        let mut rows = stmt.query(params![version, scope]).map_err(backend)?;
+        while let Some(r) = rows.next().map_err(backend)? {
+            let date = parse_date(r.get_ref(0).map_err(backend)?.as_str().map_err(|e| StorageError::Decode(e.to_string()))?)?;
+            let id = r.get_ref(1).map_err(backend)?.as_str().map_err(|e| StorageError::Decode(e.to_string()))?;
+            let metric = r.get_ref(2).map_err(backend)?.as_str().map_err(|e| StorageError::Decode(e.to_string()))?;
+            let value: f64 = r.get(3).map_err(backend)?;
+            f(date, id, metric, value);
+        }
+        Ok(())
+    }
+
     fn stock_panel_columns(&self, columns: &[&str], from: NaiveDate) -> Result<Vec<StockPanelRow>> {
         // 欄位名稱只接受面板中實際存在的欄位（避免把任意字串組進 SQL）
         let existing: Vec<String> = self
@@ -205,6 +236,11 @@ mod tests {
         s.upsert_risk_predictions(&[p.clone(), p]).unwrap();
         let n: i64 = s.conn.query_row("SELECT COUNT(*) FROM risk_predictions", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
+        assert_eq!(s.risk_prediction_versions().unwrap(), vec![("v2".to_string(), d("2026-11-26"), d("2026-11-26"))]);
+        let mut seen = Vec::new();
+        s.for_each_risk_prediction("v2", "stock", &mut |date, id, metric, value| seen.push((date, id.to_string(), metric.to_string(), value))).unwrap();
+        assert_eq!(seen, vec![(d("2026-11-26"), "2330".to_string(), "pred_vol_20".to_string(), 0.32)]);
+        s.for_each_risk_prediction("v2", "market", &mut |_, _, _, _| panic!("沒有大盤資料")).unwrap();
 
         assert_eq!(s.latest_panel_date().unwrap(), None);
         let info = FeatureSetInfo { name: "stock".into(), version: 1, columns: vec!["vol_20".into(), "shortable".into()], computed_at: None };

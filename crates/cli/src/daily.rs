@@ -1,7 +1,7 @@
 //! `fincial daily`：每日更新（取代 bash 的 scripts/daily.sh，Windows 也能用）。
 //!
 //! 同步資料 → 重算特徵 → （必要時）以 Rust 重新訓練 → 風險報告（補上漏掉的交易日）→ 決策建議
-//! →（週一）紙上交易評估 → 備份。
+//! →（週一）紙上交易評估 → 備份。全部在 Rust 完成；有 Python 時只多做訓練結果的比對。
 //!
 //! - 每一步以子程序執行本程式的其他指令：某一步失敗（例如額度用完）不會中斷，
 //!   用已有的資料繼續產生報告，下次會自動補齊。
@@ -25,7 +25,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(4 * 3600);
 
 pub struct Options {
     pub db: PathBuf,
-    /// 訓練用的 Python；沒有時略過需要 Python 的步驟。
+    /// 與 scikit-learn 比對訓練結果用的 Python（選用）；沒有時略過比對，其他步驟都不需要 Python。
     pub python: Option<PathBuf>,
     pub holdings: Option<String>,
     pub target_vol: f64,
@@ -144,13 +144,8 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     }
 
     if today.weekday() == Weekday::Mon {
-        match &opts.python {
-            Some(py) => {
-                let cmd = python(py, "ml/risk_evaluate.py", &opts.db);
-                step(&mut log, "紙上交易評估", cmd, Some(&dir.join(format!("risk_evaluation_{today}.txt"))));
-            }
-            None => log.line("--- 沒有 Python，略過紙上交易評估"),
-        }
+        let out = dir.join(format!("risk_evaluation_{today}.txt"));
+        fincial(&mut log, "紙上交易評估", &["evaluate"], Some(&out));
     }
 
     fincial(&mut log, "備份資料庫", &["backup"], None);
