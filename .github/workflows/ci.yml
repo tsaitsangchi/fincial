@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: 測試與 clippy（Linux）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  windows:
+    name: Windows 版（CLI 與桌面版）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/desktop
+      - run: cargo build --release -p fincial-cli
+      - run: cargo build --release
+        working-directory: apps/desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fincial-windows
+          path: |
+            target/release/fincial.exe
+            apps/desktop/target/release/fincial-desktop.exe
+          if-no-files-found: error
+
+  android:
+    name: Android 編譯檢查（NDK）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      # GitHub 的 Ubuntu 機器已預裝 NDK（ANDROID_NDK_LATEST_HOME）
+      - run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" scripts/build_android.sh check

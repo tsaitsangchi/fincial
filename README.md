@@ -1,5 +1,7 @@
 # fincial
 
+[![CI](https://github.com/tsaitsangchi/fincial/actions/workflows/ci.yml/badge.svg)](https://github.com/tsaitsangchi/fincial/actions/workflows/ci.yml)
+
 台股資料與風險工具（Rust + SQLite）。資料來自 FinMind 免費版。
 
 **本工具不預測漲跌。** 經過多輪事先設定門檻的實驗，大盤方向與個股超額報酬都無法以現有資料穩定預測（扣成本後）。
@@ -193,6 +195,9 @@ cd apps/desktop && cargo run --release
 Android app（Tauri mobile）另需 JDK 與 Android SDK，尚未設定。
 
 ## 測試
+
+GitHub Actions（`.github/workflows/ci.yml`）每次 push 會跑：Linux 測試與 clippy、Windows 原生編譯 CLI 與桌面版（可在 Actions 頁面下載 `fincial-windows`）、Android NDK 編譯檢查。
+
 
 ```bash
 cargo test --workspace
