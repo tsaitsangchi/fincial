@@ -19,7 +19,7 @@ pub const DEFAULT_HORIZON: usize = 10;
 pub const FEATURE_SET: &str = "market";
 /// 特徵公式版本。修改任何特徵的計算方式（名稱不變）時要遞增，
 /// 讓讀取端知道資料庫裡的特徵是哪一版公式算出來的。
-pub const FEATURE_VERSION: u32 = 3; // v3：加入台指選擇權 Put/Call 與外資選擇權部位
+pub const FEATURE_VERSION: u32 = 4; // v4：加入台指期基差、美債殖利率、央行利率、原油、黃金
 
 /// 交易日曆所用的指數。
 const CALENDAR_ID: &str = "TAIEX";
@@ -40,8 +40,11 @@ pub enum Availability {
     PreviousDay,
 }
 
+/// 在美國或國際市場交易的序列，台股收盤時只知道前一天的值。
+const FOREIGN_PREFIXES: &[&str] = &["us:", "bond:", "rate:", "crude:", "gold:"];
+
 pub fn availability(series_id: &str) -> Availability {
-    if series_id.starts_with("us:") { Availability::PreviousDay } else { Availability::SameDay }
+    if FOREIGN_PREFIXES.iter().any(|p| series_id.starts_with(p)) { Availability::PreviousDay } else { Availability::SameDay }
 }
 
 /// 計算特徵需要的序列。
@@ -81,6 +84,14 @@ pub const SERIES_IDS: &[&str] = &[
     "opt_inst:TXO:買權:外資:short_open_interest_balance_volume",
     "opt_inst:TXO:賣權:外資:long_open_interest_balance_volume",
     "opt_inst:TXO:賣權:外資:short_open_interest_balance_volume",
+    "fut:TX:near_close",
+    "fut:TX:oi",
+    "bond:United States 3-Month:value",
+    "bond:United States 2-Year:value",
+    "bond:United States 10-Year:value",
+    "rate:FED:interest_rate",
+    "crude:WTI:price",
+    "gold:Price",
 ];
 
 /// 特徵計算的輸入，全部載入記憶體。
@@ -314,6 +325,30 @@ pub fn market_features(inp: &MarketInputs, horizon: usize) -> FeatureTable {
         ("opt_foreign_net_put_oi", foreign_put.clone()),
         // 外資選擇權偏多程度：買權淨多單 − 賣權淨多單
         ("opt_foreign_bias", ops::zip_with(&foreign_call, &foreign_put, |c, p| c - p)),
+    ]);
+
+    // 台指期：基差（近月收盤 / 加權指數 − 1，正 = 期貨溢價）與未平倉變化
+    let spot: Col = inp.taiex.iter().map(|b| Some(decimal::to_f64(b.close))).collect();
+    let basis = ops::zip_with(&inp.tw("fut:TX:near_close"), &spot, |f, s| f / s - 1.0);
+    let tx_oi = inp.tw("fut:TX:oi");
+    // 美國與國際市場：只用前一天（含）以前的值
+    let ext = |id: &str| inp.asof(id, inp.s(id));
+    let y10 = ext("bond:United States 10-Year:value");
+    let y2 = ext("bond:United States 2-Year:value");
+    let y3m = ext("bond:United States 3-Month:value");
+    // 央行利率只在會議日有資料，是階梯函數：沿用最近一次決議（最多往回 400 天）
+    let fed = ops::align_asof(&inp.calendar, inp.s("rate:FED:interest_rate"), true, 400);
+    features.extend([
+        ("fut_basis", basis.clone()),
+        ("fut_basis_5", ops::rolling(&basis, 5, ops::mean)),
+        ("fut_oi_chg_20", ops::pct_change(&tx_oi, 20)),
+        ("bond_10y", y10.clone()),
+        ("bond_spread_10_2", ops::zip_with(&y10, &y2, |a, b| a - b)),
+        ("bond_spread_10_3m", ops::zip_with(&y10, &y3m, |a, b| a - b)),
+        ("bond_10y_chg_20", ops::diff(&y10, 20)),
+        ("fed_rate_chg_250", ops::diff(&fed, 250)),
+        ("crude_chg_20", ops::pct_change(&ext("crude:WTI:price"), 20)),
+        ("gold_chg_20", ops::pct_change(&ext("gold:Price"), 20)),
     ]);
 
     // 技術指標：以加權指數（價格指數）的開高低收計算

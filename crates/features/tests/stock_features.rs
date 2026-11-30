@@ -5,7 +5,7 @@ use std::str::FromStr;
 use chrono::{Datelike, Days, NaiveDate, Weekday};
 use fincial_core::{
     CorporateAction, CorporateActionKind, DailyBar, DividendEvent, DividendKind, MonthlyRevenue,
-    StockInstitutional, StockMargin, StockShareholding, StockValuation, decimal,
+    StockInstitutional, StockMargin, StockSeriesPoint, StockShareholding, StockValuation, decimal,
 };
 use fincial_features::stock::{FEATURE_NAMES, StockInputs, adjust, forward_open_returns, stock_features};
 use rust_decimal::Decimal;
@@ -210,6 +210,44 @@ fn synthetic() -> (Vec<NaiveDate>, Vec<Option<f64>>, StockInputs) {
             published: fincial_data_revenue_deadline(y, m),
         });
         (y, m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    }
+    // 季報（季末日期、公布期限才可用）與每日籌碼序列
+    let sp = |series: &str, date: NaiveDate, available: NaiveDate, value: f64| StockSeriesPoint { stock_id: id.into(), series: series.into(), date, available, value };
+    let mut q = d("2022-03-31");
+    while q <= d("2025-06-30") {
+        let avail = match q.month() {
+            3 => NaiveDate::from_ymd_opt(q.year(), 5, 16),
+            6 => NaiveDate::from_ymd_opt(q.year(), 8, 15),
+            9 => NaiveDate::from_ymd_opt(q.year(), 11, 15),
+            _ => NaiveDate::from_ymd_opt(q.year() + 1, 4, 1),
+        }
+        .unwrap();
+        let rev = 1e9 * (1.0 + rnd());
+        for (name, v) in [
+            ("fs:Revenue", rev),
+            ("fs:GrossProfit", rev * 0.4),
+            ("fs:OperatingIncome", rev * 0.2),
+            ("fs:IncomeAfterTaxes", rev * 0.1),
+            ("fs:EPS", 1.0 + rnd()),
+            ("bs:TotalAssets", 1e10),
+            ("bs:Liabilities", 4e9),
+            ("bs:Equity", 6e9),
+            ("cf:CashFlowsFromOperatingActivities", rev * 0.15 * f64::from(q.month() / 3)),
+        ] {
+            inp.series.push(sp(name, q, avail, v));
+        }
+        q = NaiveDate::from_ymd_opt(q.year(), q.month(), 1).unwrap().checked_add_months(chrono::Months::new(4)).unwrap().pred_opt().unwrap();
+    }
+    for (i, date) in cal.iter().enumerate() {
+        inp.series.push(sp("sbl:SBLShortSalesCurrentDayBalance", *date, *date, 10_000.0 + rnd() * 1000.0));
+        if i % 3 == 0 {
+            inp.series.push(sp("lend:volume", *date, *date, 100.0 + rnd() * 100.0));
+            inp.series.push(sp("lend:fee_rate", *date, *date, rnd() * 5.0));
+        }
+        inp.series.push(sp("dt:Volume", *date, *date, 1000.0 + rnd() * 1e5));
+        if i % 60 == 10 {
+            inp.series.push(sp("div:CashEarningsDistribution", *date, *date, 1.0 + rnd()));
+        }
     }
     let market: Vec<Option<f64>> = cal.iter().map(|_| Some((rnd() - 0.5) * 0.02)).collect();
     (cal, market, inp)
