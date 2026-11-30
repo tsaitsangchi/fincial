@@ -21,6 +21,38 @@ const BREADTH: &[(usize, f64, f64)] = &[
 ];
 const MIN_RECOMMENDED: usize = 30;
 
+/// 選股範圍在 `end`（含）以前 20 日、60 日的平均兩兩相關（含息日報酬）。
+type Returns = std::collections::HashMap<String, Vec<Option<f64>>>;
+
+fn universe_correlation(store: &SqliteStorage, ids: &[&str], end: chrono::NaiveDate) -> Result<(Option<f64>, Option<f64>, Returns)> {
+    use fincial_features::stock::{StockInputs, adjust};
+    use fincial_storage::StockStorage;
+    let calendar: Vec<chrono::NaiveDate> = store.daily_bars("TAIEX", None, None)?.iter().map(|b| b.date).collect();
+    let end_idx = calendar.iter().rposition(|d| *d <= end).context("交易日曆不足")?;
+    let (short, long) = decision::CORR_WINDOWS;
+    if end_idx + 1 < long {
+        return Ok((None, None, Returns::new()));
+    }
+    let start = end_idx + 1 - long;
+    let mut returns = Vec::with_capacity(ids.len());
+    let mut by_id = Returns::new();
+    for id in ids {
+        // 只需要價格與公司行動，不載入財報等大量資料
+        let inp = StockInputs {
+            stock_id: id.to_string(),
+            bars: store.daily_bars(id, Some(calendar[start.saturating_sub(5)]), Some(end))?,
+            dividends: store.dividend_events(id)?,
+            actions: store.corporate_actions(id)?,
+            ..Default::default()
+        };
+        let r = adjust(&calendar[..=end_idx], &inp).daily_return[start..=end_idx].to_vec();
+        by_id.insert(id.to_string(), r.clone());
+        returns.push(r);
+    }
+    let last_short: Vec<Vec<Option<f64>>> = returns.iter().map(|r| r[long - short..].to_vec()).collect();
+    Ok((decision::average_correlation(&last_short), decision::average_correlation(&returns), by_id))
+}
+
 pub fn report(store: &SqliteStorage, target_vol: f64, holdings: &[String]) -> Result<()> {
     if !(0.01..=1.0).contains(&target_vol) {
         bail!("目標波動要介於 1%–100%（例如 0.15 代表 15%）");
@@ -37,8 +69,6 @@ pub fn report(store: &SqliteStorage, target_vol: f64, holdings: &[String]) -> Re
     let panel_date = store.latest_panel_date()?.context("沒有個股面板，請先執行：fincial stock-features")?;
     let (columns, rows) = store.stock_panel_on(panel_date)?;
     let stocks = risk::stock_risk(&models, &columns, &rows).map_err(anyhow::Error::msg)?;
-    let beta_col = columns.iter().position(|c| c == "beta_60").context("面板缺少 beta_60")?;
-    let betas: HashMap<&str, Option<f64>> = rows.iter().map(|r| (r.stock_id.as_str(), r.values[beta_col])).collect();
     let names: HashMap<String, String> = store.securities()?.into_iter().map(|s| (s.stock_id, s.name)).collect();
 
     // 未指定持股時，以整個選股範圍示範
@@ -62,10 +92,15 @@ pub fn report(store: &SqliteStorage, target_vol: f64, holdings: &[String]) -> Re
 
     let vols: Vec<f64> = chosen.iter().map(|s| s.pred_vol).collect();
     let weights = decision::inverse_vol_weights(&vols);
-    let bvec: Vec<Option<f64>> = chosen.iter().map(|s| betas.get(s.stock_id.as_str()).copied().flatten()).collect();
-    let sigma = decision::portfolio_vol(&weights, &vols, &bvec, market.pred_vol);
-    let calibrated = sigma * VOL_RATIO_MEDIAN;
-    let exposure = (target_vol / calibrated).min(1.0);
+    // 選股範圍 100 檔的平均兩兩相關（20 日與 60 日取較大者），與回測驗證的做法相同
+    let universe_ids: Vec<&str> = rows.iter().map(|r| r.stock_id.as_str()).collect();
+    let (rho20, rho60, recent) = universe_correlation(store, &universe_ids, panel_date)?;
+    let rho = match (rho20, rho60) {
+        (Some(a), Some(b)) => a.max(b),
+        (a, b) => a.or(b).context("近期日報酬不足，無法估計股票之間的平均相關")?,
+    };
+    let sigma = decision::equicorr_vol(&weights, &vols, rho);
+    let exposure = (target_vol / sigma).min(1.0);
     let pct = |x: f64| format!("{:.0}%", x * 100.0);
 
     println!("# 決策建議（大盤資料到 {market_date}，個股資料到 {panel_date}，模型 {}）", models.version);
@@ -109,13 +144,49 @@ pub fn report(store: &SqliteStorage, target_vol: f64, holdings: &[String]) -> Re
 
     println!("\n## 4. 整體風險（目標年化波動 {}）", pct(target_vol));
     println!(
-        "- 這組股票全額持有時，預估年化波動約 {}（回測校準後；實際通常落在 {}–{}）",
-        pct(calibrated),
-        pct(sigma * VOL_RATIO_Q25),
-        pct(sigma * VOL_RATIO_Q75)
+        "- 股票之間的平均相關：{}（20 日 {}、60 日 {}，取較大者）",
+        pct(rho),
+        rho20.map_or("-".into(), pct),
+        rho60.map_or("-".into(), pct)
     );
-    println!("- 要接近目標波動，股票部位約 {}，其餘為現金", pct(exposure));
-    println!("- 回測中每月調整無法把波動鎖定在目標 ±25%（危機時相關性上升），請把這當作估計，不是保證");
+    println!(
+        "- 這組股票全額持有時，預估年化波動約 {}（回測中實際約為預估的 {}–{} 倍，中位數 {:.2}）",
+        pct(sigma),
+        VOL_RATIO_Q25,
+        VOL_RATIO_Q75,
+        VOL_RATIO_MEDIAN
+    );
+    // 安全檢查：持股組合最近 20 日的實際波動
+    let short = decision::CORR_WINDOWS.0;
+    let realized: Option<f64> = {
+        let series: Vec<f64> = (0..short)
+            .map(|k| {
+                chosen.iter().zip(&weights).map(|(s, w)| {
+                    let r = recent.get(&s.stock_id)?;
+                    Some(w * r.get(r.len() - short + k).copied().flatten().unwrap_or(0.0))
+                }).sum::<Option<f64>>()
+            })
+            .collect::<Option<Vec<f64>>>()
+            .unwrap_or_default();
+        (series.len() == short).then(|| {
+            let m = series.iter().sum::<f64>() / short as f64;
+            (series.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (short - 1) as f64).sqrt() * 252f64.sqrt()
+        })
+    };
+    println!("- 要接近目標波動，股票部位約 {}，其餘為現金（每月調整一次即可）", pct(exposure));
+    if let Some(rv) = realized {
+        if rv > sigma * 1.25 {
+            println!(
+                "- ⚠ 這組持股最近 20 日的實際波動是 {}，明顯高於預估的 {}：波動正在急升，預估可能偏低；保守做法是依實際波動，股票部位約 {}",
+                pct(rv),
+                pct(sigma),
+                pct((target_vol / rv).min(1.0))
+            );
+        } else {
+            println!("- 這組持股最近 20 日的實際波動是 {}，與預估相近", pct(rv));
+        }
+    }
+    println!("- 驗證：每月依此調整，實際波動落在目標 ±25% 的年份為 2015–2022 年 7/8、2023–2026 年 3/4；仍不是保證");
     println!("- 換股原則：權重變動小於 2 個百分點、或持股比例變動小於 10 個百分點時不必調整（成本是確定的）");
     Ok(())
 }

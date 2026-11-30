@@ -2,17 +2,21 @@
 //!
 //! 驗證見 `ml/decision_backtest.py`（2015–2022）：
 //! - 波動加權（w ∝ 1/預測波動，設單檔上限）比等權重的波動與最大回落都小：通過。
-//! - 組合波動預測可用但不夠精準（實際 / 預測的中位數 1.09，25–75% 為 0.87–1.32），
-//!   每月調整無法把實際波動鎖定在目標 ±25%：未通過。因此只提供「預估範圍」。
+//! - 單因子的組合波動預測低估了危機時的相關性（實際 / 預測中位數 1.09），未通過。
+//! - 改用「平均兩兩相關」：σ_p² = Σ w_i² σ_i² + ρ̂ Σ_{i≠j} w_i w_j σ_i σ_j，
+//!   ρ̂ = max(20 日, 60 日) 平均相關。每月調整、目標 15%：驗證期 2015–2022 有 7/8 年、
+//!   保留期 2023–2026 有 3/4 年的實際波動落在目標 ±25%：通過。
 
 /// 預測波動達到這個水準視為高風險股，單檔上限減半，也不建議放空。
 pub const HIGH_RISK_VOL: f64 = 0.80;
 /// 單檔權重的絕對上限。
 pub const MAX_SINGLE: f64 = 0.15;
-/// 回測中「實際 / 預測」組合波動的中位數與 25%、75% 分位（2015–2022）。
-pub const VOL_RATIO_MEDIAN: f64 = 1.09;
-pub const VOL_RATIO_Q25: f64 = 0.87;
-pub const VOL_RATIO_Q75: f64 = 1.32;
+/// 相關性版本在回測中「實際 / 預測」組合波動的中位數與 25%、75% 分位（2015–2022）。
+pub const VOL_RATIO_MEDIAN: f64 = 0.90;
+pub const VOL_RATIO_Q25: f64 = 0.72;
+pub const VOL_RATIO_Q75: f64 = 1.17;
+/// 平均相關的兩個視窗（交易日），取較大者以便快速反映相關性上升。
+pub const CORR_WINDOWS: (usize, usize) = (20, 60);
 
 /// 單檔上限：min(15%, 2/N)，高風險股減半。
 pub fn cap_for(vol: f64, n: usize) -> f64 {
@@ -81,6 +85,39 @@ pub fn portfolio_vol(weights: &[f64], vols: &[f64], betas: &[Option<f64>], marke
     (beta_sum * beta_sum * market_vol * market_vol + idio).sqrt()
 }
 
+/// 等相關假設下的平均兩兩相關：由等權重組合變異數與個股變異數反推（0–1）。
+/// `returns[i]` 為第 i 檔的日報酬（同一組日期）；缺值超過 20% 的股票略過、其餘缺值記 0。
+pub fn average_correlation(returns: &[Vec<Option<f64>>]) -> Option<f64> {
+    let len = returns.first()?.len();
+    let cols: Vec<Vec<f64>> = returns
+        .iter()
+        .filter(|r| r.len() == len && r.iter().filter(|x| x.is_some()).count() * 5 >= len * 4)
+        .map(|r| r.iter().map(|x| x.unwrap_or(0.0)).collect())
+        .collect();
+    let n = cols.len();
+    if n < 10 || len < 10 {
+        return None;
+    }
+    let var = |v: &[f64]| {
+        let m = v.iter().sum::<f64>() / v.len() as f64;
+        v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (v.len() - 1) as f64
+    };
+    let sd: Vec<f64> = cols.iter().map(|c| var(c).sqrt()).collect();
+    let ew: Vec<f64> = (0..len).map(|t| cols.iter().map(|c| c[t]).sum::<f64>() / n as f64).collect();
+    let nn = (n * n) as f64;
+    let own = sd.iter().map(|s| s * s).sum::<f64>() / nn;
+    let cross = (sd.iter().sum::<f64>().powi(2) - sd.iter().map(|s| s * s).sum::<f64>()) / nn;
+    (cross > 0.0).then(|| ((var(&ew) - own) / cross).clamp(0.0, 1.0))
+}
+
+/// 等相關模型的組合波動：σ² = Σ (w σ)² + ρ (Σ wσ)² − ρ Σ (w σ)²。
+pub fn equicorr_vol(weights: &[f64], vols: &[f64], rho: f64) -> f64 {
+    let wv: Vec<f64> = weights.iter().zip(vols).map(|(w, v)| w * v).collect();
+    let own: f64 = wv.iter().map(|x| x * x).sum();
+    let total: f64 = wv.iter().sum();
+    (own + rho * (total * total - own)).sqrt()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +154,22 @@ mod tests {
         let v = portfolio_vol(&[0.5, 0.5], &[0.3, 0.3], &[Some(1.0), None], 0.2);
         let expected = (0.2f64.powi(2) + 2.0 * 0.25 * 0.05).sqrt();
         assert!((v - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn equicorrelation_bounds_and_estimate() {
+        // ρ = 0：只有個別風險；ρ = 1：完全相關 = 加權平均波動
+        let w = [0.5, 0.5];
+        let v = [0.2, 0.4];
+        assert!((equicorr_vol(&w, &v, 0.0) - (0.01f64 + 0.04).sqrt()).abs() < 1e-12);
+        assert!((equicorr_vol(&w, &v, 1.0) - 0.3).abs() < 1e-12);
+        // 20 檔完全相同的報酬 → 平均相關 1；彼此獨立的雜訊 → 接近 0
+        let base: Vec<Option<f64>> = (0..60).map(|i| Some(((i * 37 % 11) as f64 - 5.0) / 100.0)).collect();
+        assert!((average_correlation(&vec![base.clone(); 20]).unwrap() - 1.0).abs() < 1e-9);
+        let mut seed = 1u64;
+        let mut rnd = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5 };
+        let noise: Vec<Vec<Option<f64>>> = (0..30).map(|_| (0..250).map(|_| Some(rnd())).collect()).collect();
+        assert!(average_correlation(&noise).unwrap() < 0.05);
+        assert_eq!(average_correlation(&vec![base; 5]), None, "檔數太少");
     }
 }

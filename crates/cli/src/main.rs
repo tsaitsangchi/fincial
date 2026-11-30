@@ -143,6 +143,7 @@ enum SyncCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    restore_sigpipe();
     let cli = Cli::parse();
     let mut store = SqliteStorage::open(&cli.db)
         .with_context(|| format!("無法開啟資料庫 {}", cli.db.display()))?;
@@ -277,6 +278,30 @@ fn market_features(
     let values = table.to_feature_values();
     store.replace_feature_set(&table.info(FEATURE_SET, FEATURE_VERSION), &values)?;
 
+    // 先把所有標籤寫入資料庫，再印出摘要（輸出被截斷時也不會少寫）
+    let mut summary = Vec::new();
+    for &h in horizons {
+        let labels: Vec<(NaiveDate, f64)> = inputs
+            .calendar
+            .iter()
+            .zip(fincial_features::market_labels(&inputs, h))
+            .filter_map(|(d, r)| r.map(|r| (*d, r)))
+            .collect();
+        store.replace_labels(FEATURE_SET, h as u32, &labels)?;
+        let up = labels.iter().filter(|(_, r)| *r > 0.0).count() as f64 / labels.len().max(1) as f64;
+        summary.push(format!("  標籤 {h:>2} 日：{} 列，上漲 {:.1}%、下跌 {:.1}%", labels.len(), up * 100.0, (1.0 - up) * 100.0));
+    }
+
+    if let Some(out) = csv {
+        if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file =
+            std::fs::File::create(out).with_context(|| format!("無法寫入 {}", out.display()))?;
+        table.write_csv(std::io::BufWriter::new(file))?;
+        summary.push(format!("另外匯出 CSV：{}（標籤為 {} 日）", out.display(), horizons[0]));
+    }
+
     let s = table.summary();
     let range = |d: Option<NaiveDate>| d.map(|d| d.to_string()).unwrap_or_else(|| "-".into());
     println!(
@@ -287,27 +312,10 @@ fn market_features(
         s.coverage.len(),
         values.len()
     );
-    for &h in horizons {
-        let labels: Vec<(NaiveDate, f64)> = inputs
-            .calendar
-            .iter()
-            .zip(fincial_features::market_labels(&inputs, h))
-            .filter_map(|(d, r)| r.map(|r| (*d, r)))
-            .collect();
-        store.replace_labels(FEATURE_SET, h as u32, &labels)?;
-        let up = labels.iter().filter(|(_, r)| *r > 0.0).count() as f64 / labels.len().max(1) as f64;
-        println!("  標籤 {h:>2} 日：{} 列，上漲 {:.1}%、下跌 {:.1}%", labels.len(), up * 100.0, (1.0 - up) * 100.0);
+    for line in &summary {
+        println!("{line}");
     }
 
-    if let Some(out) = csv {
-        if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        let file =
-            std::fs::File::create(out).with_context(|| format!("無法寫入 {}", out.display()))?;
-        table.write_csv(std::io::BufWriter::new(file))?;
-        println!("另外匯出 CSV：{}（標籤為 {} 日）", out.display(), horizons[0]);
-    }
     println!("\n{:<26} {:>10} {:>8} {:>8}", "特徵", "起始日", "有值", "缺漏");
     for c in &s.coverage {
         println!(
@@ -319,6 +327,16 @@ fn market_features(
         );
     }
     Ok(())
+}
+
+/// 輸出被管線截斷（例如 `| head`）時直接結束，而不是 panic。
+/// 所有資料庫寫入都在印出之前完成，所以提早結束不會留下不完整的資料。
+fn restore_sigpipe() {
+    #[cfg(unix)]
+    // SAFETY：程式啟動時、尚未建立其他執行緒前設定訊號處理方式。
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
 }
 
 /// 台指選擇權加總的預設起始日。

@@ -13,6 +13,10 @@
    門檻：各年已實現波動落在目標 ±25%（11.25%–18.75%）的年份 ≥ 70%。
    第二個候選（第一版未通過後新增，同樣只跑一次）：以過去 24 個月「實際 / 預測波動」的
    中位數校準預測（只用已實現的月份，至少 12 個月才啟用），門檻相同。
+4. 相關性版本（第二輪未通過後新增，事先設定、只跑一次）：
+   σ_p² = Σ w_i² σ_i² + ρ̂ Σ_{i≠j} w_i w_j σ_i σ_j，σ_i 為預測波動，ρ̂ 為調整日前的
+   100 檔「平均兩兩相關」（由等權重組合變異數反推）。候選：(a) ρ̂ = 60 日；
+   (b) ρ̂ = max(20 日, 60 日)。門檻相同（各年實際波動在目標 ±25% 的年份 ≥ 6/8）。
 
 用法：ml/.venv/bin/python ml/decision_backtest.py
 """
@@ -111,12 +115,32 @@ def portfolio_vol(w: pd.Series, vol: pd.Series, beta: pd.Series, mvol: float) ->
     return float(np.sqrt((w * b).sum() ** 2 * mvol**2 + (w**2 * idio2).sum()))
 
 
+def average_correlation(window: pd.DataFrame) -> float:
+    """等相關假設下的平均兩兩相關：由等權重組合變異數與個股變異數反推。"""
+    x = window.dropna(axis=1, thresh=int(len(window) * 0.8)).fillna(0.0)
+    n = x.shape[1]
+    if n < 10 or len(x) < 10:
+        return np.nan
+    sd = x.std(ddof=1)
+    var_ew = x.mean(axis=1).var(ddof=1)
+    own = (sd**2).sum() / n**2
+    cross = (sd.sum() ** 2 - (sd**2).sum()) / n**2
+    return float(np.clip((var_ew - own) / cross, 0.0, 1.0)) if cross > 0 else np.nan
+
+
+def equicorr_vol(w: pd.Series, vol: pd.Series, rho: float) -> float:
+    wv = w * vol
+    return float(np.sqrt((wv**2).sum() + rho * (wv.sum() ** 2 - (wv**2).sum())))
+
+
 def sizing(p: pd.DataFrame, market_vol: pd.Series) -> None:
     starts = month_starts(p)
     dates = sorted(p["date"].unique())
     pos = {d: i for i, d in enumerate(dates)}
     daily = p.pivot_table(index="date", columns="stock_id", values="fwd_ret_1")
-    series = {"等權重": [], "波動加權": [], "波動加權＋目標15%": [], "波動加權＋目標15%（校準）": []}
+    series = {"等權重": [], "波動加權": [], "波動加權＋目標15%": [], "波動加權＋目標15%（校準）": [],
+              "相關性 (a) 60日": [], "相關性 (b) max(20,60日)": []}
+    calib_corr = {"相關性 (a) 60日": [], "相關性 (b) max(20,60日)": []}
     calib = []
     for k, s in enumerate(starts):
         end = starts[k + 1] if k + 1 < len(starts) else dates[-1]
@@ -131,12 +155,20 @@ def sizing(p: pd.DataFrame, market_vol: pd.Series) -> None:
         past = [c["real"] / c["pred"] for c in calib[-24:]]  # 只有已實現的月份
         factor = float(np.median(past)) if len(past) >= 12 else 1.0
         exposure_cal = min(1.0, TARGET / (sigma_p * factor))
+        past = daily.iloc[max(0, pos[s] - 60) : pos[s]][x.index]  # 只用調整日以前
+        rho60, rho20 = average_correlation(past), average_correlation(past.iloc[-20:])
+        corr_vols = {"相關性 (a) 60日": equicorr_vol(iv, x["pred_vol"], rho60),
+                     "相關性 (b) max(20,60日)": equicorr_vol(iv, x["pred_vol"], np.nanmax([rho20, rho60]))}
         window = daily.iloc[pos[s] : pos[end]][x.index].fillna(0)
         r_ew, r_iv = window @ ew, window @ iv
         series["等權重"].append(r_ew)
         series["波動加權"].append(r_iv)
         series["波動加權＋目標15%"].append(r_iv * exposure)
         series["波動加權＋目標15%（校準）"].append(r_iv * exposure_cal)
+        for name, sv in corr_vols.items():
+            series[name].append(r_iv * (min(1.0, TARGET / sv) if np.isfinite(sv) and sv > 0 else exposure))
+            if len(window) >= 15 and np.isfinite(sv):
+                calib_corr[name].append({"pred": sv, "real": r_iv.std() * np.sqrt(252)})
         if len(window) >= 15:
             calib.append({"date": s, "pred": sigma_p, "real": r_iv.std() * np.sqrt(252)})
 
@@ -157,7 +189,11 @@ def sizing(p: pd.DataFrame, market_vol: pd.Series) -> None:
     print("\n== 3. 組合波動預測與目標 15%")
     print(f"  每月：實際 / 預測 波動比的中位數 {ratio.median():.2f}（25–75%：{ratio.quantile(0.25):.2f}–{ratio.quantile(0.75):.2f}），"
           f"預測與實際的相關 {c['pred'].corr(c['real']):+.2f}")
-    for name in ("波動加權＋目標15%", "波動加權＋目標15%（校準）"):
+    for name, rows in calib_corr.items():
+        cc = pd.DataFrame(rows)
+        rr = cc["real"] / cc["pred"]
+        print(f"  {name}：實際 / 預測 中位數 {rr.median():.2f}（25–75%：{rr.quantile(0.25):.2f}–{rr.quantile(0.75):.2f}），相關 {cc['pred'].corr(cc['real']):+.2f}")
+    for name in ("波動加權＋目標15%", "波動加權＋目標15%（校準）", "相關性 (a) 60日", "相關性 (b) max(20,60日)"):
         target = rs[name]
         by_year = target.groupby(target.index.year).std() * np.sqrt(252)
         inside = ((by_year >= TARGET * 0.75) & (by_year <= TARGET * 1.25))

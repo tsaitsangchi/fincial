@@ -384,6 +384,7 @@ dependencies = [
  "fincial-data",
  "fincial-features",
  "fincial-storage",
+ "libc",
  "tokio",
 ]
 

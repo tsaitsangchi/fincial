@@ -16,3 +16,6 @@ tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
 [[bin]]
 name = "fincial"
 path = "src/main.rs"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
