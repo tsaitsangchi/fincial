@@ -122,6 +122,9 @@ fn decision_report_weights_missing_and_breadth() {
     assert!((a.weight / b.weight - b.pred_vol / a.pred_vol).abs() < 1e-9);
     assert_eq!(a.name, "測試1001");
     assert!(a.p_extreme.is_some() && a.source == fincial_app::decision::RiskSource::Model);
+    let c = a.close.expect("有日 K 就有收盤價");
+    assert_eq!(c.date, dates[DAYS - 1]);
+    assert!(c.price > 0.0);
     assert_eq!(r.vol_method, fincial_app::decision::VolMethod::Equicorr);
     // 2 檔：上限無法同時滿足、分散度提醒取 5 檔那一列
     assert!(!r.caps_apply);
@@ -214,6 +217,7 @@ fn latest_risk_does_not_write() {
     assert_eq!((r.market_date, r.panel_date), (dates[DAYS - 1], dates[DAYS - 1]));
     assert_eq!(r.stocks.len(), STOCKS);
     assert_eq!(r.stocks[0].name, "測試1001");
+    assert_eq!(r.stocks[0].close.map(|c| c.date), Some(dates[DAYS - 1]));
     assert!(s.risk_prediction_versions().unwrap().is_empty(), "檢視用的報告不可寫入紙上交易紀錄");
 }
 
@@ -236,6 +240,7 @@ fn holdings_outside_universe_and_inverse_etf() {
     assert!(h.corr_to_stocks.unwrap() < -0.5, "反向 ETF 與股票部位負相關：{:?}", h.corr_to_stocks);
     assert!(h.beta_to_stocks.unwrap() < 0.0);
     assert!(h.vol_60.unwrap() > 0.0);
+    assert!(h.close.is_some() && etf.close.is_some());
     // 只有反向 ETF：拒絕並說明
     let err = decision_report(&s, 0.15, &["00632R".into()]).unwrap_err().to_string();
     assert!(err.contains("反向"), "{err}");

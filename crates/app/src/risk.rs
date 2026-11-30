@@ -17,6 +17,8 @@ const CATCH_UP_PREFIX: &str = "risk-v1-2";
 #[derive(Debug, Clone, Serialize)]
 pub struct NamedStockRisk {
     pub name: String,
+    /// 報告日期（含）以前的最後收盤價
+    pub close: Option<crate::LastClose>,
     #[serde(flatten)]
     pub risk: StockRisk,
 }
@@ -80,7 +82,7 @@ pub fn risk_report(store: &mut SqliteStorage, version: Option<&str>, date: Optio
     }
     let panel_date = target.min(latest_panel);
     let (market, stocks) = compute(store, &models, target, panel_date)?;
-    let stocks = named(store, stocks)?;
+    let stocks = named(store, stocks, target)?;
     Ok(RiskReport {
         model_version: models.version.clone(),
         trained_through: models.trained_through,
@@ -105,14 +107,23 @@ pub fn latest_risk(store: &SqliteStorage) -> Result<RiskReport> {
         market_date,
         panel_date,
         market,
-        stocks: named(store, stocks)?,
+        stocks: named(store, stocks, market_date)?,
         caught_up: Vec::new(),
     })
 }
 
-fn named(store: &SqliteStorage, stocks: Vec<StockRisk>) -> Result<Vec<NamedStockRisk>> {
+fn named(store: &SqliteStorage, stocks: Vec<StockRisk>, as_of: NaiveDate) -> Result<Vec<NamedStockRisk>> {
     let names: HashMap<String, String> = store.securities()?.into_iter().map(|s| (s.stock_id, s.name)).collect();
-    Ok(stocks.into_iter().map(|risk| NamedStockRisk { name: names.get(&risk.stock_id).cloned().unwrap_or_default(), risk }).collect())
+    stocks
+        .into_iter()
+        .map(|risk| {
+            Ok(NamedStockRisk {
+                name: names.get(&risk.stock_id).cloned().unwrap_or_default(),
+                close: crate::last_close(store, &risk.stock_id, as_of)?,
+                risk,
+            })
+        })
+        .collect()
 }
 
 /// 計算某一天的風險（不寫入）。

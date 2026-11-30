@@ -38,10 +38,27 @@ fn print(r: &RiskReport) {
     sorted.sort_by(|a, b| b.risk.pred_vol.total_cmp(&a.risk.pred_vol));
     let line = |s: &NamedStockRisk| {
         let k = &s.risk;
-        println!("  {:<6} {:<8} {:<12} 預測波動 {:>4}  極端漲跌 {:>4}", k.stock_id, s.name, k.industry, pct(k.pred_vol), pct(k.p_extreme));
+        println!(
+            "  {:<6} {:<8} {:<12} 收盤 {:>8}  預測波動 {:>4}  極端漲跌 {:>4}",
+            k.stock_id,
+            s.name,
+            k.industry,
+            fmt_close(s.close, r.market_date),
+            pct(k.pred_vol),
+            pct(k.p_extreme)
+        );
     };
     println!("高風險 {TOP} 檔（容易暴漲暴跌：部位要小、避免放空）：");
     sorted.iter().take(TOP).for_each(|s| line(s));
     println!("低風險 {TOP} 檔：");
     sorted.iter().rev().take(TOP).for_each(|s| line(s));
+}
+
+/// 收盤價（兩位小數）；日期早於報告日期時附上日期，避免誤以為是當天價格。
+fn fmt_close(c: Option<fincial_app::LastClose>, as_of: chrono::NaiveDate) -> String {
+    match c {
+        Some(c) if c.date < as_of => format!("{:.2}（{}）", c.price, c.date.format("%m-%d")),
+        Some(c) => format!("{:.2}", c.price),
+        None => "-".into(),
+    }
 }

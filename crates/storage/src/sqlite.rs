@@ -283,6 +283,20 @@ impl SqliteStorage {
         Ok(rows.join("; "))
     }
 
+    /// 某檔股票在 `on_or_before`（含）以前最後一個有成交的日期與收盤價（未還原）。
+    pub fn last_close(&self, stock_id: &str, on_or_before: NaiveDate) -> Result<Option<(NaiveDate, f64)>> {
+        self.conn
+            .query_row(
+                "SELECT date, close FROM daily_bars WHERE stock_id = ?1 AND date <= ?2 ORDER BY date DESC LIMIT 1",
+                params![stock_id, on_or_before.format("%Y-%m-%d").to_string()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+            )
+            .optional()
+            .map_err(backend)?
+            .map(|(d, c)| Ok((NaiveDate::parse_from_str(&d, "%Y-%m-%d").map_err(|e| StorageError::Decode(e.to_string()))?, c)))
+            .transpose()
+    }
+
     /// 自選清單（選股範圍以外也要每天同步的股票，例如 0050、00632R）。
     /// 表格在第一次使用時建立，不改變 schema 版本，舊版程式開啟同一個資料庫不受影響。
     fn ensure_watchlist(&self) -> Result<()> {
@@ -929,6 +943,16 @@ mod tests {
 
     fn dec(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn last_close_on_or_before() {
+        let mut s = SqliteStorage::open_in_memory().unwrap();
+        s.upsert_daily_bars(&[bar("2024-01-02", "48.0"), bar("2024-01-04", "48.5")]).unwrap();
+        assert_eq!(s.last_close("0050", d("2024-01-05")).unwrap(), Some((d("2024-01-04"), 48.5)));
+        assert_eq!(s.last_close("0050", d("2024-01-03")).unwrap(), Some((d("2024-01-02"), 48.0)));
+        assert_eq!(s.last_close("0050", d("2023-12-31")).unwrap(), None);
+        assert_eq!(s.last_close("2330", d("2024-01-05")).unwrap(), None);
     }
 
     #[test]

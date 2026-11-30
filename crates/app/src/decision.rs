@@ -50,6 +50,8 @@ pub struct Position {
     /// 預測波動 ≥ HIGH_RISK_VOL：上限減半、不建議放空
     pub high_risk: bool,
     pub source: RiskSource,
+    /// 最後收盤價
+    pub close: Option<crate::LastClose>,
 }
 
 /// 反向或槓桿 ETF。
@@ -84,6 +86,8 @@ pub struct Hedge {
     pub corr_to_stocks: Option<f64>,
     /// 對股票部位的 β：股票部位漲 1% 時它約變動 β%
     pub beta_to_stocks: Option<f64>,
+    /// 最後收盤價
+    pub close: Option<crate::LastClose>,
 }
 
 /// 組合波動的計算方式。
@@ -318,7 +322,7 @@ pub fn decision_report(store: &SqliteStorage, target_vol: f64, holdings: &[Strin
 
     let hedges = hedge_ids
         .into_iter()
-        .map(|(id, kind)| {
+        .map(|(id, kind)| -> Result<Hedge> {
             let r = returns.get(&id);
             let cb = match (r, &portfolio_returns) {
                 (Some(r), Some(p)) => {
@@ -327,16 +331,17 @@ pub fn decision_report(store: &SqliteStorage, target_vol: f64, holdings: &[Strin
                 }
                 _ => None,
             };
-            Hedge {
+            Ok(Hedge {
                 name: names.get(&id).cloned().unwrap_or_default(),
                 vol_60: r.and_then(|r| realized_vol_60(r)),
                 corr_to_stocks: cb.map(|c| c.0),
                 beta_to_stocks: cb.map(|c| c.1),
+                close: crate::last_close(store, &id, market_date)?,
                 stock_id: id,
                 kind,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
 
     let n = chosen.len();
     let breadth_warning = (n < MIN_RECOMMENDED).then(|| {
@@ -350,7 +355,7 @@ pub fn decision_report(store: &SqliteStorage, target_vol: f64, holdings: &[Strin
         .into_iter()
         .map(|i| {
             let (id, vol, p_extreme, source) = &chosen[i];
-            Position {
+            Ok(Position {
                 stock_id: id.clone(),
                 name: names.get(id).cloned().unwrap_or_default(),
                 weight: weights[i],
@@ -358,9 +363,10 @@ pub fn decision_report(store: &SqliteStorage, target_vol: f64, holdings: &[Strin
                 p_extreme: *p_extreme,
                 high_risk: *vol >= HIGH_RISK_VOL,
                 source: *source,
-            }
+                close: crate::last_close(store, id, market_date)?,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
 
     Ok(DecisionReport {
         model_version: models.version,

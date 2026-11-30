@@ -7,6 +7,21 @@ pub mod decision;
 pub mod evaluate;
 pub mod risk;
 
+use chrono::NaiveDate;
+use serde::Serialize;
+
+/// 最後收盤價（未還原）與其日期；日期早於報告日期時代表那天以後沒有成交或資料尚未同步。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct LastClose {
+    pub date: NaiveDate,
+    pub price: f64,
+}
+
+/// `on_or_before`（含）以前的最後收盤價。
+pub fn last_close(store: &fincial_storage::SqliteStorage, stock_id: &str, on_or_before: NaiveDate) -> anyhow::Result<Option<LastClose>> {
+    Ok(store.last_close(stock_id, on_or_before)?.map(|(date, price)| LastClose { date, price }))
+}
+
 pub use decision::{DecisionReport, decision_report};
 pub use evaluate::{VersionEvaluation, evaluate};
 pub use risk::{RiskReport, latest_risk, risk_report};

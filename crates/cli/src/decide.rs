@@ -48,9 +48,10 @@ fn print(r: &DecisionReport) {
         let flag = if p.high_risk { "  高風險：不建議放空" } else { "" };
         let est = if p.source == RiskSource::Realized { "（估計）" } else { "" };
         println!(
-            "  {:<6} {:<8} 權重 {:>6.2}%  預測波動 {:>4}{est}  極端漲跌 {:>4}{flag}",
+            "  {:<6} {:<8} 收盤 {:>8}  權重 {:>6.2}%  預測波動 {:>4}{est}  極端漲跌 {:>4}{flag}",
             p.stock_id,
             p.name,
+            fmt_close(p.close, r.market_date),
             p.weight * 100.0,
             pct(p.pred_vol),
             p.p_extreme.map_or("-".into(), pct)
@@ -73,9 +74,10 @@ fn print(r: &DecisionReport) {
                 EtfKind::Leveraged => "槓桿",
             };
             println!(
-                "  {:<7} {:<10} {kind}  近 60 日波動 {:>4}  與股票部位相關 {:>5}  β {:>5}",
+                "  {:<7} {:<10} {kind}  收盤 {:>8}  近 60 日波動 {:>4}  與股票部位相關 {:>5}  β {:>5}",
                 h.stock_id,
                 h.name,
+                fmt_close(h.close, r.market_date),
                 h.vol_60.map_or("-".into(), pct),
                 h.corr_to_stocks.map_or("-".into(), |c| format!("{c:+.2}")),
                 h.beta_to_stocks.map_or("-".into(), |b| format!("{b:+.2}"))
@@ -121,4 +123,13 @@ fn print(r: &DecisionReport) {
         VolMethod::SampleCorr => println!("- 含選股範圍以外的持股時，這個估計方法未經驗證，只作參考"),
     }
     println!("- 換股原則：權重變動小於 2 個百分點、或持股比例變動小於 10 個百分點時不必調整（成本是確定的）");
+}
+
+/// 收盤價（兩位小數）；日期早於報告日期時附上日期，避免誤以為是當天價格。
+fn fmt_close(c: Option<fincial_app::LastClose>, as_of: chrono::NaiveDate) -> String {
+    match c {
+        Some(c) if c.date < as_of => format!("{:.2}（{}）", c.price, c.date.format("%m-%d")),
+        Some(c) => format!("{:.2}", c.price),
+        None => "-".into(),
+    }
 }

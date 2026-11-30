@@ -49,11 +49,11 @@
       <div class="grid2">
         <div class="card">
           <h2>高風險 10 檔 <span class="muted small">容易暴漲暴跌：部位要小、避免放空</span></h2>
-          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="high"></tbody></table>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">收盤價</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="high"></tbody></table>
         </div>
         <div class="card">
           <h2>低風險 10 檔</h2>
-          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="low"></tbody></table>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">收盤價</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="low"></tbody></table>
         </div>
       </div>
 
@@ -62,7 +62,7 @@
           <h2>查詢個股</h2>
           <input id="search" type="search" placeholder="代號或名稱，例如 2330 或 台積電" autocomplete="off">
         </div>
-        <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="found"></tbody></table>
+        <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">收盤價</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="found"></tbody></table>
         <p class="muted small">極端漲跌 = 未來 20 日超額報酬落在前後 10%（基準 10%）；高風險股大漲與大跌的機率都高，不代表方向。</p>
       </div>
     </section>
@@ -88,12 +88,12 @@
         </div>
         <div class="card">
           <h2>每檔建議權重 <span class="muted small">股票部位內；波動越高權重越低，預測波動 ≥ 80% 上限減半</span></h2>
-          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>權重</th><th class="num">預測波動</th><th class="num">極端漲跌</th><th></th></tr></thead><tbody id="positions"></tbody></table>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="num">收盤價</th><th>權重</th><th class="num">預測波動</th><th class="num">極端漲跌</th><th></th></tr></thead><tbody id="positions"></tbody></table>
           <p id="missing" class="muted small"></p>
         </div>
         <div class="card" id="hedges-card" hidden>
           <h2>反向／槓桿 ETF <span class="muted small">不放進權重；本工具不建議避險比例（那等於預測方向）</span></h2>
-          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>類型</th><th class="num">近 60 日波動</th><th class="num">與股票部位相關</th><th class="num">β</th></tr></thead><tbody id="hedges"></tbody></table>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>類型</th><th class="num">收盤價</th><th class="num">近 60 日波動</th><th class="num">與股票部位相關</th><th class="num">β</th></tr></thead><tbody id="hedges"></tbody></table>
           <p class="muted small">β：股票部位漲跌 1% 時，它約變動 β%；反向 ETF 的 β 為負，可降低整體波動。反向與槓桿 ETF 每日重設，持有超過一天後報酬會偏離指數倍數，盤勢震盪時偏離更大，較適合短期避險。</p>
         </div>
       </div>

@@ -46,9 +46,29 @@ function cell(text, cls) {
   return td;
 }
 
+// 收盤價（兩位小數）；日期早於報告日期時附上日期，避免誤以為是當天價格
+function closeCell(close, asOf) {
+  const td = document.createElement("td");
+  td.className = "num";
+  if (!close) {
+    td.textContent = "—";
+    return td;
+  }
+  td.textContent = close.price.toLocaleString("zh-TW", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (asOf && close.date < asOf) {
+    const d = document.createElement("span");
+    d.className = "hint";
+    d.textContent = ` ${close.date.slice(5)}`;
+    d.title = `最後收盤日 ${close.date}`;
+    td.append(d);
+  }
+  return td;
+}
+
 function stockRow(s) {
   const tr = document.createElement("tr");
-  tr.append(cell(s.stock_id), cell(s.name), cell(s.industry, "industry"), cell(pct(s.pred_vol), "num"), cell(pct(s.p_extreme), "num"));
+  tr.append(cell(s.stock_id), cell(s.name), cell(s.industry, "industry"), closeCell(s.close, riskReport?.market_date),
+    cell(pct(s.pred_vol), "num"), cell(pct(s.p_extreme), "num"));
   return tr;
 }
 
@@ -199,7 +219,7 @@ function renderDecision(r) {
       flag.append(tag);
     }
     const est = p.source === "realized" ? "（估計）" : "";
-    tr.append(cell(p.stock_id), cell(p.name), w, cell(pct(p.pred_vol) + est, "num"), cell(pct(p.p_extreme), "num"), flag);
+    tr.append(cell(p.stock_id), cell(p.name), closeCell(p.close, r.market_date), w, cell(pct(p.pred_vol) + est, "num"), cell(pct(p.p_extreme), "num"), flag);
     return tr;
   }));
   const hedgeCard = $("hedges-card");
@@ -207,7 +227,7 @@ function renderDecision(r) {
   const sign = (x) => (x == null ? "—" : `${x >= 0 ? "+" : ""}${x.toFixed(2)}`);
   $("hedges").replaceChildren(...r.hedges.map((h) => {
     const tr = document.createElement("tr");
-    tr.append(cell(h.stock_id), cell(h.name), cell(h.kind === "inverse" ? "反向" : "槓桿"),
+    tr.append(cell(h.stock_id), cell(h.name), cell(h.kind === "inverse" ? "反向" : "槓桿"), closeCell(h.close, r.market_date),
       cell(pct(h.vol_60), "num"), cell(sign(h.corr_to_stocks), "num"), cell(sign(h.beta_to_stocks), "num"));
     return tr;
   }));
