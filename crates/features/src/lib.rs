@@ -16,6 +16,7 @@ pub mod ops;
 pub mod panel;
 pub mod risk;
 pub mod stock;
+pub mod train;
 pub mod universe;
 
 pub use market::{

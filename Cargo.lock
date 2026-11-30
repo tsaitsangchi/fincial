@@ -218,6 +218,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-link",
 ]
@@ -374,17 +375,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
+name = "fincial-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "fincial-core",
+ "fincial-features",
+ "fincial-storage",
+ "serde",
+]
+
+[[package]]
 name = "fincial-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "fincial-app",
  "fincial-core",
  "fincial-data",
  "fincial-features",
  "fincial-storage",
  "libc",
+ "serde_json",
  "tokio",
 ]
 

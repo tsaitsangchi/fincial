@@ -113,11 +113,69 @@ impl RiskStorage for SqliteStorage {
             .collect::<Result<Vec<_>>>()?;
         Ok((value_names, rows))
     }
+
+    fn replace_risk_models(&mut self, version: &str, rows: &[RiskModelRow]) -> Result<usize> {
+        let tx = self.conn.transaction().map_err(backend)?;
+        tx.execute("DELETE FROM risk_models WHERE model_version = ?1", [version]).map_err(backend)?;
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO risk_models (model_version, name, trained_through, spec) VALUES (?1, ?2, ?3, ?4)")
+                .map_err(backend)?;
+            for m in rows {
+                if m.model_version != version {
+                    return Err(StorageError::Decode(format!("模型 {} 的版本 {} 與 {version} 不符", m.name, m.model_version)));
+                }
+                stmt.execute(params![version, m.name, date_str(m.trained_through), m.spec]).map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)?;
+        Ok(rows.len())
+    }
+
+    fn stock_panel_columns(&self, columns: &[&str], from: NaiveDate) -> Result<Vec<StockPanelRow>> {
+        // 欄位名稱只接受面板中實際存在的欄位（避免把任意字串組進 SQL）
+        let existing: Vec<String> = self
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('stock_panel')")
+            .map_err(backend)?
+            .query_map([], |r| r.get(0))
+            .map_err(backend)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(backend)?;
+        if existing.is_empty() {
+            return Err(StorageError::Decode("沒有個股面板（stock_panel），請先執行 fincial stock-features".into()));
+        }
+        if let Some(bad) = columns.iter().find(|c| !existing.iter().any(|e| e == *c)) {
+            return Err(StorageError::Decode(format!("個股面板沒有欄位 {bad}")));
+        }
+        let select = columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+        let sql = format!("SELECT date, stock_id, industry{}{select} FROM stock_panel WHERE date >= ?1 ORDER BY date, stock_id", if columns.is_empty() { "" } else { ", " });
+        let mut stmt = self.conn.prepare(&sql).map_err(backend)?;
+        let n = columns.len();
+        let rows = stmt
+            .query_map([date_str(from)], |r| {
+                let mut values = Vec::with_capacity(n);
+                for i in 0..n {
+                    values.push(match r.get_ref(i + 3)? {
+                        ValueRef::Real(x) => Some(x),
+                        ValueRef::Integer(x) => Some(x as f64),
+                        _ => None,
+                    });
+                }
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, values))
+            })
+            .map_err(backend)?;
+        rows.map(|row| {
+            let (date, stock_id, industry, values) = row.map_err(backend)?;
+            Ok(StockPanelRow { date: parse_date(&date)?, stock_id, industry, values })
+        })
+        .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use fincial_core::FeatureSetInfo;
+    use fincial_core::{FeatureSetInfo, RiskModelRow};
 
     use super::*;
     use crate::StockStorage;
@@ -158,5 +216,17 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].stock_id, "2317");
         assert_eq!(rows[1].values, vec![Some(0.3), None]);
+
+        let all = s.stock_panel_columns(&["shortable", "vol_20"], d("2026-11-26")).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].stock_id.as_str(), all[0].values.clone()), ("2317", vec![None, Some(0.3)]));
+        assert!(s.stock_panel_columns(&["vol_20; DROP TABLE x"], d("2026-11-26")).is_err());
+
+        let m = |name: &str| RiskModelRow { model_version: "v3".into(), name: name.into(), trained_through: d("2026-11-27"), spec: "{}".into() };
+        s.replace_risk_models("v3", &[m("a"), m("b")]).unwrap();
+        s.replace_risk_models("v3", &[m("a")]).unwrap();
+        let v3 = s.risk_models(Some("v3")).unwrap();
+        assert_eq!(v3.len(), 1, "同版本重寫時先刪除舊的");
+        assert!(s.replace_risk_models("v4", &[m("a")]).is_err(), "版本不符");
     }
 }

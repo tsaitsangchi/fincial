@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pandas as pd
 
-DB = Path("data/fincial.db")
+DB = Path(os.environ.get("FINCIAL_DB", "data/fincial.db"))
 OUT = Path("data/stock_futures_check.json")
 API = "https://api.finmindtrade.com/api/v4/data"
 SHARES_PER_CONTRACT = 2000

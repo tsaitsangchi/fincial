@@ -91,6 +91,10 @@ pub trait RiskStorage: Storage {
     fn latest_panel_date(&self) -> Result<Option<NaiveDate>>;
     /// 某一天的個股面板：欄位名稱（不含 date、stock_id、industry）與各列。
     fn stock_panel_on(&self, date: NaiveDate) -> Result<(Vec<String>, Vec<StockPanelRow>)>;
+    /// 以一組新模型取代某版本（同一個交易內先刪後寫；寫入後成為最新版本）。
+    fn replace_risk_models(&mut self, version: &str, rows: &[RiskModelRow]) -> Result<usize>;
+    /// 個股面板 `from`（含）以後的全部列，只讀取指定欄位（依日期、代號排序；`values` 與 `columns` 同序）。
+    fn stock_panel_columns(&self, columns: &[&str], from: NaiveDate) -> Result<Vec<StockPanelRow>>;
 }
 
 /// 各資料表的筆數，用於檢視資料庫狀態。

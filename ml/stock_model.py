@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import os
 import argparse
 import pickle
 import sqlite3
@@ -35,8 +36,8 @@ from sklearn.linear_model import LogisticRegression
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
-DB = Path("data/fincial.db")
-CACHE = Path("data/stock_panel.pkl")
+DB = Path(os.environ.get("FINCIAL_DB", "data/fincial.db"))
+CACHE = DB.with_name("stock_panel.pkl")  # 與資料庫放在同一個目錄
 START = "2012-07-01"
 VALID_YEARS = range(2015, 2023)
 HOLDOUT_START = 2023

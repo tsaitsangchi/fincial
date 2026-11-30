@@ -19,12 +19,13 @@
 | `crates/storage` | SQLite（rusqlite bundled）、migration（`PRAGMA user_version`，目前 v9） |
 | `crates/data` | FinMind 客戶端、增量同步（`sync_log`）、額度用完時等待 |
 | `crates/features` | 含息還原、大盤特徵、個股面板、財報特徵、技術指標、風險推論、決策模型 |
-| `crates/cli` | `fincial` 指令 |
-| `ml/` | Python（只用於訓練與實驗）：訓練結果以 JSON 係數寫入 `risk_models`，Rust 讀取推論 |
+| `crates/app` | 應用層：風險報告、決策建議等計算，回傳結構化結果（可序列化成 JSON），給 CLI 與之後的 GUI／手機 app 共用 |
+| `crates/cli` | `fincial` 指令（只負責排版；`risk`、`decide` 加 `--json` 輸出結構化結果） |
+| `ml/` | Python（只用於研究、驗證與一致性比對；日常使用不需要） |
 | `scripts/` | 每日更新與排程 |
 
 設計原則：
-- **跨平台**：純 Rust 與 SQLite，日後可包成 Android、Windows、iOS；推論不依賴 Python。
+- **跨平台**：純 Rust 與 SQLite，日後可包成 Android、Windows、iOS；訓練與推論都不依賴 Python。
 - **不偷看未來**：每個特徵都記錄可取得日期（美股與總體資料延後一日、季報以法定期限 + 1 日），以密集截止日測試與突變測試檢查。
 - **選股範圍**：每月依過去 60 日成交金額選 150 檔候選（含已下市股票，避免倖存者偏差），資料完整的取前 100 檔。
 
@@ -34,7 +35,7 @@
 # Rust（stable）
 cargo build --release -p fincial-cli
 
-# Python（訓練用）
+# Python（選用：研究、驗證與一致性比對）
 python3 -m venv ml/.venv
 ml/.venv/bin/pip install -r ml/requirements.txt
 ```
@@ -55,21 +56,30 @@ fincial sync universe --wait        # 候選池的除權息、法人、融資融
 fincial universe                    # 資料補齊後重建選股範圍
 fincial market-features             # 大盤特徵與標籤
 fincial stock-features              # 個股面板
-ml/.venv/bin/python ml/risk_train.py   # 訓練風險模型，寫入 risk_models
+fincial train                       # 訓練風險模型，寫入 risk_models
 fincial risk                        # 第一次風險報告
 ```
 
 ## 每日使用
 
 ```bash
-scripts/install_cron.sh             # 安裝排程：平日 22:30 執行 scripts/daily.sh
+fincial daily                       # 同步 → 特徵 → （必要時）重新訓練 → 風險報告 → 決策建議 → 備份
+fincial daily --skip-sync           # 不連 FinMind，只用已有資料重算
+scripts/install_cron.sh             # Linux／WSL：平日 22:30 執行 scripts/daily.sh（準備環境後呼叫 fincial daily）
 ```
 
-`scripts/daily.sh` 依序：同步大盤 → 同步選股範圍 → 更新選股範圍 → 特徵 → 面板 →（超過 30 天自動重新訓練並檢查 Rust/Python 一致性）→ 風險報告（補上漏掉的交易日）→ 決策建議 →（週一）紙上交易評估 → 備份。
+`fincial daily` 依序：同步大盤 → 同步選股範圍 → 更新選股範圍 → 特徵 → 面板 →（模型超過 30 天時以 Rust 重新訓練；有 Python 時另外與 scikit-learn 比對）→ 風險報告（補上漏掉的交易日）→ 決策建議 →（週一）紙上交易評估 → 備份。
 
-- 同一時間只會跑一個（flock）；某步失敗會繼續，用已有資料產生報告
-- 紀錄：`data/logs/daily_YYYY-MM-DD.log`；報告：`data/risk_report_YYYY-MM-DD.txt`
-- 設定 `FINCIAL_HOLDINGS="2330,2317,2454"`（逗號分隔，可加 `FINCIAL_TARGET_VOL`，預設 0.15）會對自己的持股產生決策建議，寫入 `data/decision_YYYY-MM-DD.txt`
+- 每一步是獨立的子程序：某步失敗（例如額度用完）會繼續，用已有資料產生報告，下次自動補齊
+- 同一時間只會跑一個（`data/logs/daily.lock` 檔案鎖，最多等 4 小時）
+- 紀錄：`data/logs/daily_YYYY-MM-DD.log`；報告：`data/risk_report_YYYY-MM-DD.txt`（都放在資料庫所在目錄）
+- 環境變數：`FINCIAL_HOLDINGS="2330,2317,2454"`（逗號分隔）會對自己的持股產生決策建議（`data/decision_YYYY-MM-DD.txt`）；`FINCIAL_TARGET_VOL`（預設 0.15）；`FINCIAL_BACKUP_DIR`；`FINCIAL_PYTHON`（一致性比對與紙上交易評估用，預設 `ml/.venv`；沒有時略過這兩步）
+
+Windows 工作排程器（在命令提示字元執行一次；FinMind token 用 `setx FINMIND_TOKEN ...` 設為使用者環境變數）：
+
+```
+schtasks /Create /TN fincial-daily /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 22:30 /TR "C:\fincial\fincial.exe --db C:\fincial\data\fincial.db daily"
+```
 
 手動查詢：
 
@@ -77,6 +87,7 @@ scripts/install_cron.sh             # 安裝排程：平日 22:30 執行 scripts
 fincial risk                                   # 最新一天的風險報告
 fincial risk --date 2026-11-27                 # 指定日期
 fincial decide --holdings 2330,2317,2454 --target-vol 0.15
+fincial decide --holdings 2330,2454 --json     # JSON 輸出（給其他程式或 app）
 fincial status                                 # 各資料表筆數
 fincial show 2330 --last 20                    # 最近 20 日 K 與除權息
 ```
@@ -84,12 +95,26 @@ fincial show 2330 --last 20                    # 最近 20 日 K 與除權息
 ### 備份
 
 ```bash
-fincial backup                                 # 寫到 data/backups，保留最近 3 份
+fincial backup                                 # 寫到資料庫所在目錄的 backups，保留最近 3 份
 fincial backup --dir /mnt/d/fincial-backups --keep 5
 ```
 
-每日排程最後會自動備份。備份用 `VACUUM INTO` 取一致的快照（同步進行中也可以執行），通過 `quick_check` 才保留。
+`fincial daily` 最後會自動備份（預設在資料庫所在目錄的 `backups`）。備份用 `VACUUM INTO` 取一致的快照（同步進行中也可以執行），通過 `quick_check` 才保留。
 預設目錄與資料庫在同一顆硬碟，只能防誤刪或檔案損壞；要防硬碟故障，請設定 `FINCIAL_BACKUP_DIR` 到另一顆硬碟或雲端同步資料夾。
+
+### 訓練與一致性
+
+`fincial train` 以 Rust 訓練全部風險模型（最小平方法用 QR 分解、L2 邏輯迴歸用牛頓法），
+`ml/train_parity.py` 以 scikit-learn 重新擬合比對：
+
+```bash
+fincial train --dry-run --out data/rust_train.json
+ml/.venv/bin/python ml/train_parity.py
+```
+
+2026-11-30 檢查：最小平方法係數相對誤差約 1e-14；邏輯迴歸與收緊收斂條件的 scikit-learn 相差 < 1e-4。
+scikit-learn 預設設定（lbfgs、tol 1e-4）其實沒有收斂（同一目標函數下 Rust 的值較低、梯度約 1e-7），
+收斂後的解在驗證期的個股極端漲跌 BSS 為 +0.0395（原本 +0.0393），8/8 年為正。
 
 ## 已驗證與未驗證
 
@@ -140,7 +165,7 @@ cargo build --release -p fincial-cli --target x86_64-pc-windows-gnu
 
 已在 Windows 上實際執行並比對：同一份資料庫，`fincial.exe decide` 與 Linux 版輸出完全相同。
 資料庫請放在 Windows 本機磁碟（不要透過 `\\wsl$` 網路路徑開啟，WAL 模式在網路檔案系統上不安全）。
-Android 需要 Android NDK（`aarch64-linux-android`）；每日排程 `scripts/daily.sh` 是 bash，Windows 上需改用工作排程器。
+Android 需要 Android NDK（`aarch64-linux-android`）。
 
 ## 測試
 

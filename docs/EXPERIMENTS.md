@@ -63,6 +63,7 @@
 | 個股極端漲跌機率 | 未來 20 日超額落在前後 10% | ✅ BSS +0.037／+0.026 | `ml/stock_risk.py` |
 | 個股波動 v2 | 加入大盤波動狀態 | ❌ RMSE 未改善；v1 在高波動月份已校準（1.002） | `ml/stock_risk_v2.py` |
 | Rust 移植 | Rust 推論 vs Python | ✅ 最大相對誤差 1.3×10⁻¹⁵ | `ml/risk_parity.py` |
+| Rust 訓練 | Rust 訓練 vs scikit-learn（收緊收斂條件） | ✅ 最小平方法 ~1e-14、邏輯迴歸 < 1e-4；預設 scikit-learn 未收斂，收斂後 BSS +0.0395（原 +0.0393） | `ml/train_parity.py` |
 
 ## 決策模型（已採用）
 

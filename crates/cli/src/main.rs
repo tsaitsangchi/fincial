@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 
+mod daily;
 mod decide;
 mod risk;
 mod stocks;
+mod train;
 
 use anyhow::{Context, Result};
 use chrono::{FixedOffset, NaiveDate, Utc};
@@ -74,6 +76,9 @@ enum Command {
         /// 先補上次預測之後漏掉的交易日（每日排程用）
         #[arg(long)]
         catch_up: bool,
+        /// 以 JSON 輸出（給其他程式或 app 使用）
+        #[arg(long)]
+        json: bool,
     },
     /// 決策建議（不預測方向）：分散程度、每檔權重、整體風險與建議持股比例
     Decide {
@@ -83,14 +88,41 @@ enum Command {
         /// 自己的持股或候選股，逗號分隔（例如 2330,2454,3105）；不指定時以整個選股範圍示範
         #[arg(long, value_delimiter = ',')]
         holdings: Vec<String>,
+        /// 以 JSON 輸出（給其他程式或 app 使用）
+        #[arg(long)]
+        json: bool,
     },
     /// 顯示資料庫各資料表筆數
     Status,
+    /// 訓練風險模型（大盤波動、極端行情、個股波動、極端漲跌）並寫入 risk_models
+    Train {
+        /// 只試算、不寫入資料庫
+        #[arg(long)]
+        dry_run: bool,
+        /// 另外寫出模型規格與最新一天的預測（JSON，供 ml/train_parity.py 比對）
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// 每日更新：同步 → 特徵 → （必要時）重新訓練 → 風險報告 → 決策建議 → 備份（排程用，Windows 也適用）
+    Daily {
+        /// 一致性比對與紙上交易評估用的 Python（預設為 ml/.venv）；沒有時略過（訓練本身不需要 Python）
+        #[arg(long, env = "FINCIAL_PYTHON")]
+        python: Option<PathBuf>,
+        /// 對這些持股產生決策建議，逗號分隔
+        #[arg(long, env = "FINCIAL_HOLDINGS")]
+        holdings: Option<String>,
+        /// 決策建議的目標年化波動
+        #[arg(long, env = "FINCIAL_TARGET_VOL", default_value_t = 0.15)]
+        target_vol: f64,
+        /// 不從 FinMind 同步（只用已有資料重算）
+        #[arg(long)]
+        skip_sync: bool,
+    },
     /// 備份資料庫：產生一致的快照、檢查完整性，只保留最近幾份（可在同步進行中執行）
     Backup {
-        /// 備份目錄（建議放在另一顆硬碟或雲端同步資料夾）
-        #[arg(long, env = "FINCIAL_BACKUP_DIR", default_value = "data/backups")]
-        dir: PathBuf,
+        /// 備份目錄（預設為資料庫所在目錄下的 backups；建議放在另一顆硬碟或雲端同步資料夾）
+        #[arg(long, env = "FINCIAL_BACKUP_DIR")]
+        dir: Option<PathBuf>,
         /// 保留最近幾份
         #[arg(long, default_value_t = 3)]
         keep: usize,
@@ -193,8 +225,8 @@ async fn main() -> Result<()> {
         }
         Command::Universe { size, pool, window } => stocks::build_universe(&mut store, size, pool, window)?,
         Command::StockFeatures => stocks::build_stock_panel(&mut store)?,
-        Command::Risk { model_version, date, catch_up } => risk::report(&mut store, model_version.as_deref(), date, catch_up)?,
-        Command::Decide { target_vol, holdings } => decide::report(&store, target_vol, &holdings)?,
+        Command::Risk { model_version, date, catch_up, json } => risk::report(&mut store, model_version.as_deref(), date, catch_up, json)?,
+        Command::Decide { target_vol, holdings, json } => decide::report(&store, target_vol, &holdings, json)?,
         Command::MarketFeatures { horizons, csv } => market_features(&mut store, &horizons, csv.as_deref())?,
         Command::Series { filter } => {
             let catalog = store.series_catalog()?;
@@ -208,7 +240,15 @@ async fn main() -> Result<()> {
             println!("共 {} 條序列", shown.len());
         }
         Command::Show { stock_id, last } => show(&store, &stock_id, last)?,
-        Command::Backup { dir, keep } => backup(&store, &dir, keep)?,
+        Command::Backup { dir, keep } => {
+            let dir = dir.unwrap_or_else(|| daily::data_dir(&cli.db).join("backups"));
+            backup(&store, &dir, keep)?
+        }
+        Command::Train { dry_run, out } => train::run(&mut store, dry_run, out.as_deref())?,
+        Command::Daily { python, holdings, target_vol, skip_sync } => {
+            let opts = daily::Options { db: cli.db.clone(), python: python.or_else(daily::default_python), holdings, target_vol, skip_sync };
+            daily::run(&store, &opts)?
+        }
         Command::Status => {
             let s = store.stats()?;
             println!("資料庫：{}", cli.db.display());
@@ -352,7 +392,6 @@ fn restore_sigpipe() {
 /// 台指選擇權加總的預設起始日。
 const OPTIONS_START: NaiveDate = NaiveDate::from_ymd_opt(2005, 1, 1).unwrap();
 
-/// 台灣時間（UTC+8）的今天，避免系統時區造成日期差一天。
 /// 備份到 `dir/fincial_YYYYMMDD_HHMMSS.db`：先寫成暫存檔、通過 quick_check 才改名，
 /// 再刪掉超過 `keep` 份的舊備份（只動本工具產生的檔名）。
 fn backup(store: &SqliteStorage, dir: &std::path::Path, keep: usize) -> Result<()> {
@@ -389,6 +428,7 @@ fn backup(store: &SqliteStorage, dir: &std::path::Path, keep: usize) -> Result<(
     Ok(())
 }
 
+/// 台灣時間（UTC+8）的今天，避免系統時區造成日期差一天。
 fn taiwan_today() -> NaiveDate {
     let tw = FixedOffset::east_opt(8 * 3600).expect("固定時區");
     Utc::now().with_timezone(&tw).date_naive()

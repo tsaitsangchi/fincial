@@ -1,0 +1,201 @@
+//! `fincial daily`：每日更新（取代 bash 的 scripts/daily.sh，Windows 也能用）。
+//!
+//! 同步資料 → 重算特徵 → （必要時）以 Rust 重新訓練 → 風險報告（補上漏掉的交易日）→ 決策建議
+//! →（週一）紙上交易評估 → 備份。
+//!
+//! - 每一步以子程序執行本程式的其他指令：某一步失敗（例如額度用完）不會中斷，
+//!   用已有的資料繼續產生報告，下次會自動補齊。
+//! - 同一時間只會有一個在跑：`<資料目錄>/logs/daily.lock` 檔案鎖（與 `flock` 指令相容），
+//!   拿不到時最多等 4 小時。
+//! - 紀錄：`<資料目錄>/logs/daily_YYYY-MM-DD.log`；報告：`<資料目錄>/risk_report_YYYY-MM-DD.txt`。
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use chrono::{Datelike, Weekday};
+use fincial_storage::{RiskStorage, SqliteStorage};
+
+/// 模型的訓練資料超過這麼多天就重新訓練。
+const RETRAIN_DAYS: i64 = 30;
+const LOCK_WAIT: Duration = Duration::from_secs(4 * 3600);
+
+pub struct Options {
+    pub db: PathBuf,
+    /// 訓練用的 Python；沒有時略過需要 Python 的步驟。
+    pub python: Option<PathBuf>,
+    pub holdings: Option<String>,
+    pub target_vol: f64,
+    pub skip_sync: bool,
+}
+
+struct Log {
+    file: File,
+    failed: Vec<String>,
+}
+
+impl Log {
+    fn line(&mut self, msg: &str) {
+        println!("{msg}");
+        let _ = writeln!(self.file, "{msg}");
+    }
+    fn handle(&self) -> Result<File> {
+        Ok(self.file.try_clone()?)
+    }
+}
+
+/// 資料庫所在的目錄（紀錄、報告、備份都放在這裡）。
+pub fn data_dir(db: &Path) -> PathBuf {
+    db.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+/// 預設的 Python：專案內的虛擬環境（Linux／macOS 與 Windows 的路徑不同）。
+pub fn default_python() -> Option<PathBuf> {
+    ["ml/.venv/bin/python", "ml/.venv/Scripts/python.exe"].iter().map(PathBuf::from).find(|p| p.exists())
+}
+
+fn acquire_lock(path: &Path, log: &mut Log) -> Result<Option<File>> {
+    let file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    let start = Instant::now();
+    let mut announced = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if start.elapsed() > LOCK_WAIT {
+                    return Ok(None);
+                }
+                if !announced {
+                    log.line("另一個每日更新或一次性流程正在執行，等待中…");
+                    announced = true;
+                }
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
+pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
+    let dir = data_dir(&opts.db);
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs)?;
+    let today = crate::taiwan_today();
+    let log_path = logs.join(format!("daily_{today}.log"));
+    let mut log = Log { file: OpenOptions::new().create(true).append(true).open(&log_path)?, failed: Vec::new() };
+    log.line(&format!("===== 開始 {}", now()));
+
+    let Some(_lock) = acquire_lock(&logs.join("daily.lock"), &mut log)? else {
+        log.line("等了 4 小時仍無法取得鎖，略過");
+        return Ok(());
+    };
+
+    let exe = std::env::current_exe().context("找不到本程式的路徑")?;
+    let db = opts.db.to_string_lossy().into_owned();
+    // 執行本程式的子指令；stdout 寫到 `out`（預設為紀錄檔）
+    let fincial = |log: &mut Log, name: &str, args: &[&str], out: Option<&Path>| -> bool {
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--db").arg(&db).args(args);
+        step(log, name, cmd, out)
+    };
+
+    if opts.skip_sync {
+        log.line("--- 略過同步（--skip-sync）");
+    } else {
+        fincial(&mut log, "同步大盤", &["sync", "market"], None);
+        fincial(&mut log, "同步選股範圍個股", &["sync", "universe", "--current", "--wait"], None);
+    }
+    fincial(&mut log, "更新選股範圍", &["universe"], None);
+    fincial(&mut log, "大盤特徵", &["market-features"], None);
+    fincial(&mut log, "個股面板", &["stock-features"], None);
+
+    // 重新訓練：最新模型的訓練資料超過 30 天（或還沒有模型）
+    let trained = store.risk_models(None)?.iter().map(|m| m.trained_through).max();
+    let stale = trained.is_none_or(|t| (today - t).num_days() > RETRAIN_DAYS);
+    if stale {
+        log.line(&format!("--- 重新訓練風險模型（上次訓練資料到 {}）", trained.map_or("無".into(), |t| t.to_string())));
+        let spec_json = dir.join("rust_train.json");
+        let spec_arg = spec_json.to_string_lossy().into_owned();
+        // 訓練在 Rust 完成；有 Python 時另外與 scikit-learn 比對（只作檢查，不影響使用的模型）
+        if fincial(&mut log, "訓練", &["train", "--out", &spec_arg], None) {
+            match &opts.python {
+                Some(py) => {
+                    let mut cmd = python(py, "ml/train_parity.py", &opts.db);
+                    cmd.arg(&spec_json);
+                    step(&mut log, "訓練一致性（與 scikit-learn 比對）", cmd, None);
+                }
+                None => log.line("--- 沒有 Python，略過與 scikit-learn 的比對"),
+            }
+        }
+    }
+
+    let report = dir.join(format!("risk_report_{today}.txt"));
+    if fincial(&mut log, "風險報告", &["risk", "--catch-up"], Some(&report)) {
+        log.line(&format!("--- 風險報告：{}", report.display()));
+    }
+
+    if let Some(h) = opts.holdings.as_deref().filter(|h| !h.trim().is_empty()) {
+        let out = dir.join(format!("decision_{today}.txt"));
+        let tv = opts.target_vol.to_string();
+        fincial(&mut log, "決策建議", &["decide", "--holdings", h, "--target-vol", &tv], Some(&out));
+    }
+
+    if today.weekday() == Weekday::Mon {
+        match &opts.python {
+            Some(py) => {
+                let cmd = python(py, "ml/risk_evaluate.py", &opts.db);
+                step(&mut log, "紙上交易評估", cmd, Some(&dir.join(format!("risk_evaluation_{today}.txt"))));
+            }
+            None => log.line("--- 沒有 Python，略過紙上交易評估"),
+        }
+    }
+
+    fincial(&mut log, "備份資料庫", &["backup"], None);
+
+    if log.failed.is_empty() {
+        log.line(&format!("===== 結束 {}（全部成功）", now()));
+    } else {
+        log.line(&format!("===== 結束 {}（失敗：{}）", now(), log.failed.join("、")));
+    }
+    Ok(())
+}
+
+/// 執行一步：stdout 寫到 `out`（或紀錄檔），stderr 寫到紀錄檔；失敗時記下並繼續。
+fn step(log: &mut Log, name: &str, mut cmd: Command, out: Option<&Path>) -> bool {
+    log.line(&format!("--- {name} {}", now()));
+    let result = (|| -> Result<bool> {
+        let stdout = match out {
+            Some(p) => File::create(p)?,
+            None => log.handle()?,
+        };
+        let status = cmd.stdin(Stdio::null()).stdout(stdout).stderr(log.handle()?).status()?;
+        Ok(status.success())
+    })();
+    match result {
+        Ok(true) => true,
+        Ok(false) => {
+            log.line(&format!("!!! {name} 失敗（繼續下一步）"));
+            log.failed.push(name.to_string());
+            false
+        }
+        Err(e) => {
+            log.line(&format!("!!! {name} 無法執行：{e}（繼續下一步）"));
+            log.failed.push(name.to_string());
+            false
+        }
+    }
+}
+
+/// Python 子程序：資料庫路徑以 FINCIAL_DB 傳入（ml/ 的程式都讀這個環境變數）。
+fn python(py: &Path, script: &str, db: &Path) -> Command {
+    let mut cmd = Command::new(py);
+    cmd.arg(script).env("FINCIAL_DB", db);
+    cmd
+}
+
+fn now() -> String {
+    chrono::Local::now().format("%F %T").to_string()
+}

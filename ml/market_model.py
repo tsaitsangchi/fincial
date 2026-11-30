@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import os
 import argparse
 import json
 import sqlite3
@@ -76,7 +77,7 @@ class Candidate:
     first_test_year: int = FIRST_TEST_YEAR
 
 
-DB = Path("data/fincial.db")
+DB = Path(os.environ.get("FINCIAL_DB", "data/fincial.db"))
 
 
 def load(db: Path = DB, horizon: int = 10, feature_set: str = "market") -> tuple[pd.DataFrame, list[str], int]:

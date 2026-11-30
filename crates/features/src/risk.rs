@@ -7,9 +7,9 @@
 use std::collections::HashMap;
 
 use fincial_core::RiskModelRow;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Term {
     pub feature: String,
     pub coef: f64,
@@ -20,7 +20,7 @@ pub struct Term {
     pub scale: Option<f64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ModelSpec {
     pub kind: String,
     pub intercept: f64,
@@ -79,7 +79,7 @@ pub struct RiskModels {
 
 impl RiskModels {
     pub fn from_rows(rows: &[RiskModelRow]) -> Result<Self, String> {
-        let first = rows.first().ok_or("沒有風險模型，請先執行：ml/.venv/bin/python ml/risk_train.py")?;
+        let first = rows.first().ok_or("沒有風險模型，請先執行：fincial train")?;
         let get = |name: &str| -> Result<ModelSpec, String> {
             let row = rows.iter().find(|r| r.name == name).ok_or_else(|| format!("缺少模型 {name}"))?;
             serde_json::from_str(&row.spec).map_err(|e| format!("模型 {name} 格式錯誤：{e}"))
@@ -97,7 +97,7 @@ impl RiskModels {
 }
 
 /// 大盤風險狀態。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RiskState {
     Normal,
     Elevated,
@@ -114,7 +114,7 @@ impl RiskState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MarketRisk {
     pub pred_vol: f64,
     pub past_vol: Option<f64>,
@@ -145,7 +145,7 @@ pub fn market_risk(m: &RiskModels, features: &HashMap<String, f64>) -> Result<Ma
     Ok(MarketRisk { pred_vol, past_vol: value("twii_vol_20"), p_down, p_up, exposure: (target / pred_vol).min(cap), state })
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StockRisk {
     pub stock_id: String,
     pub industry: String,

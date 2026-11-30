@@ -1,0 +1,139 @@
+//! 每日風險報告：計算大盤與選股範圍內每檔的風險，並寫入 `risk_predictions`（紙上交易紀錄）。
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result, bail};
+use chrono::NaiveDate;
+use fincial_core::RiskPrediction;
+use fincial_features::risk::{self, MarketRisk, RiskModels, StockRisk};
+use fincial_storage::{RiskStorage, SqliteStorage, Storage};
+use serde::Serialize;
+
+/// 模型訓練資料距今超過這麼多天就提示重新訓練。
+pub const STALE_DAYS: i64 = 35;
+/// 補上漏掉的交易日時，只比對這個版本前綴的紀錄。
+const CATCH_UP_PREFIX: &str = "risk-v1-2";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NamedStockRisk {
+    pub name: String,
+    #[serde(flatten)]
+    pub risk: StockRisk,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RiskReport {
+    pub model_version: String,
+    pub trained_through: NaiveDate,
+    pub market_date: NaiveDate,
+    pub panel_date: NaiveDate,
+    pub market: MarketRisk,
+    /// 選股範圍內每檔（面板順序）
+    pub stocks: Vec<NamedStockRisk>,
+    /// 這次補上的交易日（`catch_up` 時）
+    pub caught_up: Vec<NaiveDate>,
+}
+
+impl RiskReport {
+    /// 模型訓練資料距離報告日期的天數。
+    pub fn model_age_days(&self) -> i64 {
+        (self.market_date.max(self.panel_date) - self.trained_through).num_days()
+    }
+
+    pub fn model_is_stale(&self) -> bool {
+        self.model_age_days() > STALE_DAYS
+    }
+}
+
+/// 每日風險報告。`date` 指定某個交易日（預設為最新）；`catch_up` 會先補上次預測之後
+/// 漏掉的交易日（只寫入紀錄）。回傳指定（或最新）那天的報告，並把預測寫入資料庫。
+pub fn risk_report(store: &mut SqliteStorage, version: Option<&str>, date: Option<NaiveDate>, catch_up: bool) -> Result<RiskReport> {
+    let models = RiskModels::from_rows(&store.risk_models(version)?).map_err(anyhow::Error::msg)?;
+    let calendar: Vec<NaiveDate> = store.daily_bars("TAIEX", None, None)?.iter().map(|b| b.date).collect();
+    let latest_panel = store.latest_panel_date()?.context("沒有個股面板，請先執行：fincial stock-features")?;
+    let target = match date {
+        Some(d) if calendar.contains(&d) => d,
+        Some(d) => bail!("{d} 不是交易日或沒有加權指數資料"),
+        None => *calendar.last().context("沒有加權指數資料")?,
+    };
+
+    let mut caught_up = Vec::new();
+    if catch_up {
+        let last = store.last_prediction_date("market", CATCH_UP_PREFIX)?;
+        let missed: Vec<NaiveDate> = calendar
+            .iter()
+            .copied()
+            .filter(|d| last.is_some_and(|l| *d > l) && *d < target && *d <= latest_panel)
+            .collect();
+        for d in &missed {
+            compute(store, &models, *d, *d)?;
+        }
+        caught_up = missed;
+    }
+    let panel_date = target.min(latest_panel);
+    let (market, stocks) = compute(store, &models, target, panel_date)?;
+    let names: HashMap<String, String> = store.securities()?.into_iter().map(|s| (s.stock_id, s.name)).collect();
+    let stocks = stocks
+        .into_iter()
+        .map(|risk| NamedStockRisk { name: names.get(&risk.stock_id).cloned().unwrap_or_default(), risk })
+        .collect();
+    Ok(RiskReport {
+        model_version: models.version.clone(),
+        trained_through: models.trained_through,
+        market_date: target,
+        panel_date,
+        market,
+        stocks,
+        caught_up,
+    })
+}
+
+/// 計算某一天的風險並寫入 `risk_predictions`。
+fn compute(store: &mut SqliteStorage, models: &RiskModels, market_date: NaiveDate, panel_date: NaiveDate) -> Result<(MarketRisk, Vec<StockRisk>)> {
+    let features: HashMap<String, f64> = store
+        .feature_values(fincial_features::FEATURE_SET, Some(market_date), Some(market_date))?
+        .into_iter()
+        .map(|v| (v.name, v.value))
+        .collect();
+    if features.is_empty() {
+        bail!("{market_date} 沒有大盤特徵，請先執行：fincial market-features");
+    }
+    let market = risk::market_risk(models, &features).map_err(anyhow::Error::msg)?;
+
+    let (columns, rows) = store.stock_panel_on(panel_date)?;
+    if rows.is_empty() {
+        bail!("{panel_date} 沒有個股面板資料");
+    }
+    let stocks = risk::stock_risk(models, &columns, &rows).map_err(anyhow::Error::msg)?;
+    save(store, &models.version, market_date, &market, panel_date, &stocks)?;
+    Ok((market, stocks))
+}
+
+fn save(store: &mut SqliteStorage, version: &str, market_date: NaiveDate, m: &MarketRisk, panel_date: NaiveDate, stocks: &[StockRisk]) -> Result<()> {
+    let row = |date, scope: &str, id: &str, metric: &str, value: f64| RiskPrediction {
+        date,
+        scope: scope.into(),
+        id: id.into(),
+        metric: metric.into(),
+        value,
+        model_version: version.into(),
+    };
+    let mut rows = vec![
+        row(market_date, "market", "TAIEX", "pred_vol_20", m.pred_vol),
+        row(market_date, "market", "TAIEX", "p_down5_10", m.p_down),
+        row(market_date, "market", "TAIEX", "p_up3_10", m.p_up),
+        row(market_date, "market", "TAIEX", "exposure_vol_target", m.exposure),
+    ];
+    if let Some(v) = m.past_vol {
+        rows.push(row(market_date, "market", "TAIEX", "past_vol_20", v));
+    }
+    for s in stocks {
+        rows.push(row(panel_date, "stock", &s.stock_id, "pred_vol_20", s.pred_vol));
+        rows.push(row(panel_date, "stock", &s.stock_id, "p_extreme_20", s.p_extreme));
+        if let Some(v) = s.vol_60 {
+            rows.push(row(panel_date, "stock", &s.stock_id, "vol_60", v));
+        }
+    }
+    store.upsert_risk_predictions(&rows)?;
+    Ok(())
+}
