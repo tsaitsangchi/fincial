@@ -140,6 +140,12 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         log.line(&format!("--- 風險報告：{}", report.display()));
     }
 
+    // 紙上交易（研究用、需要 Python）：依各策略版本的規則產生當天名單並評估已完成的部位
+    if let Some(py) = &opts.python {
+        let out = dir.join(format!("paper_report_{today}.txt"));
+        step(&mut log, "紙上交易", python(py, "ml/paper_trade.py", &opts.db), Some(&out));
+    }
+
     if let Some(h) = opts.holdings.as_deref().filter(|h| !h.trim().is_empty()) {
         let out = dir.join(format!("decision_{today}.txt"));
         let tv = opts.target_vol.to_string();

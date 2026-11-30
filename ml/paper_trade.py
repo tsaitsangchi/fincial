@@ -32,6 +32,30 @@ import stock_model as s1
 OUT = Path("data/paper_trading.json")
 MODEL = Path("data/paper_gbdt.pkl")
 HOLD_A = 10
+# 策略版本：建立後規則不再修改；要調整就新增版本（C2、C3…），各版本只用建立之後的紙上交易結果評估。
+STRATEGIES = {
+    "A": ("規則版", "GBDT 分數（平滑 5 日）做多前 10、做空後 10，每 10 個交易日換股，緩衝前 30 名；股票期貨"),
+    "A2": ("規則版", "同 A，但每月股票期貨到期日後換股、持有到下次到期（不需轉倉）"),
+    "B": ("規則版", "大盤 20 日波動 ≥ 前 5 年 80 百分位時，買進過去 5 日跌最多 10 檔、持有 5 日，台指期對沖"),
+    "C1": ("Claude v1（2026-11-30）",
+           "股票期貨多空，每月到期後換股（首次建立時立即進場）。分數 = 排名加權：GBDT 分數 50%、外資持股 60 日變化 20%、"
+           "外資持股比例 10%、營收年增 10%、應計項目（越低越好）10%；缺值以中間名次計。"
+           "預測波動 ≥ 80% 的股票兩邊都不選。做多前 10、做空後 10，緩衝前 30 名。"
+           "理由：2026-11-30 可行機率分析中，月換股不需轉倉、可行機率高於 10 日換股；外資持股、營收、應計項目在 10／20／40 日"
+           "皆有穩定的可行機率；排除極端波動股以避免空單遇暴漲。設計時已看過 2012–2026 的歷史結果，只能以建立後的紙上交易評估。"),
+}
+C1_WEIGHTS = {"score": 0.5, "foreign_ratio_chg_60": 0.2, "foreign_ratio": 0.1, "rev_yoy": 0.1, "accruals_ttm": -0.1}
+HIGH_RISK_VOL = 0.80
+
+SCHEMA_STRATEGIES = """
+CREATE TABLE IF NOT EXISTS paper_strategies (
+    strategy    TEXT PRIMARY KEY,
+    version     TEXT NOT NULL,
+    description TEXT NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+)
+"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_signals (
     strategy    TEXT NOT NULL,      -- A／A2／B
@@ -51,7 +75,30 @@ CREATE TABLE IF NOT EXISTS paper_signals (
 def connect() -> sqlite3.Connection:
     con = sqlite3.connect(s1.DB, timeout=120)
     con.execute(SCHEMA)
+    con.execute(SCHEMA_STRATEGIES)
+    # 只新增、不覆蓋：版本建立後規則不變
+    con.executemany("INSERT OR IGNORE INTO paper_strategies (strategy, version, description) VALUES (?, ?, ?)",
+                    [(k, v, d) for k, (v, d) in STRATEGIES.items()])
+    con.commit()
     return con
+
+
+def latest_pred_vol(con, date: str) -> dict[str, float]:
+    rows = con.execute(
+        "SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'pred_vol_20' AND date = ? "
+        "AND substr(model_version, 1, 9) = 'risk-v1-2' ORDER BY model_version", (date,)).fetchall()
+    return dict(rows)
+
+
+def first_after_expiry(today: pd.Timestamp, dates: np.ndarray) -> bool:
+    exp = [e for e in fs.EXPIRIES if e < today]
+    prev_trading = pd.Timestamp(dates[-2]) if len(dates) > 1 else today
+    return bool(exp) and prev_trading <= exp[-1] < today
+
+
+def hold_to_next_expiry(today: pd.Timestamp) -> int:
+    nxt = [e for e in fs.EXPIRIES if e >= today]
+    return int(np.busday_count(today.date(), nxt[0].date())) + 1 if nxt else 20
 
 
 def last_signal(con, strategy: str) -> tuple[str | None, set[str], set[str]]:
@@ -92,6 +139,10 @@ def scores_today(raw: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
     smooth = recent.groupby("stock_id")["score"].mean()
     today = data[data["day"] == last_day][["stock_id"]].copy()
     today["score"] = today["stock_id"].map(smooth)
+    last = raw[raw["date"] == raw["date"].max()].set_index("stock_id")
+    for f in C1_WEIGHTS:
+        if f != "score" and f in last.columns:
+            today[f] = today["stock_id"].map(last[f])
     return today.dropna(subset=["score"])
 
 
@@ -121,11 +172,8 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict) -> list[str]:
             due = last is None or idx[today] - idx.get(pd.Timestamp(last), -10**9) >= HOLD_A
             hold = HOLD_A
         else:
-            exp = [e for e in fs.EXPIRIES if e < today]
-            prev_trading = dates[-2] if len(dates) > 1 else today
-            due = bool(exp) and pd.Timestamp(prev_trading) <= exp[-1] < today  # 今天是到期後第一個交易日
-            nxt = [e for e in fs.EXPIRIES if e >= today]
-            hold = int(np.busday_count(today.date(), nxt[0].date())) + 1 if nxt else 20
+            due = last is None or first_after_expiry(today, dates)  # 首次立即進場，之後每月到期後換股
+            hold = hold_to_next_expiry(today)
         if not due:
             continue
         longs = s1.pick(sc, prev_l, fs.N_SIDE, 30, ascending=False)["stock_id"].tolist()
@@ -133,6 +181,26 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict) -> list[str]:
         insert(strategy, "long", longs, score_map, hold)
         insert(strategy, "short", shorts, score_map, hold)
         msgs.append(f"{strategy}：做多 {'、'.join(longs)}｜做空 {'、'.join(shorts)}（持有 {hold} 日）")
+
+    # C1（Claude v1）
+    last, prev_l, prev_s = last_signal(con, "C1")
+    if last != ds and (last is None or first_after_expiry(today, dates)):
+        x = sc.copy()
+        pv = latest_pred_vol(con, ds)
+        x["pred_vol"] = x["stock_id"].map(pv)
+        x = x[~(x["pred_vol"] >= HIGH_RISK_VOL)]  # 缺預測值的保留
+        composite = np.zeros(len(x))
+        for f, w in C1_WEIGHTS.items():
+            r = x[f].rank(pct=True).fillna(0.5).to_numpy() if f in x else np.full(len(x), 0.5)
+            composite += w * (r if w > 0 else (1 - r) * -1)
+        x["score"] = composite / sum(abs(w) for w in C1_WEIGHTS.values())
+        hold = hold_to_next_expiry(today)
+        longs = s1.pick(x, prev_l, fs.N_SIDE, 30, ascending=False)["stock_id"].tolist()
+        shorts = s1.pick(x, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
+        cmap = dict(zip(x["stock_id"], x["score"]))
+        insert("C1", "long", longs, cmap, hold)
+        insert("C1", "short", shorts, cmap, hold)
+        msgs.append(f"C1（Claude v1）：做多 {'、'.join(longs)}｜做空 {'、'.join(shorts)}（持有 {hold} 日，排除預測波動 ≥ 80%）")
 
     # B
     m, _, _ = mm.load(mm.DB, 1)
@@ -171,7 +239,7 @@ def evaluate(con, raw, dates: np.ndarray, prices: dict) -> dict:
             if i + hold >= len(mk.dates):
                 periods.append({"date": d, "status": "持有中"})
                 continue
-            rolls = 0 if strategy == "A2" else mk.rolls(i, hold)
+            rolls = 0 if strategy in ("A2", "C1") else mk.rolls(i, hold)
             net = 0.0
             for side_name, sign in (("long", 1), ("short", -1)):
                 ids = batch[batch["side"] == side_name].sort_values("rank")["stock_id"].tolist()
@@ -214,7 +282,7 @@ def main() -> None:
     msgs = [] if args.report else generate(con, raw, feats, dates, prices)
     ev = evaluate(con, raw, dates, prices)
     latest = {}
-    for strategy in ("A", "A2", "B"):
+    for strategy in STRATEGIES:
         d, L, S = last_signal(con, strategy)
         if d:
             latest[strategy] = {"signal_date": d, "long": sorted(L), "short": sorted(S)}
