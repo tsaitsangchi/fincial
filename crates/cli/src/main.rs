@@ -86,6 +86,15 @@ enum Command {
     },
     /// 顯示資料庫各資料表筆數
     Status,
+    /// 備份資料庫：產生一致的快照、檢查完整性，只保留最近幾份（可在同步進行中執行）
+    Backup {
+        /// 備份目錄（建議放在另一顆硬碟或雲端同步資料夾）
+        #[arg(long, env = "FINCIAL_BACKUP_DIR", default_value = "data/backups")]
+        dir: PathBuf,
+        /// 保留最近幾份
+        #[arg(long, default_value_t = 3)]
+        keep: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -199,6 +208,7 @@ async fn main() -> Result<()> {
             println!("共 {} 條序列", shown.len());
         }
         Command::Show { stock_id, last } => show(&store, &stock_id, last)?,
+        Command::Backup { dir, keep } => backup(&store, &dir, keep)?,
         Command::Status => {
             let s = store.stats()?;
             println!("資料庫：{}", cli.db.display());
@@ -343,6 +353,42 @@ fn restore_sigpipe() {
 const OPTIONS_START: NaiveDate = NaiveDate::from_ymd_opt(2005, 1, 1).unwrap();
 
 /// 台灣時間（UTC+8）的今天，避免系統時區造成日期差一天。
+/// 備份到 `dir/fincial_YYYYMMDD_HHMMSS.db`：先寫成暫存檔、通過 quick_check 才改名，
+/// 再刪掉超過 `keep` 份的舊備份（只動本工具產生的檔名）。
+fn backup(store: &SqliteStorage, dir: &std::path::Path, keep: usize) -> Result<()> {
+    anyhow::ensure!(keep >= 1, "--keep 至少為 1");
+    std::fs::create_dir_all(dir).with_context(|| format!("無法建立備份目錄 {}", dir.display()))?;
+    let tw = FixedOffset::east_opt(8 * 3600).expect("固定時區");
+    let name = format!("fincial_{}.db", Utc::now().with_timezone(&tw).format("%Y%m%d_%H%M%S"));
+    let tmp = dir.join(format!("{name}.tmp"));
+    let target = dir.join(&name);
+    let _ = std::fs::remove_file(&tmp); // 上次中斷留下的暫存檔
+    let started = std::time::Instant::now();
+    store.backup_to(&tmp).context("備份失敗")?;
+    let check = SqliteStorage::quick_check_file(&tmp)?;
+    if check != "ok" {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::bail!("備份檔完整性檢查失敗：{check}");
+    }
+    std::fs::rename(&tmp, &target)?;
+    let size = std::fs::metadata(&target)?.len() as f64 / 1e9;
+    println!("已備份到 {}（{size:.2} GB，{:.0} 秒，完整性檢查 ok）", target.display(), started.elapsed().as_secs_f64());
+
+    let mut old: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("fincial_") && n.ends_with(".db"))
+        })
+        .collect();
+    old.sort(); // 檔名含時間，字典序即時間順序
+    let excess = old.len().saturating_sub(keep);
+    for p in &old[..excess] {
+        std::fs::remove_file(p)?;
+        println!("刪除舊備份 {}", p.display());
+    }
+    Ok(())
+}
+
 fn taiwan_today() -> NaiveDate {
     let tw = FixedOffset::east_opt(8 * 3600).expect("固定時區");
     Utc::now().with_timezone(&tw).date_naive()

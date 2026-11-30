@@ -65,7 +65,7 @@ fincial risk                        # 第一次風險報告
 scripts/install_cron.sh             # 安裝排程：平日 22:30 執行 scripts/daily.sh
 ```
 
-`scripts/daily.sh` 依序：同步大盤 → 同步選股範圍 → 更新選股範圍 → 特徵 → 面板 →（超過 30 天自動重新訓練並檢查 Rust/Python 一致性）→ 風險報告（補上漏掉的交易日）→ 決策建議 →（週一）紙上交易評估。
+`scripts/daily.sh` 依序：同步大盤 → 同步選股範圍 → 更新選股範圍 → 特徵 → 面板 →（超過 30 天自動重新訓練並檢查 Rust/Python 一致性）→ 風險報告（補上漏掉的交易日）→ 決策建議 →（週一）紙上交易評估 → 備份。
 
 - 同一時間只會跑一個（flock）；某步失敗會繼續，用已有資料產生報告
 - 紀錄：`data/logs/daily_YYYY-MM-DD.log`；報告：`data/risk_report_YYYY-MM-DD.txt`
@@ -80,6 +80,16 @@ fincial decide --holdings 2330,2317,2454 --target-vol 0.15
 fincial status                                 # 各資料表筆數
 fincial show 2330 --last 20                    # 最近 20 日 K 與除權息
 ```
+
+### 備份
+
+```bash
+fincial backup                                 # 寫到 data/backups，保留最近 3 份
+fincial backup --dir /mnt/d/fincial-backups --keep 5
+```
+
+每日排程最後會自動備份。備份用 `VACUUM INTO` 取一致的快照（同步進行中也可以執行），通過 `quick_check` 才保留。
+預設目錄與資料庫在同一顆硬碟，只能防誤刪或檔案損壞；要防硬碟故障，請設定 `FINCIAL_BACKUP_DIR` 到另一顆硬碟或雲端同步資料夾。
 
 ## 已驗證與未驗證
 
@@ -117,6 +127,20 @@ fincial show 2330 --last 20                    # 最近 20 日 K 與除權息
 - 漲跌停價、還原股價、持股分級、市值等為付費資料：漲跌停與還原由本工具自行計算。
 - 加權指數成交金額有 52 天為 0，視為缺值。
 - 法人資料從 2012 年 7 月開始，個股面板從此時起算。
+
+## 跨平台建置
+
+```bash
+# Windows（在 Linux／WSL 上交叉編譯）
+sudo apt install mingw-w64
+rustup target add x86_64-pc-windows-gnu
+cargo build --release -p fincial-cli --target x86_64-pc-windows-gnu
+# → target/x86_64-pc-windows-gnu/release/fincial.exe
+```
+
+已在 Windows 上實際執行並比對：同一份資料庫，`fincial.exe decide` 與 Linux 版輸出完全相同。
+資料庫請放在 Windows 本機磁碟（不要透過 `\\wsl$` 網路路徑開啟，WAL 模式在網路檔案系統上不安全）。
+Android 需要 Android NDK（`aarch64-linux-android`）；每日排程 `scripts/daily.sh` 是 bash，Windows 上需改用工作排程器。
 
 ## 測試
 

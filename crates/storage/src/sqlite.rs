@@ -262,6 +262,27 @@ impl SqliteStorage {
         Ok(storage)
     }
 
+    /// 以 `VACUUM INTO` 把整個資料庫複製到 `path`（目標檔不可已存在）。
+    /// 讀取的是單一一致的快照；WAL 模式下不會擋住其他程序同時寫入。
+    pub fn backup_to(&self, path: impl AsRef<Path>) -> Result<()> {
+        let target = path.as_ref().to_str().ok_or_else(|| StorageError::Decode("備份路徑不是有效的 UTF-8".into()))?;
+        self.conn.execute("VACUUM INTO ?1", [target]).map_err(backend)?;
+        Ok(())
+    }
+
+    /// 以唯讀方式開啟資料庫檔案並執行 `PRAGMA quick_check`；正常時回傳 `"ok"`。
+    pub fn quick_check_file(path: impl AsRef<Path>) -> Result<String> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(backend)?;
+        let rows = conn
+            .prepare("PRAGMA quick_check")
+            .map_err(backend)?
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(backend)?
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .map_err(backend)?;
+        Ok(rows.join("; "))
+    }
+
     pub fn schema_version(&self) -> Result<usize> {
         let v: i64 = self
             .conn
@@ -867,6 +888,25 @@ mod tests {
 
     fn dec(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn backup_copies_data_and_passes_check() {
+        let dir = std::env::temp_dir().join(format!("fincial_backup_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.db");
+        let dst = dir.join("dst.db");
+        let _ = std::fs::remove_file(&dst);
+        let mut s = SqliteStorage::open(&src).unwrap();
+        s.upsert_daily_bars(&[bar("2024-01-02", "48.0"), bar("2024-01-03", "48.5")]).unwrap();
+        s.backup_to(&dst).unwrap();
+        assert_eq!(SqliteStorage::quick_check_file(&dst).unwrap(), "ok");
+        let copy = SqliteStorage::open(&dst).unwrap();
+        assert_eq!(copy.daily_bars("0050", None, None).unwrap().len(), 2);
+        assert_eq!(copy.schema_version().unwrap(), MIGRATIONS.len());
+        assert!(s.backup_to(&dst).is_err(), "目標檔已存在時不可覆蓋");
+        drop((s, copy));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn bar(date: &str, close: &str) -> DailyBar {

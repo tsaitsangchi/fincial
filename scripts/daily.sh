@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 每日更新：同步資料 → 重算特徵 → 風險報告（補上漏掉的交易日）→ 決策建議。
+# 每日更新：同步資料 → 重算特徵 → 風險報告（補上漏掉的交易日）→ 決策建議 → 備份。
 #
 # - 由 cron 每個交易日晚上執行（見 scripts/install_cron.sh），也可以手動執行。
 # - 同一時間只會有一個在跑（flock）；有其他長時間同步在跑時先等待（最多 8 小時）。
@@ -71,4 +71,7 @@ fi
 if [[ $(date +%u) == 1 ]]; then
   step "紙上交易評估" bash -c "$PY ml/risk_evaluate.py > data/risk_evaluation_$(date +%F).txt"
 fi
+# 每日備份（保留最近 3 份；FINCIAL_BACKUP_DIR 可指定另一顆硬碟）
+step "備份資料庫" $FINCIAL backup
+
 echo "===== 結束 $(date '+%F %T')"

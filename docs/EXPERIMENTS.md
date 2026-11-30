@@ -50,6 +50,7 @@
 | 兩兩交互特徵 | 1,190 個組合，發現 2012–2018、確認 2019–2022 | ❌ 0/20 通過 | `ml/interaction_search.py` |
 | 外資持股 | 每月做多外資持股 60 日增加最多的 20% | 待執行 | `ml/new_data_validation.py` |
 | 財報與籌碼 | 品質＋價值、放空壓力低、外資增持三個組合（方向事先依文獻決定） | 待執行 | `ml/fundamentals_validation.py` |
+| 股票期貨多空 | 第一輪 GBDT 訊號改用股票期貨成本；歷史換算 → 12 個月紙上交易（[事先設定](preregistration/stock_futures_long_short.md)） | 待執行 | — |
 
 ## 風險工具（已採用）
 
