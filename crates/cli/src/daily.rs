@@ -107,11 +107,8 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     } else {
         fincial(&mut log, "同步大盤", &["sync", "market"], None);
         fincial(&mut log, "同步選股範圍個股", &["sync", "universe", "--current", "--wait"], None);
-        let watch = store.watchlist()?;
-        if !watch.is_empty() {
-            let mut args = vec!["sync", "stock"];
-            args.extend(watch.iter().map(String::as_str));
-            fincial(&mut log, "同步自選清單", &args, None);
+        if !store.watchlist()?.is_empty() {
+            fincial(&mut log, "同步自選清單", &["sync", "watchlist", "--wait"], None);
         }
     }
     fincial(&mut log, "更新選股範圍", &["universe"], None);

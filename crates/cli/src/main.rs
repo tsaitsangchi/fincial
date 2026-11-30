@@ -198,6 +198,15 @@ enum SyncCommand {
         #[arg(long)]
         wait: bool,
     },
+    /// 自選清單（fincial watch add）的日 K、除權息、法人、融資融券、減資（增量）
+    Watchlist {
+        /// 第一次同步時的起始日
+        #[arg(long, default_value = "2010-01-01")]
+        start: NaiveDate,
+        /// 額度用完時等待後繼續
+        #[arg(long)]
+        wait: bool,
+    },
     /// 候選池股票的除權息、法人、融資融券、本益比、月營收、減資、外資持股，以及全市場分割
     Universe {
         /// 只同步最新一期選股範圍（每日更新用，含日 K）；預設為歷史上曾入選的全部股票
@@ -253,6 +262,7 @@ async fn main() -> Result<()> {
                     stocks::sync_universe(&client, &mut store, current, only.as_deref(), start, taiwan_today(), wait)
                         .await?
                 }
+                SyncCommand::Watchlist { start, wait } => stocks::sync_watchlist(&client, &mut store, start, taiwan_today(), wait).await?,
                 SyncCommand::Options { start, wait } => stocks::sync_options(&client, &mut store, start, taiwan_today(), wait).await?,
             }
         }

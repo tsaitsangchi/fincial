@@ -93,6 +93,7 @@ fincial risk --date 2026-11-27                 # 指定日期
 fincial decide --holdings 2330,2317,2454 --target-vol 0.15
 fincial decide --holdings 2330,2454 --json     # JSON 輸出（給其他程式或 app）
 fincial watch add 00632R 0050                  # 自選清單：選股範圍以外也要每天同步的股票或 ETF
+fincial sync watchlist --wait                  # 立即同步自選清單（日 K、除權息、法人、融資融券、減資）
 fincial evaluate                               # 紙上交易評估（每個模型版本：預測 vs 已實現結果）
 fincial status                                 # 各資料表筆數
 fincial show 2330 --last 20                    # 最近 20 日 K 與除權息

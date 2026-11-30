@@ -156,6 +156,29 @@ pub async fn sync_all_prices(
     Ok(())
 }
 
+/// 自選清單（選股範圍以外，例如 0050、00632R）的日 K、除權息、法人、融資融券、減資。
+pub async fn sync_watchlist(client: &FinMindClient, store: &mut SqliteStorage, start: NaiveDate, today: NaiveDate, wait: bool) -> Result<()> {
+    let ids = store.watchlist()?;
+    if ids.is_empty() {
+        println!("自選清單是空的（fincial watch add 00632R 加入）");
+        return Ok(());
+    }
+    let delisted = delisting_dates(store)?;
+    let listed: BTreeSet<String> = store.securities()?.into_iter().map(|s| s.stock_id).collect();
+    let targets: Vec<Target> = ids
+        .into_iter()
+        .map(|id| {
+            let delisted_on = if listed.contains(&id) { None } else { delisted.get(&id).copied() };
+            Target { stock_id: id, delisted_on }
+        })
+        .collect();
+    let datasets = [StockDataset::Price, StockDataset::Dividend, StockDataset::Institutional, StockDataset::Margin, StockDataset::CapitalReduction];
+    println!("自選清單 {} 檔 × {} 個資料集", targets.len(), datasets.len());
+    let n = run(client, store, &targets, &datasets, start, today, wait).await?;
+    println!("完成，共發出 {n} 次請求");
+    Ok(())
+}
+
 pub async fn sync_universe(
     client: &FinMindClient,
     store: &mut SqliteStorage,
