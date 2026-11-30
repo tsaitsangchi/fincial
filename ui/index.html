@@ -62,8 +62,9 @@
           <h2>查詢個股</h2>
           <input id="search" type="search" placeholder="代號或名稱，例如 2330 或 台積電" autocomplete="off">
         </div>
-        <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">收盤價</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="found"></tbody></table>
+        <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">收盤價</th><th class="num">預測波動</th><th class="num">極端漲跌</th><th class="num" title="描述用，不是買賣訊號">RSI 6</th><th class="num" title="描述用，不是買賣訊號">RSI 12</th></tr></thead><tbody id="found"></tbody></table>
         <p class="muted small">極端漲跌 = 未來 20 日超額報酬落在前後 10%（基準 10%）；高風險股大漲與大跌的機率都高，不代表方向。</p>
+        <p class="muted small">RSI（6、12 日，含息還原價）只作描述，<strong>不是買賣訊號</strong>。已檢驗：大盤 2003–2022 年 RSI 超買或超賣之後，5／20／40 日報酬沒有顯著差異；個股 2012–2022 年 RSI 與未來超額報酬的相關都很弱（IC &lt; 0.035），扣除交易成本後沒有用。</p>
       </div>
     </section>
 

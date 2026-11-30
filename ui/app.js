@@ -98,11 +98,19 @@ async function loadRisk() {
   search();
 }
 
+// 查詢個股：多顯示 RSI（描述用）
+function searchRow(s) {
+  const tr = stockRow(s);
+  const rsi = (x) => cell(x == null ? "—" : x.toFixed(0), "num");
+  tr.append(rsi(s.rsi?.rsi_6), rsi(s.rsi?.rsi_12));
+  return tr;
+}
+
 function search() {
   if (!riskReport) return;
   const q = $("search").value.trim();
   const list = q ? riskReport.stocks.filter((s) => s.stock_id.includes(q) || s.name.includes(q)) : [];
-  fillStocks($("found"), list.slice(0, 20));
+  $("found").replaceChildren(...list.slice(0, 20).map(searchRow));
 }
 
 // ---------------------------------------------------------------- 我的持股
@@ -314,5 +322,8 @@ window.addEventListener("DOMContentLoaded", () => {
   } catch (_) {
     /* 無法讀取時使用預設值 */
   }
+  // 網址帶 ?q=2330 時直接查詢（方便加入書籤）
+  const q = new URLSearchParams(location.search).get("q");
+  if (q) $("search").value = q;
   loadRisk().catch(showError);
 });

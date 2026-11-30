@@ -14,9 +14,19 @@ pub const STALE_DAYS: i64 = 35;
 /// 補上漏掉的交易日時，只比對這個版本前綴的紀錄。
 const CATCH_UP_PREFIX: &str = "risk-v1-2";
 
+/// RSI（Wilder，含息還原價；0–100）。**描述用，不是買賣訊號**：大盤 2003–2022 年超買／超賣之後
+/// 5／20／40 日報酬沒有顯著差異；個股 2012–2022 年與未來超額報酬的 IC 都 < 0.035（ml/cycle_diagnostics.py）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Rsi {
+    pub rsi_6: Option<f64>,
+    pub rsi_12: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NamedStockRisk {
     pub name: String,
+    /// 個股面板日的 RSI（只在查詢個股時顯示）
+    pub rsi: Option<Rsi>,
     /// 報告日期（含）以前的最後收盤價
     pub close: Option<crate::LastClose>,
     #[serde(flatten)]
@@ -81,8 +91,8 @@ pub fn risk_report(store: &mut SqliteStorage, version: Option<&str>, date: Optio
         caught_up = missed;
     }
     let panel_date = target.min(latest_panel);
-    let (market, stocks) = compute(store, &models, target, panel_date)?;
-    let stocks = named(store, stocks, target)?;
+    let (market, stocks, rsi) = compute(store, &models, target, panel_date)?;
+    let stocks = named(store, stocks, &rsi, target)?;
     Ok(RiskReport {
         model_version: models.version.clone(),
         trained_through: models.trained_through,
@@ -100,25 +110,26 @@ pub fn latest_risk(store: &SqliteStorage) -> Result<RiskReport> {
     let market_date = store.daily_bars("TAIEX", None, None)?.last().map(|b| b.date).context("沒有加權指數資料")?;
     let latest_panel = store.latest_panel_date()?.context("沒有個股面板，請先執行：fincial stock-features")?;
     let panel_date = market_date.min(latest_panel);
-    let (market, stocks) = assess(store, &models, market_date, panel_date)?;
+    let (market, stocks, rsi) = assess(store, &models, market_date, panel_date)?;
     Ok(RiskReport {
         model_version: models.version.clone(),
         trained_through: models.trained_through,
         market_date,
         panel_date,
         market,
-        stocks: named(store, stocks, market_date)?,
+        stocks: named(store, stocks, &rsi, market_date)?,
         caught_up: Vec::new(),
     })
 }
 
-fn named(store: &SqliteStorage, stocks: Vec<StockRisk>, as_of: NaiveDate) -> Result<Vec<NamedStockRisk>> {
+fn named(store: &SqliteStorage, stocks: Vec<StockRisk>, rsi: &HashMap<String, Rsi>, as_of: NaiveDate) -> Result<Vec<NamedStockRisk>> {
     let names: HashMap<String, String> = store.securities()?.into_iter().map(|s| (s.stock_id, s.name)).collect();
     stocks
         .into_iter()
         .map(|risk| {
             Ok(NamedStockRisk {
                 name: names.get(&risk.stock_id).cloned().unwrap_or_default(),
+                rsi: rsi.get(&risk.stock_id).copied(),
                 close: crate::last_close(store, &risk.stock_id, as_of)?,
                 risk,
             })
@@ -126,8 +137,10 @@ fn named(store: &SqliteStorage, stocks: Vec<StockRisk>, as_of: NaiveDate) -> Res
         .collect()
 }
 
-/// 計算某一天的風險（不寫入）。
-fn assess(store: &SqliteStorage, models: &RiskModels, market_date: NaiveDate, panel_date: NaiveDate) -> Result<(MarketRisk, Vec<StockRisk>)> {
+type Assessed = (MarketRisk, Vec<StockRisk>, HashMap<String, Rsi>);
+
+/// 計算某一天的風險（不寫入）；另外取出面板上的 RSI。
+fn assess(store: &SqliteStorage, models: &RiskModels, market_date: NaiveDate, panel_date: NaiveDate) -> Result<Assessed> {
     let features: HashMap<String, f64> = store
         .feature_values(fincial_features::FEATURE_SET, Some(market_date), Some(market_date))?
         .into_iter()
@@ -143,14 +156,23 @@ fn assess(store: &SqliteStorage, models: &RiskModels, market_date: NaiveDate, pa
         bail!("{panel_date} 沒有個股面板資料");
     }
     let stocks = risk::stock_risk(models, &columns, &rows).map_err(anyhow::Error::msg)?;
-    Ok((market, stocks))
+    let col = |name: &str| columns.iter().position(|c| c == name);
+    let (i6, i12) = (col("ta_rsi_6"), col("ta_rsi_12"));
+    let rsi = rows
+        .iter()
+        .map(|r| {
+            let get = |i: Option<usize>| i.and_then(|i| r.values[i]);
+            (r.stock_id.clone(), Rsi { rsi_6: get(i6), rsi_12: get(i12) })
+        })
+        .collect();
+    Ok((market, stocks, rsi))
 }
 
 /// 計算某一天的風險並寫入 `risk_predictions`。
-fn compute(store: &mut SqliteStorage, models: &RiskModels, market_date: NaiveDate, panel_date: NaiveDate) -> Result<(MarketRisk, Vec<StockRisk>)> {
-    let (market, stocks) = assess(store, models, market_date, panel_date)?;
-    save(store, &models.version, market_date, &market, panel_date, &stocks)?;
-    Ok((market, stocks))
+fn compute(store: &mut SqliteStorage, models: &RiskModels, market_date: NaiveDate, panel_date: NaiveDate) -> Result<Assessed> {
+    let assessed = assess(store, models, market_date, panel_date)?;
+    save(store, &models.version, market_date, &assessed.0, panel_date, &assessed.1)?;
+    Ok(assessed)
 }
 
 fn save(store: &mut SqliteStorage, version: &str, market_date: NaiveDate, m: &MarketRisk, panel_date: NaiveDate, stocks: &[StockRisk]) -> Result<()> {

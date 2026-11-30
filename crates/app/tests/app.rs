@@ -218,6 +218,8 @@ fn latest_risk_does_not_write() {
     assert_eq!(r.stocks.len(), STOCKS);
     assert_eq!(r.stocks[0].name, "測試1001");
     assert_eq!(r.stocks[0].close.map(|c| c.date), Some(dates[DAYS - 1]));
+    // 測試面板沒有 RSI 欄位：有 rsi 結構但值為空
+    assert_eq!(r.stocks[0].rsi.map(|x| (x.rsi_6, x.rsi_12)), Some((None, None)));
     assert!(s.risk_prediction_versions().unwrap().is_empty(), "檢視用的報告不可寫入紙上交易紀錄");
 }
 
