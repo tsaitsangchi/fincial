@@ -188,6 +188,16 @@ fincial serve                                   # 只限本機：瀏覽器開 ht
 FINCIAL_WEB_PASSWORD='自訂密碼' fincial serve --bind 0.0.0.0:8787   # 讓同一個 Wi-Fi 的手機連線（必須設密碼）
 ```
 
+自動啟動（WSL／Linux，需啟用 systemd）：
+
+```bash
+scripts/install_web_service.sh     # 產生隨機密碼（~/.config/fincial/web.env，權限 600）並安裝 systemd 使用者服務
+cat ~/.config/fincial/web.env      # 查看密碼
+systemctl --user status fincial-web
+```
+
+服務在 WSL 啟動時自動執行、當掉會自動重啟；每日排程編譯新版後會自動重新啟動服務。
+
 iPhone：Safari 開 `http://<電腦的區域網路 IP>:8787`，輸入密碼（使用者名稱隨意），再按「分享 → 加入主畫面」，之後就像 app 一樣全螢幕開啟。
 密碼以 HTTP Basic 傳送，只適合家用網路；**不要把這個埠開放到網際網路**（要在外面看，請用 Tailscale 這類私人網路）。
 

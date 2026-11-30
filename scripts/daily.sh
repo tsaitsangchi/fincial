@@ -26,4 +26,6 @@ if ! cargo build -q --release -p fincial-cli >> "data/logs/daily_$(date +%F).log
   echo "編譯失敗 $(date '+%F %T')" >> "data/logs/daily_$(date +%F).log"
   exit 1
 fi
+# 網頁版服務改用剛編譯的程式（沒有安裝服務時略過）
+systemctl --user try-restart fincial-web.service 2>/dev/null || true
 exec target/release/fincial daily > /dev/null

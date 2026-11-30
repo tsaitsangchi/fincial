@@ -1,0 +1,16 @@
+# fincial 網頁版（唯讀）：WSL／Linux 的 systemd 使用者服務。
+# 由 scripts/install_web_service.sh 安裝到 ~/.config/systemd/user/。
+[Unit]
+Description=fincial 網頁版（唯讀；iPhone 與瀏覽器）
+After=network-online.target
+
+[Service]
+# 密碼與資料庫位置（權限 600，不進版本控制）
+EnvironmentFile=%h/.config/fincial/web.env
+ExecStart=%h/project/fincial/target/release/fincial serve --bind 0.0.0.0:8787
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
