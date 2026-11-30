@@ -233,13 +233,12 @@ async fn sync_market(
             }
         }
     }
-    for futures in [false, true] {
-        let label = if futures { "台指期加總" } else { "台指選擇權加總" };
+    for (k, label) in ["台指選擇權加總", "台指期加總", "黃金"].into_iter().enumerate() {
         let from = start.max(OPTIONS_START);
-        let result = if futures {
-            fincial_data::options::sync_futures_aggregates(client, store, from, today, |_, _, _| {}).await
-        } else {
-            fincial_data::options::sync_option_aggregates(client, store, from, today, |_, _, _| {}).await
+        let result = match k {
+            0 => fincial_data::options::sync_option_aggregates(client, store, from, today, |_, _, _| {}).await,
+            1 => fincial_data::options::sync_futures_aggregates(client, store, from, today, |_, _, _| {}).await,
+            _ => fincial_data::options::sync_gold(client, store, from, today, |_, _, _| {}).await,
         };
         match result {
             Ok(r) => print_report(label, &r),

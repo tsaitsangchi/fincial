@@ -326,9 +326,10 @@ pub async fn sync_stock_dataset(
     })
 }
 
-/// 全市場分割資料（一次抓完，全量覆蓋）。
+/// 全市場分割與變更面額（各一次抓完，全量覆蓋）。
 pub async fn sync_splits(client: &FinMindClient, store: &mut impl StockStorage) -> Result<usize> {
-    let v = client.splits().await?;
+    let mut v = client.splits().await?;
+    v.extend(client.par_value_changes().await?);
     Ok(store.upsert_corporate_actions(&v)?)
 }
 

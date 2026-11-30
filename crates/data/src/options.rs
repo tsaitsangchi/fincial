@@ -83,7 +83,7 @@ pub async fn sync_option_aggregates(
     today: NaiveDate,
     on_chunk: impl FnMut(NaiveDate, NaiveDate, usize),
 ) -> Result<SyncReport> {
-    sync_monthly(client, store, DATASET, OPTION_ID, SYNC_KEY, default_start, today, |rows| {
+    sync_monthly(client, store, DATASET, Some(OPTION_ID), SYNC_KEY, 1, default_start, today, |rows| {
         let rows: Vec<OptionRow> = rows.into_iter().filter_map(|r| serde_json::from_value(serde_json::Value::Object(r)).ok()).collect();
         let totals = aggregate(&rows);
         (to_points(&totals), totals.len())
@@ -99,7 +99,7 @@ pub async fn sync_futures_aggregates(
     today: NaiveDate,
     on_chunk: impl FnMut(NaiveDate, NaiveDate, usize),
 ) -> Result<SyncReport> {
-    sync_monthly(client, store, FUTURES_DATASET, FUTURES_ID, FUTURES_SYNC_KEY, default_start, today, |rows| {
+    sync_monthly(client, store, FUTURES_DATASET, Some(FUTURES_ID), FUTURES_SYNC_KEY, 12, default_start, today, |rows| {
         let rows: Vec<FuturesRow> = rows.into_iter().filter_map(|r| serde_json::from_value(serde_json::Value::Object(r)).ok()).collect();
         let daily = aggregate_futures(&rows);
         (futures_points(&daily), daily.len())
@@ -172,14 +172,39 @@ fn futures_points(days: &BTreeMap<NaiveDate, FuturesDay>) -> Vec<SeriesPoint> {
     out
 }
 
-/// 每月請求一次、轉成序列點寫入，並記錄同步進度。
+/// 黃金價格：資料為盤中報價，每天只保留最後一筆（`gold:Price`）。一次請求一年。
+pub async fn sync_gold(
+    client: &FinMindClient,
+    store: &mut impl Storage,
+    default_start: NaiveDate,
+    today: NaiveDate,
+    on_chunk: impl FnMut(NaiveDate, NaiveDate, usize),
+) -> Result<SyncReport> {
+    sync_monthly(client, store, "GoldPrice", None, "gold:daily", 12, default_start, today, |rows| {
+        let mut last: BTreeMap<NaiveDate, (String, f64)> = BTreeMap::new();
+        for r in rows {
+            let (Some(stamp), Some(price)) = (r.get("date").and_then(|v| v.as_str()), r.get("Price").and_then(|v| v.as_f64())) else { continue };
+            let Some(date) = stamp.get(..10).and_then(|d| fincial_core::parse_date(d).ok()) else { continue };
+            let e = last.entry(date).or_insert_with(|| (stamp.to_string(), price));
+            if stamp >= e.0.as_str() {
+                *e = (stamp.to_string(), price);
+            }
+        }
+        let n = last.len();
+        (last.into_iter().map(|(date, (_, value))| SeriesPoint { series_id: "gold:Price".into(), date, value }).collect(), n)
+    }, on_chunk)
+    .await
+}
+
+/// 每次請求 `chunk_months` 個月、轉成序列點寫入，並記錄同步進度。
 #[allow(clippy::too_many_arguments)]
 async fn sync_monthly(
     client: &FinMindClient,
     store: &mut impl Storage,
     dataset: &'static str,
-    data_id: &str,
+    data_id: Option<&str>,
     key: &str,
+    chunk_months: u32,
     default_start: NaiveDate,
     today: NaiveDate,
     convert: impl Fn(Vec<serde_json::Map<String, serde_json::Value>>) -> (Vec<SeriesPoint>, usize),
@@ -193,12 +218,12 @@ async fn sync_monthly(
     let (mut written, mut last_date) = (0, last);
     while start <= end {
         let month_end = NaiveDate::from_ymd_opt(start.year(), start.month(), 1)
-            .and_then(|d| d.checked_add_months(Months::new(1)))
+            .and_then(|d| d.checked_add_months(Months::new(chunk_months)))
             .and_then(|d| d.pred_opt())
             .expect("合法日期")
             .min(end);
         let rows: Vec<serde_json::Map<String, serde_json::Value>> =
-            client.fetch(dataset, Some(data_id), Some(start), Some(month_end)).await?;
+            client.fetch(dataset, data_id, Some(start), Some(month_end)).await?;
         let (points, days) = convert(rows);
         written += store.upsert_series(&points)?;
         if let Some(d) = points.iter().map(|p| p.date).max() {

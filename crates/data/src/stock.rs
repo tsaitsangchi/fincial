@@ -69,6 +69,23 @@ impl FinMindClient {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    /// 全市場的變更面額（記為分割類的公司行動）。
+    pub async fn par_value_changes(&self) -> Result<Vec<CorporateAction>> {
+        let rows: Vec<ParValueRow> = self.fetch("TaiwanStockParValueChange", None, None, None).await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(CorporateAction {
+                    date: date(&r.date)?,
+                    kind: CorporateActionKind::Split,
+                    before_price: price(r.before_close, "before_close")?,
+                    reference_price: price(r.after_ref_close, "after_ref_close")?,
+                    note: "變更面額".into(),
+                    stock_id: r.stock_id,
+                })
+            })
+            .collect()
+    }
+
     /// 單一股票的減資（免費版必須指定股票）。
     pub async fn capital_reductions(&self, id: &str, start: NaiveDate, end: NaiveDate) -> Result<Vec<CorporateAction>> {
         let rows: Vec<ReductionRow> = self.fetch(DATASET_CAPITAL_REDUCTION, Some(id), Some(start), Some(end)).await?;
@@ -148,6 +165,14 @@ struct ShareholdingRow {
     shares_issued: i64,
     #[serde(rename = "ForeignInvestmentUpperLimitRatio")]
     limit_ratio: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ParValueRow {
+    date: String,
+    stock_id: String,
+    before_close: f64,
+    after_ref_close: f64,
 }
 
 #[derive(Debug, Deserialize)]

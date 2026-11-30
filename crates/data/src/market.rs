@@ -52,7 +52,7 @@ impl SeriesSpec {
                     continue;
                 }
                 out.push(SeriesPoint {
-                    series_id: format!("{}:{entity}:{field}", self.prefix),
+                    series_id: if entity.is_empty() { format!("{}:{field}", self.prefix) } else { format!("{}:{entity}:{field}", self.prefix) },
                     date,
                     value,
                 });
@@ -113,23 +113,24 @@ pub const MARKET_SPECS: &[SeriesSpec] = &[
         positive_only: false,
     },
     // 台指期三大法人（2018-06 起）
-    SeriesSpec {
-        prefix: "fut_inst",
-        dataset: "TaiwanFuturesInstitutionalInvestors",
-        data_id: Some("TX"),
-        entity_fields: &["futures_id", "institutional_investors"],
-        value_fields: &[
-            "long_deal_volume",
-            "long_deal_amount",
-            "short_deal_volume",
-            "short_deal_amount",
-            "long_open_interest_balance_volume",
-            "long_open_interest_balance_amount",
-            "short_open_interest_balance_volume",
-            "short_open_interest_balance_amount",
-        ],
-        positive_only: false,
-    },
+    fut_inst("TX"),
+    // 小台、電子期、金融期三大法人
+    fut_inst("MTX"),
+    fut_inst("TE"),
+    fut_inst("TF"),
+    // 美國公債殖利率（%）
+    bond("United States 3-Month"),
+    bond("United States 2-Year"),
+    bond("United States 10-Year"),
+    bond("United States 30-Year"),
+    // 主要央行利率（%）
+    rate("FED"),
+    rate("ECB"),
+    rate("BOJ"),
+    rate("PBOC"),
+    // 原油（美元／桶）
+    crude("WTI"),
+    crude("Brent"),
     // 台指選擇權三大法人：買權／賣權的多空成交量與未平倉量
     SeriesSpec {
         prefix: "opt_inst",
@@ -156,7 +157,46 @@ pub const MARKET_SPECS: &[SeriesSpec] = &[
     fx("JPY"),
     fx("KRW"),
     fx("CNY"),
+    fx("EUR"),
+    fx("HKD"),
+    fx("GBP"),
+    fx("AUD"),
+    fx("SGD"),
 ];
+
+const FUT_INST_FIELDS: &[&str] = &[
+    "long_deal_volume",
+    "long_deal_amount",
+    "short_deal_volume",
+    "short_deal_amount",
+    "long_open_interest_balance_volume",
+    "long_open_interest_balance_amount",
+    "short_open_interest_balance_volume",
+    "short_open_interest_balance_amount",
+];
+
+const fn fut_inst(id: &'static str) -> SeriesSpec {
+    SeriesSpec {
+        prefix: "fut_inst",
+        dataset: "TaiwanFuturesInstitutionalInvestors",
+        data_id: Some(id),
+        entity_fields: &["futures_id", "institutional_investors"],
+        value_fields: FUT_INST_FIELDS,
+        positive_only: false,
+    }
+}
+
+const fn bond(name: &'static str) -> SeriesSpec {
+    SeriesSpec { prefix: "bond", dataset: "GovernmentBondsYield", data_id: Some(name), entity_fields: &["name"], value_fields: &["value"], positive_only: false }
+}
+
+const fn rate(code: &'static str) -> SeriesSpec {
+    SeriesSpec { prefix: "rate", dataset: "InterestRate", data_id: Some(code), entity_fields: &["country"], value_fields: &["interest_rate"], positive_only: false }
+}
+
+const fn crude(name: &'static str) -> SeriesSpec {
+    SeriesSpec { prefix: "crude", dataset: "CrudeOilPrices", data_id: Some(name), entity_fields: &["name"], value_fields: &["price"], positive_only: true }
+}
 
 const fn fx(currency: &'static str) -> SeriesSpec {
     SeriesSpec {

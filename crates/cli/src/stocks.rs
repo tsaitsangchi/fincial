@@ -259,14 +259,13 @@ pub async fn sync_options(
     today: NaiveDate,
     wait: bool,
 ) -> Result<()> {
-    for futures in [false, true] {
-        let label = if futures { "台指期加總" } else { "台指選擇權加總" };
+    for (k, label) in ["台指選擇權加總", "台指期加總", "黃金"].into_iter().enumerate() {
         loop {
             let progress = |from: NaiveDate, to: NaiveDate, days: usize| println!("  {label} {from} ~ {to}：{days} 個交易日");
-            let result = if futures {
-                fincial_data::options::sync_futures_aggregates(client, store, start, today, progress).await
-            } else {
-                fincial_data::options::sync_option_aggregates(client, store, start, today, progress).await
+            let result = match k {
+                0 => fincial_data::options::sync_option_aggregates(client, store, start, today, progress).await,
+                1 => fincial_data::options::sync_futures_aggregates(client, store, start, today, progress).await,
+                _ => fincial_data::options::sync_gold(client, store, start, today, progress).await,
             };
             match result {
                 Err(SyncError::Source(FinMindError::QuotaExceeded)) if wait => {
