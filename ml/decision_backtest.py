@@ -39,14 +39,14 @@ DRAWS = 400
 RNG = np.random.default_rng(20261127)
 
 
-def load() -> tuple[pd.DataFrame, pd.Series]:
+def load(version: str = "risk-v1-walkforward") -> tuple[pd.DataFrame, pd.Series]:
     raw, _ = s1.load_panel()
     p = raw[["date", "stock_id", "beta_60", "fwd_ret_1"]].copy()
     p = p[(p["date"].dt.year >= YEARS[0]) & (p["date"].dt.year <= YEARS[1])]
     con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
     pred = pd.read_sql(
-        "SELECT date, scope, id, metric, value FROM risk_predictions WHERE model_version = 'risk-v1-walkforward' "
-        "AND metric = 'pred_vol_20'", con, parse_dates=["date"])
+        "SELECT date, scope, id, metric, value FROM risk_predictions WHERE model_version = ? "
+        "AND metric = 'pred_vol_20'", con, params=(version,), parse_dates=["date"])
     con.close()
     stock_vol = pred[pred["scope"] == "stock"].rename(columns={"id": "stock_id", "value": "pred_vol"})[["date", "stock_id", "pred_vol"]]
     market_vol = pred[pred["scope"] == "market"].set_index("date")["value"]
@@ -199,6 +199,28 @@ def sizing(p: pd.DataFrame, market_vol: pd.Series) -> None:
         inside = ((by_year >= TARGET * 0.75) & (by_year <= TARGET * 1.25))
         print(f"  {name} 各年實際波動：" + "  ".join(f"{y}:{v:.1%}" for y, v in by_year.items()))
         print(f"    落在 {TARGET * 0.75:.2%}–{TARGET * 1.25:.2%} 的年份：{inside.sum()}/{len(inside)} → {'通過' if inside.mean() >= 0.7 else '未通過'}")
+
+
+def corr_target_years(p: pd.DataFrame, market_vol: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """相關性版本 (b)（max(20, 60 日) 平均相關，目標 15%）的日報酬與各年實際波動。"""
+    starts = month_starts(p)
+    dates = sorted(p["date"].unique())
+    pos = {d: i for i, d in enumerate(dates)}
+    daily = p.pivot_table(index="date", columns="stock_id", values="fwd_ret_1")
+    out = []
+    for k, s in enumerate(starts):
+        end = starts[k + 1] if k + 1 < len(starts) else dates[-1]
+        x = p[p["date"] == s].dropna(subset=["pred_vol"]).set_index("stock_id")
+        if len(x) < 20 or s not in market_vol.index:
+            continue
+        iv = inverse_vol_weights(x["pred_vol"], len(x))
+        past = daily.iloc[max(0, pos[s] - 60) : pos[s]][x.index]
+        rho = np.nanmax([average_correlation(past.iloc[-20:]), average_correlation(past)])
+        sv = equicorr_vol(iv, x["pred_vol"], rho)
+        exposure = min(1.0, TARGET / sv) if np.isfinite(sv) and sv > 0 else 1.0
+        out.append((daily.iloc[pos[s] : pos[end]][x.index].fillna(0) @ iv) * exposure)
+    r = pd.concat(out)
+    return r, r.groupby(r.index.year).std() * np.sqrt(252)
 
 
 def main() -> None:
