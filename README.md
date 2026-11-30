@@ -22,7 +22,8 @@
 | `crates/data` | FinMind 客戶端、增量同步（`sync_log`）、額度用完時等待 |
 | `crates/features` | 含息還原、大盤特徵、個股面板、財報特徵、技術指標、風險推論、決策模型 |
 | `crates/app` | 應用層：風險報告、決策建議等計算，回傳結構化結果（可序列化成 JSON），給 CLI 與之後的 GUI／手機 app 共用 |
-| `apps/desktop` | 桌面版（Tauri 2）：今日風險、我的持股、紙上交易評估 |
+| `ui/` | 共用畫面（HTML／JS）：桌面版與網頁版 |
+| `apps/desktop` | 桌面版（Tauri 2）；同一個函式庫也可打包 Android |
 | `crates/cli` | `fincial` 指令（只負責排版；`risk`、`decide` 加 `--json` 輸出結構化結果） |
 | `ml/` | Python（只用於研究、驗證與一致性比對；日常使用不需要） |
 | `scripts/` | 每日更新與排程 |
@@ -175,25 +176,48 @@ Android（NDK r27c，aarch64、API 24 以上；2026-11-30 已可編譯，SQLite 
 scripts/build_android.sh          # NDK 位置：ANDROID_NDK_HOME（預設 ~/Android/android-ndk-r27c）
 ```
 
-## 桌面版（Tauri）
+## 桌面版與網頁版（同一套畫面）
 
-`apps/desktop`：三個分頁——今日風險（大盤狀態、高／低風險個股、查詢）、我的持股（權重、整體風險、波動急升與分散度提醒）、紙上交易評估。
-計算全部呼叫 `crates/app`（與 CLI 相同）；**只讀取資料、不寫入紙上交易紀錄**（那由 `fincial daily` 負責）。
-資料庫位置：環境變數 `FINCIAL_DB`，沒有時從目前目錄與執行檔目錄往上找 `data/fincial.db`。
+畫面在 `ui/`，桌面版（Tauri）與網頁版（`fincial serve`）共用；計算都呼叫 `crates/app`，與 CLI 相同。
+兩者都**只讀取資料、不寫入紙上交易紀錄**（那由 `fincial daily` 負責）。三個分頁：今日風險、我的持股、紙上交易評估。
+
+### 網頁版（電腦瀏覽器、iPhone）
 
 ```bash
-# Windows 版（在 WSL／Linux 交叉編譯，Windows 內建 WebView2）
-cd apps/desktop && cargo build --release --target x86_64-pc-windows-gnu
-# → apps/desktop/target/x86_64-pc-windows-gnu/release/fincial-desktop.exe
-
-# Linux 版需要系統函式庫
-sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev
-cd apps/desktop && cargo run --release
+fincial serve                                   # 只限本機：瀏覽器開 http://localhost:8787
+FINCIAL_WEB_PASSWORD='自訂密碼' fincial serve --bind 0.0.0.0:8787   # 讓同一個 Wi-Fi 的手機連線（必須設密碼）
 ```
 
+iPhone：Safari 開 `http://<電腦的區域網路 IP>:8787`，輸入密碼（使用者名稱隨意），再按「分享 → 加入主畫面」，之後就像 app 一樣全螢幕開啟。
+密碼以 HTTP Basic 傳送，只適合家用網路；**不要把這個埠開放到網際網路**（要在外面看，請用 Tailscale 這類私人網路）。
+
+WSL2 預設是 NAT 網路，手機連不到 WSL 裡的服務。建議改用鏡像網路（Windows 11 22H2 以上），一次設定：
+1. 在 Windows 的 `%UserProfile%\.wslconfig` 加入：
+   ```
+   [wsl2]
+   networkingMode=mirrored
+   ```
+2. 在 PowerShell 執行 `wsl --shutdown`（**會中斷 WSL 內正在執行的下載與排程**，請在沒有工作時做），再重新開啟 WSL。
+3. 以系統管理員身分在 PowerShell 允許這個埠：
+   ```
+   New-NetFirewallHyperVRule -Name fincial-web -DisplayName "fincial web" -Direction Inbound -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -Protocol TCP -LocalPorts 8787
+   ```
+
+### 桌面版（Tauri）
+
+```bash
+scripts/desktop.sh        # WSL／Linux 視窗，直接讀取 data/fincial.db（第一次需安裝系統函式庫，腳本會提示）
+```
+
+Windows 原生版：`cd apps/desktop && cargo build --release --target x86_64-pc-windows-gnu`（或從 GitHub Actions 的 `fincial-windows` 下載）。
+資料庫位置：環境變數 `FINCIAL_DB`，沒有時從目前目錄與執行檔目錄往上找 `data/fincial.db`，再找 App 資料目錄。
+資料庫在 WSL 裡時，Windows 版不要透過 `\\wsl$` 開啟（WAL 模式在網路檔案系統上不安全），請改用網頁版或 WSL 視窗版。
 本機以 mingw 交叉編譯桌面版時請用 `--release`（桌面版同時是手機版的函式庫，除錯版匯出的符號超過 Windows DLL 的 65,535 上限；GitHub Actions 用 MSVC 不受影響）。
-2026-11-30 已在 Windows 實際執行三個分頁，數字與 CLI 相同。`apps/desktop` 是獨立的 Cargo workspace，主專案的測試與 Windows／Android 檢查不需要 GUI 函式庫。
-Android app（Tauri mobile）另需 JDK 與 Android SDK，尚未設定。
+
+### 手機 app
+
+- Android：`cd apps/desktop && cargo tauri android build --apk --target aarch64`（需 JDK 17、Android SDK、NDK；2026-11-30 已可打包，未在實機測試）。
+- iOS：原生 app 需要 Mac（Xcode）與 Apple 簽章；目前以網頁版加入主畫面替代。
 
 ## 測試
 

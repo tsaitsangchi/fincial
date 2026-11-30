@@ -2,8 +2,15 @@
 <html lang="zh-Hant">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>fincial 風險工具</title>
+  <meta name="theme-color" content="#0f5e6e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="fincial">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="manifest" href="manifest.webmanifest">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -42,11 +49,11 @@
       <div class="grid2">
         <div class="card">
           <h2>高風險 10 檔 <span class="muted small">容易暴漲暴跌：部位要小、避免放空</span></h2>
-          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>產業</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="high"></tbody></table>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="high"></tbody></table>
         </div>
         <div class="card">
           <h2>低風險 10 檔</h2>
-          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>產業</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="low"></tbody></table>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="low"></tbody></table>
         </div>
       </div>
 
@@ -55,7 +62,7 @@
           <h2>查詢個股</h2>
           <input id="search" type="search" placeholder="代號或名稱，例如 2330 或 台積電" autocomplete="off">
         </div>
-        <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>產業</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="found"></tbody></table>
+        <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="found"></tbody></table>
         <p class="muted small">極端漲跌 = 未來 20 日超額報酬落在前後 10%（基準 10%）；高風險股大漲與大跌的機率都高，不代表方向。</p>
       </div>
     </section>

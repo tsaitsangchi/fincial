@@ -4,6 +4,7 @@ mod daily;
 mod decide;
 mod evaluate;
 mod risk;
+mod serve;
 mod stocks;
 mod train;
 
@@ -124,6 +125,15 @@ enum Command {
         /// 不從 FinMind 同步（只用已有資料重算）
         #[arg(long)]
         skip_sync: bool,
+    },
+    /// 網頁版（iPhone／任何瀏覽器）：唯讀的今日風險、持股建議、紙上交易評估
+    Serve {
+        /// 監聽位址；給區域網路上的手機用時設為 0.0.0.0:8787（需要密碼）
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: String,
+        /// 網頁密碼（綁定在本機以外的位址時必填）
+        #[arg(long, env = "FINCIAL_WEB_PASSWORD", hide_env_values = true)]
+        password: Option<String>,
     },
     /// 備份資料庫：產生一致的快照、檢查完整性，只保留最近幾份（可在同步進行中執行）
     Backup {
@@ -251,6 +261,7 @@ async fn main() -> Result<()> {
             let dir = dir.unwrap_or_else(|| daily::data_dir(&cli.db).join("backups"));
             backup(&store, &dir, keep)?
         }
+        Command::Serve { bind, password } => serve::run(serve::Config { db: cli.db.clone(), password }, &bind)?,
         Command::Evaluate { json } => evaluate::report(&store, json)?,
         Command::Train { dry_run, out } => train::run(&mut store, dry_run, out.as_deref())?,
         Command::Daily { python, holdings, target_vol, skip_sync } => {

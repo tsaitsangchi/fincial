@@ -10,6 +10,8 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 fincial-app = { version = "0.1.0", path = "../app" }
 fincial-core = { version = "0.1.0", path = "../core" }
 serde_json = "1.0.154"
+serde = { version = "1.0.229", features = ["derive"] }
+tiny_http = "0.12.0"
 fincial-data = { version = "0.1.0", path = "../data" }
 fincial-features = { version = "0.1.0", path = "../features" }
 fincial-storage = { version = "0.1.0", path = "../storage" }

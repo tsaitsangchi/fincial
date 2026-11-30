@@ -6,7 +6,19 @@ window.addEventListener("error", (e) => uiLog(`error: ${e.message} @ ${e.filenam
 window.addEventListener("unhandledrejection", (e) => uiLog(`unhandled: ${e.reason}`));
 uiLog(`load ${location.href}`);
 
-const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+// 桌面版（Tauri）直接呼叫 Rust；網頁版（fincial serve）改用 HTTP，同一套畫面
+const invoke = window.__TAURI__
+  ? (cmd, args) => window.__TAURI__.core.invoke(cmd, args)
+  : async (cmd, args) => {
+      const res = await fetch(`api/${cmd}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(args ?? {}),
+      });
+      const text = await res.text();
+      if (!res.ok) throw text || `HTTP ${res.status}`;
+      return JSON.parse(text);
+    };
 const $ = (id) => document.getElementById(id);
 const pct = (x, digits = 0) => (x == null || Number.isNaN(x) ? "—" : `${(x * 100).toFixed(digits)}%`);
 const num = (x, digits = 3, sign = false) =>
@@ -36,7 +48,7 @@ function cell(text, cls) {
 
 function stockRow(s) {
   const tr = document.createElement("tr");
-  tr.append(cell(s.stock_id), cell(s.name), cell(s.industry), cell(pct(s.pred_vol), "num"), cell(pct(s.p_extreme), "num"));
+  tr.append(cell(s.stock_id), cell(s.name), cell(s.industry, "industry"), cell(pct(s.pred_vol), "num"), cell(pct(s.p_extreme), "num"));
   return tr;
 }
 
