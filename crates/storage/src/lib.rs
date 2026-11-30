@@ -85,6 +85,8 @@ pub trait RiskStorage: Storage {
     /// 某版本（`None` = 最新建立的版本）的全部模型。
     fn risk_models(&self, version: Option<&str>) -> Result<Vec<RiskModelRow>>;
     fn upsert_risk_predictions(&mut self, rows: &[RiskPrediction]) -> Result<usize>;
+    /// 某個範圍（market／stock）、版本名稱以 `version_prefix` 開頭的最近預測日期。
+    fn last_prediction_date(&self, scope: &str, version_prefix: &str) -> Result<Option<NaiveDate>>;
     /// 個股面板最新的日期。
     fn latest_panel_date(&self) -> Result<Option<NaiveDate>>;
     /// 某一天的個股面板：欄位名稱（不含 date、stock_id、industry）與各列。

@@ -12,10 +12,36 @@ use fincial_storage::{RiskStorage, SqliteStorage, Storage};
 const STALE_DAYS: i64 = 35;
 const TOP: usize = 10;
 
-pub fn report(store: &mut SqliteStorage, version: Option<&str>) -> Result<()> {
+/// 每日風險報告。`date` 指定某個交易日（預設為最新）；`catch_up` 會先補上次預測之後
+/// 漏掉的交易日（只寫入紀錄，不印出），最後印出最新一天的報告。
+pub fn report(store: &mut SqliteStorage, version: Option<&str>, date: Option<NaiveDate>, catch_up: bool) -> Result<()> {
     let models = RiskModels::from_rows(&store.risk_models(version)?).map_err(anyhow::Error::msg)?;
+    let calendar: Vec<NaiveDate> = store.daily_bars("TAIEX", None, None)?.iter().map(|b| b.date).collect();
+    let latest_panel = store.latest_panel_date()?.context("沒有個股面板，請先執行：fincial stock-features")?;
+    let target = match date {
+        Some(d) if calendar.contains(&d) => d,
+        Some(d) => bail!("{d} 不是交易日或沒有加權指數資料"),
+        None => *calendar.last().context("沒有加權指數資料")?,
+    };
 
-    let market_date = store.daily_bars("TAIEX", None, None)?.last().map(|b| b.date).context("沒有加權指數資料")?;
+    if catch_up {
+        let last = store.last_prediction_date("market", "risk-v1-2")?;
+        let missed: Vec<NaiveDate> = calendar
+            .iter()
+            .copied()
+            .filter(|d| last.is_some_and(|l| *d > l) && *d < target && *d <= latest_panel)
+            .collect();
+        for d in &missed {
+            run(store, &models, *d, *d, false)?;
+        }
+        if !missed.is_empty() {
+            println!("補上漏掉的 {} 個交易日：{} ~ {}", missed.len(), missed[0], missed[missed.len() - 1]);
+        }
+    }
+    run(store, &models, target, target.min(latest_panel), true)
+}
+
+fn run(store: &mut SqliteStorage, models: &RiskModels, market_date: NaiveDate, panel_date: NaiveDate, show: bool) -> Result<()> {
     let features: HashMap<String, f64> = store
         .feature_values(fincial_features::FEATURE_SET, Some(market_date), Some(market_date))?
         .into_iter()
@@ -24,15 +50,19 @@ pub fn report(store: &mut SqliteStorage, version: Option<&str>) -> Result<()> {
     if features.is_empty() {
         bail!("{market_date} 沒有大盤特徵，請先執行：fincial market-features");
     }
-    let market = risk::market_risk(&models, &features).map_err(anyhow::Error::msg)?;
+    let market = risk::market_risk(models, &features).map_err(anyhow::Error::msg)?;
 
-    let panel_date = store.latest_panel_date()?.context("沒有個股面板，請先執行：fincial stock-features")?;
     let (columns, rows) = store.stock_panel_on(panel_date)?;
-    let stocks = risk::stock_risk(&models, &columns, &rows).map_err(anyhow::Error::msg)?;
-    let names: HashMap<String, String> = store.securities()?.into_iter().map(|s| (s.stock_id, s.name)).collect();
+    if rows.is_empty() {
+        bail!("{panel_date} 沒有個股面板資料");
+    }
+    let stocks = risk::stock_risk(models, &columns, &rows).map_err(anyhow::Error::msg)?;
 
     save(store, &models.version, market_date, &market, panel_date, &stocks)?;
-    print(&models, market_date, &market, panel_date, &stocks, &names);
+    if show {
+        let names: HashMap<String, String> = store.securities()?.into_iter().map(|s| (s.stock_id, s.name)).collect();
+        print(models, market_date, &market, panel_date, &stocks, &names);
+    }
     Ok(())
 }
 

@@ -68,6 +68,12 @@ enum Command {
         /// 使用指定的模型版本（預設為最新訓練的版本）
         #[arg(long)]
         model_version: Option<String>,
+        /// 指定交易日（預設為最新一天）
+        #[arg(long)]
+        date: Option<NaiveDate>,
+        /// 先補上次預測之後漏掉的交易日（每日排程用）
+        #[arg(long)]
+        catch_up: bool,
     },
     /// 決策建議（不預測方向）：分散程度、每檔權重、整體風險與建議持股比例
     Decide {
@@ -177,7 +183,7 @@ async fn main() -> Result<()> {
         }
         Command::Universe { size, pool, window } => stocks::build_universe(&mut store, size, pool, window)?,
         Command::StockFeatures => stocks::build_stock_panel(&mut store)?,
-        Command::Risk { model_version } => risk::report(&mut store, model_version.as_deref())?,
+        Command::Risk { model_version, date, catch_up } => risk::report(&mut store, model_version.as_deref(), date, catch_up)?,
         Command::Decide { target_vol, holdings } => decide::report(&store, target_vol, &holdings)?,
         Command::MarketFeatures { horizons, csv } => market_features(&mut store, &horizons, csv.as_deref())?,
         Command::Series { filter } => {

@@ -59,6 +59,18 @@ impl RiskStorage for SqliteStorage {
         Ok(rows.len())
     }
 
+    fn last_prediction_date(&self, scope: &str, version_prefix: &str) -> Result<Option<NaiveDate>> {
+        let d: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT MAX(date) FROM risk_predictions WHERE scope = ?1 AND substr(model_version, 1, length(?2)) = ?2",
+                params![scope, version_prefix],
+                |r| r.get(0),
+            )
+            .map_err(backend)?;
+        d.map(|s| parse_date(&s)).transpose()
+    }
+
     fn latest_panel_date(&self) -> Result<Option<NaiveDate>> {
         let exists: bool = self
             .conn

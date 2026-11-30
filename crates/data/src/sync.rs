@@ -198,6 +198,20 @@ impl StockDataset {
         }
     }
 
+    /// 上次資料日期距今少於這麼多天就不請求（低頻資料節省額度）。
+    ///
+    /// - 月營收：同步紀錄是「營收月份的次月 1 日」，下一筆在 30 天後才可能出現
+    /// - 減資：很少發生，每週檢查一次
+    /// - 一般序列：依各自設定（季報 121 天、股利政策與暫停融券 25 天）
+    pub fn min_gap_days(self) -> i64 {
+        match self {
+            StockDataset::Revenue => 30,
+            StockDataset::CapitalReduction => 7,
+            StockDataset::Series(spec) => spec.min_gap_days,
+            _ => 0,
+        }
+    }
+
     pub fn from_key(key: &str) -> Option<Self> {
         [StockDataset::Price].into_iter().chain(Self::DETAIL).find(|d| d.key() == key)
     }
@@ -251,10 +265,10 @@ pub async fn sync_stock_dataset(
     {
         return Ok(SyncReport::up_to_date(dataset, stock_id, Some(last)));
     }
-    // 低頻資料（季報、股利政策）：距上次資料日期太近時不請求
-    if let (StockDataset::Series(spec), Some(last)) = (ds, last)
-        && spec.min_gap_days > 0
-        && (today - last).num_days() < spec.min_gap_days
+    // 低頻資料（月營收、減資、季報、股利政策）：距上次資料日期太近時不請求
+    if let Some(last) = last
+        && ds.min_gap_days() > 0
+        && (today - last).num_days() < ds.min_gap_days()
     {
         return Ok(SyncReport::up_to_date(dataset, stock_id, Some(last)));
     }
@@ -368,5 +382,14 @@ mod tests {
     #[test]
     fn already_up_to_date_makes_no_request() {
         assert_eq!(next_range(Some(d("2026-11-26")), d("2000-01-01"), d("2026-11-26")), None);
+    }
+
+    #[test]
+    fn low_frequency_gaps() {
+        assert_eq!(StockDataset::Revenue.min_gap_days(), 30);
+        assert_eq!(StockDataset::CapitalReduction.min_gap_days(), 7);
+        assert_eq!(StockDataset::Price.min_gap_days(), 0);
+        assert_eq!(StockDataset::Series(&stock_series::FINANCIALS).min_gap_days(), 121);
+        assert_eq!(StockDataset::Series(&stock_series::LENDING).min_gap_days(), 0);
     }
 }
