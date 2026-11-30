@@ -1,0 +1,102 @@
+//! fincial 桌面版：以 Tauri 顯示風險報告與持股建議。
+//!
+//! 計算全部在 `fincial_app`（與 CLI 相同）；這裡只負責找到資料庫、把結果交給畫面。
+//! 檢視報告**不寫入**紙上交易紀錄（那由 `fincial daily` 負責）。
+//!
+//! 資料庫位置（依序）：環境變數 `FINCIAL_DB`；從目前目錄與執行檔目錄往上找 `data/fincial.db`；
+//! App 的資料目錄（手機上只有這個位置可用）下的 `fincial.db`。
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use fincial_app::{DecisionReport, RiskReport, VersionEvaluation};
+use fincial_storage::SqliteStorage;
+use serde::Serialize;
+
+fn find_db() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("FINCIAL_DB") {
+        let p = PathBuf::from(p);
+        return if p.exists() { Ok(p) } else { Err(format!("FINCIAL_DB 指定的資料庫不存在：{}", p.display())) };
+    }
+    let starts: Vec<PathBuf> = [std::env::current_dir().ok(), std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))]
+        .into_iter()
+        .flatten()
+        .collect();
+    for start in &starts {
+        for dir in start.ancestors() {
+            let candidate = dir.join("data").join("fincial.db");
+            if candidate.exists() {
+                return Ok(candidate);
+            }
+        }
+    }
+    match APP_DATA_DB.get() {
+        Some(p) if p.exists() => Ok(p.clone()),
+        Some(p) => Err(format!("找不到資料庫：請把 fincial.db 放到 {}，或設定環境變數 FINCIAL_DB", p.display())),
+        None => Err("找不到資料庫 data/fincial.db：請設定環境變數 FINCIAL_DB，或從專案目錄啟動".into()),
+    }
+}
+
+/// App 資料目錄下的資料庫位置（啟動時設定）。
+static APP_DATA_DB: OnceLock<PathBuf> = OnceLock::new();
+
+fn open() -> Result<SqliteStorage, String> {
+    let path = find_db()?;
+    SqliteStorage::open(&path).map_err(|e| format!("無法開啟資料庫 {}：{e}", path.display()))
+}
+
+/// 在背景執行緒執行資料庫工作，避免畫面卡住。
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| format!("背景工作失敗：{e}"))?
+}
+
+#[derive(Serialize)]
+struct Info {
+    db: String,
+    version: String,
+}
+
+#[tauri::command]
+async fn info() -> Result<Info, String> {
+    blocking(|| Ok(Info { db: find_db()?.display().to_string(), version: env!("CARGO_PKG_VERSION").into() })).await
+}
+
+#[tauri::command]
+async fn risk() -> Result<RiskReport, String> {
+    blocking(|| fincial_app::latest_risk(&open()?).map_err(|e| format!("{e:#}"))).await
+}
+
+#[tauri::command]
+async fn decision(holdings: Vec<String>, target_vol: f64) -> Result<DecisionReport, String> {
+    blocking(move || {
+        let holdings: Vec<String> = holdings.into_iter().map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect();
+        fincial_app::decision_report(&open()?, target_vol, &holdings).map_err(|e| format!("{e:#}"))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn evaluation() -> Result<Vec<VersionEvaluation>, String> {
+    blocking(|| fincial_app::evaluate(&open()?).map_err(|e| format!("{e:#}"))).await
+}
+
+/// 前端的診斷訊息（錯誤、頁面載入）。
+#[tauri::command]
+fn ui_log(message: String) {
+    eprintln!("[ui] {message}");
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    use tauri::Manager;
+    tauri::Builder::default()
+        .setup(|app| {
+            if let Ok(dir) = app.path().app_data_dir() {
+                let _ = APP_DATA_DB.set(dir.join("fincial.db"));
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, ui_log])
+        .run(tauri::generate_context!())
+        .expect("無法啟動 fincial");
+}

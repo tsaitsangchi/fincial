@@ -191,6 +191,7 @@ sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appi
 cd apps/desktop && cargo run --release
 ```
 
+本機以 mingw 交叉編譯桌面版時請用 `--release`（桌面版同時是手機版的函式庫，除錯版匯出的符號超過 Windows DLL 的 65,535 上限；GitHub Actions 用 MSVC 不受影響）。
 2026-11-30 已在 Windows 實際執行三個分頁，數字與 CLI 相同。`apps/desktop` 是獨立的 Cargo workspace，主專案的測試與 Windows／Android 檢查不需要 GUI 函式庫。
 Android app（Tauri mobile）另需 JDK 與 Android SDK，尚未設定。
 

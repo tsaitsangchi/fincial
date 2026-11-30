@@ -14,7 +14,7 @@ jobs:
     name: 測試與 clippy（Linux）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -26,7 +26,7 @@ jobs:
     name: Windows 版（CLI 與桌面版）
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: ilammy/setup-nasm@v1
       - uses: Swatinem/rust-cache@v2
@@ -37,7 +37,7 @@ jobs:
       - run: cargo build --release -p fincial-cli
       - run: cargo build --release
         working-directory: apps/desktop
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: fincial-windows
           path: |
@@ -49,7 +49,7 @@ jobs:
     name: Android 編譯檢查（NDK）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
