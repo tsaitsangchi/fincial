@@ -64,6 +64,14 @@ def record(con, d: dict) -> int:
     return len(rows)
 
 
+def record_rows(con, rows: list[tuple]) -> int:
+    """直接記錄 (date, kind, id, horizon, p, base)；例如拐點燈號的預警機率。"""
+    con.executescript(SCHEMA)
+    con.executemany("INSERT OR IGNORE INTO prediction_log (date, kind, id, horizon, p, base) VALUES (?,?,?,?,?,?)", rows)
+    con.commit()
+    return len(rows)
+
+
 def resolve(con, raw: pd.DataFrame) -> int:
     """到期的預測補上結果。交易日曆用加權指數的日 K。"""
     con.executescript(SCHEMA)
@@ -91,7 +99,10 @@ def resolve(con, raw: pd.DataFrame) -> int:
         if i is None or i + r.horizon >= len(cal):
             continue
         end = cal[i + r.horizon]
-        if r.id == "TAIEX":
+        if r.id == "TAIEX" and "日內" in r.kind:  # 拐點燈號的預警：期間內任何一天的收盤（路徑）
+            path = [tclose[cal[k]] / tclose[r.date] - 1 for k in range(i + 1, i + r.horizon + 1)]
+            y = min(path) <= -0.08 if "跌" in r.kind else max(path) >= 0.08
+        elif r.id == "TAIEX":
             ret = tclose[end] / tclose[r.date] - 1
             y = ret > (0.03 if "大漲" in r.kind else 0) if "大跌" not in r.kind else ret < -0.05
         else:

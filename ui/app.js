@@ -770,10 +770,72 @@ function summaryCard(title, children) {
   return card;
 }
 
+// 拐點燈號：價量、乖離、波動三模組與預警（ml/turning_points.py）
+function turningCard(t) {
+  const card = document.createElement("div");
+  card.className = "card advice";
+  const h = document.createElement("h2");
+  const cls = { 綠燈: "Normal", 黃燈: "Elevated", 紅燈: "Extreme" }[t.light] ?? "";
+  h.append(document.createTextNode(`拐點燈號（${t.as_of}） `),
+    Object.assign(document.createElement("span"), { className: `badge ${cls}`, textContent: t.light }));
+  const pp = (k) => `${pct(t.today[k])}（平常 ${pct(t.bases[k])}）`;
+  const warnF = (k) => t.warnings?.[k] ? `；比歷史頻率準 ${pct(t.warnings[k]["可行機率"])}` : "";
+  const flags = Object.entries(t.flags ?? {}).filter(([, v]) => v).map(([k]) => k);
+  const z = t.z20;
+  const zText = Math.abs(z) < 1 ? "在合理範圍內" : Math.abs(z) < 2 ? (z > 0 ? "偏高" : "偏低") : (z > 0 ? "明顯偏高（漲太多）" : "明顯偏低（跌太多）");
+  const sw = t.swing ?? {};
+  const prev = sw["上一個 20% 轉折"];
+  const ext = sw["之後極值"];
+  const swingText = prev && ext
+    ? `${prev["日期"]} ${prev["型別"]} ${money(prev["指數"])} → ${ext["日期"]} ${prev["型別"] === "高點" ? "低點" : "高點"} ${money(ext["指數"])}`
+      + `（${signedPct(ext["指數"] / prev["指數"] - 1)}）；最新 ${money(sw["最新"])}（離${prev["型別"] === "高點" ? "低點" : "高點"} ${signedPct(sw["最新"] / ext["指數"] - 1)}）；`
+      + `${prev["型別"] === "高點" ? "漲到" : "跌到"} ${money(sw["確認反轉的價位（20%）"])} 確認反轉（20%）`
+    : "—";
+  const rm = t.reasonable_move ?? {};
+  const states = Object.entries(t.rule_states ?? {}).map(([k, v]) => `${k.split(" ")[0]} ${v > 0 ? "多" : "空"}`).join("、");
+  const pairs = [
+    ["燈號", `${t.light}：確認層（${t.rule}）判斷${t.base_state > 0 ? "多方" : "空方"}；`
+      + "綠燈 = 多方、黃燈 = 多方但轉空預警、紅燈 = 空方、藍燈 = 空方但轉多預警"],
+    ["預警", `20 日內跌 ≥ 8%：${pp("轉空預警")}${warnF("轉空預警（20 日內跌 ≥ 8%）")}｜20 日內漲 ≥ 8%：${pp("轉多預警")}${warnF("轉多預警（20 日內漲 ≥ 8%）")}`],
+    ["價量模組", `型態模型：低檔區 ${pp("型態低檔")}、高檔區 ${pp("型態高檔")}；今天的型態：${flags.length ? flags.join("、") : "無"}`],
+    ["乖離模組", `乖離（以合理波動計）${z >= 0 ? "+" : ""}${z.toFixed(2)}，${zText}；追多的回檔壓力 ${pp("回檔壓力")}、追空的反彈壓力 ${pp("反彈壓力")}`],
+    ["波動模組", `目前的合理波動：1 日 ±${money(rm["1 日"])} 點、5 日 ±${money(rm["5 日"])} 點、20 日 ±${money(rm["20 日"])} 點`],
+    ["三模組會議", `低檔區 ${pp("會議低檔")}、高檔區 ${pp("會議高檔")}`],
+    ["目前波段", swingText],
+    ["各規則現在的判斷", states],
+    ["對應的部位（你的設計）", `多方 0050、空方 00632R → 目前 ${t.holding}${t.show_history ? "" : "（這套切換未通過歷史檢驗，見下方）"}`],
+  ];
+  card.append(h, dl(pairs));
+  // 歷史檢驗
+  const box = document.createElement("details");
+  box.append(Object.assign(document.createElement("summary"), { textContent: "歷史檢驗（2012–2022，模型為樣本外；你的及格標準）" }));
+  const key = "2012–2022（主要檢驗）";
+  const ev = t.evaluation ?? {};
+  const bh = ev["一直持有 0050"]?.[key];
+  const g = (x) => (x?.["及格率"] == null ? "—" : `${pct(x["及格率"])}（${x["段數"]} 段；進場 ${pct(x["進場及格率"])}、出場 ${pct(x["出場及格率"])}）`);
+  const rows = Object.entries(ev).filter(([k]) => k !== "一直持有 0050").map(([k, v]) => {
+    const r = v[key];
+    return [[k], [g(r["及格（20% 波段）"])], [g(r["及格（10% 波段）"])],
+      [`${signedPct(r["0050／00632R"]["年化"])}／${pct(r["0050／00632R"]["最大回撤"])}`, "num"],
+      [`${signedPct(r["空方空手"]["年化"])}／${pct(r["空方空手"]["最大回撤"])}`, "num"]];
+  });
+  if (bh) rows.unshift([["一直持有 0050"], ["—"], ["—"], [`${signedPct(bh["年化"])}／${pct(bh["最大回撤"])}`, "num"], ["—", "num"]]);
+  box.append(simpleTable([["規則"], ["及格率（20% 波段）"], ["及格率（10% 波段）"], ["0050／00632R：年化／最大回撤", "num"], ["空方空手：年化／最大回撤", "num"]], rows),
+    Object.assign(document.createElement("p"), {
+      className: "muted small",
+      textContent: "及格 = 上漲段在谷底往上 20% 內進場、在山頂 80% 以上出場（下跌段反過來），而且要在下一段結束前出場。"
+        + "七個規則在 2012 年以來的 20% 波段都沒有及格；0050／00632R 切換都輸給一直持有 0050，空方改為空手則能把回撤減半以上。"
+        + "預警（20 日內跌或漲 ≥ 8%）比歷史頻率準，是目前可靠的部分。燈號是模型的判斷與機率，不是投資建議。",
+    }));
+  card.append(box);
+  return card;
+}
+
 async function loadSummary() {
-  const [a, w] = await Promise.all([invoke("advice"), invoke("warrants").catch(() => ({}))]);
+  const [a, w, tp] = await Promise.all([invoke("advice"), invoke("warrants").catch(() => ({})), invoke("turning").catch(() => ({}))]);
   $("summary-asof").textContent = a.as_of ? `資料到 ${a.as_of}${w.as_of ? `；權證報價 ${w.as_of}` : ""}` : "";
   const cards = [];
+  if (tp?.light) cards.push(turningCard(tp));
   const d = a.direction;
   if (d) {
     const rows = Object.entries(d.market).map(([days, m]) => [[`大盤 ${days} 日上漲`], [pct(m.up), "num"], [pct(m.base), "num"],

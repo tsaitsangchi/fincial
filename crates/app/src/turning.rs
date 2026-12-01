@@ -1,0 +1,27 @@
+//! 拐點燈號：讀取資料庫旁的 `turning_points.json`（由 `ml/turning_points.py` 產生），原樣交給前端顯示。
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+pub const TURNING_FILE: &str = "turning_points.json";
+
+/// 檔案不存在時回傳 `{}`。
+pub fn turning(path: &Path) -> Result<serde_json::Value> {
+    if !path.exists() {
+        return Ok(serde_json::json!({}));
+    }
+    let text = std::fs::read_to_string(path).with_context(|| format!("無法讀取 {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("{} 格式錯誤", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_is_empty_object() {
+        let v = turning(Path::new("/nonexistent/turning_points.json")).unwrap();
+        assert!(v.as_object().is_some_and(serde_json::Map::is_empty));
+    }
+}

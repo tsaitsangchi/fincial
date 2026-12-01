@@ -4,6 +4,7 @@
 
 pub mod advice;
 pub mod health;
+pub mod turning;
 pub mod warrants;
 pub mod data;
 pub mod decision;
@@ -27,6 +28,7 @@ pub fn last_close(store: &fincial_storage::SqliteStorage, stock_id: &str, on_or_
 
 pub use advice::{ADVICE_FILE, AdviceReport, advice};
 pub use health::{Health, STATUS_FILE, health};
+pub use turning::{TURNING_FILE, turning};
 pub use warrants::{WARRANTS_FILE, warrants};
 pub use decision::{DecisionReport, decision_report};
 pub use evaluate::{VersionEvaluation, evaluate};
