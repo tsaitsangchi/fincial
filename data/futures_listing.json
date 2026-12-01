@@ -1,0 +1,1522 @@
+{
+ "1101": {
+  "code": "DFF",
+  "first_date": "before-2015"
+ },
+ "1102": {
+  "code": "DYF",
+  "first_date": "before-2015"
+ },
+ "1103": {
+  "code": "KQF",
+  "first_date": null
+ },
+ "1201": {
+  "code": "KRF",
+  "first_date": "before-2015"
+ },
+ "1210": {
+  "code": "DZF",
+  "first_date": "before-2015"
+ },
+ "1216": {
+  "code": "CQF",
+  "first_date": "before-2015"
+ },
+ "1227": {
+  "code": "EAF",
+  "first_date": "before-2015"
+ },
+ "1229": {
+  "code": "EBF",
+  "first_date": null
+ },
+ "1301": {
+  "code": "CFF",
+  "first_date": "before-2015"
+ },
+ "1303": {
+  "code": "CAF",
+  "first_date": "before-2015"
+ },
+ "1304": {
+  "code": "ECF",
+  "first_date": "before-2015"
+ },
+ "1308": {
+  "code": "EDF",
+  "first_date": "before-2015"
+ },
+ "1312": {
+  "code": "EEF",
+  "first_date": "before-2015"
+ },
+ "1313": {
+  "code": "EFF",
+  "first_date": "before-2015"
+ },
+ "1314": {
+  "code": "EGF",
+  "first_date": "before-2015"
+ },
+ "1319": {
+  "code": "EHF",
+  "first_date": "before-2015"
+ },
+ "1326": {
+  "code": "DGF",
+  "first_date": "before-2015"
+ },
+ "1402": {
+  "code": "CRF",
+  "first_date": "before-2015"
+ },
+ "1409": {
+  "code": "EIF",
+  "first_date": "before-2015"
+ },
+ "1419": {
+  "code": "EJF",
+  "first_date": null
+ },
+ "1440": {
+  "code": "EKF",
+  "first_date": "before-2015"
+ },
+ "1444": {
+  "code": "ELF",
+  "first_date": "before-2015"
+ },
+ "1447": {
+  "code": "MFF",
+  "first_date": "before-2015"
+ },
+ "1451": {
+  "code": "MGF",
+  "first_date": "before-2015"
+ },
+ "1476": {
+  "code": "LWF",
+  "first_date": "before-2015"
+ },
+ "1477": {
+  "code": "KSF",
+  "first_date": "before-2015"
+ },
+ "1503": {
+  "code": "UAF",
+  "first_date": "2024-11-19"
+ },
+ "1504": {
+  "code": "EMF",
+  "first_date": "before-2015"
+ },
+ "1507": {
+  "code": "ENF",
+  "first_date": "before-2015"
+ },
+ "1513": {
+  "code": "SDF",
+  "first_date": "2024-02-01"
+ },
+ "1519": {
+  "code": "VMF",
+  "first_date": "2026-08-12"
+ },
+ "1532": {
+  "code": "MHF",
+  "first_date": "before-2015"
+ },
+ "1536": {
+  "code": "ORF",
+  "first_date": "2017-11-01"
+ },
+ "1560": {
+  "code": "EOF",
+  "first_date": "2026-02-02"
+ },
+ "1565": {
+  "code": "MYF",
+  "first_date": "before-2015"
+ },
+ "1590": {
+  "code": "EPF",
+  "first_date": "before-2015"
+ },
+ "1605": {
+  "code": "CSF",
+  "first_date": "before-2015"
+ },
+ "1608": {
+  "code": "VAF",
+  "first_date": "2025-11-03"
+ },
+ "1609": {
+  "code": "RJF",
+  "first_date": "2023-05-04"
+ },
+ "1611": {
+  "code": "EQF",
+  "first_date": null
+ },
+ "1702": {
+  "code": "ERF",
+  "first_date": "before-2015"
+ },
+ "1704": {
+  "code": "ESF",
+  "first_date": "before-2015"
+ },
+ "1707": {
+  "code": "MAF",
+  "first_date": "before-2015"
+ },
+ "1710": {
+  "code": "EUF",
+  "first_date": "before-2015"
+ },
+ "1711": {
+  "code": "EVF",
+  "first_date": "before-2015"
+ },
+ "1714": {
+  "code": "EWF",
+  "first_date": "before-2015"
+ },
+ "1717": {
+  "code": "QOF",
+  "first_date": "2021-08-02"
+ },
+ "1718": {
+  "code": "EYF",
+  "first_date": "before-2015"
+ },
+ "1722": {
+  "code": "EZF",
+  "first_date": "before-2015"
+ },
+ "1723": {
+  "code": "FAF",
+  "first_date": "before-2015"
+ },
+ "1736": {
+  "code": "KTF",
+  "first_date": "before-2015"
+ },
+ "1785": {
+  "code": "MZF",
+  "first_date": "before-2015"
+ },
+ "1789": {
+  "code": "LPF",
+  "first_date": "before-2015"
+ },
+ "1795": {
+  "code": "SAF",
+  "first_date": "2023-11-01"
+ },
+ "1802": {
+  "code": "KUF",
+  "first_date": "2021-08-02"
+ },
+ "1904": {
+  "code": "QPF",
+  "first_date": "2021-08-03"
+ },
+ "1905": {
+  "code": "SBF",
+  "first_date": "2023-11-02"
+ },
+ "1907": {
+  "code": "QKF",
+  "first_date": "2021-05-03"
+ },
+ "1909": {
+  "code": "OSF",
+  "first_date": "2017-11-01"
+ },
+ "2002": {
+  "code": "CBF",
+  "first_date": "before-2015"
+ },
+ "2006": {
+  "code": "FBF",
+  "first_date": "before-2015"
+ },
+ "2014": {
+  "code": "FCF",
+  "first_date": "2022-02-08"
+ },
+ "2015": {
+  "code": "FDF",
+  "first_date": null
+ },
+ "2027": {
+  "code": "FEF",
+  "first_date": "2018-11-01"
+ },
+ "2049": {
+  "code": "FFF",
+  "first_date": "before-2015"
+ },
+ "2059": {
+  "code": "FGF",
+  "first_date": "before-2015"
+ },
+ "2062": {
+  "code": "MIF",
+  "first_date": "before-2015"
+ },
+ "2101": {
+  "code": "FHF",
+  "first_date": "before-2015"
+ },
+ "2103": {
+  "code": "FIF",
+  "first_date": null
+ },
+ "2105": {
+  "code": "FKF",
+  "first_date": "before-2015"
+ },
+ "2106": {
+  "code": "FLF",
+  "first_date": "before-2015"
+ },
+ "2107": {
+  "code": "FMF",
+  "first_date": "before-2015"
+ },
+ "2201": {
+  "code": "FNF",
+  "first_date": "before-2015"
+ },
+ "2204": {
+  "code": "FOF",
+  "first_date": null
+ },
+ "2208": {
+  "code": "KVF",
+  "first_date": null
+ },
+ "2231": {
+  "code": "ODF",
+  "first_date": "2015-05-12"
+ },
+ "2301": {
+  "code": "FQF",
+  "first_date": "before-2015"
+ },
+ "2303": {
+  "code": "CCF",
+  "first_date": "before-2015"
+ },
+ "2308": {
+  "code": "FRF",
+  "first_date": "before-2015"
+ },
+ "2311": {
+  "code": "CTF",
+  "first_date": "before-2015"
+ },
+ "2312": {
+  "code": "FSF",
+  "first_date": "2023-11-01"
+ },
+ "2313": {
+  "code": "FTF",
+  "first_date": "before-2015"
+ },
+ "2317": {
+  "code": "DHF",
+  "first_date": "before-2015"
+ },
+ "2323": {
+  "code": "CUF",
+  "first_date": "before-2015"
+ },
+ "2324": {
+  "code": "CGF",
+  "first_date": "before-2015"
+ },
+ "2325": {
+  "code": "CVF",
+  "first_date": "before-2015"
+ },
+ "2328": {
+  "code": "KWF",
+  "first_date": "before-2015"
+ },
+ "2329": {
+  "code": "UXF",
+  "first_date": "2025-08-01"
+ },
+ "2330": {
+  "code": "CDF",
+  "first_date": "before-2015"
+ },
+ "2331": {
+  "code": "FVF",
+  "first_date": "before-2015"
+ },
+ "2332": {
+  "code": "FWF",
+  "first_date": "before-2015"
+ },
+ "2337": {
+  "code": "DIF",
+  "first_date": "2019-01-25"
+ },
+ "2338": {
+  "code": "QVF",
+  "first_date": "2022-04-27"
+ },
+ "2340": {
+  "code": "FYF",
+  "first_date": "before-2015"
+ },
+ "2344": {
+  "code": "FZF",
+  "first_date": "2017-08-07"
+ },
+ "2345": {
+  "code": "OPF",
+  "first_date": "2017-08-07"
+ },
+ "2347": {
+  "code": "GAF",
+  "first_date": "before-2015"
+ },
+ "2352": {
+  "code": "CWF",
+  "first_date": "2017-08-07"
+ },
+ "2353": {
+  "code": "DSF",
+  "first_date": "before-2015"
+ },
+ "2354": {
+  "code": "GCF",
+  "first_date": "before-2015"
+ },
+ "2355": {
+  "code": "MBF",
+  "first_date": "before-2015"
+ },
+ "2356": {
+  "code": "LQF",
+  "first_date": "before-2015"
+ },
+ "2357": {
+  "code": "DJF",
+  "first_date": "before-2015"
+ },
+ "2360": {
+  "code": "MJF",
+  "first_date": "before-2015"
+ },
+ "2362": {
+  "code": "GEF",
+  "first_date": "before-2015"
+ },
+ "2363": {
+  "code": "GFF",
+  "first_date": null
+ },
+ "2367": {
+  "code": "VBF",
+  "first_date": "2025-11-03"
+ },
+ "2368": {
+  "code": "RKF",
+  "first_date": "2023-05-04"
+ },
+ "2371": {
+  "code": "CXF",
+  "first_date": "before-2015"
+ },
+ "2373": {
+  "code": "KXF",
+  "first_date": null
+ },
+ "2374": {
+  "code": "GGF",
+  "first_date": "before-2015"
+ },
+ "2376": {
+  "code": "GHF",
+  "first_date": "before-2015"
+ },
+ "2377": {
+  "code": "GIF",
+  "first_date": "before-2015"
+ },
+ "2379": {
+  "code": "GJF",
+  "first_date": "before-2015"
+ },
+ "2382": {
+  "code": "DKF",
+  "first_date": "before-2015"
+ },
+ "2383": {
+  "code": "PJF",
+  "first_date": "2019-04-25"
+ },
+ "2384": {
+  "code": "DTF",
+  "first_date": null
+ },
+ "2385": {
+  "code": "GKF",
+  "first_date": "before-2015"
+ },
+ "2388": {
+  "code": "QWF",
+  "first_date": "2022-04-29"
+ },
+ "2392": {
+  "code": "GLF",
+  "first_date": "before-2015"
+ },
+ "2393": {
+  "code": "GMF",
+  "first_date": "before-2015"
+ },
+ "2395": {
+  "code": "VIF",
+  "first_date": "2026-05-04"
+ },
+ "2401": {
+  "code": "GNF",
+  "first_date": "before-2015"
+ },
+ "2404": {
+  "code": "GOF",
+  "first_date": "before-2015"
+ },
+ "2406": {
+  "code": "GPF",
+  "first_date": "before-2015"
+ },
+ "2408": {
+  "code": "CYF",
+  "first_date": "2017-08-08"
+ },
+ "2409": {
+  "code": "CHF",
+  "first_date": "before-2015"
+ },
+ "2412": {
+  "code": "DLF",
+  "first_date": "before-2015"
+ },
+ "2421": {
+  "code": "VCF",
+  "first_date": "2025-11-03"
+ },
+ "2430": {
+  "code": "GQF",
+  "first_date": "before-2015"
+ },
+ "2439": {
+  "code": "MKF",
+  "first_date": "before-2015"
+ },
+ "2441": {
+  "code": "QTF",
+  "first_date": "2021-11-04"
+ },
+ "2448": {
+  "code": "DUF",
+  "first_date": "before-2015"
+ },
+ "2449": {
+  "code": "GRF",
+  "first_date": "before-2015"
+ },
+ "2450": {
+  "code": "GSF",
+  "first_date": "before-2015"
+ },
+ "2454": {
+  "code": "DVF",
+  "first_date": "before-2015"
+ },
+ "2455": {
+  "code": "GUF",
+  "first_date": "before-2015"
+ },
+ "2457": {
+  "code": "GVF",
+  "first_date": "2024-02-01"
+ },
+ "2458": {
+  "code": "GWF",
+  "first_date": "before-2015"
+ },
+ "2474": {
+  "code": "GXF",
+  "first_date": "before-2015"
+ },
+ "2481": {
+  "code": "GYF",
+  "first_date": "2022-11-02"
+ },
+ "2485": {
+  "code": "GZF",
+  "first_date": "before-2015"
+ },
+ "2486": {
+  "code": "UTF",
+  "first_date": "2025-05-05"
+ },
+ "2489": {
+  "code": "HAF",
+  "first_date": "before-2015"
+ },
+ "2492": {
+  "code": "HBF",
+  "first_date": "2018-05-02"
+ },
+ "2495": {
+  "code": "KYF",
+  "first_date": null
+ },
+ "2498": {
+  "code": "HCF",
+  "first_date": "before-2015"
+ },
+ "2499": {
+  "code": "HDF",
+  "first_date": "before-2015"
+ },
+ "2501": {
+  "code": "HEF",
+  "first_date": "before-2015"
+ },
+ "2504": {
+  "code": "HFF",
+  "first_date": "before-2015"
+ },
+ "2511": {
+  "code": "HGF",
+  "first_date": "before-2015"
+ },
+ "2515": {
+  "code": "HHF",
+  "first_date": "before-2015"
+ },
+ "2520": {
+  "code": "HIF",
+  "first_date": "before-2015"
+ },
+ "2534": {
+  "code": "HJF",
+  "first_date": "before-2015"
+ },
+ "2536": {
+  "code": "HKF",
+  "first_date": null
+ },
+ "2542": {
+  "code": "HLF",
+  "first_date": "before-2015"
+ },
+ "2545": {
+  "code": "HMF",
+  "first_date": "before-2015"
+ },
+ "2547": {
+  "code": "HNF",
+  "first_date": "before-2015"
+ },
+ "2548": {
+  "code": "HOF",
+  "first_date": "before-2015"
+ },
+ "2601": {
+  "code": "HPF",
+  "first_date": "before-2015"
+ },
+ "2603": {
+  "code": "CZF",
+  "first_date": "before-2015"
+ },
+ "2605": {
+  "code": "HQF",
+  "first_date": "2022-04-27"
+ },
+ "2606": {
+  "code": "QCF",
+  "first_date": "2021-02-01"
+ },
+ "2607": {
+  "code": "HRF",
+  "first_date": "before-2015"
+ },
+ "2609": {
+  "code": "DAF",
+  "first_date": "before-2015"
+ },
+ "2610": {
+  "code": "DBF",
+  "first_date": "2022-08-01"
+ },
+ "2615": {
+  "code": "QXF",
+  "first_date": "2022-04-27"
+ },
+ "2618": {
+  "code": "HSF",
+  "first_date": "before-2015"
+ },
+ "2633": {
+  "code": "PGF",
+  "first_date": "2019-01-25"
+ },
+ "2634": {
+  "code": "RCF",
+  "first_date": "2023-02-10"
+ },
+ "2704": {
+  "code": "HTF",
+  "first_date": "before-2015"
+ },
+ "2707": {
+  "code": "HUF",
+  "first_date": "before-2015"
+ },
+ "2801": {
+  "code": "DCF",
+  "first_date": "before-2015"
+ },
+ "2809": {
+  "code": "HVF",
+  "first_date": "before-2015"
+ },
+ "2812": {
+  "code": "HWF",
+  "first_date": "before-2015"
+ },
+ "2820": {
+  "code": "HXF",
+  "first_date": "before-2015"
+ },
+ "2823": {
+  "code": "HYF",
+  "first_date": "before-2015"
+ },
+ "2833": {
+  "code": "HZF",
+  "first_date": "before-2015"
+ },
+ "2834": {
+  "code": "IAF",
+  "first_date": "before-2015"
+ },
+ "2845": {
+  "code": "IBF",
+  "first_date": "before-2015"
+ },
+ "2847": {
+  "code": "ICF",
+  "first_date": "before-2015"
+ },
+ "2854": {
+  "code": "DMF",
+  "first_date": null
+ },
+ "2856": {
+  "code": "IDF",
+  "first_date": null
+ },
+ "2880": {
+  "code": "CJF",
+  "first_date": "before-2015"
+ },
+ "2881": {
+  "code": "CEF",
+  "first_date": "before-2015"
+ },
+ "2882": {
+  "code": "CKF",
+  "first_date": "before-2015"
+ },
+ "2883": {
+  "code": "LRF",
+  "first_date": "before-2015"
+ },
+ "2884": {
+  "code": "DNF",
+  "first_date": "before-2015"
+ },
+ "2885": {
+  "code": "DOF",
+  "first_date": "before-2015"
+ },
+ "2886": {
+  "code": "CLF",
+  "first_date": "before-2015"
+ },
+ "2887": {
+  "code": "CMF",
+  "first_date": "before-2015"
+ },
+ "2888": {
+  "code": "DDF",
+  "first_date": "before-2015"
+ },
+ "2889": {
+  "code": "IEF",
+  "first_date": null
+ },
+ "2890": {
+  "code": "DEF",
+  "first_date": "before-2015"
+ },
+ "2891": {
+  "code": "CNF",
+  "first_date": "before-2015"
+ },
+ "2892": {
+  "code": "DPF",
+  "first_date": "before-2015"
+ },
+ "2903": {
+  "code": "IFF",
+  "first_date": "before-2015"
+ },
+ "2908": {
+  "code": "IGF",
+  "first_date": null
+ },
+ "2913": {
+  "code": "IHF",
+  "first_date": "before-2015"
+ },
+ "2915": {
+  "code": "DWF",
+  "first_date": "before-2015"
+ },
+ "3005": {
+  "code": "SJF",
+  "first_date": "2024-05-02"
+ },
+ "3006": {
+  "code": "IIF",
+  "first_date": "before-2015"
+ },
+ "3008": {
+  "code": "IJF",
+  "first_date": "before-2015"
+ },
+ "3010": {
+  "code": "IKF",
+  "first_date": null
+ },
+ "3013": {
+  "code": "ILF",
+  "first_date": null
+ },
+ "3017": {
+  "code": "RAF",
+  "first_date": "2022-11-02"
+ },
+ "3019": {
+  "code": "IMF",
+  "first_date": "before-2015"
+ },
+ "3022": {
+  "code": "INF",
+  "first_date": "before-2015"
+ },
+ "3034": {
+  "code": "IOF",
+  "first_date": "before-2015"
+ },
+ "3035": {
+  "code": "IPF",
+  "first_date": "before-2015"
+ },
+ "3036": {
+  "code": "IQF",
+  "first_date": "before-2015"
+ },
+ "3037": {
+  "code": "IRF",
+  "first_date": "before-2015"
+ },
+ "3041": {
+  "code": "ISF",
+  "first_date": "before-2015"
+ },
+ "3042": {
+  "code": "ITF",
+  "first_date": "before-2015"
+ },
+ "3043": {
+  "code": "IUF",
+  "first_date": null
+ },
+ "3044": {
+  "code": "LBF",
+  "first_date": "before-2015"
+ },
+ "3045": {
+  "code": "LCF",
+  "first_date": "before-2015"
+ },
+ "3060": {
+  "code": "IVF",
+  "first_date": "before-2015"
+ },
+ "3061": {
+  "code": "IWF",
+  "first_date": null
+ },
+ "3062": {
+  "code": "LDF",
+  "first_date": "before-2015"
+ },
+ "3078": {
+  "code": "QQF",
+  "first_date": "2021-08-03"
+ },
+ "3081": {
+  "code": "OTF",
+  "first_date": "2017-11-01"
+ },
+ "3105": {
+  "code": "NAF",
+  "first_date": "before-2015"
+ },
+ "3149": {
+  "code": "LSF",
+  "first_date": "before-2015"
+ },
+ "3152": {
+  "code": "NBF",
+  "first_date": "before-2015"
+ },
+ "3189": {
+  "code": "IXF",
+  "first_date": "before-2015"
+ },
+ "3211": {
+  "code": "NCF",
+  "first_date": "before-2015"
+ },
+ "3227": {
+  "code": "PAF",
+  "first_date": "2018-05-02"
+ },
+ "3231": {
+  "code": "DXF",
+  "first_date": "before-2015"
+ },
+ "3260": {
+  "code": "NDF",
+  "first_date": "before-2015"
+ },
+ "3264": {
+  "code": "NEF",
+  "first_date": "before-2015"
+ },
+ "3293": {
+  "code": "PXF",
+  "first_date": "2020-11-06"
+ },
+ "3324": {
+  "code": "PTF",
+  "first_date": "2020-08-03"
+ },
+ "3374": {
+  "code": "QLF",
+  "first_date": "2021-05-03"
+ },
+ "3376": {
+  "code": "IYF",
+  "first_date": "before-2015"
+ },
+ "3380": {
+  "code": "IZF",
+  "first_date": "before-2015"
+ },
+ "3383": {
+  "code": "JAF",
+  "first_date": null
+ },
+ "3406": {
+  "code": "LEF",
+  "first_date": "before-2015"
+ },
+ "3443": {
+  "code": "JBF",
+  "first_date": "before-2015"
+ },
+ "3454": {
+  "code": "MLF",
+  "first_date": "before-2015"
+ },
+ "3481": {
+  "code": "DQF",
+  "first_date": "before-2015"
+ },
+ "3504": {
+  "code": "JCF",
+  "first_date": "before-2015"
+ },
+ "3514": {
+  "code": "JDF",
+  "first_date": "before-2015"
+ },
+ "3519": {
+  "code": "JEF",
+  "first_date": "before-2015"
+ },
+ "3529": {
+  "code": "PIF",
+  "first_date": "2019-01-29"
+ },
+ "3532": {
+  "code": "QDF",
+  "first_date": "2021-02-17"
+ },
+ "3533": {
+  "code": "JFF",
+  "first_date": "before-2015"
+ },
+ "3552": {
+  "code": "OUF",
+  "first_date": "2017-11-01"
+ },
+ "3561": {
+  "code": "JGF",
+  "first_date": "before-2015"
+ },
+ "3573": {
+  "code": "JHF",
+  "first_date": null
+ },
+ "3576": {
+  "code": "JIF",
+  "first_date": "before-2015"
+ },
+ "3579": {
+  "code": "JJF",
+  "first_date": null
+ },
+ "3591": {
+  "code": "JKF",
+  "first_date": null
+ },
+ "3622": {
+  "code": "JLF",
+  "first_date": null
+ },
+ "3653": {
+  "code": "JMF",
+  "first_date": "before-2015"
+ },
+ "3661": {
+  "code": "UMF",
+  "first_date": "2025-02-03"
+ },
+ "3665": {
+  "code": "VEF",
+  "first_date": "2026-02-02"
+ },
+ "3673": {
+  "code": "JNF",
+  "first_date": "before-2015"
+ },
+ "3680": {
+  "code": "SYF",
+  "first_date": "2024-07-29"
+ },
+ "3682": {
+  "code": "MWF",
+  "first_date": "before-2015"
+ },
+ "3691": {
+  "code": "NGF",
+  "first_date": "before-2015"
+ },
+ "3697": {
+  "code": "JOF",
+  "first_date": null
+ },
+ "3698": {
+  "code": "MCF",
+  "first_date": "before-2015"
+ },
+ "3702": {
+  "code": "JPF",
+  "first_date": "before-2015"
+ },
+ "3703": {
+  "code": "LFF",
+  "first_date": null
+ },
+ "3704": {
+  "code": "JQF",
+  "first_date": null
+ },
+ "3705": {
+  "code": "LGF",
+  "first_date": "before-2015"
+ },
+ "3706": {
+  "code": "PSF",
+  "first_date": "2020-05-08"
+ },
+ "3711": {
+  "code": "OZF",
+  "first_date": "2018-04-30"
+ },
+ "3714": {
+  "code": "QBF",
+  "first_date": "2021-01-06"
+ },
+ "3718": {
+  "code": "VQF",
+  "first_date": "2026-09-03"
+ },
+ "4105": {
+  "code": "NHF",
+  "first_date": "before-2015"
+ },
+ "4123": {
+  "code": "NIF",
+  "first_date": "before-2015"
+ },
+ "4128": {
+  "code": "RDF",
+  "first_date": "2023-02-10"
+ },
+ "4162": {
+  "code": "PCF",
+  "first_date": "2018-11-02"
+ },
+ "4164": {
+  "code": "MMF",
+  "first_date": "before-2015"
+ },
+ "4401": {
+  "code": "OFF",
+  "first_date": "2015-05-14"
+ },
+ "4532": {
+  "code": "MDF",
+  "first_date": "before-2015"
+ },
+ "4725": {
+  "code": "JRF",
+  "first_date": "before-2015"
+ },
+ "4736": {
+  "code": "PDF",
+  "first_date": "2018-11-01"
+ },
+ "4743": {
+  "code": "RNF",
+  "first_date": "2023-05-04"
+ },
+ "4904": {
+  "code": "LTF",
+  "first_date": "before-2015"
+ },
+ "4919": {
+  "code": "REF",
+  "first_date": "2023-02-10"
+ },
+ "4938": {
+  "code": "JSF",
+  "first_date": "before-2015"
+ },
+ "4958": {
+  "code": "LUF",
+  "first_date": "before-2015"
+ },
+ "4960": {
+  "code": "MEF",
+  "first_date": "before-2015"
+ },
+ "5007": {
+  "code": "MNF",
+  "first_date": "before-2015"
+ },
+ "5009": {
+  "code": "NJF",
+  "first_date": "before-2015"
+ },
+ "5203": {
+  "code": "JTF",
+  "first_date": "before-2015"
+ },
+ "5269": {
+  "code": "PHF",
+  "first_date": "2019-01-25"
+ },
+ "5274": {
+  "code": "PZF",
+  "first_date": "2020-12-08"
+ },
+ "5306": {
+  "code": "NKF",
+  "first_date": "before-2015"
+ },
+ "5347": {
+  "code": "NLF",
+  "first_date": "before-2015"
+ },
+ "5349": {
+  "code": "OGF",
+  "first_date": "2015-05-11"
+ },
+ "5371": {
+  "code": "NMF",
+  "first_date": "before-2015"
+ },
+ "5388": {
+  "code": "RBF",
+  "first_date": "2022-11-01"
+ },
+ "5425": {
+  "code": "PEF",
+  "first_date": "2018-11-01"
+ },
+ "5457": {
+  "code": "PPF",
+  "first_date": "2020-02-05"
+ },
+ "5471": {
+  "code": "LHF",
+  "first_date": "before-2015"
+ },
+ "5478": {
+  "code": "NNF",
+  "first_date": "before-2015"
+ },
+ "5483": {
+  "code": "NOF",
+  "first_date": "before-2015"
+ },
+ "5512": {
+  "code": "NPF",
+  "first_date": "before-2015"
+ },
+ "5522": {
+  "code": "JUF",
+  "first_date": null
+ },
+ "5531": {
+  "code": "JVF",
+  "first_date": null
+ },
+ "5534": {
+  "code": "JWF",
+  "first_date": "before-2015"
+ },
+ "5854": {
+  "code": "DRF",
+  "first_date": null
+ },
+ "5871": {
+  "code": "LVF",
+  "first_date": "before-2015"
+ },
+ "5876": {
+  "code": "UEF",
+  "first_date": "2024-11-05"
+ },
+ "5880": {
+  "code": "LOF",
+  "first_date": "before-2015"
+ },
+ "6005": {
+  "code": "JXF",
+  "first_date": "before-2015"
+ },
+ "6116": {
+  "code": "OEF",
+  "first_date": "2015-05-11"
+ },
+ "6121": {
+  "code": "NQF",
+  "first_date": "before-2015"
+ },
+ "6139": {
+  "code": "UBF",
+  "first_date": "2024-11-01"
+ },
+ "6146": {
+  "code": "NRF",
+  "first_date": "before-2015"
+ },
+ "6147": {
+  "code": "NSF",
+  "first_date": "before-2015"
+ },
+ "6153": {
+  "code": "JZF",
+  "first_date": "before-2015"
+ },
+ "6173": {
+  "code": "PKF",
+  "first_date": "2019-04-29"
+ },
+ "6176": {
+  "code": "KAF",
+  "first_date": "before-2015"
+ },
+ "6182": {
+  "code": "PLF",
+  "first_date": "2019-04-25"
+ },
+ "6188": {
+  "code": "UCF",
+  "first_date": "2024-11-01"
+ },
+ "6206": {
+  "code": "MOF",
+  "first_date": "before-2015"
+ },
+ "6213": {
+  "code": "KBF",
+  "first_date": "before-2015"
+ },
+ "6214": {
+  "code": "MPF",
+  "first_date": "before-2015"
+ },
+ "6223": {
+  "code": "UVF",
+  "first_date": "2025-05-06"
+ },
+ "6239": {
+  "code": "KCF",
+  "first_date": "before-2015"
+ },
+ "6244": {
+  "code": "NTF",
+  "first_date": "before-2015"
+ },
+ "6245": {
+  "code": "ROF",
+  "first_date": "2023-05-04"
+ },
+ "6257": {
+  "code": "MQF",
+  "first_date": "before-2015"
+ },
+ "6269": {
+  "code": "LIF",
+  "first_date": "before-2015"
+ },
+ "6271": {
+  "code": "KDF",
+  "first_date": "before-2015"
+ },
+ "6274": {
+  "code": "OVF",
+  "first_date": "2017-11-01"
+ },
+ "6278": {
+  "code": "KEF",
+  "first_date": "before-2015"
+ },
+ "6279": {
+  "code": "OHF",
+  "first_date": "2015-05-12"
+ },
+ "6282": {
+  "code": "KFF",
+  "first_date": "before-2015"
+ },
+ "6285": {
+  "code": "KGF",
+  "first_date": "before-2015"
+ },
+ "6286": {
+  "code": "KHF",
+  "first_date": "before-2015"
+ },
+ "6290": {
+  "code": "UYF",
+  "first_date": "2025-08-01"
+ },
+ "6414": {
+  "code": "OQF",
+  "first_date": "2017-08-07"
+ },
+ "6442": {
+  "code": "VRF",
+  "first_date": "2026-11-04"
+ },
+ "6443": {
+  "code": "RLF",
+  "first_date": "2023-05-05"
+ },
+ "6462": {
+  "code": "POF",
+  "first_date": "2019-11-01"
+ },
+ "6472": {
+  "code": "UPF",
+  "first_date": "2025-02-03"
+ },
+ "6488": {
+  "code": "OWF",
+  "first_date": "2017-11-01"
+ },
+ "6504": {
+  "code": "MRF",
+  "first_date": "before-2015"
+ },
+ "6505": {
+  "code": "UFF",
+  "first_date": "2024-11-01"
+ },
+ "6510": {
+  "code": "OXF",
+  "first_date": "2017-11-02"
+ },
+ "6526": {
+  "code": "UGF",
+  "first_date": "2024-11-05"
+ },
+ "6547": {
+  "code": "QYF",
+  "first_date": "2022-08-01"
+ },
+ "6605": {
+  "code": "MUF",
+  "first_date": "before-2015"
+ },
+ "6669": {
+  "code": "PVF",
+  "first_date": "2020-11-11"
+ },
+ "6757": {
+  "code": "UUF",
+  "first_date": "2025-05-05"
+ },
+ "6770": {
+  "code": "QZF",
+  "first_date": "2022-08-01"
+ },
+ "7769": {
+  "code": "VTF",
+  "first_date": "2026-11-10"
+ },
+ "8039": {
+  "code": "KIF",
+  "first_date": "before-2015"
+ },
+ "8044": {
+  "code": "NUF",
+  "first_date": "before-2015"
+ },
+ "8046": {
+  "code": "LYF",
+  "first_date": "before-2015"
+ },
+ "8069": {
+  "code": "NVF",
+  "first_date": "before-2015"
+ },
+ "8072": {
+  "code": "LJF",
+  "first_date": null
+ },
+ "8078": {
+  "code": "KJF",
+  "first_date": null
+ },
+ "8081": {
+  "code": "LKF",
+  "first_date": "before-2015"
+ },
+ "8086": {
+  "code": "PRF",
+  "first_date": "2020-05-04"
+ },
+ "8112": {
+  "code": "SKF",
+  "first_date": "2024-05-02"
+ },
+ "8150": {
+  "code": "QUF",
+  "first_date": "2021-11-08"
+ },
+ "8163": {
+  "code": "KKF",
+  "first_date": "before-2015"
+ },
+ "8299": {
+  "code": "NWF",
+  "first_date": "before-2015"
+ },
+ "8358": {
+  "code": "PQF",
+  "first_date": "2020-02-05"
+ },
+ "8436": {
+  "code": "PMF",
+  "first_date": "2019-04-26"
+ },
+ "8454": {
+  "code": "RMF",
+  "first_date": "2023-05-05"
+ },
+ "8936": {
+  "code": "OIF",
+  "first_date": "2015-05-13"
+ },
+ "8942": {
+  "code": "NXF",
+  "first_date": "before-2015"
+ },
+ "9904": {
+  "code": "KLF",
+  "first_date": "before-2015"
+ },
+ "9905": {
+  "code": "KMF",
+  "first_date": null
+ },
+ "9907": {
+  "code": "LLF",
+  "first_date": "before-2015"
+ },
+ "9914": {
+  "code": "LMF",
+  "first_date": "before-2015"
+ },
+ "9934": {
+  "code": "KNF",
+  "first_date": null
+ },
+ "9938": {
+  "code": "MVF",
+  "first_date": "before-2015"
+ },
+ "9939": {
+  "code": "KOF",
+  "first_date": "before-2015"
+ },
+ "9941": {
+  "code": "LNF",
+  "first_date": "before-2015"
+ },
+ "9945": {
+  "code": "KPF",
+  "first_date": "before-2015"
+ },
+ "9958": {
+  "code": "RUF",
+  "first_date": "2023-08-01"
+ }
+}

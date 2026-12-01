@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import pickle
@@ -185,16 +186,22 @@ def summary(t: pd.DataFrame, per_year: float) -> dict:
     return {"期數": int(len(x)), "每期淨": float(x.mean()), "年化": float(x.mean() * per_year), "可行機率": boot_p(x)}
 
 
+def score_key(data: pd.DataFrame, feats: list[str]) -> tuple:
+    """分數快取的版本：資料筆數、最後日期、特徵清單。面板重建（特徵改變）時一定會重算。"""
+    return (len(data), str(data["date"].max()), hashlib.sha1(",".join(sorted(feats)).encode()).hexdigest()[:12])
+
+
 def load_scores(data: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
     if SCORES.exists():
         key, sc = pickle.loads(SCORES.read_bytes())
-        if key == (len(data), str(data["date"].max())):
+        if key == score_key(data, feats):
             return sc
+        print(f"模型分數快取版本不符（{key} ≠ {score_key(data, feats)}），重新計算…", flush=True)
     gbdt = next(c for c in s1.candidates() if c.name == "GBDT")
     sc = s1.walk_forward(data, feats, gbdt, range(2015, int(data["date"].dt.year.max()) + 1))
     sc = sc.sort_values(["stock_id", "day"])
     sc["score"] = sc.groupby("stock_id")["score"].transform(lambda s: s.rolling(5, min_periods=1).mean())
-    SCORES.write_bytes(pickle.dumps(((len(data), str(data["date"].max())), sc)))
+    SCORES.write_bytes(pickle.dumps((score_key(data, feats), sc)))
     return sc
 
 

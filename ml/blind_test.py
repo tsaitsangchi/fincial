@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import pickle
 import sqlite3
 import sys
 from pathlib import Path
@@ -61,7 +60,8 @@ def decision_dates(dates: np.ndarray) -> list[pd.Timestamp]:
 
 def load():
     raw, feats = s1.load_panel()
-    key, scores = pickle.loads(fs.SCORES.read_bytes())
+    # 一定經過版本檢查：快取和目前的面板不符時重新計算，避免不同版本的分數混用（2026-12-01 C1 79% vs 98% 的原因）
+    scores = fs.load_scores(s1.prepare(raw, feats), feats)
     con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
     pv = pd.read_sql("SELECT date, id AS stock_id, value AS pred_vol FROM risk_predictions WHERE model_version = 'risk-v1-walkforward' "
                      "AND scope = 'stock' AND metric = 'pred_vol_20'", con)

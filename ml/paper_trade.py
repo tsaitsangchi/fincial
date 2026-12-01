@@ -64,6 +64,15 @@ for _k, _cap in C3_CAPITALS.items():
                       "每檔目標金額 = 每邊金額 ÷ 10，口數 = 四捨五入(目標 ÷ 每口金額)，口數為 0 或超過目標 1.5 倍時改看下一名；"
                       "從前 30 名依序挑（上一期持股優先保留），湊滿 10 檔或看完 30 名為止；每月到期後換股、不對沖。"
                       "事先設定：docs/preregistration/c3_lots_liquidity.md")
+# C5（Claude v5）：C4 的分數 ＋ C3 的整數口數；兩個資金規模
+C5_CAPITALS = {"C5-300": 3e6, "C5-1000": 1e7}
+for _k, _cap in C5_CAPITALS.items():
+    STRATEGIES[_k] = ("Claude v5（2026-12-01）",
+                      f"每邊名目金額 {_cap / 1e4:,.0f} 萬。分數與排除同 C4（營收年增＋外資持股 60 日變化），口數與挑選方式同 C3："
+                      "每檔目標 = 每邊金額 ÷ 10，口數 = 四捨五入(目標 ÷ 每口金額)，為 0 或超過目標 1.5 倍時改看下一名；"
+                      "從前 30 名依序挑（上一期持股優先保留）；每月到期後換股、不對沖。"
+                      "事先設定：docs/preregistration/c5_c4_lots.md")
+LOT_CAPITALS = {**C3_CAPITALS, **C5_CAPITALS}  # 整數口數的策略：代號 → 每邊名目金額
 # 建立前的歷史可行機率（docs/FEASIBILITY.md；股票期貨成本 1 跳動、資金不限）。只供參考，紙上交易結果才是確認。
 HISTORY = {
     "A": {"history_feasibility": 0.62, "history_note": "2015 起 289 期，年化 +2.0%"},
@@ -71,7 +80,9 @@ HISTORY = {
     "B": {"history_feasibility": 0.62, "history_note": "2015 起，年化 +1.1%（掛單 89%）"},
     "C1": {"history_feasibility": 0.95, "history_note": "盲測 2023 起 94 期（10 日換股），年化 +21.8%；權重設計時已看過這段資料，偏樂觀"},
     "C2": {"history_feasibility": 0.98, "history_note": "2023 起 94 期描述性檢查，年化 +29.7%；多出的部分主要來自淨多大盤曝險"},
-    "C4": {"history_feasibility": 0.99, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期，年化 +16.2%（同期 C1 62%）；2023 起 99%、年化 +29.8%"},
+    "C4": {"history_feasibility": 0.97, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期，只用當時已有股票期貨的股票，年化 +14.2%（用現在名單 98–99%、同期 C1 62%）；2023 起 99%"},
+    "C5-300": {"history_feasibility": 0.99, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期（當時名單），年化 +17.8%；但 2023 起只有 77%（高價股常被跳過）"},
+    "C5-1000": {"history_feasibility": 0.97, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期（當時名單），年化 +13.4%；2023 起 94%、年化 +18.5%"},
     "C3-100": {"history_feasibility": 0.16, "history_note": "2023 起每月 46 期（有股票期貨的股票），年化 −13.6%；常湊不滿 10 檔（舊版模型分數 13%）"},
     "C3-300": {"history_feasibility": 0.95, "history_note": "同上，年化 +19.8%（舊版模型分數 60%）"},
     "C3-1000": {"history_feasibility": 0.98, "history_note": "同上，年化 +25.8%（舊版模型分數 66%）"},
@@ -333,15 +344,15 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict, closes: pd.DataFr
             extra = f"，台指期對沖 {-h:+.2f} 倍（多方貝他 − 空方貝他 = {h:+.2f}）"
         msgs.append(f"{strategy}：做多 {'、'.join(longs)}｜做空 {'、'.join(shorts)}（持有 {hold} 日，排除預測波動 ≥ 80%{extra}）")
 
-    # C3：整數口數（三個資金規模）；沒有股票期貨名單時不產生
-    for strategy, capital in C3_CAPITALS.items():
+    # C3／C5：整數口數（C3 用 C1 的分數、C5 用 C4 的分數）；沒有股票期貨名單時不產生
+    for strategy, capital in LOT_CAPITALS.items():
         last, prev_l, prev_s = last_signal(con, strategy)
         if last == ds or not (last is None or first_after_expiry(today, dates)):
             continue
         if allowed is None:
             msgs.append(f"{strategy}：還沒有股票期貨流動性名單，暫不產生")
             continue
-        x = c1_composite(sc, con, ds)
+        x = c1_composite(sc, con, ds, C4_WEIGHTS if strategy in C5_CAPITALS else C1_WEIGHTS)
         price = {s: prices.get((today, s)) for s in x["stock_id"]}
         hold = hold_to_next_expiry(today)
         legs = {"long": lot_pick(x, prev_l, capital, price, ascending=False),
@@ -399,7 +410,7 @@ def evaluate(con, raw, dates: np.ndarray, prices: dict, closes: pd.DataFrame) ->
             if i + hold >= len(mk.dates):
                 periods.append({"date": d, "status": "持有中"})
                 continue
-            if strategy in C3_CAPITALS:
+            if strategy in LOT_CAPITALS:
                 lots = dict(((s, sd), n) for s, sd, n in con.execute(
                     "SELECT stock_id, side, lots FROM paper_lots WHERE strategy = ? AND signal_date = ?", (strategy, d)).fetchall())
                 net = 0.0
@@ -409,7 +420,7 @@ def evaluate(con, raw, dates: np.ndarray, prices: dict, closes: pd.DataFrame) ->
                         n, p = lots.get((row["stock_id"], side_name), 0), row["ref_price"]
                         if not n or not p:
                             continue
-                        w = n * p * fs.SHARES / C3_CAPITALS[strategy]
+                        w = n * p * fs.SHARES / LOT_CAPITALS[strategy]
                         cost = fs.trade_cost(p, 1) if row["stock_id"] not in prev[side_name] else 0.0
                         net += w * (sign * mk.hold(row["stock_id"], i, hold) - cost)
                         held.add(row["stock_id"])
@@ -454,6 +465,7 @@ RISK_FEASIBILITY_FILE = Path("data/feasibility_risk.json")
 BEST_MARKET_MODEL = "邏輯迴歸（全部特徵）"
 BIG_UP_BASE = 0.215  # 2010 起 10 日大漲 > +3% 的歷史頻率（與 crates/app/src/evaluate.rs 的 UP_BASE 相同）
 C4_CHECK = Path("data/c4_check.json")
+C5_CHECK = Path("data/c5_check.json")
 SAME_BASIS_FILE = Path("data/same_basis.json")
 
 
@@ -489,9 +501,12 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
         c4 = json.loads(C4_CHECK.read_text())
         rates = c4["命中率（2015–2022）"]
         feas = c4["2015–2022（主要檢驗）"]["C4"]["可行機率"]
+        lo = feas
+        if C5_CHECK.exists():  # 只用當時已有股票期貨的股票（較少倖存者偏差）
+            lo = min(feas, json.loads(C5_CHECK.read_text())["當時名單"]["2015–2022（主要檢驗）"]["C4"]["可行機率"])
         x = c1_composite(pool, con, ds, C4_WEIGHTS).sort_values("score")
         grp = lambda r: "1-5" if r <= 5 else "6-10"  # noqa: E731
-        out["stocks"] = {"strategy": "C4", "horizon": hold_to_next_expiry(pd.Timestamp(ds)), "feasibility": [feas, feas],
+        out["stocks"] = {"strategy": "C4", "horizon": hold_to_next_expiry(pd.Timestamp(ds)), "feasibility": [lo, feas],
                          "long": [{"stock_id": s, "p": rates["long"][grp(r)]} for r, s in enumerate(x["stock_id"].tail(fs.N_SIDE)[::-1], 1)],
                          "short": [{"stock_id": s, "p": rates["short"][grp(r)]} for r, s in enumerate(x["stock_id"].head(fs.N_SIDE), 1)]}
     return out
@@ -518,8 +533,8 @@ def latest_positions(con, raw: pd.DataFrame, closes: pd.DataFrame) -> dict:
             t = pd.Timestamp(d)
             taifex = -hedge_ratio(closes, raw[raw["date"] == t]["stock_id"].tolist(), t, L, S)
         out[strategy] = {"signal_date": d, "hold_days": hold, "exit_date": exit_date, "long": L, "short": S, "taifex": taifex}
-        if strategy in C3_CAPITALS:
-            out[strategy]["capital"] = C3_CAPITALS[strategy]
+        if strategy in LOT_CAPITALS:
+            out[strategy]["capital"] = LOT_CAPITALS[strategy]
             out[strategy]["lots"] = {s: n for s, n in con.execute(
                 "SELECT stock_id, lots FROM paper_lots WHERE strategy = ? AND signal_date = ?", (strategy, d)).fetchall()}
     return out
