@@ -146,6 +146,9 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         step(&mut log, "大盤方向機率", python(py, "ml/direction_today.py", &opts.db), None);
         let out = dir.join(format!("paper_report_{today}.txt"));
         step(&mut log, "紙上交易", python(py, "ml/paper_trade.py", &opts.db), Some(&out));
+        // 權證組合（權證組合頁籤）：證交所的權證條件與收盤報價，需要網路
+        let out = dir.join(format!("warrants_{today}.txt"));
+        step(&mut log, "權證組合", python(py, "ml/warrants.py", &opts.db), Some(&out));
     }
 
     if let Some(h) = opts.holdings.as_deref().filter(|h| !h.trim().is_empty()) {

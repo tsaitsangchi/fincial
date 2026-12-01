@@ -26,6 +26,7 @@
       <button role="tab" data-tab="risk" aria-selected="true">今日風險</button>
       <button role="tab" data-tab="holdings" aria-selected="false">我的持股</button>
       <button role="tab" data-tab="advice" aria-selected="false">操作建議</button>
+      <button role="tab" data-tab="warrants" aria-selected="false">權證組合</button>
       <button role="tab" data-tab="eval" aria-selected="false">紙上交易評估</button>
     </nav>
   </header>
@@ -109,6 +110,17 @@
           「歷史可行機率」是建立前的回測，只供參考；紙上交易累積 10 期以上的結果才是確認。這不是投資建議，請自行評估資金與風險。</p>
       </div>
       <div id="advice-list"><p class="muted">載入中…</p></div>
+    </section>
+
+    <section id="tab-warrants" class="tab" hidden>
+      <div class="card">
+        <h2>權證跨式組合 前 10 名（同一標的認購＋認售，依可行機率）</h2>
+        <p class="muted small" id="warrants-asof"></p>
+        <p class="muted small">每天收盤後，從上市權證中，每檔標的找出最好的「認購＋認售」配對（兩邊對應相同股數），買進後持有 20 個交易日，依可行機率排出前 10 名。
+          可行機率 = 重複這樣交易時平均報酬大於 0 的機率；獲利機率 = 單次交易賺錢的機率。
+          權證沒有免費的歷史報價可回測，這些是模型推算：股價漲跌用風險模型的波動預測（不押方向），發行商隱含波動率假設不變。這不是投資建議。</p>
+      </div>
+      <div id="warrants-list"><p class="muted">載入中…</p></div>
     </section>
 
     <section id="tab-eval" class="tab" hidden>

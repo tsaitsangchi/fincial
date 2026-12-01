@@ -84,6 +84,7 @@ def main() -> None:
                         hits.append({"date": a, "side": side_name, "rank": r, "hit": ex > 0})
         rows.append(row)
     t = pd.DataFrame(rows)
+    t.to_pickle("data/c6_check_periods.pkl")  # 每期報酬（ml/futures_basis.py 用來套用期貨與現股的差）
     cv = pd.DataFrame(cover)
     out = {"說明": "每期報酬 / 可行機率；當時已有股票期貨的股票、價差 1 跳動",
            "涵蓋": {"rev_high_12 有值": float(cv["rev_high_12 有值"].mean()), "平均產業組數": float(cv["產業組數"].mean()),

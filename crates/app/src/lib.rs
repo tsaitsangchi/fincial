@@ -3,6 +3,7 @@
 //! 每個函式回傳結構化的結果（可序列化成 JSON），不輸出文字；排版由呼叫端（例如 `fincial` CLI）負責。
 
 pub mod advice;
+pub mod warrants;
 pub mod data;
 pub mod decision;
 pub mod evaluate;
@@ -24,6 +25,7 @@ pub fn last_close(store: &fincial_storage::SqliteStorage, stock_id: &str, on_or_
 }
 
 pub use advice::{ADVICE_FILE, AdviceReport, advice};
+pub use warrants::{WARRANTS_FILE, warrants};
 pub use decision::{DecisionReport, decision_report};
 pub use evaluate::{VersionEvaluation, evaluate};
 pub use risk::{RiskReport, latest_risk, risk_report};

@@ -556,6 +556,87 @@ def latest_positions(con, raw: pd.DataFrame, closes: pd.DataFrame) -> dict:
     return out
 
 
+def open_pnl(con, raw: pd.DataFrame, dates: np.ndarray, latest: dict) -> None:
+    """各策略目前這一期的至今損益（進場日開盤 → 最新收盤），寫進 latest[strategy]["open_pnl"]。
+
+    價格報酬，不含股利與交易成本；B、C2 含台指期對沖（以選股範圍等權重報酬代替台指）。尚未進場時不寫。
+    """
+    last = pd.Timestamp(dates[-1])
+    for strategy, x in latest.items():
+        t = pd.Timestamp(x["signal_date"])
+        later = dates[dates > np.datetime64(t)]
+        if not len(later):
+            continue
+        entry = pd.Timestamp(later[0])
+        uni = raw[raw["date"] == t]["stock_id"].tolist()
+        ids = sorted(set(x["long"]) | set(x["short"]) | (set(uni) if x.get("taifex") else set()))
+        q = ",".join("?" * len(ids))
+        o = dict(con.execute(f"SELECT stock_id, open FROM daily_bars WHERE date = ? AND stock_id IN ({q})", (str(entry.date()), *ids)).fetchall())
+        c = dict(con.execute(f"SELECT stock_id, close FROM daily_bars WHERE date = ? AND stock_id IN ({q})", (str(last.date()), *ids)).fetchall())
+        ret = {s: c[s] / o[s] - 1 for s in ids if o.get(s) and c.get(s) and o[s] > 0}
+        lots, cap = x.get("lots"), x.get("capital")
+
+        def leg(names):
+            names = [s for s in names if s in ret]
+            if not names:
+                return None
+            if lots and cap:  # 整數口數：權重 = 口數 × 進場價 × 2,000 ÷ 每邊金額
+                return float(sum(lots.get(s, 0) * o[s] * fs.SHARES / cap * ret[s] for s in names))
+            return float(np.mean([ret[s] for s in names]))
+
+        L, S = leg(x["long"]), leg(x["short"])
+        net = (L or 0.0) - (S or 0.0)
+        if x.get("taifex"):
+            net += x["taifex"] * float(np.mean([ret[s] for s in uni if s in ret]))
+        x["open_pnl"] = {"entry_date": str(entry.date()), "as_of": str(last.date()), "days": int((dates > np.datetime64(t)).sum()),
+                         "long": L, "short": S, "net": net}
+
+
+WEEKLY_DIR = Path("data/weekly")
+LOW_FEASIBILITY = 0.6  # 與操作建議頁相同：低於這個值的策略收在最後
+
+
+def weekly_report(con, as_of: str, meta: dict, latest: dict, ev: dict, direction: dict) -> Path:
+    """每週報告（Markdown）：每次執行都覆寫當週的檔案，所以每週最後一個交易日的版本就是該週的完整報告。"""
+    d = pd.Timestamp(as_of)
+    year, week, _ = d.isocalendar()
+    monday = d - pd.Timedelta(days=d.weekday())
+    pct = lambda v: "—" if v is None else f"{v:+.2%}"  # noqa: E731
+    lines = [f"# 週報 {year} 年第 {week} 週（資料到 {as_of}）", "",
+             "模型算出的機率與紙上交易結果，不是投資建議。至今損益為價格報酬，不含股利與交易成本。", ""]
+    mk = direction.get("market", {}) if direction else {}
+    if mk or (direction or {}).get("big_up"):
+        lines += ["## 大盤", ""]
+        for h, v in sorted(mk.items(), key=lambda kv: int(kv[0])):
+            lines.append(f"- 未來 {h} 日上漲機率 {v['up']:.0%}（可行機率 {v['feasibility'][0]:.0%}–{v['feasibility'][1]:.0%}）")
+        bu = direction.get("big_up")
+        if bu:
+            lines.append(f"- 未來 10 日大漲（> 3%）機率 {bu['p']:.0%}（平常 {bu['base']:.0%}；可行機率 {bu['feasibility']:.0%}）")
+        lines.append("")
+    feas = lambda k: meta[k].get("same_basis_feasibility", meta[k].get("history_feasibility"))  # noqa: E731
+    keys = sorted(latest, key=lambda k: -(feas(k) or 0))
+    main = [k for k in keys if (feas(k) or 0) >= LOW_FEASIBILITY]
+    lines += ["## 策略（可行機率 ≥ 60%）", "",
+              "| 策略 | 同條件可行機率 | 本期至今（多／空／淨） | 進場日 | 預計換股 | 紙上交易 |", "|---|---|---|---|---|---|"]
+    for k in main:
+        x, op, r = latest[k], latest[k].get("open_pnl"), ev.get(k, {})
+        now = "尚未進場" if not op else f"{pct(op['long'])}／{pct(op['short'])}／**{pct(op['net'])}**（{op['days']} 日）"
+        paper = f"{r.get('已完成期數', 0)} 期完成，累計 {pct(r.get('累計淨報酬'))}" + (
+            f"，可行 {r['可行機率']:.0%}" if r.get("可行機率") is not None else "")
+        lines.append(f"| {k} | {feas(k):.0%} | {now} | {op['entry_date'] if op else '—'} | {x['exit_date']} | {paper} |")
+    low = [k for k in keys if k not in main]
+    if low:
+        lines += ["", f"可行機率低於 60%（照常記錄）：{'、'.join(f'{k} {feas(k):.0%}' for k in low)}"]
+    new = con.execute("SELECT strategy, MIN(signal_date) FROM paper_signals WHERE signal_date >= ? AND signal_date <= ? GROUP BY strategy",
+                      (str(monday.date()), as_of)).fetchall()
+    lines += ["", "## 本週新名單", ""]
+    lines += [f"- {k}：{dd} 收盤後產生" for k, dd in sorted(new)] or ["- 本週沒有換股"]
+    WEEKLY_DIR.mkdir(parents=True, exist_ok=True)
+    path = WEEKLY_DIR / f"週報_{year}-W{week:02d}.md"
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--report", action="store_true")
@@ -571,11 +652,13 @@ def main() -> None:
     msgs = [] if args.report else generate(con, raw, feats, dates, prices, closes)
     ev = evaluate(con, raw, dates, prices, closes)
     latest = latest_positions(con, raw, closes)
+    open_pnl(con, raw, dates, latest)
     direction = direction_today(con, raw, scores_today(raw, feats), str(pd.Timestamp(dates[-1]).date()))
-    con.close()
     same = json.loads(SAME_BASIS_FILE.read_text())["策略"] if SAME_BASIS_FILE.exists() else {}
     meta = {k: {"version": v, "description": d, **HISTORY.get(k, {}),
                 **({"same_basis_feasibility": same[k]["可行機率"]} if k in same else {})} for k, (v, d) in STRATEGIES.items()}
+    weekly = weekly_report(con, str(pd.Timestamp(dates[-1]).date()), meta, latest, ev, direction)
+    con.close()
     OUT.write_text(json.dumps({"as_of": str(pd.Timestamp(dates[-1]).date()), "today": msgs, "strategies": meta, "direction": direction, "latest": latest,
                                "results": ev}, ensure_ascii=False, indent=1, default=str))
     print(f"# 紙上交易（資料到 {pd.Timestamp(dates[-1]).date()}；股票期貨成本：價差 1 跳動、轉倉價差單）")
@@ -585,6 +668,7 @@ def main() -> None:
         p = "累積不足 10 期" if r["可行機率"] is None else f"{r['可行機率']:.0%}"
         avg = "-" if r["每期平均"] is None else f"{r['每期平均']:+.2%}"
         print(f"- {strategy}：已完成 {r['已完成期數']} 期、持有中 {r['持有中']} 期，累計 {r['累計淨報酬']:+.2%}，每期平均 {avg}，可行機率 {p}")
+    print(f"週報：{weekly}")
 
 
 if __name__ == "__main__":

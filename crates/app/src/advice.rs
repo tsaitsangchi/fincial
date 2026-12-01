@@ -67,6 +67,8 @@ pub struct StrategyAdvice {
     /// 每邊名目金額（依資金計算的策略才有）
     pub capital: Option<f64>,
     pub paper: Option<PaperRecord>,
+    /// 本期至今損益（尚未進場時沒有）
+    pub open_pnl: Option<OpenPnl>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +145,19 @@ struct Latest {
     taifex: Option<f64>,
     capital: Option<f64>,
     lots: Option<BTreeMap<String, u32>>,
+    #[serde(default)]
+    open_pnl: Option<OpenPnl>,
+}
+
+/// 目前這一期的至今損益（進場日開盤 → 最新收盤；價格報酬，不含股利與成本）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenPnl {
+    pub entry_date: NaiveDate,
+    pub as_of: NaiveDate,
+    pub days: u32,
+    pub long: Option<f64>,
+    pub short: Option<f64>,
+    pub net: f64,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +262,7 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
             notional,
             capital: latest.capital,
             paper: file.results.get(&strategy).cloned(),
+            open_pnl: latest.open_pnl.clone(),
             strategy,
         });
     }

@@ -136,6 +136,10 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
             let file = cfg.db.parent().unwrap_or(Path::new(".")).join(fincial_app::ADVICE_FILE);
             fincial_app::advice(&open()?, &file).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}"))
         }
+        "warrants" => {
+            let file = cfg.db.parent().unwrap_or(Path::new(".")).join(fincial_app::WARRANTS_FILE);
+            fincial_app::warrants(&file).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}"))
+        }
         "ui_log" => Ok(Reply { status: 204, content_type: "text/plain", body: Vec::new(), cache: false }),
         _ => Ok(Reply::text(404, "找不到這個功能")),
     })();

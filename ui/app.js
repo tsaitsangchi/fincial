@@ -21,6 +21,7 @@ const invoke = window.__TAURI__
     };
 const $ = (id) => document.getElementById(id);
 const pct = (x, digits = 0) => (x == null || Number.isNaN(x) ? "—" : `${(x * 100).toFixed(digits)}%`);
+const signedPct = (x) => (x == null || Number.isNaN(x) ? "—" : `${x >= 0 ? "+" : ""}${(x * 100).toFixed(2)}%`);
 const num = (x, digits = 3, sign = false) =>
   x == null || Number.isNaN(x) ? "—" : `${sign && x >= 0 ? "+" : ""}${x.toFixed(digits)}`;
 const STATE_LABEL = { Normal: "正常", Elevated: "偏高", Extreme: "極端" };
@@ -343,7 +344,8 @@ function adviceOverview(list, title) {
   table.className = "stocks";
   const head = document.createElement("thead");
   head.innerHTML = '<tr><th>策略</th><th class="num" title="2023 起、只用有股票期貨的股票、價差 1 跳動；各策略條件相同，可直接比較">同條件可行機率</th>'
-    + '<th class="num">歷史可行機率</th><th>紙上交易</th><th>狀態</th><th>換股</th></tr>';
+    + '<th class="num">歷史可行機率</th><th class="num" title="進場日開盤到最新收盤；價格報酬，不含股利與成本">本期至今</th>'
+    + '<th>紙上交易</th><th>狀態</th><th>換股</th></tr>';
   const body = document.createElement("tbody");
   body.replaceChildren(...list.map((s) => {
     const tr = document.createElement("tr");
@@ -360,7 +362,8 @@ function adviceOverview(list, title) {
     const paper = !p ? "—" : p["可行機率"] != null ? `可行 ${pct(p["可行機率"])}`
       : `${p["已完成期數"]} 期完成／${p["持有中"]} 期持有`;
     tr.append(name, cell(s.same_basis_feasibility == null ? "—" : pct(s.same_basis_feasibility), "num"),
-      cell(s.history_feasibility == null ? "—" : pct(s.history_feasibility), "num"), cell(paper),
+      cell(s.history_feasibility == null ? "—" : pct(s.history_feasibility), "num"),
+      cell(s.open_pnl ? signedPct(s.open_pnl.net) : "尚未進場", "num"), cell(paper),
       cell(s.active ? "持有中" : "等待訊號"), cell(s.exit_date.slice(5)));
     return tr;
   }));
@@ -466,6 +469,10 @@ function strategyCard(s, asOf) {
   const pairs = [
     ["歷史可行機率", s.history_feasibility == null ? "—" : `${pct(s.history_feasibility)}（${s.history_note ?? ""}）`],
     ["紙上交易", paperText(s.paper)],
+    ["本期至今", s.open_pnl
+      ? `淨 ${signedPct(s.open_pnl.net)}（多 ${s.open_pnl.long == null ? "—" : signedPct(s.open_pnl.long)}、空 ${s.open_pnl.short == null ? "—" : signedPct(s.open_pnl.short)}；`
+        + `${s.open_pnl.entry_date} 開盤進場到 ${s.open_pnl.as_of} 收盤，${s.open_pnl.days} 個交易日；價格報酬，不含股利與成本）`
+      : "尚未進場（下一個交易日開盤進場）"],
     ["名單日期", `${s.signal_date} 收盤後產生，下一個交易日開盤進場`],
     ["預計換股", `${s.exit_date} 開盤（以平日估計，遇假日順延）`],
   ];
@@ -491,6 +498,116 @@ function strategyCard(s, asOf) {
   return card;
 }
 
+// ---------------------------------------------------------------- 權證組合
+
+function warrantLegs(legs) {
+  const table = document.createElement("table");
+  table.className = "stocks";
+  const head = document.createElement("thead");
+  head.innerHTML = "<tr><th>代號</th><th>名稱</th><th>類型</th><th class=\"num\">履約價</th><th class=\"num\">行使比例</th>"
+    + "<th>最後交易日</th><th class=\"num\">買價</th><th class=\"num\">賣價</th><th class=\"num\" title=\"依賣價反推\">隱含波動</th>"
+    + "<th class=\"num\">價內外</th></tr>";
+  const body = document.createElement("tbody");
+  body.replaceChildren(...legs.map((x) => {
+    const tr = document.createElement("tr");
+    tr.append(cell(x.code), cell(x.name), cell(x.type), cell(x.strike.toLocaleString("zh-TW"), "num"), cell(String(x.ratio), "num"),
+      cell(x.last_day), cell(x.bid.toFixed(2), "num"), cell(x.ask.toFixed(2), "num"), cell(pct(x.iv_ask), "num"),
+      cell(`${x.moneyness >= 0 ? "價內" : "價外"} ${pct(Math.abs(x.moneyness), 1)}`, "num"));
+    return tr;
+  }));
+  table.append(head, body);
+  return table;
+}
+
+function simpleTable(headers, rows) {
+  const table = document.createElement("table");
+  table.className = "stocks";
+  const head = document.createElement("thead");
+  const tr = document.createElement("tr");
+  for (const [text, cls] of headers) {
+    const th = document.createElement("th");
+    th.textContent = text;
+    if (cls) th.className = cls;
+    tr.append(th);
+  }
+  head.append(tr);
+  const body = document.createElement("tbody");
+  body.replaceChildren(...rows.map((cells) => {
+    const row = document.createElement("tr");
+    row.append(...cells.map(([text, cls]) => cell(text, cls)));
+    return row;
+  }));
+  table.append(head, body);
+  return table;
+}
+
+async function loadWarrants() {
+  const r = await invoke("warrants");
+  $("warrants-asof").textContent = r.as_of
+    ? `報價日期 ${r.as_of}；${r.stocks} 檔標的、配對 ${r.pairs.toLocaleString("zh-TW")} 個（候選權證 ${r.candidates.toLocaleString("zh-TW")} 檔）；持有 ${r.horizon} 個交易日`
+    : "";
+  if (!r.top || !r.top.length) {
+    $("warrants-list").replaceChildren(Object.assign(document.createElement("p"), {
+      className: "muted", textContent: "還沒有權證資料：請先執行 fincial daily 或 ml/warrants.py（需要網路）。",
+    }));
+    return;
+  }
+  const cards = [];
+  if (r.top[0].feasibility < 0.8) {
+    cards.push(Object.assign(document.createElement("p"), {
+      className: "card muted",
+      textContent: `目前沒有可行機率 ≥ 80% 的組合（最高 ${pct(r.top[0].feasibility)}）：認售權證的隱含波動率普遍比模型預測的波動高，買進跨式平均是虧的。`,
+    }));
+  }
+  if (r.groups?.length) {
+    const card = document.createElement("div");
+    card.className = "card";
+    const h = document.createElement("h2");
+    h.textContent = "依預測波動分組（高風險是否比較適合跨式）";
+    card.append(h, simpleTable(
+      [["分組"], ["標的數", "num"], ["平均預測波動", "num"], ["隱含波動 − 預測波動（中位數）", "num"], ["最佳配對可行機率（平均）", "num"],
+        ["可行機率 ≥ 80% 的比例", "num"], ["平均報酬", "num"]],
+      r.groups.map((g) => [[g.group], [String(g.stocks), "num"], [pct(g.pred_vol), "num"], [signedPct(g.iv_gap).replace(/\.\d+%/, "%"), "num"],
+        [pct(g.feasibility), "num"], [pct(g.share_80), "num"], [signedPct(g.mean), "num"]]),
+    ));
+    card.append(Object.assign(document.createElement("p"), {
+      className: "muted small",
+      textContent: "跨式賺錢的條件是「實際波動 > 買進時的隱含波動」。高風險個股波動大，但發行商的隱含波動率也高；差距越小（甚至為負）才越有利。",
+    }));
+    cards.push(card);
+  }
+  cards.push(...r.top.map((c, k) => {
+    const card = document.createElement("div");
+    card.className = "card advice";
+    const h = document.createElement("h2");
+    h.textContent = `${k + 1}. ${c.stock_id} ${c.stock_name}｜認購＋認售（張數比 ${c.lot_ratio[0]}:${c.lot_ratio[1]}）`;
+    const pairs = [
+      ["可行機率", pct(c.feasibility)],
+      ["獲利機率（單次）", pct(c.p_win)],
+      [`平均報酬（${r.horizon} 個交易日）`, signedPct(c.mean)],
+      ["標的", `收盤 ${c.spot.toLocaleString("zh-TW")}；風險模型預測波動 ${pct(c.pred_vol)}（${c.tier}）；比較了 ${c.pairs} 個配對`],
+      ["張數", `認購 : 認售 = ${c.lot_ratio[0]} : ${c.lot_ratio[1]}（兩邊對應相同股數）；每筆至少 ${c.legs.map((x) => `${x.min_lots} 張`).join("／")} 才不受最低手續費 20 元影響`],
+    ];
+    card.append(h, dl(pairs), warrantLegs(c.legs));
+    return card;
+  }));
+  if (r.all?.length > r.top.length) {
+    const box = document.createElement("details");
+    box.className = "card";
+    const sum = document.createElement("summary");
+    sum.textContent = `全部 ${r.all.length} 檔標的的最佳配對`;
+    box.append(sum, simpleTable(
+      [["名次", "num"], ["標的"], ["分組"], ["預測波動", "num"], ["可行機率", "num"], ["平均報酬", "num"], ["認購"], ["認售"]],
+      r.all.map((c, k) => [[String(k + 1), "num"], [`${c.stock_id} ${c.stock_name}`], [c.tier], [pct(c.pred_vol), "num"],
+        [pct(c.feasibility), "num"], [signedPct(c.mean), "num"],
+        [`${c.legs[0].code}（${c.legs[0].ask}，隱波 ${pct(c.legs[0].iv_ask)}）`], [`${c.legs[1].code}（${c.legs[1].ask}，隱波 ${pct(c.legs[1].iv_ask)}）`]]),
+    ));
+    cards.push(box);
+  }
+  cards.push(Object.assign(document.createElement("p"), { className: "muted small", textContent: r.note ?? "" }));
+  $("warrants-list").replaceChildren(...cards);
+}
+
 // ---------------------------------------------------------------- 分頁
 
 function selectTab(name) {
@@ -502,6 +619,7 @@ function selectTab(name) {
   }
   if (name === "eval") loadEvaluation().catch(showError);
   if (name === "advice") loadAdvice().catch(showError);
+  if (name === "warrants") loadWarrants().catch(showError);
 }
 
 window.addEventListener("DOMContentLoaded", () => {
