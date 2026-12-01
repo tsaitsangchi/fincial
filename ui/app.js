@@ -518,13 +518,14 @@ function warrantLegs(legs) {
   const head = document.createElement("thead");
   head.innerHTML = "<tr><th>代號</th><th>名稱</th><th>類型</th><th class=\"num\">履約價</th><th class=\"num\">行使比例</th>"
     + "<th>最後交易日</th><th class=\"num\">買價</th><th class=\"num\">賣價</th><th class=\"num\" title=\"依賣價反推\">隱含波動</th>"
-    + "<th class=\"num\">價內外</th></tr>";
+    + "<th class=\"num\">價內外</th><th class=\"num\">當天成交（張）</th></tr>";
   const body = document.createElement("tbody");
   body.replaceChildren(...legs.map((x) => {
     const tr = document.createElement("tr");
     tr.append(cell(x.code), cell(x.name), cell(x.type), cell(x.strike.toLocaleString("zh-TW"), "num"), cell(String(x.ratio), "num"),
       cell(x.last_day), cell(x.bid.toFixed(2), "num"), cell(x.ask.toFixed(2), "num"), cell(pct(x.iv_ask), "num"),
-      cell(`${x.moneyness >= 0 ? "價內" : "價外"} ${pct(Math.abs(x.moneyness), 1)}`, "num"));
+      cell(`${x.moneyness >= 0 ? "價內" : "價外"} ${pct(Math.abs(x.moneyness), 1)}`, "num"),
+      cell(x.volume == null ? "—" : Math.round(x.volume).toLocaleString("zh-TW"), "num"));
     return tr;
   }));
   table.append(head, body);
@@ -658,6 +659,32 @@ async function loadWarrants() {
   $("warrants-list").replaceChildren(...cards);
 }
 
+// ---------------------------------------------------------------- 每日更新的健康狀態
+
+async function loadHealth() {
+  const h = await invoke("health");
+  const box = $("health");
+  const d = h.daily;
+  const stale = h.data.filter((x) => x.stale);
+  let text = !d ? "每日更新：還沒有紀錄"
+    : d.running ? `每日更新進行中（${d.started} 開始，已完成 ${d.steps.length} 步）`
+      : `每日更新 ${d.finished}：${d.ok ? "全部成功" : `失敗：${d.failed.join("、")}`}`;
+  if (stale.length) text += `｜資料可能過期：${stale.map((x) => `${x.name}（${x.date ?? "無"}）`).join("、")}`;
+  $("health-summary").textContent = text;
+  box.classList.toggle("warn", h.warning);
+  const rows = h.data.map((x) => [[x.name], [x.date ?? "—"], [x.behind == null ? "—" : x.behind === 0 ? "最新" : `落後 ${x.behind} 個平日`, x.stale ? "neg" : ""]]);
+  const detail = [simpleTable([["資料"], ["日期"], [`與預期的 ${h.expected} 相比`]], rows)];
+  if (d?.steps?.length) {
+    detail.push(simpleTable([["步驟"], ["結果"], ["開始"], ["秒數", "num"]],
+      d.steps.map((s) => [[s.name], [s.ok ? "成功" : "失敗", s.ok ? "" : "neg"], [s.started.slice(11)], [String(s.seconds), "num"]])));
+  }
+  detail.push(Object.assign(document.createElement("p"), {
+    className: "muted small", textContent: "預期日期以平日估計（不含國定假日）；落後 2 個平日以上標為可能過期。紀錄檔：data/logs/daily_日期.log",
+  }));
+  $("health-detail").replaceChildren(...detail);
+  box.hidden = false;
+}
+
 // ---------------------------------------------------------------- 分頁
 
 function selectTab(name) {
@@ -696,4 +723,5 @@ window.addEventListener("DOMContentLoaded", () => {
   const q = new URLSearchParams(location.search).get("q");
   if (q) $("search").value = q;
   loadRisk().catch(showError);
+  loadHealth().catch(() => {});
 });

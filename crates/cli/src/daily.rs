@@ -35,9 +35,24 @@ pub struct Options {
 struct Log {
     file: File,
     failed: Vec<String>,
+    steps: Vec<serde_json::Value>,
+    started: String,
+    /// 每一步結束後寫入（網頁「每日更新」狀態使用）
+    status: PathBuf,
 }
 
 impl Log {
+    fn save_status(&self, running: bool) {
+        let v = serde_json::json!({
+            "started": self.started,
+            "finished": if running { None } else { Some(now()) },
+            "running": running,
+            "ok": self.failed.is_empty(),
+            "failed": self.failed,
+            "steps": self.steps,
+        });
+        let _ = std::fs::write(&self.status, serde_json::to_vec_pretty(&v).unwrap_or_default());
+    }
     fn line(&mut self, msg: &str) {
         println!("{msg}");
         let _ = writeln!(self.file, "{msg}");
@@ -85,7 +100,13 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     std::fs::create_dir_all(&logs)?;
     let today = crate::taiwan_today();
     let log_path = logs.join(format!("daily_{today}.log"));
-    let mut log = Log { file: OpenOptions::new().create(true).append(true).open(&log_path)?, failed: Vec::new() };
+    let mut log = Log {
+        file: OpenOptions::new().create(true).append(true).open(&log_path)?,
+        failed: Vec::new(),
+        steps: Vec::new(),
+        started: now(),
+        status: dir.join(fincial_app::STATUS_FILE),
+    };
     log.line(&format!("===== 開始 {}", now()));
 
     let Some(_lock) = acquire_lock(&logs.join("daily.lock"), &mut log)? else {
@@ -164,6 +185,7 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
 
     fincial(&mut log, "備份資料庫", &["backup"], None);
 
+    log.save_status(false);
     if log.failed.is_empty() {
         log.line(&format!("===== 結束 {}（全部成功）", now()));
     } else {
@@ -173,7 +195,16 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
 }
 
 /// 執行一步：stdout 寫到 `out`（或紀錄檔），stderr 寫到紀錄檔；失敗時記下並繼續。
-fn step(log: &mut Log, name: &str, mut cmd: Command, out: Option<&Path>) -> bool {
+fn step(log: &mut Log, name: &str, cmd: Command, out: Option<&Path>) -> bool {
+    let started = now();
+    let t0 = Instant::now();
+    let ok = run_step(log, name, cmd, out);
+    log.steps.push(serde_json::json!({ "name": name, "ok": ok, "started": started, "seconds": t0.elapsed().as_secs_f64().round() }));
+    log.save_status(true);
+    ok
+}
+
+fn run_step(log: &mut Log, name: &str, mut cmd: Command, out: Option<&Path>) -> bool {
     log.line(&format!("--- {name} {}", now()));
     let result = (|| -> Result<bool> {
         let stdout = match out {

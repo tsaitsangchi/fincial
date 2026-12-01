@@ -60,6 +60,11 @@ STRATEGIES["C6"] = ("Claude v6（2026-12-01）",
                      "同 C4，但營收分數改為三項排名平均（近 3 個月營收年增、當月營收 ÷ 前 11 個月最高、營收年增加速），"
                      "而且每個特徵都在同產業內排名（不到 5 檔的產業合併）。分數 = 營收分數 50% ＋ 外資持股 60 日變化 50%。"
                      "事先設定：docs/preregistration/c6_revenue_industry.md")
+STRATEGIES["C8"] = ("Claude v8（2026-12-01）",
+                     "做多同 C4；做空改用 50% ×（C4 分數反向排名）＋ 50% × 借券看空分數（借券賣出餘額比例、借券費率的排名各半），"
+                     "取最高的 10 檔。其餘同 C4。2015–2022 事先設定檢驗 98%，P(優於 C4) 63%，未達取代 C4 的門檻。"
+                     "事先設定：docs/preregistration/c8_sbl_short.md")
+C8_SBL = ("sbl_ratio", "lend_fee_20")
 STRATEGIES["C7"] = ("Claude v7（2026-12-01）",
                      "同 C4，但營收分數改為三項排名平均（近 3 個月營收年增、當月營收 ÷ 前 11 個月最高、營收年增加速），"
                      "在整個選股範圍內排名（不做產業中立）。分數 = 營收分數 50% ＋ 外資持股 60 日變化 50%。"
@@ -92,6 +97,7 @@ HISTORY = {
     "C2": {"history_feasibility": 0.98, "history_note": "2023 起 94 期描述性檢查，年化 +29.7%；多出的部分主要來自淨多大盤曝險"},
     "C4": {"history_feasibility": 0.97, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期，只用當時已有股票期貨的股票，年化 +14.2%（用現在名單 98–99%、同期 C1 62%）；2023 起 99%"},
     "C6": {"history_feasibility": 0.89, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期（當時名單），年化 +8.7%，比 C4 差（P(優於 C4) 16%）；產業中立是拖累的部分"},
+    "C8": {"history_feasibility": 0.98, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期（當時名單），年化 +15.5%；P(優於 C4) 63%；2023 起 100%"},
     "C7": {"history_feasibility": 0.99, "history_note": "看過歷史才定的版本（C6 分解中只改營收的部分）：2015–2022 年化 +16.6%、P(優於 C4) 72%；不算證據，只用紙上交易評估"},
     "C5-300": {"history_feasibility": 0.99, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期（當時名單），年化 +17.8%；但 2023 起只有 77%（高價股常被跳過）"},
     "C5-1000": {"history_feasibility": 0.97, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期（當時名單），年化 +13.4%；2023 起 94%、年化 +18.5%"},
@@ -279,7 +285,7 @@ def scores_today(raw: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
     today = data[data["day"] == last_day][["stock_id"]].copy()
     today["score"] = today["stock_id"].map(smooth)
     last = raw[raw["date"] == raw["date"].max()].set_index("stock_id")
-    for f in (*C1_WEIGHTS, "rev_yoy_3m", "rev_accel", "ret_20", "mom_12_1", "vol_60"):
+    for f in (*C1_WEIGHTS, "rev_yoy_3m", "rev_accel", "ret_20", "mom_12_1", "vol_60", "sbl_ratio", "lend_fee_20"):
         if f != "score" and f in last.columns:
             today[f] = today["stock_id"].map(last[f])
     return today.dropna(subset=["score"])
@@ -339,7 +345,7 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict, closes: pd.DataFr
         msgs.append(f"{strategy}：做多 {'、'.join(longs)}｜做空 {'、'.join(shorts)}（持有 {hold} 日）")
 
     # C1（Claude v1）、C2（C1 選股 ＋ 台指期貝他對沖）
-    for strategy in ("C1", "C2", "C4", "C6", "C7"):
+    for strategy in ("C1", "C2", "C4", "C6", "C7", "C8"):
         last, prev_l, prev_s = last_signal(con, strategy)
         if last == ds or not (last is None or first_after_expiry(today, dates)):
             continue
@@ -350,7 +356,12 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict, closes: pd.DataFr
             x["score"] = c6.score(x, c6.industries(con) if strategy == "C6" else None, refined=True)
         hold = hold_to_next_expiry(today)
         longs = s1.pick(x, prev_l, fs.N_SIDE, 30, ascending=False)["stock_id"].tolist()
-        shorts = s1.pick(x, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
+        if strategy == "C8":  # 做空：C4 反向 50% ＋ 借券看空 50%（分數越低越先放空，與其他策略一致）
+            sbl = sum(0.5 * x[f].rank(pct=True).fillna(0.5) for f in C8_SBL if f in x) if all(f in x for f in C8_SBL) else 0.5
+            xs = x.assign(score=-(0.5 * (1 - x["score"].rank(pct=True)) + 0.5 * sbl))
+            shorts = s1.pick(xs, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
+        else:
+            shorts = s1.pick(x, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
         cmap = dict(zip(x["stock_id"], x["score"]))
         insert(strategy, "long", longs, cmap, hold)
         insert(strategy, "short", shorts, cmap, hold)
@@ -443,7 +454,7 @@ def evaluate(con, raw, dates: np.ndarray, prices: dict, closes: pd.DataFrame) ->
                     prev[side_name] = held
                 periods.append({"date": d, "status": "已完成", "net": float(net)})
                 continue
-            rolls = 0 if strategy in ("A2", "C1", "C2", "C4", "C6", "C7") else mk.rolls(i, hold)
+            rolls = 0 if strategy in ("A2", "C1", "C2", "C4", "C6", "C7", "C8") else mk.rolls(i, hold)
             net = 0.0
             for side_name, sign in (("long", 1), ("short", -1)):
                 ids = batch[batch["side"] == side_name].sort_values("rank")["stock_id"].tolist()

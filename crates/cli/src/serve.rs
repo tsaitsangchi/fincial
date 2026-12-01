@@ -136,6 +136,7 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
             let file = cfg.db.parent().unwrap_or(Path::new(".")).join(fincial_app::ADVICE_FILE);
             fincial_app::advice(&open()?, &file).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}"))
         }
+        "health" => fincial_app::health(&open()?, cfg.db.parent().unwrap_or(Path::new("."))).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}")),
         "warrants" => {
             let file = cfg.db.parent().unwrap_or(Path::new(".")).join(fincial_app::WARRANTS_FILE);
             fincial_app::warrants(&file).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}"))

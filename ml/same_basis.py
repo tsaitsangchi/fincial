@@ -97,6 +97,9 @@ def main() -> None:
     c6r = json.loads(Path("data/c6_check.json").read_text())["2023 起（參考）"]["C6"]
     res["C6"] = {"期數": c6r["期數"], "年化": c6r["年化"], "可行機率": c6r["可行機率"], "說明": "每月到期後換股（C4 ＋ 營收細化 ＋ 產業中立；當時名單）"}
 
+    c8r = json.loads(Path("data/c8_check.json").read_text())["2023 起（參考）"]["C8"]
+    res["C8"] = {"期數": 46, "年化": c8r["年化"], "可行機率": c8r["可行機率"], "說明": "每月到期後換股（C4 ＋ 借券放空；當時名單）"}
+
     c7r = json.loads(Path("data/c6_check.json").read_text())["2023 起（參考）"]["C6a"]
     res["C7"] = {"期數": c7r["期數"], "年化": c7r["年化"], "可行機率": c7r["可行機率"], "說明": "每月到期後換股（C4 ＋ 營收細化；當時名單）"}
 
