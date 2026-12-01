@@ -82,12 +82,15 @@ def main() -> None:
     print(f"期貨選擇權總覽 {len(info)} 筆；欄位 {sorted(info[0]) if info else []}")
     futures = {}
     for x in info:
-        if str(x.get("type", "")).lower() not in ("futures", "future", "期貨"):
+        # 型別欄是資料集名稱（TaiwanFuturesDaily）；標準股票期貨代號為兩個字母 + F（例如 CDF 台積電期貨），
+        # 同名的 CD1、CD2 是除權息後的調整契約，「小型」是 100 股的契約，都另計
+        code = str(x.get("code", ""))
+        if str(x.get("type", "")) != "TaiwanFuturesDaily" or len(code) != 3 or not code.endswith("F"):
             continue
         raw = str(x.get("name", ""))
-        if "小型" in raw:
-            continue  # 小型股票期貨（100 股）另計
-        nm = raw.replace("期貨", "").replace("股票", "").strip()
+        if "小型" in raw or not raw.endswith("期貨"):
+            continue
+        nm = raw.removesuffix("期貨").strip()
         sid = names.get(nm)
         if sid:
             futures[sid] = x["code"]

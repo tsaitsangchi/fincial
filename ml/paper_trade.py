@@ -50,6 +50,15 @@ STRATEGIES = {
            "對沖損益以選股範圍等權重報酬計、成本 |h| × 0.01%。理由：盲測 2023 起空方每期皆虧，多空差混有大盤曝險，"
            "而大盤方向可行機率僅 0–28%；預期平均報酬不變、波動下降。事先設定：docs/preregistration/c2_beta_hedge.md"),
 }
+# C3（Claude v3）：C1 的分數與排除 ＋ 股票期貨流動性名單 ＋ 整數口數；三個資金規模（每邊名目金額）同時記錄
+C3_CAPITALS = {"C3-100": 1e6, "C3-300": 3e6, "C3-1000": 1e7}
+C3_BUFFER, C3_MAX_OVER = 30, 1.5
+for _k, _cap in C3_CAPITALS.items():
+    STRATEGIES[_k] = ("Claude v3（2026-12-01）",
+                      f"每邊名目金額 {_cap / 1e4:,.0f} 萬。分數與排除同 C1，只考慮有股票期貨且日均成交 ≥ 5,000 萬的股票；"
+                      "每檔目標金額 = 每邊金額 ÷ 10，口數 = 四捨五入(目標 ÷ 每口金額)，口數為 0 或超過目標 1.5 倍時改看下一名；"
+                      "從前 30 名依序挑（上一期持股優先保留），湊滿 10 檔或看完 30 名為止；每月到期後換股、不對沖。"
+                      "事先設定：docs/preregistration/c3_lots_liquidity.md")
 # 建立前的歷史可行機率（docs/FEASIBILITY.md；股票期貨成本 1 跳動、資金不限）。只供參考，紙上交易結果才是確認。
 HISTORY = {
     "A": {"history_feasibility": 0.62, "history_note": "2015 起 289 期，年化 +2.0%"},
@@ -72,6 +81,14 @@ CREATE TABLE IF NOT EXISTS paper_strategies (
 """
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS paper_lots (
+    strategy    TEXT NOT NULL,
+    signal_date TEXT NOT NULL,
+    stock_id    TEXT NOT NULL,
+    side        TEXT NOT NULL,
+    lots        INTEGER NOT NULL,
+    PRIMARY KEY (strategy, signal_date, stock_id, side)
+);
 CREATE TABLE IF NOT EXISTS paper_signals (
     strategy    TEXT NOT NULL,      -- A／A2／B
     signal_date TEXT NOT NULL,      -- t 日（t+1 開盤進場）
@@ -89,7 +106,7 @@ CREATE TABLE IF NOT EXISTS paper_signals (
 
 def connect() -> sqlite3.Connection:
     con = sqlite3.connect(s1.DB, timeout=120)
-    con.execute(SCHEMA)
+    con.executescript(SCHEMA)
     con.execute(SCHEMA_STRATEGIES)
     # 只新增、不覆蓋：版本建立後規則不變
     con.executemany("INSERT OR IGNORE INTO paper_strategies (strategy, version, description) VALUES (?, ?, ?)",
@@ -150,11 +167,38 @@ def hedge_ratio(closes: pd.DataFrame, universe: list[str], t: pd.Timestamp, long
     return 0.0 if np.isnan(h) else float(np.clip(h, -1.0, 1.0))
 
 
+FUTURES_LIST = Path("data/paper_futures_list.json")
+
+
 def allowed_ids() -> set[str] | None:
-    if fs.CHECK.exists():
+    """有股票期貨且日均成交 ≥ 5,000 萬的股票。第一次讀到檢查結果時存一份固定副本，之後只用副本（重新下載不會改變名單）。"""
+    if not FUTURES_LIST.exists():
+        if not fs.CHECK.exists():
+            return None
         rows = json.loads(fs.CHECK.read_text())["rows"]
-        return {r["stock_id"] for r in rows if (r.get("日均成交金額(百萬)") or 0) >= 50}
-    return None
+        ids = sorted(r["stock_id"] for r in rows if (r.get("日均成交金額(百萬)") or 0) >= 50)
+        FUTURES_LIST.write_text(json.dumps({"frozen_at": str(pd.Timestamp.now().date()), "source": str(fs.CHECK), "stock_ids": ids},
+                                           ensure_ascii=False, indent=1))
+    return set(json.loads(FUTURES_LIST.read_text())["stock_ids"])
+
+
+def lot_pick(x: pd.DataFrame, prev: set[str], capital: float, price: dict[str, float], ascending: bool) -> list[tuple[str, int]]:
+    """C3：在前 30 名內（上一期持股優先）依序挑出口數合理的股票，回傳 [(股票, 口數)]，最多 10 檔。"""
+    cand = x.sort_values("score", ascending=ascending)["stock_id"].head(C3_BUFFER).tolist()
+    target = capital / fs.N_SIDE
+    out = []
+    for s in [c for c in cand if c in prev] + [c for c in cand if c not in prev]:
+        p = price.get(s)
+        if not p or p <= 0:
+            continue
+        lot = p * fs.SHARES
+        n = int(np.floor(target / lot + 0.5))
+        if n == 0 or n * lot > C3_MAX_OVER * target:
+            continue
+        out.append((s, n))
+        if len(out) == fs.N_SIDE:
+            break
+    return out
 
 
 def scores_today(raw: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
@@ -185,6 +229,19 @@ def scores_today(raw: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
         if f != "score" and f in last.columns:
             today[f] = today["stock_id"].map(last[f])
     return today.dropna(subset=["score"])
+
+
+def c1_composite(sc: pd.DataFrame, con, ds: str) -> pd.DataFrame:
+    """C1 的排名加權分數（排除預測波動 ≥ 80%；缺預測值的保留）。"""
+    x = sc.copy()
+    x["pred_vol"] = x["stock_id"].map(latest_pred_vol(con, ds))
+    x = x[~(x["pred_vol"] >= HIGH_RISK_VOL)]
+    composite = np.zeros(len(x))
+    for f, w in C1_WEIGHTS.items():
+        r = x[f].rank(pct=True).fillna(0.5).to_numpy() if f in x else np.full(len(x), 0.5)
+        composite += w * (r if w > 0 else (1 - r) * -1)
+    x["score"] = composite / sum(abs(w) for w in C1_WEIGHTS.values())
+    return x
 
 
 def generate(con, raw, feats, dates: np.ndarray, prices: dict, closes: pd.DataFrame) -> list[str]:
@@ -228,15 +285,7 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict, closes: pd.DataFr
         last, prev_l, prev_s = last_signal(con, strategy)
         if last == ds or not (last is None or first_after_expiry(today, dates)):
             continue
-        x = sc.copy()
-        pv = latest_pred_vol(con, ds)
-        x["pred_vol"] = x["stock_id"].map(pv)
-        x = x[~(x["pred_vol"] >= HIGH_RISK_VOL)]  # 缺預測值的保留
-        composite = np.zeros(len(x))
-        for f, w in C1_WEIGHTS.items():
-            r = x[f].rank(pct=True).fillna(0.5).to_numpy() if f in x else np.full(len(x), 0.5)
-            composite += w * (r if w > 0 else (1 - r) * -1)
-        x["score"] = composite / sum(abs(w) for w in C1_WEIGHTS.values())
+        x = c1_composite(sc, con, ds)
         hold = hold_to_next_expiry(today)
         longs = s1.pick(x, prev_l, fs.N_SIDE, 30, ascending=False)["stock_id"].tolist()
         shorts = s1.pick(x, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
@@ -248,6 +297,28 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict, closes: pd.DataFr
             h = hedge_ratio(closes, raw[raw["date"] == today]["stock_id"].tolist(), today, longs, shorts)
             extra = f"，台指期對沖 {-h:+.2f} 倍（多方貝他 − 空方貝他 = {h:+.2f}）"
         msgs.append(f"{strategy}：做多 {'、'.join(longs)}｜做空 {'、'.join(shorts)}（持有 {hold} 日，排除預測波動 ≥ 80%{extra}）")
+
+    # C3：整數口數（三個資金規模）；沒有股票期貨名單時不產生
+    for strategy, capital in C3_CAPITALS.items():
+        last, prev_l, prev_s = last_signal(con, strategy)
+        if last == ds or not (last is None or first_after_expiry(today, dates)):
+            continue
+        if allowed is None:
+            msgs.append(f"{strategy}：還沒有股票期貨流動性名單，暫不產生")
+            continue
+        x = c1_composite(sc, con, ds)
+        price = {s: prices.get((today, s)) for s in x["stock_id"]}
+        hold = hold_to_next_expiry(today)
+        legs = {"long": lot_pick(x, prev_l, capital, price, ascending=False),
+                "short": lot_pick(x, prev_s, capital, price, ascending=True)}
+        cmap = dict(zip(x["stock_id"], x["score"]))
+        for side_name, picked in legs.items():
+            insert(strategy, side_name, [s for s, _ in picked], cmap, hold)
+            con.executemany("INSERT OR IGNORE INTO paper_lots (strategy, signal_date, stock_id, side, lots) VALUES (?,?,?,?,?)",
+                            [(strategy, ds, s, side_name, n) for s, n in picked])
+        used = {k: sum(n * price[s] * fs.SHARES for s, n in v) for k, v in legs.items()}
+        msgs.append(f"{strategy}：做多 {len(legs['long'])} 檔（名目 {used['long'] / 1e4:,.0f} 萬）｜做空 {len(legs['short'])} 檔"
+                    f"（名目 {used['short'] / 1e4:,.0f} 萬）（持有 {hold} 日）")
 
     # B
     m, _, _ = mm.load(mm.DB, 1)
@@ -292,6 +363,23 @@ def evaluate(con, raw, dates: np.ndarray, prices: dict, closes: pd.DataFrame) ->
             i, hold = idx[t], int(batch["hold_days"].iloc[0])
             if i + hold >= len(mk.dates):
                 periods.append({"date": d, "status": "持有中"})
+                continue
+            if strategy in C3_CAPITALS:
+                lots = dict(((s, sd), n) for s, sd, n in con.execute(
+                    "SELECT stock_id, side, lots FROM paper_lots WHERE strategy = ? AND signal_date = ?", (strategy, d)).fetchall())
+                net = 0.0
+                for side_name, sign in (("long", 1), ("short", -1)):
+                    held = set()
+                    for _, row in batch[batch["side"] == side_name].iterrows():
+                        n, p = lots.get((row["stock_id"], side_name), 0), row["ref_price"]
+                        if not n or not p:
+                            continue
+                        w = n * p * fs.SHARES / C3_CAPITALS[strategy]
+                        cost = fs.trade_cost(p, 1) if row["stock_id"] not in prev[side_name] else 0.0
+                        net += w * (sign * mk.hold(row["stock_id"], i, hold) - cost)
+                        held.add(row["stock_id"])
+                    prev[side_name] = held
+                periods.append({"date": d, "status": "已完成", "net": float(net)})
                 continue
             rolls = 0 if strategy in ("A2", "C1", "C2") else mk.rolls(i, hold)
             net = 0.0
@@ -345,6 +433,10 @@ def latest_positions(con, raw: pd.DataFrame, closes: pd.DataFrame) -> dict:
             t = pd.Timestamp(d)
             taifex = -hedge_ratio(closes, raw[raw["date"] == t]["stock_id"].tolist(), t, L, S)
         out[strategy] = {"signal_date": d, "hold_days": hold, "exit_date": exit_date, "long": L, "short": S, "taifex": taifex}
+        if strategy in C3_CAPITALS:
+            out[strategy]["capital"] = C3_CAPITALS[strategy]
+            out[strategy]["lots"] = {s: n for s, n in con.execute(
+                "SELECT stock_id, lots FROM paper_lots WHERE strategy = ? AND signal_date = ?", (strategy, d)).fetchall()}
     return out
 
 
