@@ -412,6 +412,31 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict, closes: pd.DataFr
     return msgs
 
 
+RETIRE_MIN_PERIODS, RETIRE_BELOW, RESTORE_AT = 12, 0.30, 0.50  # docs/preregistration/retirement_rule.md
+
+
+def retirement(con, ev: dict) -> dict:
+    """自動汰換：紙上交易滿 12 期且可行機率 < 30% → 已淘汰；之後 ≥ 50% 才恢復（中間維持原狀態）。狀態存在 paper_status。"""
+    con.execute("CREATE TABLE IF NOT EXISTS paper_status (strategy TEXT PRIMARY KEY, retired INTEGER NOT NULL, since TEXT NOT NULL)")
+    prev = {s: (bool(r), d) for s, r, d in con.execute("SELECT strategy, retired, since FROM paper_status")}
+    today = str(pd.Timestamp.today().date())
+    out = {}
+    for k in STRATEGIES:
+        r = ev.get(k, {})
+        n, f = r.get("已完成期數", 0), r.get("可行機率")
+        retired, since = prev.get(k, (False, today))
+        if n >= RETIRE_MIN_PERIODS and f is not None:
+            if f < RETIRE_BELOW and not retired:
+                retired, since = True, today
+            elif f >= RESTORE_AT and retired:
+                retired, since = False, today
+        con.execute("INSERT OR REPLACE INTO paper_status VALUES (?, ?, ?)", (k, int(retired), since))
+        out[k] = {"retired": retired, "since": since,
+                  "reason": f"紙上交易 {n} 期、可行機率 {f:.0%}（< 30% 汰換，≥ 50% 恢復）" if retired and f is not None else None}
+    con.commit()
+    return out
+
+
 def evaluate(con, raw, dates: np.ndarray, prices: dict, closes: pd.DataFrame) -> dict:
     sig = pd.read_sql("SELECT * FROM paper_signals", con)
     if sig.empty:
@@ -690,7 +715,7 @@ def weekly_report(con, as_of: str, meta: dict, latest: dict, ev: dict, direction
         lines.append("")
     feas = lambda k: meta[k].get("same_basis_feasibility", meta[k].get("history_feasibility"))  # noqa: E731
     keys = sorted(latest, key=lambda k: -(feas(k) or 0))
-    main = [k for k in keys if (feas(k) or 0) >= LOW_FEASIBILITY]
+    main = [k for k in keys if (feas(k) or 0) >= LOW_FEASIBILITY and not meta[k].get("retired")]
     lines += ["## 策略（可行機率 ≥ 60%）", "",
               "| 策略 | 同條件可行機率 | 本期至今（多／空／淨） | 進場日 | 預計換股 | 紙上交易 |", "|---|---|---|---|---|---|"]
     for k in main:
@@ -701,7 +726,7 @@ def weekly_report(con, as_of: str, meta: dict, latest: dict, ev: dict, direction
         lines.append(f"| {k} | {feas(k):.0%} | {now} | {op['entry_date'] if op else '—'} | {x['exit_date']} | {paper} |")
     low = [k for k in keys if k not in main]
     if low:
-        lines += ["", f"可行機率低於 60%（照常記錄）：{'、'.join(f'{k} {feas(k):.0%}' for k in low)}"]
+        lines += ["", f"收起的策略（同條件可行機率 < 60% 或紙上交易已淘汰，照常記錄）：{'、'.join(f'{k} {feas(k):.0%}' for k in low)}"]
     new = con.execute("SELECT strategy, MIN(signal_date) FROM paper_signals WHERE signal_date >= ? AND signal_date <= ? GROUP BY strategy",
                       (str(monday.date()), as_of)).fetchall()
     lines += ["", "## 本週新名單", ""]
@@ -735,8 +760,10 @@ def main() -> None:
         pl.record(con, direction)
     ledger = pl.summary(con)
     same = json.loads(SAME_BASIS_FILE.read_text())["策略"] if SAME_BASIS_FILE.exists() else {}
+    status = retirement(con, ev)
     meta = {k: {"version": v, "description": d, **HISTORY.get(k, {}),
-                **({"same_basis_feasibility": same[k]["可行機率"]} if k in same else {})} for k, (v, d) in STRATEGIES.items()}
+                **({"same_basis_feasibility": same[k]["可行機率"]} if k in same else {}),
+                "retired": status[k]["retired"], "retired_reason": status[k]["reason"]} for k, (v, d) in STRATEGIES.items()}
     weekly = weekly_report(con, str(pd.Timestamp(dates[-1]).date()), meta, latest, ev, direction)
     con.close()
     OUT.write_text(json.dumps({"as_of": str(pd.Timestamp(dates[-1]).date()), "today": msgs, "strategies": meta, "direction": direction, "latest": latest,

@@ -67,6 +67,9 @@ pub struct StrategyAdvice {
     /// 每邊名目金額（依資金計算的策略才有）
     pub capital: Option<f64>,
     pub paper: Option<PaperRecord>,
+    /// 紙上交易自動汰換（docs/preregistration/retirement_rule.md）
+    pub retired: bool,
+    pub retired_reason: Option<String>,
     /// 本期至今損益（尚未進場時沒有）
     pub open_pnl: Option<OpenPnl>,
 }
@@ -162,6 +165,10 @@ struct Meta {
     history_feasibility: Option<f64>,
     history_note: Option<String>,
     same_basis_feasibility: Option<f64>,
+    #[serde(default)]
+    retired: bool,
+    #[serde(default)]
+    retired_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -335,6 +342,8 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
             history_feasibility: meta.history_feasibility,
             history_note: meta.history_note.clone(),
             same_basis_feasibility: meta.same_basis_feasibility,
+            retired: meta.retired,
+            retired_reason: meta.retired_reason.clone(),
             signal_date: latest.signal_date,
             exit_date: latest.exit_date,
             active: as_of.is_none_or(|d| latest.exit_date > d),
