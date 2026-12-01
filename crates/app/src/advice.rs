@@ -25,6 +25,8 @@ pub struct Pick {
     pub close: Option<LastClose>,
     /// 一口股票期貨的名目金額（收盤價 × 2,000）
     pub lot_value: Option<f64>,
+    /// 口數（依資金計算的策略才有，例如 C3）
+    pub lots: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -58,8 +60,10 @@ pub struct StrategyAdvice {
     pub short: Vec<Pick>,
     /// 台指期部位（股票部位名目金額的倍數，正 = 做多）
     pub taifex: Option<f64>,
-    /// 每檔各 1 口時的總名目金額（多空合計）
-    pub one_lot_notional: f64,
+    /// 總名目金額（多空合計）：有口數時依口數，否則每檔各 1 口
+    pub notional: f64,
+    /// 每邊名目金額（依資金計算的策略才有）
+    pub capital: Option<f64>,
     pub paper: Option<PaperRecord>,
 }
 
@@ -84,6 +88,8 @@ struct Latest {
     long: Vec<String>,
     short: Vec<String>,
     taifex: Option<f64>,
+    capital: Option<f64>,
+    lots: Option<BTreeMap<String, u32>>,
 }
 
 #[derive(Deserialize)]
@@ -130,6 +136,7 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
                         stock_id: id.clone(),
                         name: names.get(id).cloned().unwrap_or_default(),
                         lot_value: close.map(|c| c.price * SHARES_PER_LOT),
+                        lots: latest.lots.as_ref().and_then(|l| l.get(id).copied()),
                         close,
                     })
                 })
@@ -137,7 +144,7 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
         };
         let long = picks(&latest.long)?;
         let short = picks(&latest.short)?;
-        let one_lot_notional = long.iter().chain(&short).filter_map(|p| p.lot_value).sum();
+        let notional = long.iter().chain(&short).filter_map(|p| p.lot_value.map(|v| v * f64::from(p.lots.unwrap_or(1)))).sum();
         out.push(StrategyAdvice {
             version: meta.version.clone(),
             description: meta.description.clone(),
@@ -149,7 +156,8 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
             long,
             short,
             taifex: latest.taifex,
-            one_lot_notional,
+            notional,
+            capital: latest.capital,
             paper: file.results.get(&strategy).cloned(),
             strategy,
         });
@@ -198,6 +206,7 @@ mod tests {
         assert!(r.strategies[0].active && r.strategies[1].active && !r.strategies[2].active);
         assert_eq!(r.strategies[0].taifex, Some(0.3));
         assert_eq!(r.strategies[1].paper.as_ref().map(|p| p.open), Some(1));
-        assert!(r.strategies[1].long[0].close.is_none() && r.strategies[1].one_lot_notional == 0.0);
+        assert!(r.strategies[1].long[0].close.is_none() && r.strategies[1].notional == 0.0);
+        assert!(r.strategies[1].long[0].lots.is_none() && r.strategies[1].capital.is_none());
     }
 }

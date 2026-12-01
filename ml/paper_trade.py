@@ -66,6 +66,9 @@ HISTORY = {
     "B": {"history_feasibility": 0.62, "history_note": "2015 起，年化 +1.1%（掛單 89%）"},
     "C1": {"history_feasibility": 0.95, "history_note": "盲測 2023 起 94 期（10 日換股），年化 +21.8%；權重設計時已看過這段資料，偏樂觀"},
     "C2": {"history_feasibility": 0.98, "history_note": "2023 起 94 期描述性檢查，年化 +29.7%；多出的部分主要來自淨多大盤曝險"},
+    "C3-100": {"history_feasibility": 0.13, "history_note": "2023 起每月 46 期描述性檢查（有股票期貨的股票），年化 −14.9%；常湊不滿 10 檔"},
+    "C3-300": {"history_feasibility": 0.60, "history_note": "同上，年化 +2.3%"},
+    "C3-1000": {"history_feasibility": 0.66, "history_note": "同上，年化 +5.2%（同期 C1 等權重 +10.8%、79%）"},
 }
 C1_WEIGHTS = {"score": 0.5, "foreign_ratio_chg_60": 0.2, "foreign_ratio": 0.1, "rev_yoy": 0.1, "accruals_ttm": -0.1}
 HIGH_RISK_VOL = 0.80

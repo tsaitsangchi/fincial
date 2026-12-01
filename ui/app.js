@@ -301,11 +301,14 @@ function pickTable(title, picks, asOf) {
   const table = document.createElement("table");
   table.className = "stocks";
   const head = document.createElement("thead");
-  head.innerHTML = '<tr><th>代號</th><th>名稱</th><th class="num">收盤價</th><th class="num" title="收盤價 × 2,000 股">1 口名目</th></tr>';
+  const withLots = picks.some((p) => p.lots != null);
+  head.innerHTML = '<tr><th>代號</th><th>名稱</th><th class="num">收盤價</th><th class="num" title="收盤價 × 2,000 股">1 口名目</th>'
+    + (withLots ? '<th class="num">口數</th><th class="num">名目金額</th>' : "") + "</tr>";
   const body = document.createElement("tbody");
   body.replaceChildren(...picks.map((p) => {
     const tr = document.createElement("tr");
     tr.append(cell(p.stock_id), cell(p.name), closeCell(p.close, asOf), cell(money(p.lot_value), "num"));
+    if (withLots) tr.append(cell(p.lots ?? "—", "num"), cell(money(p.lot_value == null ? null : p.lot_value * (p.lots ?? 0)), "num"));
     return tr;
   }));
   table.append(head, body);
@@ -355,7 +358,11 @@ async function loadAdvice() {
     ];
     const tx = taifexText(s.taifex);
     if (tx) pairs.push(["台指期對沖", tx]);
-    pairs.push(["每檔各 1 口", `名目金額合計約 ${money(s.one_lot_notional)} 元`]);
+    if (s.capital != null) {
+      pairs.push(["資金規模", `每邊名目 ${money(s.capital)} 元；依口數合計約 ${money(s.notional)} 元（多 ${s.long.length} 檔、空 ${s.short.length} 檔）`]);
+    } else {
+      pairs.push(["每檔各 1 口", `名目金額合計約 ${money(s.notional)} 元`]);
+    }
     const tables = document.createElement("div");
     tables.className = "grid2";
     tables.append(pickTable("做多", s.long, r.as_of));
