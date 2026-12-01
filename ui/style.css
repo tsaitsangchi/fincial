@@ -153,6 +153,7 @@ footer { text-align: center; padding: 8px 20px 20px; }
 #advice-list .grid2 { margin-top: 12px; }
 #advice-list h3 { font-size: 14px; margin: 0 0 6px; }
 #advice-list details { margin-top: 8px; }
+#advice-list .low-strategies > summary { cursor: pointer; padding: 8px 0; color: var(--muted, #888); }
 .advice dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; font-variant-numeric: tabular-nums; }
 .advice dt { color: var(--muted); }
 .advice dd { margin: 0; }
