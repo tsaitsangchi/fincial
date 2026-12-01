@@ -22,7 +22,7 @@ import paper_trade as pt  # noqa: E402
 import stock_model as s1  # noqa: E402
 
 raw, scores, pv = bt.load()
-SETS = {"有股票期貨（380 檔）": set(json.loads(fs.CHECK.read_text())["all_futures"]), "紙上交易固定名單": pt.allowed_ids()}
+SETS = {"有股票期貨（380 檔）": set(json.loads(fs.CHECK.read_text())["all_futures"]), "紙上交易 2026-11-30 名單": pt.allowed_ids("2026-11-30")}
 mk = fs.Market(raw, {})
 con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
 ids = sorted(raw["stock_id"].unique())

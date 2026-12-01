@@ -170,19 +170,41 @@ def hedge_ratio(closes: pd.DataFrame, universe: list[str], t: pd.Timestamp, long
     return 0.0 if np.isnan(h) else float(np.clip(h, -1.0, 1.0))
 
 
-FUTURES_LIST = Path("data/paper_futures_list.json")
+FUTURES_LISTS = Path("data/paper_futures_lists.json")
+LIQUID_MIN_MILLION = 50  # 近月合約日均成交金額（百萬元）
 
 
-def allowed_ids() -> set[str] | None:
-    """有股票期貨且日均成交 ≥ 5,000 萬的股票。第一次讀到檢查結果時存一份固定副本，之後只用副本（重新下載不會改變名單）。"""
-    if not FUTURES_LIST.exists():
-        if not fs.CHECK.exists():
-            return None
-        rows = json.loads(fs.CHECK.read_text())["rows"]
-        ids = sorted(r["stock_id"] for r in rows if (r.get("日均成交金額(百萬)") or 0) >= 50)
-        FUTURES_LIST.write_text(json.dumps({"frozen_at": str(pd.Timestamp.now().date()), "source": str(fs.CHECK), "stock_ids": ids},
-                                           ensure_ascii=False, indent=1))
-    return set(json.loads(FUTURES_LIST.read_text())["stock_ids"])
+def load_lists() -> dict[str, list[str]]:
+    return json.loads(FUTURES_LISTS.read_text())["lists"] if FUTURES_LISTS.exists() else {}
+
+
+def allowed_ids(ds: str) -> set[str] | None:
+    """有股票期貨且日均成交 ≥ 5,000 萬的股票：生效日 ≤ 訊號日的最新一份名單（每月換股日更新）；沒有名單時回傳 None。"""
+    lists = load_lists()
+    keys = [k for k in lists if k <= ds]
+    return set(lists[max(keys)]) if keys else None
+
+
+def refresh_futures_list(today: pd.Timestamp, dates: np.ndarray) -> str | None:
+    """月換股日（到期後第一個交易日）重新檢查流動性，存成以當天為生效日的新名單；失敗時沿用上一份。"""
+    import subprocess
+    import sys
+
+    ds = str(today.date())
+    lists = load_lists()
+    if ds in lists or not first_after_expiry(today, dates):
+        return None
+    r = subprocess.run([sys.executable, str(Path(__file__).with_name("stock_futures_check.py"))], capture_output=True, text=True)
+    fresh = fs.CHECK.exists() and json.loads(fs.CHECK.read_text()).get("run_at") == str(pd.Timestamp.now().date())
+    if r.returncode != 0 or not fresh:
+        tail = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["沒有輸出"]
+        return f"股票期貨流動性名單更新失敗，沿用上一份：{tail[0]}"
+    rows = json.loads(fs.CHECK.read_text())["rows"]
+    ids = sorted(x["stock_id"] for x in rows if (x.get("日均成交金額(百萬)") or 0) >= LIQUID_MIN_MILLION)
+    lists[ds] = ids
+    FUTURES_LISTS.write_text(json.dumps({"說明": "生效日 → 股票期貨流動性名單（日均成交 ≥ 5,000 萬）；每月換股日更新",
+                                         "lists": dict(sorted(lists.items()))}, ensure_ascii=False, indent=1))
+    return f"股票期貨流動性名單已更新（生效日 {ds}）：{len(ids)} 檔"
 
 
 def lot_pick(x: pd.DataFrame, prev: set[str], capital: float, price: dict[str, float], ascending: bool) -> list[tuple[str, int]]:
@@ -250,8 +272,11 @@ def c1_composite(sc: pd.DataFrame, con, ds: str) -> pd.DataFrame:
 def generate(con, raw, feats, dates: np.ndarray, prices: dict, closes: pd.DataFrame) -> list[str]:
     today = pd.Timestamp(dates[-1])
     ds = str(today.date())
-    allowed = allowed_ids()
     msgs = []
+    note = refresh_futures_list(today, dates)  # 只在月換股日執行（--report 不會呼叫 generate）
+    if note:
+        msgs.append(note)
+    allowed = allowed_ids(ds)
 
     def insert(strategy, side_name, ids, scores, hold):
         con.executemany(
