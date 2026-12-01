@@ -40,6 +40,11 @@ def record(con, d: dict) -> int:
     st = d.get("stocks") or {}
     h = int(st.get("horizon") or 0)
     if h > 0:
+        for side in ("model_long", "model_short"):
+            for it in st.get(side, []):
+                beat = it["p"] if side == "model_long" else 1 - it["p"]
+                rows.append((ds, "個股跑贏大盤（方向型名單）", it["stock_id"], h, float(beat), st.get("base_beat")))
+    if h > 0:
         for side in ("long", "short"):
             for it in st.get(side, []):
                 beat = it["p"] if side == "long" else 1 - it["p"]

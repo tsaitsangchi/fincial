@@ -372,7 +372,7 @@ function adviceOverview(list, title) {
   return card;
 }
 
-function probTable(title, label, list, upLabel, flipUp) {
+function probTable(title, label, list, upLabel, flipUp, withExcess) {
   const wrap = document.createElement("div");
   const h = document.createElement("h3");
   h.textContent = title;
@@ -380,12 +380,14 @@ function probTable(title, label, list, upLabel, flipUp) {
   table.className = "stocks";
   const head = document.createElement("thead");
   const hasUp = upLabel && list.some((x) => x.p_up != null);
-  head.innerHTML = `<tr><th>代號</th><th>名稱</th><th class="num">${label}</th>${hasUp ? `<th class="num">${upLabel}</th>` : ""}</tr>`;
+  head.innerHTML = `<tr><th>代號</th><th>名稱</th><th class="num">${label}</th>${hasUp ? `<th class="num">${upLabel}</th>` : ""}`
+    + `${withExcess ? "<th class=\"num\" title=\"2023 起同機率組一個月的平均超額報酬（相對大盤）\">預期超額</th>" : ""}</tr>`;
   const body = document.createElement("tbody");
   body.replaceChildren(...list.map((x) => {
     const tr = document.createElement("tr");
     tr.append(cell(x.stock_id), cell(x.name), cell(pct(x.p), "num"));
     if (hasUp) tr.append(cell(x.p_up == null ? "—" : pct(flipUp ? 1 - x.p_up : x.p_up), "num"));
+    if (withExcess) tr.append(cell(x.excess == null ? "—" : signedPct(x.excess), "num"));
     return tr;
   }));
   table.append(head, body);
@@ -466,6 +468,18 @@ function directionCard(d) {
     tables.className = "grid2";
     tables.append(probTable("做多", "跑贏大盤機率", d.long, "上漲機率", false), probTable("做空", "跑輸大盤機率", d.short, "下跌機率", true));
     card.append(tables);
+  }
+  if (d.model_long?.length) {
+    const h3 = document.createElement("h3");
+    h3.textContent = `個股方向型名單（整個選股範圍 ${d.model_pool ?? ""} 檔中，模型機率最高／最低的 10 檔；到下次換股）`;
+    const tables = document.createElement("div");
+    tables.className = "grid2";
+    tables.append(probTable("看多", "跑贏大盤機率", d.model_long, "上漲機率", false, true),
+      probTable("看空", "跑輸大盤機率", d.model_short, "下跌機率", true, true));
+    card.append(h3, tables, Object.assign(document.createElement("p"), {
+      className: "muted small",
+      textContent: "不限股票期貨名單，可用現股或權證操作。預期超額是 2023 起同機率組一個月的平均（最高組 +1.1%、最低組 −0.9%）；單檔的不確定性遠大於這個數字。",
+    }));
   }
   card.append(note);
   return card;
@@ -616,6 +630,32 @@ function warrantPaperCard(p, horizon) {
   return card;
 }
 
+// 方向型權證：依個股方向模型看多買認購、看空買認售（每檔標的一檔權證）
+function directionalCard(d, paper, horizon) {
+  const card = document.createElement("div");
+  card.className = "card";
+  const h = document.createElement("h2");
+  h.textContent = `方向型權證 前 ${d.top.length} 名（看多買認購、看空買認售，持有 ${horizon} 個交易日）`;
+  const rows = d.top.map((c, k) => [
+    [String(k + 1), "num"], [`${c.stock_id} ${c.stock_name}`], [c.side],
+    [pct(c.p_dir), "num"], [c.excess == null ? "—" : signedPct(c.excess), "num"],
+    [`${c.leg.code} ${c.leg.name}`], [c.leg.ask.toFixed(2), "num"], [pct(c.leg.iv_ask), "num"], [pct(c.pred_vol), "num"],
+    [Math.round(c.leg.volume).toLocaleString("zh-TW"), "num"],
+    [pct(c.feasibility), "num"], [pct(c.p_win), "num"], [signedPct(c.mean), "num"],
+  ]);
+  card.append(h, simpleTable([["#", "num"], ["標的"], ["方向"], ["方向機率", "num"], ["預期超額", "num"], ["權證"], ["賣價", "num"],
+    ["隱含波動", "num"], ["預測波動", "num"], ["當天成交（張）", "num"], ["可行機率", "num"], ["獲利機率", "num"], ["平均報酬", "num"]], rows));
+  const lines = [d.note ?? "", "方向機率 = 跑贏（看多）或跑輸（看空）大盤的機率，平常約 46%／54%；方向預測力弱，這些機率是模型推算，紙上交易會驗證。"];
+  if (paper?.first_signal) {
+    lines.push(paper.settled
+      ? `紙上交易（${paper.first_signal} 起）：已結算 ${paper.settled} 筆，實際平均 ${signedPct(paper.mean)}（模型 ${signedPct(paper.pred_mean)}）、`
+        + `賺錢比例 ${pct(paper.win)}（模型 ${pct(paper.pred_p_win)}）、方向猜對 ${pct(paper.dir_ok)}`
+      : `紙上交易（${paper.first_signal} 起）：待進場 ${paper.pending}、持有中 ${paper.holding}，第一批 ${horizon} 個交易日後結算。`);
+  }
+  for (const t of lines) card.append(Object.assign(document.createElement("p"), { className: "muted small", textContent: t }));
+  return card;
+}
+
 async function loadWarrants() {
   const r = await invoke("warrants");
   $("warrants-asof").textContent = r.as_of
@@ -634,6 +674,7 @@ async function loadWarrants() {
       textContent: `目前沒有可行機率 ≥ 80% 的組合（最高 ${pct(r.top[0].feasibility)}）：認售權證的隱含波動率普遍比模型預測的波動高，買進跨式平均是虧的。`,
     }));
   }
+  if (r.directional?.top?.length) cards.push(directionalCard(r.directional, r.directional_paper, r.horizon));
   cards.push(warrantPaperCard(r.paper, r.horizon));
   if (r.groups?.length) {
     const card = document.createElement("div");
@@ -665,8 +706,8 @@ async function loadWarrants() {
       ["張數比", `認購 : 認售 = ${c.lot_ratio[0]} : ${c.lot_ratio[1]}（Delta 中性：股價小幅漲跌時兩邊盈虧互抵，不押方向）`],
       ["淨 Delta", c.net_delta_shares == null ? "—"
         : `依建議張數約 ${c.net_delta_shares >= 0 ? "+" : ""}${c.net_delta_shares.toFixed(1)} 股（單邊約 ${c.side_delta_shares.toFixed(1)} 股）`],
-      ["建議張數", c.lots
-        ? `認購 ${c.lots[0]} 張＋認售 ${c.lots[1]} 張，約 ${money(c.cost)} 元（符合張數比，而且每筆金額夠大、不受最低手續費 20 元影響；張數更少時手續費會吃掉報酬）`
+      ["最少張數", c.lots
+        ? `認購 ${c.lots[0]} 張＋認售 ${c.lots[1]} 張，約 ${money(c.cost)} 元（符合張數比；機率不計手續費）`
         : "—"],
     ];
     card.append(h, dl(pairs), warrantLegs(c.legs));

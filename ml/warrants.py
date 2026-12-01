@@ -8,7 +8,7 @@
 - 標的未來 20 個交易日的漲跌：歷史上風險模型預測波動與標的目前預測波動相近（±5 個百分點）的所有個股日（2015 起，walk-forward），
   之後 20 個交易日的含息報酬；平均報酬調成 0（不押方向，只看波動）。風險模型的波動預測可行機率 100%（docs/FEASIBILITY.md）。
 - 權證價值：Black-Scholes；買在目前賣價，20 個交易日後賣在「依目前買價反推的隱含波動率」算出的價格（發行商隱含波動率不變的假設）。
-- 成本：手續費 0.1425% × 2、賣出交易稅 0.1%（單筆 1.4 萬元以下最低手續費 20 元，未計入）。
+- 成本：不計手續費；扣賣出交易稅 0.1%，並以賣價買進、買價賣出。
 - 獲利機率 = 單次交易賺錢的比例；平均報酬 = 每次的平均；可行機率 = 依月份分組 bootstrap 的 P(平均報酬 > 0)。
 
 篩選：一般型、標的在選股範圍內、距最後交易日 ≥ 40 天、價內外 ±25% 以內、有買價也有賣價、價差 ≤ 5%、當天有成交。
@@ -45,12 +45,12 @@ MIS = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?json=1&delay=0&ex_ch="
 UA = {"User-Agent": "fincial/0.1"}
 H = 20  # 持有交易日數（與風險模型的預測期間相同）
 R = 0.015
-FEE, TAX = 0.001425, 0.001
+# 不計手續費（使用者決定：方向對比較重要，手續費依券商折扣而定）；仍扣賣出交易稅，並以賣價買進、買價賣出（買賣價差）
+FEE, TAX = 0.0, 0.001
 MIN_DAYS, MAX_MONEY, MAX_SPREAD = 40, 0.25, 0.05
 MIN_VOLUME = 1  # 當天成交張數至少這麼多（排除只有造市報價、沒有人交易的權證）
 VOL_BAND = 0.05
 TOP = 10
-MIN_FEE_NOTIONAL = 20 / FEE  # 單筆金額低於這個值時手續費以最低 20 元計
 CACHE = Path("data/warrants_candidates.pkl")
 
 
@@ -179,7 +179,7 @@ CREATE TABLE IF NOT EXISTS warrant_paper (
     exit_date     TEXT,              -- 持有 H 個交易日後收盤，以買價賣出
     call_exit     REAL,
     put_exit      REAL,
-    net           REAL,              -- 扣手續費與交易稅
+    net           REAL,              -- 扣交易稅（不計手續費）
     PRIMARY KEY (signal_date, rank)
 ) WITHOUT ROWID;
 """
@@ -259,14 +259,144 @@ def paper_summary(con) -> dict:
     return out
 
 
+STOCK_DIR = Path("data/stock_direction_today.json")
+DIR_SCHEMA = """
+CREATE TABLE IF NOT EXISTS warrant_dir_paper (
+    signal_date TEXT    NOT NULL,
+    rank        INTEGER NOT NULL,
+    stock_id    TEXT    NOT NULL,
+    code        TEXT    NOT NULL,
+    side        TEXT    NOT NULL,   -- 看多（認購）／看空（認售）
+    pred_feasibility REAL,
+    pred_mean   REAL,
+    pred_p_win  REAL,
+    pred_p_dir  REAL,               -- 模型認為方向對（跑贏／跑輸大盤）的機率
+    status      TEXT    NOT NULL,   -- 待進場 / 持有中 / 已結算 / 無法進場
+    entry_date  TEXT,
+    entry       REAL,               -- 權證賣價
+    entry_spot  REAL,
+    exit_date   TEXT,
+    exit        REAL,               -- 權證買價
+    exit_spot   REAL,
+    net         REAL,               -- 扣交易稅（不計手續費）
+    PRIMARY KEY (signal_date, rank)
+) WITHOUT ROWID;
+"""
+
+
+def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> dict:
+    """方向型名單：依個股方向模型看多買認購、看空買認售；每檔標的取最好的一檔權證，依可行機率排序取前 10。
+
+    股價分布 = 預測波動相近的歷史報酬（平均調成 0）＋ 模型機率對應的一個月平均超額報酬（2023 起樣本外）。
+    """
+    if not STOCK_DIR.exists():
+        return {}
+    sd = json.loads(STOCK_DIR.read_text())
+    base = sd["base_beat"]
+    rng = np.random.default_rng(1)
+    best = []
+    for sid, g in w.groupby("stock_id"):
+        m = sd["stocks"].get(sid)
+        if m is None or sid not in score.dist:
+            continue
+        up = m["p_rel"] >= base
+        legs = g[g["call"] == up]
+        if legs.empty:
+            continue
+        rets, months = score.dist[sid]
+        S1 = legs["S"].iloc[0] * (1 + rets + (m["excess"] or 0.0))
+        cost = (legs["ask"] / legs["ratio"]).to_numpy()
+        val = np.vstack([bs_vec(S1, r.K, r.T1, r.iv_bid, r.call) * (1 - TAX) for r in legs.itertuples()])
+        pnl = val / cost[:, None] - 1
+        um, mi = np.unique(months, return_inverse=True)
+        G = np.zeros((len(months), len(um)))
+        G[np.arange(len(months)), mi] = 1 / np.bincount(mi)[mi]
+        X = pnl @ G
+        W = rng.multinomial(len(um), np.full(len(um), 1 / len(um)), size=1000) / len(um)
+        feas = ((X @ W.T) > 0).mean(axis=1)
+        mean = X.mean(axis=1)
+        k = int(np.lexsort((-mean, -feas))[0])
+        r = legs.iloc[k]
+        best.append({"stock_id": sid, "stock_name": stock_names.get(sid, ""), "side": "看多" if up else "看空",
+                     "p_dir": float(m["p_rel"] if up else 1 - m["p_rel"]), "p_up": float(m["p_up"]), "excess": m["excess"],
+                     "spot": float(spot[sid]), "pred_vol": float(vol[sid]), "feasibility": float(feas[k]), "mean": float(mean[k]),
+                     "p_win": float((pnl[k] > 0).mean()), "candidates": int(len(legs)),
+                     "leg": {"code": r.權證代號, "name": r.權證簡稱, "type": r.權證類型, "strike": float(r.K), "ratio": float(r.ratio),
+                             "last_day": str(r.last_day.date()), "bid": float(r.bid), "ask": float(r.ask), "iv_ask": float(r.iv_ask),
+                             "moneyness": float(r.money), "volume": float(r.volume)}})
+    best.sort(key=lambda x: (-x["feasibility"], -x["mean"]))
+    for c in best[:TOP]:
+        print(f"  方向型｜可行 {c['feasibility']:.0%}｜獲利 {c['p_win']:.0%}｜平均 {c['mean']:+.1%}｜{c['stock_id']} {c['stock_name']} {c['side']}"
+              f"（方向機率 {c['p_dir']:.0%}）｜{c['leg']['code']} {c['leg']['name']}（賣價 {c['leg']['ask']}，隱波 {c['leg']['iv_ask']:.0%}，"
+              f"成交 {c['leg']['volume']:.0f} 張）")
+    return {"base_beat": base, "stocks": len(best), "top": best[:TOP],
+            "note": "依個股方向模型（跑贏大盤機率；2023 起 AUC 0.54）看多買認購、看空買認售；股價分布另加同機率組一個月的平均超額報酬；"
+                    "不押大盤方向；發行商隱含波動率假設不變；不計手續費。"}
+
+
+def dir_paper_update(db, qd: str, q: dict, spot: dict, top: list[dict]) -> str:
+    """方向型名單的紙上交易：下一個交易日收盤以賣價進場，持有 H 個交易日後收盤以買價賣出；同時記錄標的價格，檢查方向是否猜對。"""
+    db.executescript(DIR_SCHEMA)
+    cal = [r[0] for r in db.execute("SELECT DISTINCT date FROM warrant_quotes ORDER BY date")]
+    pos = {d: i for i, d in enumerate(cal)}
+    for sd, rank, code, sid in db.execute("SELECT signal_date, rank, code, stock_id FROM warrant_dir_paper WHERE status = '待進場' AND signal_date < ?",
+                                          (qd,)).fetchall():
+        a = q.get(code, {}).get("ask")
+        if a:
+            db.execute("UPDATE warrant_dir_paper SET status = '持有中', entry_date = ?, entry = ?, entry_spot = ? WHERE signal_date = ? AND rank = ?",
+                       (qd, a, spot.get(sid), sd, rank))
+        else:
+            db.execute("UPDATE warrant_dir_paper SET status = '無法進場' WHERE signal_date = ? AND rank = ?", (sd, rank))
+    settled = 0
+    for sd, rank, code, sid, ed, e in db.execute("SELECT signal_date, rank, code, stock_id, entry_date, entry FROM warrant_dir_paper "
+                                                 "WHERE status = '持有中'").fetchall():
+        held = pos.get(qd, len(cal)) - pos.get(ed, len(cal))
+        b = q.get(code, {}).get("bid")
+        if held < H or (b is None and held < H + SETTLE_GRACE):
+            continue
+        db.execute("UPDATE warrant_dir_paper SET status = '已結算', exit_date = ?, exit = ?, exit_spot = ?, net = ? WHERE signal_date = ? AND rank = ?",
+                   (qd, b or 0.0, spot.get(sid), (b or 0.0) * (1 - TAX) / e - 1, sd, rank))
+        settled += 1
+    db.executemany("INSERT OR IGNORE INTO warrant_dir_paper (signal_date, rank, stock_id, code, side, pred_feasibility, pred_mean, pred_p_win, "
+                   "pred_p_dir, status) VALUES (?,?,?,?,?,?,?,?,?, '待進場')",
+                   [(qd, k + 1, c["stock_id"], c["leg"]["code"], c["side"], c["feasibility"], c["mean"], c["p_win"], c["p_dir"])
+                    for k, c in enumerate(top)])
+    db.commit()
+    return f"方向型紙上交易：今天結算 {settled} 筆，新增名單 {len(top)} 檔"
+
+
+def dir_paper_summary(con) -> dict:
+    """方向型名單紙上交易的結果：實際 vs 模型預估，以及方向猜對的比例。"""
+    try:
+        t = pd.read_sql("SELECT * FROM warrant_dir_paper", con)
+    except Exception:  # noqa: BLE001
+        return {}
+    if t.empty:
+        return {}
+    done = t[t["status"] == "已結算"].copy()
+    out = {"first_signal": t["signal_date"].min(), "pending": int((t["status"] == "待進場").sum()),
+           "holding": int((t["status"] == "持有中").sum()), "failed": int((t["status"] == "無法進場").sum()), "settled": int(len(done))}
+    if len(done):
+        move = done["exit_spot"] / done["entry_spot"] - 1
+        done["dir_ok"] = np.where(done["side"] == "看多", move > 0, move < 0)
+        months = pd.to_datetime(done["signal_date"]).dt.to_period("M")
+        by_month = done.groupby(months)["net"].mean().to_numpy()
+        out.update({"mean": float(done["net"].mean()), "win": float((done["net"] > 0).mean()), "dir_ok": float(done["dir_ok"].mean()),
+                    "pred_mean": float(done["pred_mean"].mean()), "pred_p_win": float(done["pred_p_win"].mean()),
+                    "pred_p_dir": float(done["pred_p_dir"].mean()), "months": int(len(by_month)),
+                    "feasibility": fs.boot_p(by_month) if len(by_month) >= 6 else None})
+    return out
+
+
 def main() -> None:
     con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
     if "--cached" in sys.argv and CACHE.exists():  # 重算機率時沿用上次抓的報價（不再連線證交所，也不更新紙上交易）
         w, spot, vol, quote_date = pd.read_pickle(CACHE)
         stock_names = {v: k for k, v in dict(con.execute("SELECT name, stock_id FROM securities WHERE market IN ('twse', 'tpex')").fetchall()).items()}
-        paper = paper_summary(con)
+        paper, dir_summary = paper_summary(con), dir_paper_summary(con)
         out = score(con, w, spot, vol, quote_date, stock_names)
-        out["paper"] = paper
+        out["directional"] = directional(w, spot, vol, stock_names)
+        out["paper"], out["directional_paper"] = paper, dir_summary
         OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1, default=str))
         return
     names = dict(con.execute("SELECT name, stock_id FROM securities WHERE market IN ('twse', 'tpex')").fetchall())
@@ -335,9 +465,12 @@ def main() -> None:
     pd.to_pickle((w, spot, vol, quote_date), CACHE)
     print(f"有買賣報價、價差 ≤ {MAX_SPREAD:.0%}、當天有成交：{len(w):,} 檔", flush=True)
     out = score(con, w, spot, vol, quote_date, stock_names)
+    out["directional"] = directional(w, spot, vol, stock_names)
     for m in paper_update(db, qd, q, out["top"]):
         print(m)
+    print(dir_paper_update(db, qd, q, spot, out["directional"].get("top", [])))
     out["paper"] = paper_summary(db)
+    out["directional_paper"] = dir_paper_summary(db)
     db.close()
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1, default=str))
     print(f"已寫入 {OUT}")
@@ -347,6 +480,7 @@ def score(con, w, spot, vol, quote_date, stock_names) -> dict:
     """每檔標的找出最好的「認購＋認售」配對（Delta 中性），依可行機率排序。"""
     dist = forward_returns(con, {s: vol[s] for s in w["stock_id"].unique()})
     con.close()
+    score.dist = dist  # 方向型名單沿用同一個報酬分布
     rng = np.random.default_rng(0)
     best = []
     for sid, g in w.groupby("stock_id"):
@@ -357,7 +491,7 @@ def score(con, w, spot, vol, quote_date, stock_names) -> dict:
         S1 = g["S"].iloc[0] * (1 + rets)
 
         def values(legs):
-            # 每一股（標的）的成本與 H 日後的賣出價值（扣交易稅與手續費）
+            # 每一股（標的）的成本與 H 日後的賣出價值（扣交易稅，不計手續費）
             cost = (legs["ask"] / legs["ratio"] * (1 + FEE)).to_numpy()
             val = np.vstack([bs_vec(S1, r.K, r.T1, r.iv_bid, r.call) * (1 - TAX - FEE) for r in legs.itertuples()])
             return cost, val
@@ -401,12 +535,11 @@ def score(con, w, spot, vol, quote_date, stock_names) -> dict:
         return {"code": r.權證代號, "name": r.權證簡稱, "type": r.權證類型, "strike": float(r.K), "ratio": float(r.ratio),
                 "last_day": str(r.last_day.date()), "bid": float(r.bid), "ask": float(r.ask),
                 "iv_ask": float(r.iv_ask), "iv_bid": float(r.iv_bid), "moneyness": float(r.money),
-                "min_lots": int(math.ceil(MIN_FEE_NOTIONAL / (r.ask * 1000))), "volume": float(r.volume)}
+                "volume": float(r.volume)}
 
     def suggested(legs, n_call, n_put):
-        """符合張數比、而且每筆都不受最低手續費影響的最少張數與金額。"""
-        k = max(math.ceil(legs[0]["min_lots"] / n_call), math.ceil(legs[1]["min_lots"] / n_put))
-        lots = [k * n_call, k * n_put]
+        """符合張數比的最少張數與金額（不計手續費）。"""
+        lots = [n_call, n_put]  # 最少張數（符合張數比）
         # 淨 Delta：股價漲 1 元時整組價值的變化，以「相當於幾股」表示（單邊的股數一併列出）
         side = lots[0] * 1000 * legs[0]["ratio"] * legs[0]["delta"]
         net = side + lots[1] * 1000 * legs[1]["ratio"] * legs[1]["delta"]
@@ -430,7 +563,7 @@ def score(con, w, spot, vol, quote_date, stock_names) -> dict:
     out = {"as_of": quote_date and f"{quote_date[:4]}-{quote_date[4:6]}-{quote_date[6:]}", "horizon": H,
            "candidates": int(len(w)), "stocks": len(best), "pairs": int(sum(b["pairs"] for b in best)),
            "note": "權證沒有免費的歷史報價，機率為模型推算：標的漲跌取歷史上預測波動相近的個股日（平均報酬調成 0，不押方向），"
-                   "發行商隱含波動率假設不變；張數比讓 Delta 中性（不押方向）。",
+                   "發行商隱含波動率假設不變；張數比讓 Delta 中性（不押方向）；不計手續費。",
            "groups": groups, "top": [item(b) for b in best[:TOP]], "all": [item(b) for b in best]}
     print(f"候選 {len(w):,} 檔、{len(best)} 檔標的、配對 {out['pairs']:,} 個；前 {TOP}：")
     for c in out["top"]:

@@ -111,6 +111,11 @@ def main() -> None:
                      "實際比例": float(y.mean()), "訓練期比例": float(tr[label].mean()), "校準": calibration(p, y),
                      "係數": dict(zip(RANKED, map(float, m.coef_[0])))}
         if label == "beat":
+            # 依模型機率分 5 組的平均超額報酬（2023 起樣本外；權證方向型名單用來調整股價分布的平均）
+            ex = (te["ret"] - te.groupby("date")["ret"].transform("mean")).to_numpy()
+            edges = np.quantile(p, [0, 0.2, 0.4, 0.6, 0.8, 1])
+            res[name]["超額報酬依機率分組"] = [[float(edges[k]), float(edges[k + 1]), float(ex[(p >= edges[k]) & (p <= edges[k + 1])].mean())]
+                                         for k in range(5)]
             # 條件 1：C4 顯示的 20 檔，模型 vs 名次組命中率
             rates = json.loads(C4_CHECK.read_text())["命中率（2015–2022）"]
             shown = te[te["side"] != ""].copy()
@@ -139,6 +144,8 @@ def main() -> None:
               f"實際 {r['實際比例']:.1%}／訓練期 {r['訓練期比例']:.1%}")
         for c in r["校準"]:
             print(f"   組 {c['組']}：預測 {c['預測']:.1%}，實際 {c['實際']:.1%}（{c['筆數']} 筆）")
+        if "超額報酬依機率分組" in r:
+            print("   超額報酬依機率分組：" + "、".join(f"{a:.0%}–{b:.0%} → {e:+.2%}" for a, b, e in r["超額報酬依機率分組"]))
         if "C4 顯示的 20 檔" in r:
             print(f"   C4 顯示的 20 檔：{r['C4 顯示的 20 檔']}；條件 1 {r['條件 1（Brier 較低）']}、條件 2 {r['條件 2（校準 ±5 點）']}")
     print(f"相對機率改用模型：{out['相對機率改用模型']}；已寫入 {OUT}")

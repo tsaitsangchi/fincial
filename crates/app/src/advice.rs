@@ -113,6 +113,8 @@ pub struct StockDirection {
     pub p: f64,
     /// 上漲的機率（絕對方向）
     pub p_up: Option<f64>,
+    /// 預期一個月超額報酬（2023 起同機率組的平均；方向型名單才有）
+    pub excess: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,6 +140,10 @@ pub struct Direction {
     pub stock_up_calibration: Vec<(f64, f64)>,
     pub long: Vec<StockDirection>,
     pub short: Vec<StockDirection>,
+    /// 方向型名單：整個選股範圍中跑贏大盤機率最高／最低的 10 檔
+    pub model_long: Vec<StockDirection>,
+    pub model_short: Vec<StockDirection>,
+    pub model_pool: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -188,6 +194,8 @@ struct StockProb {
     p: f64,
     #[serde(default)]
     p_up: Option<f64>,
+    #[serde(default)]
+    excess: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -207,6 +215,12 @@ struct StockSet {
     up_calibration: Vec<(f64, f64)>,
     long: Vec<StockProb>,
     short: Vec<StockProb>,
+    #[serde(default)]
+    model_long: Vec<StockProb>,
+    #[serde(default)]
+    model_short: Vec<StockProb>,
+    #[serde(default)]
+    model_pool: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -253,7 +267,7 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
     let direction = file.direction.map(|d| {
         let named = |v: Vec<StockProb>| -> Vec<StockDirection> {
             v.into_iter()
-                .map(|x| StockDirection { name: names.get(&x.stock_id).cloned().unwrap_or_default(), stock_id: x.stock_id, p: x.p, p_up: x.p_up })
+                .map(|x| StockDirection { name: names.get(&x.stock_id).cloned().unwrap_or_default(), stock_id: x.stock_id, p: x.p, p_up: x.p_up, excess: x.excess })
                 .collect()
         };
         let mut dir = Direction {
@@ -271,6 +285,9 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
             stock_up_calibration: Vec::new(),
             long: Vec::new(),
             short: Vec::new(),
+            model_long: Vec::new(),
+            model_short: Vec::new(),
+            model_pool: None,
         };
         if let Some(s) = d.stocks {
             dir.stock_strategy = s.strategy;
@@ -283,6 +300,9 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
             dir.stock_up_calibration = s.up_calibration;
             dir.long = named(s.long);
             dir.short = named(s.short);
+            dir.model_long = named(s.model_long);
+            dir.model_short = named(s.model_short);
+            dir.model_pool = s.model_pool;
         }
         dir
     });
