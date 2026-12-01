@@ -28,6 +28,7 @@ import pandas as pd
 import c6
 import futures_strategies as fs
 import market_model as mm
+import prediction_ledger as pl
 import reversal_high_vol as rv
 import stock_model as s1
 
@@ -494,6 +495,7 @@ BIG_UP_BASE = 0.215  # 2010 起 10 日大漲 > +3% 的歷史頻率（與 crates/
 C4_CHECK = Path("data/c4_check.json")
 C5_CHECK = Path("data/c5_check.json")
 DIRECTION_MODEL = Path("data/stock_direction_model.json")
+BIG_DOWN_MODEL = Path("data/big_down_model.json")
 SAME_BASIS_FILE = Path("data/same_basis.json")
 
 
@@ -522,6 +524,18 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
         rf = json.loads(RISK_FEASIBILITY_FILE.read_text()) if RISK_FEASIBILITY_FILE.exists() else {}
         f = next((v["可行機率"] for k, v in rf.items() if k.startswith("大盤 10 日大漲")), None)
         out["big_up"] = {"date": row[0], "p": float(row[1]), "base": BIG_UP_BASE, "feasibility": f}
+    # 大跌 < −5%：ml/big_down.py 的模型（事先設定 docs/preregistration/big_down_model.md；檢驗通過才顯示）
+    if BIG_DOWN_MODEL.exists():
+        bd = json.loads(BIG_DOWN_MODEL.read_text())
+        if bd.get("放上頁面"):
+            mdl = bd["上線模型"]
+            mkt, _, _ = mm.load(mm.DB, 10)
+            X = mkt[mdl["features"]].ffill().iloc[-1]
+            z = (X.fillna(pd.Series(mdl["mean"], index=mdl["features"])) - np.array(mdl["mean"])) / np.array(mdl["std"])
+            p = 1 / (1 + np.exp(-(float(z @ np.array(mdl["coef"])) + mdl["intercept"])))
+            out["big_down"] = {"date": str(mkt.index[-1].date()), "p": float(p), "base": bd["大跌比例"],
+                               "feasibility": bd["vs 歷史頻率"]["可行機率"], "feasibility_alt": bd["vs 固定 5%"]["可行機率"],
+                               "calib_max": max(b[0] for b in bd["校準"]), "calib_max_actual": max(bd["校準"])[1]}
     # 個股：C4 的選股（營收年增＋外資持股變化），機率 = 2015–2022 同名次的歷史命中率（ml/c4_check.py）
     allowed = allowed_ids(ds)
     pool = sc if allowed is None else sc[sc["stock_id"].isin(allowed)]
@@ -688,13 +702,18 @@ def main() -> None:
     latest = latest_positions(con, raw, closes)
     open_pnl(con, raw, dates, latest)
     direction = direction_today(con, raw, scores_today(raw, feats), str(pd.Timestamp(dates[-1]).date()))
+    # 預測對帳：先補上到期的結果，再記下今天的機率（--report 只對帳不記錄）
+    pl.resolve(con, raw)
+    if not args.report:
+        pl.record(con, direction)
+    ledger = pl.summary(con)
     same = json.loads(SAME_BASIS_FILE.read_text())["策略"] if SAME_BASIS_FILE.exists() else {}
     meta = {k: {"version": v, "description": d, **HISTORY.get(k, {}),
                 **({"same_basis_feasibility": same[k]["可行機率"]} if k in same else {})} for k, (v, d) in STRATEGIES.items()}
     weekly = weekly_report(con, str(pd.Timestamp(dates[-1]).date()), meta, latest, ev, direction)
     con.close()
     OUT.write_text(json.dumps({"as_of": str(pd.Timestamp(dates[-1]).date()), "today": msgs, "strategies": meta, "direction": direction, "latest": latest,
-                               "results": ev}, ensure_ascii=False, indent=1, default=str))
+                               "results": ev, "ledger": ledger}, ensure_ascii=False, indent=1, default=str))
     print(f"# 紙上交易（資料到 {pd.Timestamp(dates[-1]).date()}；股票期貨成本：價差 1 跳動、轉倉價差單）")
     for line in msgs:
         print(f"- {line}")

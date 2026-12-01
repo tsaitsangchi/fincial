@@ -94,6 +94,15 @@ pub struct BigMove {
     pub base: f64,
     /// 預測比歷史頻率準的可行機率
     pub feasibility: Option<f64>,
+    /// 另一個比較基準下的可行機率（例如大跌：比固定 5% 準）
+    #[serde(default)]
+    pub feasibility_alt: Option<f64>,
+    /// 歷史校準中最高一組的平均預測；預測超過它時表示超出驗證過的範圍
+    #[serde(default)]
+    pub calib_max: Option<f64>,
+    /// 最高一組的實際發生比例
+    #[serde(default)]
+    pub calib_max_actual: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,6 +121,7 @@ pub struct Direction {
     /// 期間（交易日數，例如 "10"、"20"）→ 大盤方向
     pub market: BTreeMap<String, MarketDirection>,
     pub big_up: Option<BigMove>,
+    pub big_down: Option<BigMove>,
     /// 個股名單用的策略（例如 C4）
     pub stock_strategy: Option<String>,
     /// 個股機率的期間（交易日數）
@@ -135,6 +145,8 @@ pub struct AdviceReport {
     pub as_of: Option<NaiveDate>,
     pub direction: Option<Direction>,
     pub strategies: Vec<StrategyAdvice>,
+    /// 預測對帳（ml/prediction_ledger.py 的摘要，原樣交給前端）
+    pub ledger: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +215,8 @@ struct DirectionFile {
     #[serde(default)]
     market: BTreeMap<String, MarketDirection>,
     big_up: Option<BigMove>,
+    #[serde(default)]
+    big_down: Option<BigMove>,
     stocks: Option<StockSet>,
 }
 
@@ -216,13 +230,15 @@ struct PaperFile {
     latest: BTreeMap<String, Latest>,
     #[serde(default)]
     results: BTreeMap<String, PaperRecord>,
+    #[serde(default)]
+    ledger: Option<serde_json::Value>,
 }
 
 /// 讀取 `path`（`paper_trading.json`）整理成操作建議；檔案不存在時回傳空的報告。
 /// 排序：歷史可行機率高的在前（相同時依策略名稱）。
 pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
     if !path.exists() {
-        return Ok(AdviceReport { as_of: None, direction: None, strategies: Vec::new() });
+        return Ok(AdviceReport { as_of: None, direction: None, strategies: Vec::new(), ledger: None });
     }
     let text =
         std::fs::read_to_string(path).with_context(|| format!("無法讀取 {}", path.display()))?;
@@ -244,6 +260,7 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
             date: d.date,
             market: d.market,
             big_up: d.big_up,
+            big_down: d.big_down,
             stock_strategy: None,
             stock_horizon: None,
             stock_feasibility: None,
@@ -314,7 +331,7 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
     // 同條件可行機率高的在前（沒有時用歷史可行機率），相同時依策略名稱
     let key = |s: &StrategyAdvice| s.same_basis_feasibility.or(s.history_feasibility).unwrap_or(0.0);
     out.sort_by(|a, b| key(b).total_cmp(&key(a)).then_with(|| a.strategy.cmp(&b.strategy)));
-    Ok(AdviceReport { as_of, direction, strategies: out })
+    Ok(AdviceReport { as_of, direction, strategies: out, ledger: file.ledger })
 }
 
 #[cfg(test)]

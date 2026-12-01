@@ -393,6 +393,27 @@ function probTable(title, label, list, upLabel, flipUp) {
   return wrap;
 }
 
+// 預測對帳：頁面上的機率每天存下來，到期後比對實際結果（說 60% 的，實際發生幾成）
+function ledgerCard(l) {
+  const card = document.createElement("div");
+  card.className = "card";
+  const h = document.createElement("h2");
+  h.textContent = `預測對帳（${l.since} 起）`;
+  const rows = l.kinds.map((k) => [
+    [k.kind], [String(k.resolved), "num"], [String(k.pending), "num"],
+    [k.mean_p == null ? "—" : pct(k.mean_p), "num"], [k.actual == null ? "—" : pct(k.actual), "num"],
+    [k.brier == null ? "—" : k.brier_base == null ? k.brier.toFixed(3) : `${k.brier.toFixed(3)}（平常 ${k.brier_base.toFixed(3)}）`, "num"],
+    [k.bins ? k.bins.map(([p, a]) => `${pct(p)}→${pct(a)}`).join("、") : "滿 50 筆後顯示"],
+  ]);
+  card.append(h, simpleTable([["預測"], ["已對帳", "num"], ["未到期", "num"], ["平均預測", "num"], ["實際發生", "num"],
+    ["Brier（越低越準）", "num"], ["分 5 組：預測→實際"]], rows));
+  card.append(Object.assign(document.createElement("p"), {
+    className: "muted small",
+    textContent: "每天收盤後記錄頁面上的機率，到期後以收盤價對答案。Brier 低於「平常」代表比直接用平常的比例準；分組的預測與實際越接近，機率越可信。",
+  }));
+  return card;
+}
+
 function directionCard(d) {
   const card = document.createElement("div");
   card.className = "card advice";
@@ -411,6 +432,14 @@ function directionCard(d) {
     const b = d.big_up;
     const f = b.feasibility == null ? "" : `｜預測比歷史頻率準的可行機率 ${pct(b.feasibility)}`;
     pairs.push(["大盤 10 日大漲 > 3%", `${pct(b.p)}（歷史平均 ${pct(b.base)}）${f}`]);
+  }
+  if (d.big_down) {
+    const b = d.big_down;
+    const f = b.feasibility == null ? "" : `｜預測比歷史頻率準的可行機率 ${pct(b.feasibility)}`
+      + (b.feasibility_alt == null ? "" : `（比固定 5% 準的只有 ${pct(b.feasibility_alt)}；高的預測偏高）`);
+    const out = b.calib_max != null && b.p > b.calib_max
+      ? `｜超出歷史驗證的範圍（過去最高一組平均預測 ${pct(b.calib_max)}，實際發生 ${pct(b.calib_max_actual)}），實際機率可能較低` : "";
+    pairs.push(["大盤 10 日大跌 < −5%", `${pct(b.p)}（2012 起平均 ${pct(b.base)}）${f}${out}`]);
   }
   if (d.long.length) {
     const f = d.stock_feasibility;
@@ -453,6 +482,7 @@ async function loadAdvice() {
     return;
   }
   const top = r.direction ? [directionCard(r.direction)] : [];
+  if (r.ledger?.kinds?.length) top.push(ledgerCard(r.ledger));
   const main = r.strategies.filter((s) => !isLow(s));
   const low = r.strategies.filter(isLow);
   const card = (s) => strategyCard(s, r.as_of);
