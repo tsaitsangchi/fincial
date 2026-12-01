@@ -279,7 +279,7 @@ def scores_today(raw: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
     today = data[data["day"] == last_day][["stock_id"]].copy()
     today["score"] = today["stock_id"].map(smooth)
     last = raw[raw["date"] == raw["date"].max()].set_index("stock_id")
-    for f in (*C1_WEIGHTS, "rev_yoy_3m", "rev_accel"):
+    for f in (*C1_WEIGHTS, "rev_yoy_3m", "rev_accel", "ret_20", "mom_12_1", "vol_60"):
         if f != "score" and f in last.columns:
             today[f] = today["stock_id"].map(last[f])
     return today.dropna(subset=["score"])
@@ -482,6 +482,7 @@ BEST_MARKET_MODEL = "邏輯迴歸（全部特徵）"
 BIG_UP_BASE = 0.215  # 2010 起 10 日大漲 > +3% 的歷史頻率（與 crates/app/src/evaluate.rs 的 UP_BASE 相同）
 C4_CHECK = Path("data/c4_check.json")
 C5_CHECK = Path("data/c5_check.json")
+DIRECTION_MODEL = Path("data/stock_direction_model.json")
 SAME_BASIS_FILE = Path("data/same_basis.json")
 
 
@@ -522,9 +523,31 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
             lo = min(feas, json.loads(C5_CHECK.read_text())["當時名單"]["2015–2022（主要檢驗）"]["C4"]["可行機率"])
         x = c1_composite(pool, con, ds, C4_WEIGHTS).sort_values("score")
         grp = lambda r: "1-5" if r <= 5 else "6-10"  # noqa: E731
-        out["stocks"] = {"strategy": "C4", "horizon": hold_to_next_expiry(pd.Timestamp(ds)), "feasibility": [lo, feas],
-                         "long": [{"stock_id": s, "p": rates["long"][grp(r)]} for r, s in enumerate(x["stock_id"].tail(fs.N_SIDE)[::-1], 1)],
-                         "short": [{"stock_id": s, "p": rates["short"][grp(r)]} for r, s in enumerate(x["stock_id"].head(fs.N_SIDE), 1)]}
+        longs, shorts = x["stock_id"].tail(fs.N_SIDE)[::-1].tolist(), x["stock_id"].head(fs.N_SIDE).tolist()
+        out["stocks"] = {"strategy": "C4", "horizon": hold_to_next_expiry(pd.Timestamp(ds)), "feasibility": [lo, feas], "method": "rank",
+                         "long": [{"stock_id": s, "p": rates["long"][grp(r)]} for r, s in enumerate(longs, 1)],
+                         "short": [{"stock_id": s, "p": rates["short"][grp(r)]} for r, s in enumerate(shorts, 1)]}
+        if DIRECTION_MODEL.exists():
+            dm = json.loads(DIRECTION_MODEL.read_text())
+            # 每檔各自的機率（ml/stock_direction.py；事先設定 docs/preregistration/stock_direction_model.md）
+            y = x.reset_index(drop=True)
+            y["rev_high_12"] = c6.high_asof(c6.revenue_high(con), pd.Timestamp(ds), y["stock_id"]).reindex(y["stock_id"]).to_numpy()
+            X = np.column_stack([(y[f].rank(pct=True) - 0.5).fillna(0.0).to_numpy() if f in y else np.zeros(len(y)) for f in dm["features"]])
+            sig = lambda m: 1 / (1 + np.exp(-(X @ np.array(m["coef"]) + m["intercept"])))  # noqa: E731
+            p_rel = dict(zip(y["stock_id"], sig(dm["上線模型"]["relative"])))
+            p_up = dict(zip(y["stock_id"], sig(dm["上線模型"]["absolute"])))
+            chk = dm["檢驗"]
+            out["stocks"]["base_beat"] = chk["相對（跑贏大盤）"]["訓練期比例"]
+            out["stocks"]["base_up"] = chk["絕對（會漲）"]["訓練期比例"]
+            out["stocks"]["up_auc"] = chk["絕對（會漲）"]["AUC"]
+            out["stocks"]["up_calibration"] = [[c["預測"], c["實際"]] for c in chk["絕對（會漲）"]["校準"]]
+            for side, flip in (("long", False), ("short", True)):
+                for it in out["stocks"][side]:
+                    it["p_up"] = float(p_up[it["stock_id"]])
+                    if dm.get("相對機率改用模型"):
+                        it["p"] = float(1 - p_rel[it["stock_id"]] if flip else p_rel[it["stock_id"]])
+            if dm.get("相對機率改用模型"):
+                out["stocks"]["method"] = "model"
     return out
 
 

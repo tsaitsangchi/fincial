@@ -372,18 +372,20 @@ function adviceOverview(list, title) {
   return card;
 }
 
-function probTable(title, label, list) {
+function probTable(title, label, list, upLabel, flipUp) {
   const wrap = document.createElement("div");
   const h = document.createElement("h3");
   h.textContent = title;
   const table = document.createElement("table");
   table.className = "stocks";
   const head = document.createElement("thead");
-  head.innerHTML = `<tr><th>代號</th><th>名稱</th><th class="num">${label}</th></tr>`;
+  const hasUp = upLabel && list.some((x) => x.p_up != null);
+  head.innerHTML = `<tr><th>代號</th><th>名稱</th><th class="num">${label}</th>${hasUp ? `<th class="num">${upLabel}</th>` : ""}</tr>`;
   const body = document.createElement("tbody");
   body.replaceChildren(...list.map((x) => {
     const tr = document.createElement("tr");
     tr.append(cell(x.stock_id), cell(x.name), cell(pct(x.p), "num"));
+    if (hasUp) tr.append(cell(x.p_up == null ? "—" : pct(flipUp ? 1 - x.p_up : x.p_up), "num"));
     return tr;
   }));
   table.append(head, body);
@@ -414,7 +416,17 @@ function directionCard(d) {
     const f = d.stock_feasibility;
     const fr = !f ? "—" : f[0] === f[1] ? pct(f[0]) : `${pct(f[0])}–${pct(f[1])}`;
     const who = d.stock_strategy ? `${d.stock_strategy} 選股，` : "";
-    pairs.push([`個股 ${d.stock_horizon ?? ""} 日`, `${who}到下次換股，相對大盤；整組多空的可行機率 ${fr}；單檔機率為歷史同名次的命中率`]);
+    const how = d.stock_method === "model" ? "單檔機率每檔各自計算（2023 起驗證：比同名次命中率準，校準誤差 5 個百分點以內）" : "單檔機率為歷史同名次的命中率";
+    pairs.push([`個股 ${d.stock_horizon ?? ""} 日`, `${who}到下次換股，相對大盤；整組多空的可行機率 ${fr}；${how}`]);
+    if (d.stock_base_beat != null) {
+      const auc = d.stock_up_auc == null ? "" : `（AUC ${d.stock_up_auc.toFixed(2)}，接近 0.5 表示幾乎沒有預測力）`;
+      pairs.push(["平常的比例", `跑贏大盤約 ${pct(d.stock_base_beat)}（少數大漲股拉高平均，所以低於 50%）；上漲約 ${pct(d.stock_base_up)}。`
+        + `上漲／下跌機率主要反映這個平常比例${auc}`]);
+    }
+    if (d.stock_up_calibration?.length) {
+      pairs.push(["上漲機率的校準", "2023 起依預測分 5 組（預測 → 實際）："
+        + d.stock_up_calibration.map(([p, a]) => `${pct(p)} → ${pct(a)}`).join("、")]);
+    }
   }
   const note = document.createElement("p");
   note.className = "muted small";
@@ -423,7 +435,7 @@ function directionCard(d) {
   if (d.long.length) {
     const tables = document.createElement("div");
     tables.className = "grid2";
-    tables.append(probTable("做多", "跑贏大盤機率", d.long), probTable("做空", "跑輸大盤機率", d.short));
+    tables.append(probTable("做多", "跑贏大盤機率", d.long, "上漲機率", false), probTable("做空", "跑輸大盤機率", d.short, "下跌機率", true));
     card.append(tables);
   }
   card.append(note);

@@ -102,6 +102,8 @@ pub struct StockDirection {
     pub name: String,
     /// 做多：跑贏大盤的機率；做空：跑輸大盤的機率
     pub p: f64,
+    /// 上漲的機率（絕對方向）
+    pub p_up: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +118,14 @@ pub struct Direction {
     pub stock_horizon: Option<u32>,
     /// 整組個股多空的可行機率（範圍：依模型版本而不同）
     pub stock_feasibility: Option<(f64, f64)>,
+    /// 單檔機率的算法："model"（每檔各自的模型）或 "rank"（歷史同名次的命中率）
+    pub stock_method: Option<String>,
+    /// 平常（訓練期）跑贏大盤、上漲的比例；上漲模型的 AUC
+    pub stock_base_beat: Option<f64>,
+    pub stock_base_up: Option<f64>,
+    pub stock_up_auc: Option<f64>,
+    /// 上漲機率的校準（2023 起，依預測分 5 組：預測、實際）
+    pub stock_up_calibration: Vec<(f64, f64)>,
     pub long: Vec<StockDirection>,
     pub short: Vec<StockDirection>,
 }
@@ -164,6 +174,8 @@ pub struct OpenPnl {
 struct StockProb {
     stock_id: String,
     p: f64,
+    #[serde(default)]
+    p_up: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +183,16 @@ struct StockSet {
     strategy: Option<String>,
     horizon: Option<u32>,
     feasibility: Option<(f64, f64)>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    base_beat: Option<f64>,
+    #[serde(default)]
+    base_up: Option<f64>,
+    #[serde(default)]
+    up_auc: Option<f64>,
+    #[serde(default)]
+    up_calibration: Vec<(f64, f64)>,
     long: Vec<StockProb>,
     short: Vec<StockProb>,
 }
@@ -215,14 +237,37 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
     let direction = file.direction.map(|d| {
         let named = |v: Vec<StockProb>| -> Vec<StockDirection> {
             v.into_iter()
-                .map(|x| StockDirection { name: names.get(&x.stock_id).cloned().unwrap_or_default(), stock_id: x.stock_id, p: x.p })
+                .map(|x| StockDirection { name: names.get(&x.stock_id).cloned().unwrap_or_default(), stock_id: x.stock_id, p: x.p, p_up: x.p_up })
                 .collect()
         };
-        let (stock_strategy, stock_horizon, stock_feasibility, long, short) = match d.stocks {
-            Some(s) => (s.strategy, s.horizon, s.feasibility, named(s.long), named(s.short)),
-            None => (None, None, None, Vec::new(), Vec::new()),
+        let mut dir = Direction {
+            date: d.date,
+            market: d.market,
+            big_up: d.big_up,
+            stock_strategy: None,
+            stock_horizon: None,
+            stock_feasibility: None,
+            stock_method: None,
+            stock_base_beat: None,
+            stock_base_up: None,
+            stock_up_auc: None,
+            stock_up_calibration: Vec::new(),
+            long: Vec::new(),
+            short: Vec::new(),
         };
-        Direction { date: d.date, market: d.market, big_up: d.big_up, stock_strategy, stock_horizon, stock_feasibility, long, short }
+        if let Some(s) = d.stocks {
+            dir.stock_strategy = s.strategy;
+            dir.stock_horizon = s.horizon;
+            dir.stock_feasibility = s.feasibility;
+            dir.stock_method = s.method;
+            dir.stock_base_beat = s.base_beat;
+            dir.stock_base_up = s.base_up;
+            dir.stock_up_auc = s.up_auc;
+            dir.stock_up_calibration = s.up_calibration;
+            dir.long = named(s.long);
+            dir.short = named(s.short);
+        }
+        dir
     });
     let mut out = Vec::new();
     for (strategy, latest) in file.latest {
