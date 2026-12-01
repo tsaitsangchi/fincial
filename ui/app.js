@@ -586,7 +586,12 @@ async function loadWarrants() {
       ["獲利機率（單次）", pct(c.p_win)],
       [`平均報酬（${r.horizon} 個交易日）`, signedPct(c.mean)],
       ["標的", `收盤 ${c.spot.toLocaleString("zh-TW")}；風險模型預測波動 ${pct(c.pred_vol)}（${c.tier}）；比較了 ${c.pairs} 個配對`],
-      ["張數", `認購 : 認售 = ${c.lot_ratio[0]} : ${c.lot_ratio[1]}（兩邊對應相同股數）；每筆至少 ${c.legs.map((x) => `${x.min_lots} 張`).join("／")} 才不受最低手續費 20 元影響`],
+      ["張數比", `認購 : 認售 = ${c.lot_ratio[0]} : ${c.lot_ratio[1]}（Delta 中性：股價小幅漲跌時兩邊盈虧互抵，不押方向）`],
+      ["淨 Delta", c.net_delta_shares == null ? "—"
+        : `依建議張數約 ${c.net_delta_shares >= 0 ? "+" : ""}${c.net_delta_shares.toFixed(1)} 股（單邊約 ${c.side_delta_shares.toFixed(1)} 股）`],
+      ["建議張數", c.lots
+        ? `認購 ${c.lots[0]} 張＋認售 ${c.lots[1]} 張，約 ${money(c.cost)} 元（符合張數比，而且每筆金額夠大、不受最低手續費 20 元影響；張數更少時手續費會吃掉報酬）`
+        : "—"],
     ];
     card.append(h, dl(pairs), warrantLegs(c.legs));
     return card;

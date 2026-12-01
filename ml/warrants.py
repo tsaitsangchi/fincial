@@ -13,7 +13,7 @@
 - 獲利機率 = 單次交易賺錢的比例；平均報酬 = 每次的平均；可行機率 = 依月份分組 bootstrap 的 P(平均報酬 > 0)。
 
 篩選：一般型、標的在選股範圍內、距最後交易日 ≥ 40 天、價內外 ±25% 以內、有買價也有賣價、價差 ≤ 5%。
-組合：同一標的的認購＋認售（跨式／勒式，每邊對應相同股數）；每檔標的取最好的一組，依可行機率、再依平均報酬排序，取前 10。
+組合：同一標的的認購＋認售（跨式／勒式，張數比讓 Delta 中性：股價小幅變動時兩邊盈虧互抵）；每檔標的取最好的一組，依可行機率、再依平均報酬排序，取前 10。
 
 用法：ml/.venv/bin/python ml/warrants.py
 """
@@ -89,6 +89,13 @@ def bs_vec(S: np.ndarray, K: float, T: float, s: float, call: bool) -> np.ndarra
     if call:
         return S * norm.cdf(d1) - K * math.exp(-R * T) * norm.cdf(d2)
     return K * math.exp(-R * T) * norm.cdf(-d2) - S * norm.cdf(-d1)
+
+
+def delta(S, K, T, s, call):
+    if T <= 0 or s <= 0:
+        return float(S > K) if call else -float(S < K)
+    d1 = (math.log(S / K) + (R + s * s / 2) * T) / (s * math.sqrt(T))
+    return float(norm.cdf(d1)) if call else float(norm.cdf(d1) - 1)
 
 
 def implied(price_per_share, S, K, T, call):
@@ -190,7 +197,7 @@ def main() -> None:
 
 
 def score(con, w, spot, vol, quote_date, stock_names) -> None:
-    """每檔標的找出最好的「認購＋認售」配對（每邊對應相同股數），依可行機率排序。"""
+    """每檔標的找出最好的「認購＋認售」配對（Delta 中性），依可行機率排序。"""
     dist = forward_returns(con, {s: vol[s] for s in w["stock_id"].unique()})
     con.close()
     rng = np.random.default_rng(0)
@@ -210,18 +217,23 @@ def score(con, w, spot, vol, quote_date, stock_names) -> None:
 
         cc, vc = values(calls)
         cp, vp = values(puts)
+        # Delta 中性：每對應 1 股認購配 Δc／|Δp| 股認售，股價小幅變動時兩邊盈虧互抵（Δ 用買進時的隱含波動率）
+        dc = np.array([delta(r.S, r.K, r.T, r.iv_ask, True) for r in calls.itertuples()])
+        dp = np.array([-delta(r.S, r.K, r.T, r.iv_ask, False) for r in puts.itertuples()])
+        wc, wp = dp[None, :], dc[:, None]  # 認購、認售各對應的股數（比例）
         um, mi = np.unique(months, return_inverse=True)
         G = np.zeros((len(months), len(um)))
         G[np.arange(len(months)), mi] = 1 / np.bincount(mi)[mi]
         mc, mp = vc @ G, vp @ G  # 每月平均價值
-        X = (mc[:, None, :] + mp[None, :, :]) / (cc[:, None, None] + cp[None, :, None]) - 1  # 每個配對、每月平均報酬
+        X = ((wc[..., None] * mc[:, None, :] + wp[..., None] * mp[None, :, :])
+             / (wc * cc[:, None] + wp * cp[None, :])[..., None] - 1)  # 每個配對、每月平均報酬
         W = rng.multinomial(len(um), np.full(len(um), 1 / len(um)), size=1000) / len(um)
         feas = ((X @ W.T) > 0).mean(axis=-1)
         mean = X.mean(axis=-1)
         k = np.lexsort((-mean.ravel(), -feas.ravel()))[0]
         a, b = np.unravel_index(k, feas.shape)
-        pnl = (vc[a] + vp[b]) / (cc[a] + cp[b]) - 1
-        best.append({"stock_id": sid, "legs": [calls.iloc[a], puts.iloc[b]], "feasibility": float(feas[a, b]), "mean": float(mean[a, b]),
+        pnl = (dp[b] * vc[a] + dc[a] * vp[b]) / (dp[b] * cc[a] + dc[a] * cp[b]) - 1
+        best.append({"stock_id": sid, "legs": [calls.iloc[a], puts.iloc[b]], "delta": [float(dc[a]), float(-dp[b])], "feasibility": float(feas[a, b]), "mean": float(mean[a, b]),
                      "p_win": float((pnl > 0).mean()), "pairs": int(feas.size), "pred_vol": float(vol[sid])})
     best.sort(key=lambda x: (-x["feasibility"], -x["mean"]))
 
@@ -244,20 +256,34 @@ def score(con, w, spot, vol, quote_date, stock_names) -> None:
                 "iv_ask": float(r.iv_ask), "iv_bid": float(r.iv_bid), "moneyness": float(r.money),
                 "min_lots": int(math.ceil(MIN_FEE_NOTIONAL / (r.ask * 1000)))}
 
+    def suggested(legs, n_call, n_put):
+        """符合張數比、而且每筆都不受最低手續費影響的最少張數與金額。"""
+        k = max(math.ceil(legs[0]["min_lots"] / n_call), math.ceil(legs[1]["min_lots"] / n_put))
+        lots = [k * n_call, k * n_put]
+        # 淨 Delta：股價漲 1 元時整組價值的變化，以「相當於幾股」表示（單邊的股數一併列出）
+        side = lots[0] * 1000 * legs[0]["ratio"] * legs[0]["delta"]
+        net = side + lots[1] * 1000 * legs[1]["ratio"] * legs[1]["delta"]
+        return {"lots": lots, "cost": float(sum(n * x["ask"] * 1000 for n, x in zip(lots, legs))),
+                "net_delta_shares": float(net), "side_delta_shares": float(side)}
+
     def item(b):
         legs = [leg_info(r) for r in b["legs"]]
         c, p = legs
-        # 每邊相同股數：張數比例 認購 : 認售 = 認售行使比例 : 認購行使比例（化成最簡整數）
+        # Delta 中性的張數比：認購張數 × 行使比例 × Δc ＝ 認售張數 × 行使比例 × |Δp|（化成 10 以內的整數比）
         from fractions import Fraction
-        f = Fraction(p["ratio"]).limit_denominator(1000) / Fraction(c["ratio"]).limit_denominator(1000)
+        dcall, dput = b["delta"]
+        f = Fraction((-dput * p["ratio"]) / (dcall * c["ratio"])).limit_denominator(10)
+        f = f if f > 0 else Fraction(1)
+        c["delta"], p["delta"] = dcall, dput
         return {"stock_id": b["stock_id"], "stock_name": stock_names.get(b["stock_id"], ""), "spot": float(spot[b["stock_id"]]),
                 "pred_vol": b["pred_vol"], "tier": tier.get(b["stock_id"]), "feasibility": b["feasibility"], "mean": b["mean"],
-                "p_win": b["p_win"], "pairs": b["pairs"], "lot_ratio": [f.numerator, f.denominator], "legs": legs}
+                "p_win": b["p_win"], "pairs": b["pairs"], "lot_ratio": [f.numerator, f.denominator], "legs": legs,
+                **suggested(legs, f.numerator, f.denominator)}
 
     out = {"as_of": quote_date and f"{quote_date[:4]}-{quote_date[4:6]}-{quote_date[6:]}", "horizon": H,
            "candidates": int(len(w)), "stocks": len(best), "pairs": int(sum(b["pairs"] for b in best)),
            "note": "權證沒有免費的歷史報價，機率為模型推算：標的漲跌取歷史上預測波動相近的個股日（平均報酬調成 0，不押方向），"
-                   "發行商隱含波動率假設不變；每邊對應相同股數；手續費最低 20 元未計入。",
+                   "發行商隱含波動率假設不變；張數比讓 Delta 中性（不押方向）。",
            "groups": groups, "top": [item(b) for b in best[:TOP]], "all": [item(b) for b in best]}
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))
     print(f"候選 {len(w):,} 檔、{len(best)} 檔標的、配對 {out['pairs']:,} 個；前 {TOP}：")
