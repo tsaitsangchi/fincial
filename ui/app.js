@@ -571,7 +571,8 @@ function warrantLegs(legs) {
   const head = document.createElement("thead");
   head.innerHTML = "<tr><th>代號</th><th>名稱</th><th>類型</th><th class=\"num\">履約價</th><th class=\"num\">行使比例</th>"
     + "<th>最後交易日</th><th class=\"num\">買價</th><th class=\"num\">賣價</th><th class=\"num\" title=\"依賣價反推\">隱含波動</th>"
-    + "<th class=\"num\">價內外</th><th class=\"num\">當天成交（張）</th><th class=\"num\">委買／委賣（張）</th></tr>";
+    + "<th class=\"num\">價內外</th><th class=\"num\">當天成交（張）</th><th class=\"num\">委買／委賣（張）</th>"
+    + "<th class=\"num\" title=\"歷史上預測波動相近的股票，到這檔權證到期為止的實際波動\">到期預測波動</th></tr>";
   const body = document.createElement("tbody");
   body.replaceChildren(...legs.map((x) => {
     const tr = document.createElement("tr");
@@ -579,7 +580,8 @@ function warrantLegs(legs) {
       cell(x.last_day), cell(x.bid.toFixed(2), "num"), cell(x.ask.toFixed(2), "num"), cell(pct(x.iv_ask), "num"),
       cell(`${x.moneyness >= 0 ? "價內" : "價外"} ${pct(Math.abs(x.moneyness), 1)}`, "num"),
       cell(x.volume == null ? "—" : Math.round(x.volume).toLocaleString("zh-TW"), "num"),
-      cell(x.bid_size == null ? "—" : `${Math.round(x.bid_size)}／${Math.round(x.ask_size)}`, "num"));
+      cell(x.bid_size == null ? "—" : `${Math.round(x.bid_size)}／${Math.round(x.ask_size)}`, "num"),
+      cell(x.vol_to_expiry == null ? "—" : pct(x.vol_to_expiry), "num"));
     return tr;
   }));
   table.append(head, body);
@@ -653,10 +655,14 @@ function directionalCard(d, paper, horizon) {
     [Math.round(c.leg.volume).toLocaleString("zh-TW"), "num"],
     [c.leg.bid_size == null ? "—" : `${Math.round(c.leg.bid_size)}／${Math.round(c.leg.ask_size)}`, "num"],
     [pct(c.feasibility), "num"], [pct(c.p_win), "num"], [signedPct(c.mean), "num"],
+    [c.expiry ? String(c.expiry.days) : "—", "num"], [c.expiry ? pct(c.expiry.vol) : "—", "num"],
+    [c.expiry ? `${pct(c.expiry.feasibility)}／${signedPct(c.expiry.mean)}／${signedPct(c.expiry.median)}／${pct(c.expiry.p_win)}` : "—", "num"],
   ]);
   card.append(h, simpleTable([["#", "num"], ["標的"], ["方向"], ["方向機率", "num"], ["預期超額", "num"], ["權證"], ["賣價", "num"],
-    ["隱含波動", "num"], ["預測波動", "num"], ["當天成交（張）", "num"], ["委買／委賣（張）", "num"], ["可行機率", "num"], ["獲利機率", "num"], ["平均報酬", "num"]], rows));
-  const lines = [d.bullish == null ? "" : `今天有權證的 ${d.stocks} 檔標的中，模型看多 ${d.bullish} 檔、看空 ${d.bearish} 檔（不押大盤方向）。`
+    ["隱含波動", "num"], ["預測波動", "num"], ["當天成交（張）", "num"], ["委買／委賣（張）", "num"], ["可行機率", "num"], ["獲利機率", "num"], ["平均報酬", "num"],
+    ["到期剩幾個交易日", "num"], ["到期預測波動", "num"], ["持有到到期：可行／平均／中位數／獲利", "num"]], rows));
+  const lines = ["前面三欄（可行、獲利、平均）是持有 20 個交易日後賣出；最後一欄是持有到到期：不必假設發行商隱含波動率不變，"
+    + "但多數時候會虧（獲利機率常只有 2–3 成），平均報酬靠少數大漲撐起，數字波動很大。", d.bullish == null ? "" : `今天有權證的 ${d.stocks} 檔標的中，模型看多 ${d.bullish} 檔、看空 ${d.bearish} 檔（不押大盤方向）。`
     + "認售權證的隱含波動率普遍比認購高，所以看空那邊的可行機率通常較低。", d.note ?? "", "方向機率 = 跑贏（看多）或跑輸（看空）大盤的機率，平常約 46%／54%；方向預測力弱，這些機率是模型推算，紙上交易會驗證。"];
   if (paper?.first_signal) {
     lines.push(paper.settled
@@ -694,9 +700,10 @@ async function loadWarrants() {
     const h = document.createElement("h2");
     h.textContent = "依預測波動分組（高風險是否比較適合跨式）";
     card.append(h, simpleTable(
-      [["分組"], ["標的數", "num"], ["平均預測波動", "num"], ["隱含波動 − 預測波動（中位數）", "num"], ["最佳配對可行機率（平均）", "num"],
+      [["分組"], ["標的數", "num"], ["平均預測波動", "num"], ["隱含波動 − 預測波動（中位數）", "num"], ["隱含波動 − 到期預測波動", "num"], ["最佳配對可行機率（平均）", "num"],
         ["可行機率 ≥ 80% 的比例", "num"], ["平均報酬", "num"]],
       r.groups.map((g) => [[g.group], [String(g.stocks), "num"], [pct(g.pred_vol), "num"], [signedPct(g.iv_gap).replace(/\.\d+%/, "%"), "num"],
+        [g.iv_gap_expiry == null ? "—" : signedPct(g.iv_gap_expiry).replace(/\.\d+%/, "%"), "num"],
         [pct(g.feasibility), "num"], [pct(g.share_80), "num"], [signedPct(g.mean), "num"]]),
     ));
     card.append(Object.assign(document.createElement("p"), {
