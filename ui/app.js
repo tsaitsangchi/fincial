@@ -329,11 +329,42 @@ function taifexText(x) {
   return `${x > 0 ? "做多" : "放空"} ${Math.abs(x).toFixed(2)} 倍（股票部位名目金額的倍數）`;
 }
 
-let adviceLoaded = false;
+function adviceOverview(list) {
+  const card = document.createElement("div");
+  card.className = "card";
+  const h = document.createElement("h2");
+  h.textContent = `總覽（${list.length} 個策略）`;
+  const table = document.createElement("table");
+  table.className = "stocks";
+  const head = document.createElement("thead");
+  head.innerHTML = '<tr><th>策略</th><th class="num">歷史可行機率</th><th>紙上交易</th><th>狀態</th><th>換股</th></tr>';
+  const body = document.createElement("tbody");
+  body.replaceChildren(...list.map((s) => {
+    const tr = document.createElement("tr");
+    const name = document.createElement("td");
+    const a = document.createElement("a");
+    a.href = `#advice-${s.strategy}`;
+    a.textContent = s.strategy;
+    a.addEventListener("click", (e) => {
+      e.preventDefault();
+      document.getElementById(`advice-${s.strategy}`)?.scrollIntoView({ behavior: "smooth" });
+    });
+    name.append(a);
+    const p = s.paper;
+    const paper = !p ? "—" : p["可行機率"] != null ? `可行 ${pct(p["可行機率"])}`
+      : `${p["已完成期數"]} 期完成／${p["持有中"]} 期持有`;
+    tr.append(name, cell(s.history_feasibility == null ? "—" : pct(s.history_feasibility), "num"), cell(paper),
+      cell(s.active ? "持有中" : "等待訊號"), cell(s.exit_date.slice(5)));
+    return tr;
+  }));
+  table.append(head, body);
+  card.append(h, table);
+  return card;
+}
+
+// 每次切到這個分頁都重新讀取（紙上交易每天收盤後更新，策略也可能新增）
 async function loadAdvice() {
-  if (adviceLoaded) return;
   const r = await invoke("advice");
-  adviceLoaded = true;
   $("advice-asof").textContent = r.as_of ? `資料到 ${r.as_of}` : "";
   if (!r.strategies.length) {
     $("advice-list").replaceChildren(Object.assign(document.createElement("p"), {
@@ -341,9 +372,10 @@ async function loadAdvice() {
     }));
     return;
   }
-  $("advice-list").replaceChildren(...r.strategies.map((s) => {
+  $("advice-list").replaceChildren(adviceOverview(r.strategies), ...r.strategies.map((s) => {
     const card = document.createElement("div");
     card.className = "card advice";
+    card.id = `advice-${s.strategy}`;
     const h = document.createElement("h2");
     h.textContent = `${s.strategy}｜${s.version} `;
     const badge = document.createElement("span");
