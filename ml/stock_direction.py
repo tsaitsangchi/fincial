@@ -20,6 +20,7 @@ import blind_test as bt  # noqa: E402
 import c6  # noqa: E402
 import futures_strategies as fs  # noqa: E402
 import paper_trade as pt  # noqa: E402
+import model_history as mh  # noqa: E402
 import stock_model as s1  # noqa: E402
 
 OUT = Path("data/stock_direction_model.json")
@@ -96,6 +97,9 @@ def calibration(p: np.ndarray, y: np.ndarray, bins: int = 5) -> list[dict]:
 
 
 def main() -> None:
+    if "--if-stale" in sys.argv and not mh.stale(OUT):
+        print(f"{OUT} 在 {mh.RETRAIN_DAYS} 天內訓練過，略過")
+        return
     d = dataset()
     tr, te = d[d["date"] < SPLIT], d[d["date"] >= SPLIT]
     cols = [f"f_{f}" for f in RANKED]
@@ -112,10 +116,15 @@ def main() -> None:
                      "係數": dict(zip(RANKED, map(float, m.coef_[0])))}
         if label == "beat":
             # 依模型機率分 5 組的平均超額報酬（2023 起樣本外；權證方向型名單用來調整股價分布的平均）
+            # 每組：平均、標準誤（以月份為單位：同月的股票彼此相關）
             ex = (te["ret"] - te.groupby("date")["ret"].transform("mean")).to_numpy()
             edges = np.quantile(p, [0, 0.2, 0.4, 0.6, 0.8, 1])
-            res[name]["超額報酬依機率分組"] = [[float(edges[k]), float(edges[k + 1]), float(ex[(p >= edges[k]) & (p <= edges[k + 1])].mean())]
-                                         for k in range(5)]
+            bins = []
+            for k in range(5):
+                sel = (p >= edges[k]) & (p <= edges[k + 1])
+                monthly = pd.Series(ex[sel]).groupby(te["date"].to_numpy()[sel]).mean()
+                bins.append([float(edges[k]), float(edges[k + 1]), float(ex[sel].mean()), float(monthly.std(ddof=1) / np.sqrt(len(monthly)))])
+            res[name]["超額報酬依機率分組"] = bins
             # 條件 1：C4 顯示的 20 檔，模型 vs 名次組命中率
             rates = json.loads(C4_CHECK.read_text())["命中率（2015–2022）"]
             shown = te[te["side"] != ""].copy()
@@ -138,14 +147,17 @@ def main() -> None:
         m = fit(d, label)
         out["上線模型"][name] = {"coef": list(map(float, m.coef_[0])), "intercept": float(m.intercept_[0])}
     out["訓練期間"] = [str(d["date"].min().date()), str(d["date"].max().date())]
+    out["trained_on"] = str(pd.Timestamp.today().date())
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))
+    rel = res["相對（跑贏大盤）"]
+    mh.record("個股方向模型", out["相對機率改用模型"], {"AUC": rel["AUC"], "Brier": rel["Brier"], "檢驗筆數": int(len(te))})
     for name, r in res.items():
         print(f"== {name}：AUC {r['AUC']:.3f}，Brier {r['Brier']:.4f}（固定比例 {r['Brier（固定為訓練期比例）']:.4f}），"
               f"實際 {r['實際比例']:.1%}／訓練期 {r['訓練期比例']:.1%}")
         for c in r["校準"]:
             print(f"   組 {c['組']}：預測 {c['預測']:.1%}，實際 {c['實際']:.1%}（{c['筆數']} 筆）")
         if "超額報酬依機率分組" in r:
-            print("   超額報酬依機率分組：" + "、".join(f"{a:.0%}–{b:.0%} → {e:+.2%}" for a, b, e in r["超額報酬依機率分組"]))
+            print("   超額報酬依機率分組：" + "、".join(f"{a:.0%}–{b:.0%} → {e:+.2%}（±{se:.2%}）" for a, b, e, se in r["超額報酬依機率分組"]))
         if "C4 顯示的 20 檔" in r:
             print(f"   C4 顯示的 20 檔：{r['C4 顯示的 20 檔']}；條件 1 {r['條件 1（Brier 較低）']}、條件 2 {r['條件 2（校準 ±5 點）']}")
     print(f"相對機率改用模型：{out['相對機率改用模型']}；已寫入 {OUT}")

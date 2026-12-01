@@ -164,6 +164,13 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     // 紙上交易（研究用、需要 Python）：先算今天的大盤方向機率（操作建議頁使用），
     // 再依各策略版本的規則產生當天名單並評估已完成的部位
     if let Some(py) = &opts.python {
+        // 個股方向與大盤大跌模型：每 30 天重新訓練（--if-stale：未過期時立即結束），結果記在 data/model_history.json
+        let mut cmd = python(py, "ml/stock_direction.py", &opts.db);
+        cmd.arg("--if-stale");
+        step(&mut log, "個股方向模型（每月重訓）", cmd, None);
+        let mut cmd = python(py, "ml/big_down.py", &opts.db);
+        cmd.arg("--if-stale");
+        step(&mut log, "大盤大跌模型（每月重訓）", cmd, None);
         step(&mut log, "大盤方向機率", python(py, "ml/direction_today.py", &opts.db), None);
         let out = dir.join(format!("paper_report_{today}.txt"));
         step(&mut log, "紙上交易", python(py, "ml/paper_trade.py", &opts.db), Some(&out));

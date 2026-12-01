@@ -578,7 +578,8 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
             z = c1_composite(sc, con, ds, C4_WEIGHTS).reset_index(drop=True)
             probs = direction_probs(con, z, ds, dm)
             bins = chk["相對（跑贏大盤）"].get("超額報酬依機率分組", [])
-            excess = lambda p: next((e for lo, hi, e in bins if p <= hi), bins[-1][2] if bins else None)  # noqa: E731
+            excess = lambda p: next((b[2] for b in bins if p <= b[1]), bins[-1][2] if bins else None)  # noqa: E731
+            excess_se = lambda p: next((b[3] for b in bins if p <= b[1] and len(b) > 3), None)  # noqa: E731
             probs = probs.sort_values("p_rel")
             mk_item = lambda r, flip: {"stock_id": r.stock_id, "p": float(1 - r.p_rel if flip else r.p_rel), "p_up": float(r.p_up),  # noqa: E731
                                        "excess": excess(r.p_rel)}
@@ -587,7 +588,8 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
             out["stocks"]["model_pool"] = int(len(probs))
             # 給 ml/warrants.py 的方向型權證名單用：整個範圍每檔的機率
             STOCK_DIR_TODAY.write_text(json.dumps({"date": ds, "base_beat": out["stocks"]["base_beat"], "stocks": {
-                r.stock_id: {"p_rel": float(r.p_rel), "p_up": float(r.p_up), "excess": excess(r.p_rel)} for r in probs.itertuples()}},
+                r.stock_id: {"p_rel": float(r.p_rel), "p_up": float(r.p_up), "excess": excess(r.p_rel), "excess_se": excess_se(r.p_rel)}
+                for r in probs.itertuples()}},
                 ensure_ascii=False, indent=1))
     return out
 

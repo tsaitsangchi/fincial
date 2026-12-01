@@ -17,6 +17,7 @@ sys.path.insert(0, "ml")
 import futures_strategies as fs  # noqa: E402
 import market_model as mm  # noqa: E402
 import market_risk as mr  # noqa: E402
+import model_history as mh  # noqa: E402
 import stock_model as s1  # noqa: E402
 
 OUT = Path("data/big_down_model.json")
@@ -50,6 +51,9 @@ def boot(d: np.ndarray) -> float:
 
 
 def main() -> None:
+    if "--if-stale" in sys.argv and not mh.stale(OUT):
+        print(f"{OUT} 在 {mh.RETRAIN_DAYS} 天內訓練過，略過")
+        return
     d = data()
     lab = d.dropna(subset=["y"])
     preds = []
@@ -84,7 +88,9 @@ def main() -> None:
                     "mean": list(map(float, mu)), "std": list(map(float, sd)), "base": float(lab["y"].mean())}
     latest = d[FEATS].ffill().iloc[[-1]]  # 與訓練相同：缺值沿用前一天
     res["最新"] = {"date": str(latest.index[0].date()), "p": float(predict(model, mu, sd, latest)[0])}
+    res["trained_on"] = str(pd.Timestamp.today().date())
     OUT.write_text(json.dumps(res, ensure_ascii=False, indent=1))
+    mh.record("大盤大跌模型", res["放上頁面"], {"可行機率": res["vs 歷史頻率"]["可行機率"], "期數": res["期數"], "最新": res["最新"]["p"]})
     print(f"樣本外 2012 起：{res['期數']} 期、大跌 {res['大跌次數']} 次（{res['大跌比例']:.1%}）")
     for k in ("vs 歷史頻率", "vs 固定 5%", "vs 現有風險模型（2015 起）"):
         print(f"  {k}：{res[k]}")

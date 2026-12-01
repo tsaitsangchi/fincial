@@ -24,7 +24,8 @@
       </div>
     </div>
     <nav class="tabs" role="tablist">
-      <button role="tab" data-tab="risk" aria-selected="true">今日風險</button>
+      <button role="tab" data-tab="summary" aria-selected="true">今日重點</button>
+      <button role="tab" data-tab="risk" aria-selected="false">今日風險</button>
       <button role="tab" data-tab="holdings" aria-selected="false">我的持股</button>
       <button role="tab" data-tab="advice" aria-selected="false">操作建議</button>
       <button role="tab" data-tab="warrants" aria-selected="false">權證組合</button>
@@ -35,7 +36,16 @@
   <main>
     <div id="error" class="error" hidden></div>
 
-    <section id="tab-risk" class="tab">
+    <section id="tab-summary" class="tab">
+      <div class="card">
+        <h2>今日重點</h2>
+        <p class="muted small" id="summary-asof"></p>
+        <p class="muted small">只列數字：大盤機率、個股方向、可行機率最高的策略、權證。細節與說明在各分頁。模型算出的機率，不是投資建議。</p>
+      </div>
+      <div id="summary-list"><p class="muted">載入中…</p></div>
+    </section>
+
+    <section id="tab-risk" class="tab" hidden>
       <div class="card market">
         <div class="market-head">
           <h2>大盤</h2>

@@ -8,6 +8,7 @@ use fincial_storage::{RiskStorage, SqliteStorage, Storage};
 use serde::Serialize;
 
 pub const STATUS_FILE: &str = "daily_status.json";
+const MODEL_HISTORY_FILE: &str = "model_history.json";
 /// 每日更新大約在這個時間之後完成（cron 22:30 開始）
 const DAILY_DONE_HOUR: u32 = 23;
 /// 落後這麼多個平日以上才視為過期（容許一天假日）
@@ -23,9 +24,22 @@ pub struct DataAge {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ModelStatus {
+    pub name: String,
+    /// 最近一次訓練日期
+    pub trained: Option<NaiveDate>,
+    /// 最近一次驗證是否達到事先設定的條件（沒達到時頁面自動改用原本的做法）
+    pub passed: Option<bool>,
+    /// 超過 45 天沒有重訓，或最近一次驗證沒通過
+    pub warning: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Health {
     /// 預期資料應該更新到的交易日（以平日估計，不含國定假日）
     pub expected: NaiveDate,
+    /// 每月重訓的模型（data/model_history.json）
+    pub models: Vec<ModelStatus>,
     /// 最近一次每日更新的紀錄（daily_status.json 原樣）
     pub daily: Option<serde_json::Value>,
     pub data: Vec<DataAge>,
@@ -84,8 +98,31 @@ pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
         })
         .collect();
     let failed = daily.as_ref().and_then(|d| d.get("failed")).and_then(|f| f.as_array()).is_some_and(|f| !f.is_empty());
-    let warning = failed || data.iter().any(|d| d.stale);
-    Ok(Health { expected, daily, data, warning })
+    let models = model_status(dir);
+    let warning = failed || data.iter().any(|d| d.stale) || models.iter().any(|m| m.warning);
+    Ok(Health { expected, models, daily, data, warning })
+}
+
+/// 每個模型最近一次的訓練與驗證結果。
+fn model_status(dir: &Path) -> Vec<ModelStatus> {
+    let Some(h) = std::fs::read_to_string(dir.join(MODEL_HISTORY_FILE)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    else {
+        return Vec::new();
+    };
+    let today = Local::now().date_naive();
+    h.as_object()
+        .map(|o| {
+            o.iter()
+                .map(|(name, runs)| {
+                    let last = runs.as_array().and_then(|a| a.last());
+                    let trained = last.and_then(|l| l.get("date")).and_then(|d| d.as_str()).and_then(|d| d.parse().ok());
+                    let passed = last.and_then(|l| l.get("passed")).and_then(serde_json::Value::as_bool);
+                    let old = trained.is_none_or(|t: NaiveDate| (today - t).num_days() > 45);
+                    ModelStatus { name: name.clone(), trained, passed, warning: old || passed == Some(false) }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

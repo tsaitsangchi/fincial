@@ -285,7 +285,7 @@ CREATE TABLE IF NOT EXISTS warrant_dir_paper (
 
 
 def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> dict:
-    """方向型名單：依個股方向模型看多買認購、看空買認售；每檔標的取最好的一檔權證，依可行機率排序取前 10。
+    """方向型名單：依個股方向模型看多買認購、看空買認售；每檔標的取最好的一檔權證，看多、看空各取可行機率最高的 5 檔。
 
     股價分布 = 預測波動相近的歷史報酬（平均調成 0）＋ 模型機率對應的一個月平均超額報酬（2023 起樣本外）。
     """
@@ -304,17 +304,28 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
         if legs.empty:
             continue
         rets, months = score.dist[sid]
-        S1 = legs["S"].iloc[0] * (1 + rets + (m["excess"] or 0.0))
         cost = (legs["ask"] / legs["ratio"]).to_numpy()
-        val = np.vstack([bs_vec(S1, r.K, r.T1, r.iv_bid, r.call) * (1 - TAX) for r in legs.itertuples()])
-        pnl = val / cost[:, None] - 1
         um, mi = np.unique(months, return_inverse=True)
         G = np.zeros((len(months), len(um)))
         G[np.arange(len(months)), mi] = 1 / np.bincount(mi)[mi]
-        X = pnl @ G
+        # 超額報酬的估計誤差：每次 bootstrap 同時抽月份與「平均超額」（常態、標準誤 se），用 9 個格點近似
+        mu, se = (m["excess"] or 0.0), (m.get("excess_se") or 0.0)
+        Z = np.linspace(-2, 2, 9)
+        Xs, pnl0 = [], None
+        for z in Z:
+            S1 = legs["S"].iloc[0] * (1 + rets + mu + z * se)
+            val = np.vstack([bs_vec(S1, r.K, r.T1, r.iv_bid, r.call) * (1 - TAX) for r in legs.itertuples()])
+            pnl_z = val / cost[:, None] - 1
+            Xs.append(pnl_z @ G)
+            if z == 0:
+                pnl0 = pnl_z
+        Xs = np.stack(Xs)  # (格點, 權證, 月)
         W = rng.multinomial(len(um), np.full(len(um), 1 / len(um)), size=1000) / len(um)
-        feas = ((X @ W.T) > 0).mean(axis=1)
-        mean = X.mean(axis=1)
+        g = np.abs(rng.standard_normal(1000)[:, None] - Z[None, :]).argmin(axis=1)  # 每次抽到的格點
+        Y = np.einsum("gnm,bm->gnb", Xs, W)
+        feas = (Y[g, :, np.arange(1000)] > 0).mean(axis=0)
+        pnl = pnl0
+        mean = Xs[4].mean(axis=1)
         k = int(np.lexsort((-mean, -feas))[0])
         r = legs.iloc[k]
         best.append({"stock_id": sid, "stock_name": stock_names.get(sid, ""), "side": "看多" if up else "看空",
@@ -325,13 +336,16 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
                              "last_day": str(r.last_day.date()), "bid": float(r.bid), "ask": float(r.ask), "iv_ask": float(r.iv_ask),
                              "moneyness": float(r.money), "volume": float(r.volume)}})
     best.sort(key=lambda x: (-x["feasibility"], -x["mean"]))
-    for c in best[:TOP]:
+    # 看多、看空各取前 5 名：認售權證的隱含波動率普遍較高，混在一起排會全部是認購，看不到看空的選擇
+    top = [c for c in best if c["side"] == "看多"][:TOP // 2] + [c for c in best if c["side"] == "看空"][:TOP // 2]
+    for c in top:
         print(f"  方向型｜可行 {c['feasibility']:.0%}｜獲利 {c['p_win']:.0%}｜平均 {c['mean']:+.1%}｜{c['stock_id']} {c['stock_name']} {c['side']}"
               f"（方向機率 {c['p_dir']:.0%}）｜{c['leg']['code']} {c['leg']['name']}（賣價 {c['leg']['ask']}，隱波 {c['leg']['iv_ask']:.0%}，"
               f"成交 {c['leg']['volume']:.0f} 張）")
-    return {"base_beat": base, "stocks": len(best), "top": best[:TOP],
+    return {"base_beat": base, "stocks": len(best), "bullish": sum(c["side"] == "看多" for c in best),
+            "bearish": sum(c["side"] == "看空" for c in best), "top": top,
             "note": "依個股方向模型（跑贏大盤機率；2023 起 AUC 0.54）看多買認購、看空買認售；股價分布另加同機率組一個月的平均超額報酬；"
-                    "不押大盤方向；發行商隱含波動率假設不變；不計手續費。"}
+                    "可行機率已納入超額報酬估計的誤差；不押大盤方向；發行商隱含波動率假設不變；不計手續費。"}
 
 
 def dir_paper_update(db, qd: str, q: dict, spot: dict, top: list[dict]) -> str:

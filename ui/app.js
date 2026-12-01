@@ -635,7 +635,7 @@ function directionalCard(d, paper, horizon) {
   const card = document.createElement("div");
   card.className = "card";
   const h = document.createElement("h2");
-  h.textContent = `方向型權證 前 ${d.top.length} 名（看多買認購、看空買認售，持有 ${horizon} 個交易日）`;
+  h.textContent = `方向型權證（看多、看空各前 5 名；持有 ${horizon} 個交易日）`;
   const rows = d.top.map((c, k) => [
     [String(k + 1), "num"], [`${c.stock_id} ${c.stock_name}`], [c.side],
     [pct(c.p_dir), "num"], [c.excess == null ? "—" : signedPct(c.excess), "num"],
@@ -645,7 +645,8 @@ function directionalCard(d, paper, horizon) {
   ]);
   card.append(h, simpleTable([["#", "num"], ["標的"], ["方向"], ["方向機率", "num"], ["預期超額", "num"], ["權證"], ["賣價", "num"],
     ["隱含波動", "num"], ["預測波動", "num"], ["當天成交（張）", "num"], ["可行機率", "num"], ["獲利機率", "num"], ["平均報酬", "num"]], rows));
-  const lines = [d.note ?? "", "方向機率 = 跑贏（看多）或跑輸（看空）大盤的機率，平常約 46%／54%；方向預測力弱，這些機率是模型推算，紙上交易會驗證。"];
+  const lines = [d.bullish == null ? "" : `今天有權證的 ${d.stocks} 檔標的中，模型看多 ${d.bullish} 檔、看空 ${d.bearish} 檔（不押大盤方向）。`
+    + "認售權證的隱含波動率普遍比認購高，所以看空那邊的可行機率通常較低。", d.note ?? "", "方向機率 = 跑贏（看多）或跑輸（看空）大盤的機率，平常約 46%／54%；方向預測力弱，這些機率是模型推算，紙上交易會驗證。"];
   if (paper?.first_signal) {
     lines.push(paper.settled
       ? `紙上交易（${paper.first_signal} 起）：已結算 ${paper.settled} 筆，實際平均 ${signedPct(paper.mean)}（模型 ${signedPct(paper.pred_mean)}）、`
@@ -730,6 +731,63 @@ async function loadWarrants() {
   $("warrants-list").replaceChildren(...cards);
 }
 
+// ---------------------------------------------------------------- 今日重點
+
+function summaryCard(title, children) {
+  const card = document.createElement("div");
+  card.className = "card";
+  const h = document.createElement("h2");
+  h.textContent = title;
+  card.append(h, ...children);
+  return card;
+}
+
+async function loadSummary() {
+  const [a, w] = await Promise.all([invoke("advice"), invoke("warrants").catch(() => ({}))]);
+  $("summary-asof").textContent = a.as_of ? `資料到 ${a.as_of}${w.as_of ? `；權證報價 ${w.as_of}` : ""}` : "";
+  const cards = [];
+  const d = a.direction;
+  if (d) {
+    const rows = Object.entries(d.market).map(([days, m]) => [[`大盤 ${days} 日上漲`], [pct(m.up), "num"], [pct(m.base), "num"],
+      [`${pct(m.feasibility[0])}–${pct(m.feasibility[1])}`, "num"]]);
+    if (d.big_up) rows.push([["大盤 10 日大漲 > 3%"], [pct(d.big_up.p), "num"], [pct(d.big_up.base), "num"], [pct(d.big_up.feasibility), "num"]]);
+    if (d.big_down) {
+      const out = d.big_down.calib_max != null && d.big_down.p > d.big_down.calib_max ? "（超出驗證範圍）" : "";
+      rows.push([["大盤 10 日大跌 < −5%"], [`${pct(d.big_down.p)}${out}`, "num"], [pct(d.big_down.base), "num"],
+        [`${pct(d.big_down.feasibility_alt)}–${pct(d.big_down.feasibility)}`, "num"]]);
+    }
+    cards.push(summaryCard("大盤", [simpleTable([["預測"], ["機率", "num"], ["平常", "num"], ["可行機率", "num"]], rows)]));
+    if (d.model_long?.length) {
+      const list = (xs, flip) => simpleTable([["代號"], ["名稱"], [flip ? "跑輸大盤" : "跑贏大盤", "num"], [flip ? "下跌" : "上漲", "num"]],
+        xs.slice(0, 5).map((x) => [[x.stock_id], [x.name], [pct(x.p), "num"], [x.p_up == null ? "—" : pct(flip ? 1 - x.p_up : x.p_up), "num"]]));
+      const grid = document.createElement("div");
+      grid.className = "grid2";
+      const col = (t, el) => { const box = document.createElement("div"); box.append(Object.assign(document.createElement("h3"), { textContent: t }), el); return box; };
+      grid.append(col("看多前 5", list(d.model_long, false)), col("看空前 5", list(d.model_short, true)));
+      cards.push(summaryCard(`個股方向（到下次換股；平常跑贏大盤約 ${pct(d.stock_base_beat)}）`, [grid]));
+    }
+  }
+  const strat = (a.strategies ?? []).filter((s) => !isLow(s)).slice(0, 3);
+  if (strat.length) {
+    cards.push(summaryCard("可行機率最高的策略", [simpleTable([["策略"], ["同條件可行機率", "num"], ["本期至今", "num"], ["換股日"], ["多／空檔數", "num"]],
+      strat.map((s) => [[s.strategy], [pct(feasibilityOf(s)), "num"], [s.open_pnl ? signedPct(s.open_pnl.net) : "尚未進場", "num"], [s.exit_date],
+        [`${s.long.length}／${s.short.length}`, "num"]]))]));
+  }
+  const dir = w.directional?.top ?? [];
+  if (dir.length || w.top?.length) {
+    const rows = [
+      ...dir.filter((c) => c.side === "看多").slice(0, 3).map((c) => [["方向型・看多"], [`${c.stock_id} ${c.stock_name}`], [`${c.leg.code} ${c.leg.name}`],
+        [pct(c.feasibility), "num"], [signedPct(c.mean), "num"]]),
+      ...dir.filter((c) => c.side === "看空").slice(0, 3).map((c) => [["方向型・看空"], [`${c.stock_id} ${c.stock_name}`], [`${c.leg.code} ${c.leg.name}`],
+        [pct(c.feasibility), "num"], [signedPct(c.mean), "num"]]),
+      ...(w.top ?? []).slice(0, 3).map((c) => [["跨式"], [`${c.stock_id} ${c.stock_name}`], [c.legs.map((x) => x.code).join("＋")],
+        [pct(c.feasibility), "num"], [signedPct(c.mean), "num"]]),
+    ];
+    cards.push(summaryCard(`權證（持有 ${w.horizon ?? 20} 個交易日）`, [simpleTable([["類型"], ["標的"], ["權證"], ["可行機率", "num"], ["平均報酬", "num"]], rows)]));
+  }
+  $("summary-list").replaceChildren(...cards);
+}
+
 // ---------------------------------------------------------------- 每日更新的健康狀態
 
 async function loadHealth() {
@@ -741,10 +799,17 @@ async function loadHealth() {
     : d.running ? `每日更新進行中（${d.started} 開始，已完成 ${d.steps.length} 步）`
       : `每日更新 ${d.finished}：${d.ok ? "全部成功" : `失敗：${d.failed.join("、")}`}`;
   if (stale.length) text += `｜資料可能過期：${stale.map((x) => `${x.name}（${x.date ?? "無"}）`).join("、")}`;
+  const badModels = (h.models ?? []).filter((m) => m.warning);
+  if (badModels.length) text += `｜模型需要注意：${badModels.map((m) => m.name).join("、")}`;
   $("health-summary").textContent = text;
   box.classList.toggle("warn", h.warning);
   const rows = h.data.map((x) => [[x.name], [x.date ?? "—"], [x.behind == null ? "—" : x.behind === 0 ? "最新" : `落後 ${x.behind} 個平日`, x.stale ? "neg" : ""]]);
   const detail = [simpleTable([["資料"], ["日期"], [`與預期的 ${h.expected} 相比`]], rows)];
+  if (h.models?.length) {
+    detail.push(simpleTable([["模型（每月重訓）"], ["最近訓練"], ["最近驗證"]],
+      h.models.map((m) => [[m.name], [m.trained ?? "—", m.warning && m.passed !== false ? "neg" : ""],
+        [m.passed == null ? "—" : m.passed ? "通過" : "未通過（頁面改用原本的做法）", m.passed === false ? "neg" : ""]])));
+  }
   if (d?.steps?.length) {
     detail.push(simpleTable([["步驟"], ["結果"], ["開始"], ["秒數", "num"]],
       d.steps.map((s) => [[s.name], [s.ok ? "成功" : "失敗", s.ok ? "" : "neg"], [s.started.slice(11)], [String(s.seconds), "num"]])));
@@ -768,6 +833,7 @@ function selectTab(name) {
   if (name === "eval") loadEvaluation().catch(showError);
   if (name === "advice") loadAdvice().catch(showError);
   if (name === "warrants") loadWarrants().catch(showError);
+  if (name === "summary") loadSummary().catch(showError);
 }
 
 window.addEventListener("DOMContentLoaded", () => {
@@ -795,4 +861,5 @@ window.addEventListener("DOMContentLoaded", () => {
   if (q) $("search").value = q;
   loadRisk().catch(showError);
   loadHealth().catch(() => {});
+  loadSummary().catch(showError);
 });
