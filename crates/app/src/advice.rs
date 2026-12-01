@@ -51,6 +51,8 @@ pub struct StrategyAdvice {
     /// 建立前的歷史可行機率（只供參考）
     pub history_feasibility: Option<f64>,
     pub history_note: Option<String>,
+    /// 同條件可行機率（2023 起、只用有股票期貨的股票、價差 1 跳動；ml/same_basis.py），各策略可直接比較
+    pub same_basis_feasibility: Option<f64>,
     pub signal_date: NaiveDate,
     /// 預計出場（換股）日的開盤；以平日估計，遇假日會順延
     pub exit_date: NaiveDate,
@@ -108,8 +110,8 @@ pub struct Direction {
     pub big_up: Option<BigMove>,
     /// 個股機率的期間（交易日數）
     pub stock_horizon: Option<u32>,
-    /// 整組個股多空的可行機率
-    pub stock_feasibility: Option<f64>,
+    /// 整組個股多空的可行機率（範圍：依模型版本而不同）
+    pub stock_feasibility: Option<(f64, f64)>,
     pub long: Vec<StockDirection>,
     pub short: Vec<StockDirection>,
 }
@@ -127,6 +129,7 @@ struct Meta {
     description: String,
     history_feasibility: Option<f64>,
     history_note: Option<String>,
+    same_basis_feasibility: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -149,7 +152,7 @@ struct StockProb {
 #[derive(Deserialize)]
 struct StockSet {
     horizon: Option<u32>,
-    feasibility: Option<f64>,
+    feasibility: Option<(f64, f64)>,
     long: Vec<StockProb>,
     short: Vec<StockProb>,
 }
@@ -231,6 +234,7 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
             description: meta.description.clone(),
             history_feasibility: meta.history_feasibility,
             history_note: meta.history_note.clone(),
+            same_basis_feasibility: meta.same_basis_feasibility,
             signal_date: latest.signal_date,
             exit_date: latest.exit_date,
             active: as_of.is_none_or(|d| latest.exit_date > d),
@@ -243,12 +247,9 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
             strategy,
         });
     }
-    out.sort_by(|a, b| {
-        b.history_feasibility
-            .unwrap_or(0.0)
-            .total_cmp(&a.history_feasibility.unwrap_or(0.0))
-            .then_with(|| a.strategy.cmp(&b.strategy))
-    });
+    // 同條件可行機率高的在前（沒有時用歷史可行機率），相同時依策略名稱
+    let key = |s: &StrategyAdvice| s.same_basis_feasibility.or(s.history_feasibility).unwrap_or(0.0);
+    out.sort_by(|a, b| key(b).total_cmp(&key(a)).then_with(|| a.strategy.cmp(&b.strategy)));
     Ok(AdviceReport { as_of, direction, strategies: out })
 }
 
@@ -299,7 +300,7 @@ mod tests {
                 "direction": {"date": "2026-11-30",
                               "market": {"10": {"date": "2026-11-30", "model": "m", "up": 0.395, "base": 0.605, "feasibility": [0.0015, 0.151]}},
                               "big_up": {"date": "2026-11-30", "p": 0.62, "base": 0.215, "feasibility": 0.9755},
-                              "stocks": {"horizon": 10, "feasibility": 0.79,
+                              "stocks": {"horizon": 10, "feasibility": [0.79, 0.98],
                                          "long": [{"stock_id": "2609", "p": 0.63}], "short": [{"stock_id": "2344", "p": 0.63}]}}}"#,
         )
         .unwrap();
@@ -309,7 +310,7 @@ mod tests {
         assert_eq!(d.market["10"].feasibility, (0.0015, 0.151));
         assert_eq!(d.market["10"].model.as_deref(), Some("m"));
         assert_eq!(d.big_up.as_ref().map(|b| (b.p, b.feasibility)), Some((0.62, Some(0.9755))));
-        assert_eq!((d.stock_horizon, d.stock_feasibility), (Some(10), Some(0.79)));
+        assert_eq!((d.stock_horizon, d.stock_feasibility), (Some(10), Some((0.79, 0.98))));
         assert_eq!((d.long[0].stock_id.as_str(), d.short.len()), ("2609", 1));
         assert!(r.strategies.is_empty());
     }

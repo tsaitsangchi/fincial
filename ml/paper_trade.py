@@ -66,9 +66,9 @@ HISTORY = {
     "B": {"history_feasibility": 0.62, "history_note": "2015 起，年化 +1.1%（掛單 89%）"},
     "C1": {"history_feasibility": 0.95, "history_note": "盲測 2023 起 94 期（10 日換股），年化 +21.8%；權重設計時已看過這段資料，偏樂觀"},
     "C2": {"history_feasibility": 0.98, "history_note": "2023 起 94 期描述性檢查，年化 +29.7%；多出的部分主要來自淨多大盤曝險"},
-    "C3-100": {"history_feasibility": 0.13, "history_note": "2023 起每月 46 期描述性檢查（有股票期貨的股票），年化 −14.9%；常湊不滿 10 檔"},
-    "C3-300": {"history_feasibility": 0.60, "history_note": "同上，年化 +2.3%"},
-    "C3-1000": {"history_feasibility": 0.66, "history_note": "同上，年化 +5.2%（同期 C1 等權重 +10.8%、79%）"},
+    "C3-100": {"history_feasibility": 0.16, "history_note": "2023 起每月 46 期（有股票期貨的股票），年化 −13.6%；常湊不滿 10 檔（舊版模型分數 13%）"},
+    "C3-300": {"history_feasibility": 0.95, "history_note": "同上，年化 +19.8%（舊版模型分數 60%）"},
+    "C3-1000": {"history_feasibility": 0.98, "history_note": "同上，年化 +25.8%（舊版模型分數 66%）"},
 }
 C1_WEIGHTS = {"score": 0.5, "foreign_ratio_chg_60": 0.2, "foreign_ratio": 0.1, "rev_yoy": 0.1, "accruals_ttm": -0.1}
 HIGH_RISK_VOL = 0.80
@@ -446,8 +446,10 @@ RISK_FEASIBILITY_FILE = Path("data/feasibility_risk.json")
 # 大盤方向只顯示回測中最好的模型（2023 起預測準確度優於亂猜的機率約 89%；依預測進出場的可行機率仍只有 15–28%）
 BEST_MARKET_MODEL = "邏輯迴歸（全部特徵）"
 BIG_UP_BASE = 0.215  # 2010 起 10 日大漲 > +3% 的歷史頻率（與 crates/app/src/evaluate.rs 的 UP_BASE 相同）
-# 整組個股多空的可行機率：2023 起每月換股、只用有股票期貨的股票（ml/c3_check.py 與獨立的拆解腳本一致）
-STOCK_SET_FEASIBILITY = 0.79
+# 整組個股多空（C1）的可行機率：2023 起每月換股、只用有股票期貨的股票（ml/c3_check.py）。
+# 依 GBDT 模型分數的版本而不同：2026-11-30 面板重建前的分數 79%、目前的分數 98%，所以顯示範圍。
+STOCK_SET_FEASIBILITY = [0.79, 0.98]
+SAME_BASIS_FILE = Path("data/same_basis.json")
 
 
 def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
@@ -531,7 +533,9 @@ def main() -> None:
     latest = latest_positions(con, raw, closes)
     direction = direction_today(con, raw, scores_today(raw, feats), str(pd.Timestamp(dates[-1]).date()))
     con.close()
-    meta = {k: {"version": v, "description": d, **HISTORY.get(k, {})} for k, (v, d) in STRATEGIES.items()}
+    same = json.loads(SAME_BASIS_FILE.read_text())["策略"] if SAME_BASIS_FILE.exists() else {}
+    meta = {k: {"version": v, "description": d, **HISTORY.get(k, {}),
+                **({"same_basis_feasibility": same[k]["可行機率"]} if k in same else {})} for k, (v, d) in STRATEGIES.items()}
     OUT.write_text(json.dumps({"as_of": str(pd.Timestamp(dates[-1]).date()), "today": msgs, "strategies": meta, "direction": direction, "latest": latest,
                                "results": ev}, ensure_ascii=False, indent=1, default=str))
     print(f"# 紙上交易（資料到 {pd.Timestamp(dates[-1]).date()}；股票期貨成本：價差 1 跳動、轉倉價差單）")

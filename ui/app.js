@@ -337,7 +337,8 @@ function adviceOverview(list) {
   const table = document.createElement("table");
   table.className = "stocks";
   const head = document.createElement("thead");
-  head.innerHTML = '<tr><th>策略</th><th class="num">歷史可行機率</th><th>紙上交易</th><th>狀態</th><th>換股</th></tr>';
+  head.innerHTML = '<tr><th>策略</th><th class="num" title="2023 起、只用有股票期貨的股票、價差 1 跳動；各策略條件相同，可直接比較">同條件可行機率</th>'
+    + '<th class="num">歷史可行機率</th><th>紙上交易</th><th>狀態</th><th>換股</th></tr>';
   const body = document.createElement("tbody");
   body.replaceChildren(...list.map((s) => {
     const tr = document.createElement("tr");
@@ -353,7 +354,8 @@ function adviceOverview(list) {
     const p = s.paper;
     const paper = !p ? "—" : p["可行機率"] != null ? `可行 ${pct(p["可行機率"])}`
       : `${p["已完成期數"]} 期完成／${p["持有中"]} 期持有`;
-    tr.append(name, cell(s.history_feasibility == null ? "—" : pct(s.history_feasibility), "num"), cell(paper),
+    tr.append(name, cell(s.same_basis_feasibility == null ? "—" : pct(s.same_basis_feasibility), "num"),
+      cell(s.history_feasibility == null ? "—" : pct(s.history_feasibility), "num"), cell(paper),
       cell(s.active ? "持有中" : "等待訊號"), cell(s.exit_date.slice(5)));
     return tr;
   }));
@@ -401,7 +403,8 @@ function directionCard(d) {
     pairs.push(["大盤 10 日大漲 > 3%", `${pct(b.p)}（歷史平均 ${pct(b.base)}）${f}`]);
   }
   if (d.long.length) {
-    pairs.push([`個股 ${d.stock_horizon ?? ""} 日`, `相對大盤；整組多空的可行機率 ${pct(d.stock_feasibility)}`]);
+    const f = d.stock_feasibility;
+    pairs.push([`個股 ${d.stock_horizon ?? ""} 日`, `相對大盤；整組多空的可行機率 ${f ? `${pct(f[0])}–${pct(f[1])}（依模型版本）` : "—"}`]);
   }
   const note = document.createElement("p");
   note.className = "muted small";
