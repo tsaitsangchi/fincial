@@ -140,8 +140,10 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         log.line(&format!("--- 風險報告：{}", report.display()));
     }
 
-    // 紙上交易（研究用、需要 Python）：依各策略版本的規則產生當天名單並評估已完成的部位
+    // 紙上交易（研究用、需要 Python）：先算今天的大盤方向機率（操作建議頁使用），
+    // 再依各策略版本的規則產生當天名單並評估已完成的部位
     if let Some(py) = &opts.python {
+        step(&mut log, "大盤方向機率", python(py, "ml/direction_today.py", &opts.db), None);
         let out = dir.join(format!("paper_report_{today}.txt"));
         step(&mut log, "紙上交易", python(py, "ml/paper_trade.py", &opts.db), Some(&out));
     }

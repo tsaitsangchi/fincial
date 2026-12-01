@@ -67,9 +67,42 @@ pub struct StrategyAdvice {
     pub paper: Option<PaperRecord>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketDirection {
+    pub date: Option<NaiveDate>,
+    /// 三個模型的平均上漲機率
+    pub up: f64,
+    /// 歷史上漲比例
+    pub base: Option<f64>,
+    /// 依預測進出場的歷史可行機率（各模型的最小、最大）
+    pub feasibility: (f64, f64),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StockDirection {
+    pub stock_id: String,
+    pub name: String,
+    /// 做多：跑贏大盤的機率；做空：跑輸大盤的機率
+    pub p: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Direction {
+    pub date: NaiveDate,
+    /// 期間（交易日數，例如 "10"、"20"）→ 大盤方向
+    pub market: BTreeMap<String, MarketDirection>,
+    /// 個股機率的期間（交易日數）
+    pub stock_horizon: Option<u32>,
+    /// 整組個股多空的可行機率
+    pub stock_feasibility: Option<f64>,
+    pub long: Vec<StockDirection>,
+    pub short: Vec<StockDirection>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AdviceReport {
     pub as_of: Option<NaiveDate>,
+    pub direction: Option<Direction>,
     pub strategies: Vec<StrategyAdvice>,
 }
 
@@ -93,8 +126,31 @@ struct Latest {
 }
 
 #[derive(Deserialize)]
+struct StockProb {
+    stock_id: String,
+    p: f64,
+}
+
+#[derive(Deserialize)]
+struct StockSet {
+    horizon: Option<u32>,
+    feasibility: Option<f64>,
+    long: Vec<StockProb>,
+    short: Vec<StockProb>,
+}
+
+#[derive(Deserialize)]
+struct DirectionFile {
+    date: NaiveDate,
+    #[serde(default)]
+    market: BTreeMap<String, MarketDirection>,
+    stocks: Option<StockSet>,
+}
+
+#[derive(Deserialize)]
 struct PaperFile {
     as_of: Option<NaiveDate>,
+    direction: Option<DirectionFile>,
     #[serde(default)]
     strategies: BTreeMap<String, Meta>,
     #[serde(default)]
@@ -107,10 +163,7 @@ struct PaperFile {
 /// 排序：歷史可行機率高的在前（相同時依策略名稱）。
 pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
     if !path.exists() {
-        return Ok(AdviceReport {
-            as_of: None,
-            strategies: Vec::new(),
-        });
+        return Ok(AdviceReport { as_of: None, direction: None, strategies: Vec::new() });
     }
     let text =
         std::fs::read_to_string(path).with_context(|| format!("無法讀取 {}", path.display()))?;
@@ -122,6 +175,18 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
         .map(|s| (s.stock_id, s.name))
         .collect();
     let as_of = file.as_of;
+    let direction = file.direction.map(|d| {
+        let named = |v: Vec<StockProb>| -> Vec<StockDirection> {
+            v.into_iter()
+                .map(|x| StockDirection { name: names.get(&x.stock_id).cloned().unwrap_or_default(), stock_id: x.stock_id, p: x.p })
+                .collect()
+        };
+        let (stock_horizon, stock_feasibility, long, short) = match d.stocks {
+            Some(s) => (s.horizon, s.feasibility, named(s.long), named(s.short)),
+            None => (None, None, Vec::new(), Vec::new()),
+        };
+        Direction { date: d.date, market: d.market, stock_horizon, stock_feasibility, long, short }
+    });
     let mut out = Vec::new();
     for (strategy, latest) in file.latest {
         let Some(meta) = file.strategies.get(&strategy) else {
@@ -168,10 +233,7 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
             .total_cmp(&a.history_feasibility.unwrap_or(0.0))
             .then_with(|| a.strategy.cmp(&b.strategy))
     });
-    Ok(AdviceReport {
-        as_of,
-        strategies: out,
-    })
+    Ok(AdviceReport { as_of, direction, strategies: out })
 }
 
 #[cfg(test)]
@@ -199,6 +261,7 @@ mod tests {
         )
         .unwrap();
         let r = advice(&store, &path).unwrap();
+        assert!(r.direction.is_none());
         std::fs::remove_file(&path).ok();
         // 沒有說明的策略（X）略過；依歷史可行機率排序，沒有的排最後
         let order: Vec<&str> = r.strategies.iter().map(|s| s.strategy.as_str()).collect();
@@ -208,5 +271,27 @@ mod tests {
         assert_eq!(r.strategies[1].paper.as_ref().map(|p| p.open), Some(1));
         assert!(r.strategies[1].long[0].close.is_none() && r.strategies[1].notional == 0.0);
         assert!(r.strategies[1].long[0].lots.is_none() && r.strategies[1].capital.is_none());
+    }
+
+    #[test]
+    fn direction_section() {
+        let store = SqliteStorage::open_in_memory().unwrap();
+        let path = std::env::temp_dir().join(format!("fincial_direction_{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"as_of": "2026-11-30",
+                "direction": {"date": "2026-11-30",
+                              "market": {"10": {"date": "2026-11-30", "up": 0.503, "base": 0.605, "feasibility": [0.0015, 0.151]}},
+                              "stocks": {"horizon": 10, "feasibility": 0.79,
+                                         "long": [{"stock_id": "2609", "p": 0.63}], "short": [{"stock_id": "2344", "p": 0.63}]}}}"#,
+        )
+        .unwrap();
+        let r = advice(&store, &path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let d = r.direction.unwrap();
+        assert_eq!(d.market["10"].feasibility, (0.0015, 0.151));
+        assert_eq!((d.stock_horizon, d.stock_feasibility), (Some(10), Some(0.79)));
+        assert_eq!((d.long[0].stock_id.as_str(), d.short.len()), ("2609", 1));
+        assert!(r.strategies.is_empty());
     }
 }

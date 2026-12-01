@@ -362,6 +362,52 @@ function adviceOverview(list) {
   return card;
 }
 
+function probTable(title, label, list) {
+  const wrap = document.createElement("div");
+  const h = document.createElement("h3");
+  h.textContent = title;
+  const table = document.createElement("table");
+  table.className = "stocks";
+  const head = document.createElement("thead");
+  head.innerHTML = `<tr><th>代號</th><th>名稱</th><th class="num">${label}</th></tr>`;
+  const body = document.createElement("tbody");
+  body.replaceChildren(...list.map((x) => {
+    const tr = document.createElement("tr");
+    tr.append(cell(x.stock_id), cell(x.name), cell(pct(x.p), "num"));
+    return tr;
+  }));
+  table.append(head, body);
+  wrap.append(h, table);
+  return wrap;
+}
+
+function directionCard(d) {
+  const card = document.createElement("div");
+  card.className = "card advice";
+  const h = document.createElement("h2");
+  h.textContent = `今日方向機率（資料到 ${d.date}）`;
+  const pairs = Object.entries(d.market).map(([days, m]) => {
+    const tilt = m.base == null ? "" : m.up >= m.base ? "偏多" : "偏空";
+    const base = m.base == null ? "" : `（歷史平均 ${pct(m.base)}）`;
+    return [`大盤 ${days} 日`, `上漲機率 ${pct(m.up)}${base} ${tilt}；依此進出場的可行機率 ${pct(m.feasibility[0])}–${pct(m.feasibility[1])}`];
+  });
+  if (d.long.length) {
+    pairs.push([`個股 ${d.stock_horizon ?? ""} 日`, `相對大盤；整組多空的可行機率 ${pct(d.stock_feasibility)}`]);
+  }
+  const note = document.createElement("p");
+  note.className = "muted small";
+  note.textContent = "模型算出的機率，不是投資建議。";
+  card.append(h, dl(pairs));
+  if (d.long.length) {
+    const tables = document.createElement("div");
+    tables.className = "grid2";
+    tables.append(probTable("做多", "跑贏大盤機率", d.long), probTable("做空", "跑輸大盤機率", d.short));
+    card.append(tables);
+  }
+  card.append(note);
+  return card;
+}
+
 // 每次切到這個分頁都重新讀取（紙上交易每天收盤後更新，策略也可能新增）
 async function loadAdvice() {
   const r = await invoke("advice");
@@ -372,7 +418,8 @@ async function loadAdvice() {
     }));
     return;
   }
-  $("advice-list").replaceChildren(adviceOverview(r.strategies), ...r.strategies.map((s) => {
+  const top = r.direction ? [directionCard(r.direction)] : [];
+  $("advice-list").replaceChildren(...top, adviceOverview(r.strategies), ...r.strategies.map((s) => {
     const card = document.createElement("div");
     card.className = "card advice";
     card.id = `advice-${s.strategy}`;

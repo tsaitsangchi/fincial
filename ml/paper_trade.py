@@ -440,6 +440,36 @@ def evaluate(con, raw, dates: np.ndarray, prices: dict, closes: pd.DataFrame) ->
     return out
 
 
+DIRECTION_FILE = Path("data/direction_today.json")
+# 整組個股多空的可行機率：2023 起每月換股、只用有股票期貨的股票（ml/c3_check.py 與獨立的拆解腳本一致）
+STOCK_SET_FEASIBILITY = 0.79
+
+
+def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
+    """操作建議頁的方向機率：大盤（三個模型平均）與個股（C1 分數前 10／後 10，附 GBDT 跑贏大盤機率）。"""
+    out = {"date": ds}
+    if DIRECTION_FILE.exists():
+        d = json.loads(DIRECTION_FILE.read_text())
+        market = {}
+        for h, v in d.items():
+            models = [x for x in v.values() if isinstance(x, dict)]
+            if not models:
+                continue
+            market[h] = {"date": v.get("資料日期"), "up": float(np.mean([x["上漲機率"] for x in models])), "base": v.get("歷史上漲比例"),
+                         "feasibility": [float(min(x["依預測進出場的可行機率"] for x in models)),
+                                         float(max(x["依預測進出場的可行機率"] for x in models))]}
+        out["market"] = market
+    allowed = allowed_ids(ds)
+    pool = sc if allowed is None else sc[sc["stock_id"].isin(allowed)]
+    if len(pool) >= 2 * fs.N_SIDE:
+        x = c1_composite(pool, con, ds).sort_values("score")
+        prob = dict(zip(sc["stock_id"], sc["score"]))
+        out["stocks"] = {"horizon": HOLD_A, "feasibility": STOCK_SET_FEASIBILITY,
+                         "long": [{"stock_id": s, "p": float(prob[s])} for s in x["stock_id"].tail(fs.N_SIDE)[::-1]],
+                         "short": [{"stock_id": s, "p": float(1 - prob[s])} for s in x["stock_id"].head(fs.N_SIDE)]}
+    return out
+
+
 def latest_positions(con, raw: pd.DataFrame, closes: pd.DataFrame) -> dict:
     """各策略最新一次名單（依名次）、預計出場日（約，以平日計）與台指期部位（名目金額倍數，正 = 做多）。"""
     out = {}
@@ -483,9 +513,10 @@ def main() -> None:
     msgs = [] if args.report else generate(con, raw, feats, dates, prices, closes)
     ev = evaluate(con, raw, dates, prices, closes)
     latest = latest_positions(con, raw, closes)
+    direction = direction_today(con, raw, scores_today(raw, feats), str(pd.Timestamp(dates[-1]).date()))
     con.close()
     meta = {k: {"version": v, "description": d, **HISTORY.get(k, {})} for k, (v, d) in STRATEGIES.items()}
-    OUT.write_text(json.dumps({"as_of": str(pd.Timestamp(dates[-1]).date()), "today": msgs, "strategies": meta, "latest": latest,
+    OUT.write_text(json.dumps({"as_of": str(pd.Timestamp(dates[-1]).date()), "today": msgs, "strategies": meta, "direction": direction, "latest": latest,
                                "results": ev}, ensure_ascii=False, indent=1, default=str))
     print(f"# 紙上交易（資料到 {pd.Timestamp(dates[-1]).date()}；股票期貨成本：價差 1 跳動、轉倉價差單）")
     for line in msgs:
