@@ -3,6 +3,7 @@
 策略（規則與 ml/futures_strategies.py 相同，不再調整）：
 - A：GBDT 分數（平滑 5 日）做多前 10、做空後 10，每 10 個交易日換股（緩衝前 30 名）
 - A2：同 A，但每月股票期貨到期日後的第一個交易日換股，持有到下次換股
+- C1／C2：Claude 版本（見 STRATEGIES；C2 = C1 ＋ 台指期貝他對沖）
 - B：大盤高波動時期（20 日波動 ≥ 前 5 年 80 百分位）買進過去 5 日跌最多 10 檔，持有 5 日，台指期對沖
 
 名單存在資料庫 paper_signals（寫入後不修改），以 t 日收盤後的資料產生，t+1 開盤進場。
@@ -43,9 +44,15 @@ STRATEGIES = {
            "預測波動 ≥ 80% 的股票兩邊都不選。做多前 10、做空後 10，緩衝前 30 名。"
            "理由：2026-11-30 可行機率分析中，月換股不需轉倉、可行機率高於 10 日換股；外資持股、營收、應計項目在 10／20／40 日"
            "皆有穩定的可行機率；排除極端波動股以避免空單遇暴漲。設計時已看過 2012–2026 的歷史結果，只能以建立後的紙上交易評估。"),
+    "C2": ("Claude v2（2026-12-01）",
+           "選股完全同 C1；另用台指期把多空淨貝他調成 0：各股貝他 = 進場日以前 120 個交易日日報酬（截 ±10%、至少 60 天）"
+           "對選股範圍等權重平均日報酬迴歸；h = 多方平均貝他 − 空方平均貝他（截在 ±1），放空 h 倍台指期，"
+           "對沖損益以選股範圍等權重報酬計、成本 |h| × 0.01%。理由：盲測 2023 起空方每期皆虧，多空差混有大盤曝險，"
+           "而大盤方向可行機率僅 0–28%；預期平均報酬不變、波動下降。事先設定：docs/preregistration/c2_beta_hedge.md"),
 }
 C1_WEIGHTS = {"score": 0.5, "foreign_ratio_chg_60": 0.2, "foreign_ratio": 0.1, "rev_yoy": 0.1, "accruals_ttm": -0.1}
 HIGH_RISK_VOL = 0.80
+BETA_WINDOW, BETA_MIN, RET_CLIP = 120, 60, 0.10
 
 SCHEMA_STRATEGIES = """
 CREATE TABLE IF NOT EXISTS paper_strategies (
@@ -109,6 +116,32 @@ def last_signal(con, strategy: str) -> tuple[str | None, set[str], set[str]]:
     return d, {s for s, side in rows if side == "long"}, {s for s, side in rows if side == "short"}
 
 
+def hedge_ratio(closes: pd.DataFrame, universe: list[str], t: pd.Timestamp, longs: list[str], shorts: list[str]) -> float:
+    """C2：多方平均貝他 − 空方平均貝他（只用 t 日以前的資料），截在 ±1。"""
+    rets = closes.loc[:t].tail(BETA_WINDOW + 1).pct_change().iloc[1:].clip(-RET_CLIP, RET_CLIP)
+    cols = [c for c in universe if c in rets.columns]
+    if len(rets) < BETA_MIN or not cols:
+        return 0.0
+    mkt = rets[cols].mean(axis=1)
+    mc = mkt - mkt.mean()
+
+    def beta(ids):
+        b = []
+        for s in ids:
+            if s not in rets.columns:
+                continue
+            x = rets[s]
+            ok = x.notna() & mc.notna()
+            if ok.sum() < BETA_MIN:
+                continue
+            m = mkt[ok] - mkt[ok].mean()
+            b.append(float(((x[ok] - x[ok].mean()) * m).sum() / (m * m).sum()))
+        return float(np.mean(b)) if b else np.nan
+
+    h = beta(longs) - beta(shorts)
+    return 0.0 if np.isnan(h) else float(np.clip(h, -1.0, 1.0))
+
+
 def allowed_ids() -> set[str] | None:
     if fs.CHECK.exists():
         rows = json.loads(fs.CHECK.read_text())["rows"]
@@ -146,7 +179,7 @@ def scores_today(raw: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
     return today.dropna(subset=["score"])
 
 
-def generate(con, raw, feats, dates: np.ndarray, prices: dict) -> list[str]:
+def generate(con, raw, feats, dates: np.ndarray, prices: dict, closes: pd.DataFrame) -> list[str]:
     today = pd.Timestamp(dates[-1])
     ds = str(today.date())
     allowed = allowed_ids()
@@ -182,9 +215,11 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict) -> list[str]:
         insert(strategy, "short", shorts, score_map, hold)
         msgs.append(f"{strategy}：做多 {'、'.join(longs)}｜做空 {'、'.join(shorts)}（持有 {hold} 日）")
 
-    # C1（Claude v1）
-    last, prev_l, prev_s = last_signal(con, "C1")
-    if last != ds and (last is None or first_after_expiry(today, dates)):
+    # C1（Claude v1）、C2（C1 選股 ＋ 台指期貝他對沖）
+    for strategy in ("C1", "C2"):
+        last, prev_l, prev_s = last_signal(con, strategy)
+        if last == ds or not (last is None or first_after_expiry(today, dates)):
+            continue
         x = sc.copy()
         pv = latest_pred_vol(con, ds)
         x["pred_vol"] = x["stock_id"].map(pv)
@@ -198,9 +233,13 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict) -> list[str]:
         longs = s1.pick(x, prev_l, fs.N_SIDE, 30, ascending=False)["stock_id"].tolist()
         shorts = s1.pick(x, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
         cmap = dict(zip(x["stock_id"], x["score"]))
-        insert("C1", "long", longs, cmap, hold)
-        insert("C1", "short", shorts, cmap, hold)
-        msgs.append(f"C1（Claude v1）：做多 {'、'.join(longs)}｜做空 {'、'.join(shorts)}（持有 {hold} 日，排除預測波動 ≥ 80%）")
+        insert(strategy, "long", longs, cmap, hold)
+        insert(strategy, "short", shorts, cmap, hold)
+        extra = ""
+        if strategy == "C2":
+            h = hedge_ratio(closes, raw[raw["date"] == today]["stock_id"].tolist(), today, longs, shorts)
+            extra = f"，台指期對沖 {-h:+.2f} 倍（多方貝他 − 空方貝他 = {h:+.2f}）"
+        msgs.append(f"{strategy}：做多 {'、'.join(longs)}｜做空 {'、'.join(shorts)}（持有 {hold} 日，排除預測波動 ≥ 80%{extra}）")
 
     # B
     m, _, _ = mm.load(mm.DB, 1)
@@ -220,13 +259,20 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict) -> list[str]:
     return msgs
 
 
-def evaluate(con, raw, dates: np.ndarray, prices: dict) -> dict:
+def evaluate(con, raw, dates: np.ndarray, prices: dict, closes: pd.DataFrame) -> dict:
     sig = pd.read_sql("SELECT * FROM paper_signals", con)
     if sig.empty:
         return {}
     mk = fs.Market(raw, prices)
     idx = {d: i for i, d in enumerate(mk.dates)}
     bench_cache = {}
+
+    def bench(i, t, hold):
+        if i not in bench_cache:
+            b = [mk.hold(s, i, hold) for s in raw[raw["date"] == t]["stock_id"]]
+            bench_cache[i] = float(np.nanmean(b)) if b else 0.0
+        return bench_cache[i]
+
     out = {}
     for strategy, g in sig.groupby("strategy"):
         periods = []
@@ -239,7 +285,7 @@ def evaluate(con, raw, dates: np.ndarray, prices: dict) -> dict:
             if i + hold >= len(mk.dates):
                 periods.append({"date": d, "status": "持有中"})
                 continue
-            rolls = 0 if strategy in ("A2", "C1") else mk.rolls(i, hold)
+            rolls = 0 if strategy in ("A2", "C1", "C2") else mk.rolls(i, hold)
             net = 0.0
             for side_name, sign in (("long", 1), ("short", -1)):
                 ids = batch[batch["side"] == side_name].sort_values("rank")["stock_id"].tolist()
@@ -251,10 +297,12 @@ def evaluate(con, raw, dates: np.ndarray, prices: dict) -> dict:
                     continue
                 net += sign * gr - c
                 if strategy == "B":
-                    if i not in bench_cache:
-                        b = [mk.hold(s, i, hold) for s in raw[raw["date"] == t]["stock_id"]]
-                        bench_cache[i] = float(np.nanmean(b)) if b else 0.0
-                    net -= inv * (bench_cache[i] + fs.HEDGE)
+                    net -= inv * (bench(i, t, hold) + fs.HEDGE)
+            if strategy == "C2":
+                L = batch[batch["side"] == "long"]["stock_id"].tolist()
+                S = batch[batch["side"] == "short"]["stock_id"].tolist()
+                h = hedge_ratio(closes, raw[raw["date"] == t]["stock_id"].tolist(), t, L, S)
+                net -= h * bench(i, t, hold) + abs(h) * fs.HEDGE
             periods.append({"date": d, "status": "已完成", "net": float(net)})
         done = np.array([p["net"] for p in periods if p["status"] == "已完成"])
         out[strategy] = {
@@ -279,8 +327,9 @@ def main() -> None:
     px = pd.read_sql(f"SELECT date, stock_id, close FROM daily_bars WHERE stock_id IN ({','.join('?' * len(ids))}) AND date >= '2025-01-01'", con, params=ids)
     px["date"] = pd.to_datetime(px["date"])
     prices = dict(zip(zip(px["date"], px["stock_id"]), px["close"]))
-    msgs = [] if args.report else generate(con, raw, feats, dates, prices)
-    ev = evaluate(con, raw, dates, prices)
+    closes = px.pivot(index="date", columns="stock_id", values="close").sort_index()
+    msgs = [] if args.report else generate(con, raw, feats, dates, prices, closes)
+    ev = evaluate(con, raw, dates, prices, closes)
     latest = {}
     for strategy in STRATEGIES:
         d, L, S = last_signal(con, strategy)
