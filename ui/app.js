@@ -387,9 +387,12 @@ function directionCard(d) {
   const h = document.createElement("h2");
   h.textContent = `今日方向機率（資料到 ${d.date}）`;
   const pairs = Object.entries(d.market).map(([days, m]) => {
-    const tilt = m.base == null ? "" : m.up >= m.base ? "偏多" : "偏空";
+    // 方向以 50% 為準：≥ 55% 偏多、≤ 45% 偏空、中間中性；另註明與歷史平均的差距
+    const tilt = m.up >= 0.55 ? "偏多" : m.up <= 0.45 ? "偏空" : "中性";
+    const gap = m.base == null ? "" : Math.round((m.up - m.base) * 100);
+    const vs = m.base == null ? "" : gap === 0 ? "，與平常相同" : `，比平常${gap > 0 ? "高" : "低"} ${Math.abs(gap)} 個百分點`;
     const base = m.base == null ? "" : `（歷史平均 ${pct(m.base)}）`;
-    return [`大盤 ${days} 日`, `上漲機率 ${pct(m.up)}${base} ${tilt}；依此進出場的可行機率 ${pct(m.feasibility[0])}–${pct(m.feasibility[1])}`];
+    return [`大盤 ${days} 日`, `上漲機率 ${pct(m.up)}${base}：${tilt}${vs}；依此進出場的可行機率 ${pct(m.feasibility[0])}–${pct(m.feasibility[1])}`];
   });
   if (d.long.length) {
     pairs.push([`個股 ${d.stock_horizon ?? ""} 日`, `相對大盤；整組多空的可行機率 ${pct(d.stock_feasibility)}`]);
