@@ -1,0 +1,203 @@
+//! 操作建議：紙上交易各策略最新一次的名單（`ml/paper_trade.py` 每天寫入資料庫旁的 `paper_trading.json`），
+//! 加上股票名稱、最後收盤價與每口名目金額。
+//!
+//! 這裡只讀取與整理，不產生新的訊號；訊號的規則與歷史可行機率都在 Python 端（版本建立後不再修改）。
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use chrono::NaiveDate;
+use fincial_storage::{SqliteStorage, Storage};
+use serde::{Deserialize, Serialize};
+
+use crate::{LastClose, last_close};
+
+/// 股票期貨每口股數。
+pub const SHARES_PER_LOT: f64 = 2000.0;
+/// 紙上交易結果檔（與資料庫同一個目錄）。
+pub const ADVICE_FILE: &str = "paper_trading.json";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Pick {
+    pub stock_id: String,
+    pub name: String,
+    pub close: Option<LastClose>,
+    /// 一口股票期貨的名目金額（收盤價 × 2,000）
+    pub lot_value: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PaperRecord {
+    #[serde(rename = "已完成期數")]
+    pub completed: u32,
+    #[serde(rename = "持有中")]
+    pub open: u32,
+    #[serde(rename = "累計淨報酬")]
+    pub cumulative: f64,
+    #[serde(rename = "每期平均")]
+    pub mean: Option<f64>,
+    #[serde(rename = "可行機率")]
+    pub feasibility: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StrategyAdvice {
+    pub strategy: String,
+    pub version: String,
+    pub description: String,
+    /// 建立前的歷史可行機率（只供參考）
+    pub history_feasibility: Option<f64>,
+    pub history_note: Option<String>,
+    pub signal_date: NaiveDate,
+    /// 預計出場（換股）日的開盤；以平日估計，遇假日會順延
+    pub exit_date: NaiveDate,
+    /// 部位是否仍在持有期間（出場日晚於資料日期）
+    pub active: bool,
+    pub long: Vec<Pick>,
+    pub short: Vec<Pick>,
+    /// 台指期部位（股票部位名目金額的倍數，正 = 做多）
+    pub taifex: Option<f64>,
+    /// 每檔各 1 口時的總名目金額（多空合計）
+    pub one_lot_notional: f64,
+    pub paper: Option<PaperRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdviceReport {
+    pub as_of: Option<NaiveDate>,
+    pub strategies: Vec<StrategyAdvice>,
+}
+
+#[derive(Deserialize)]
+struct Meta {
+    version: String,
+    description: String,
+    history_feasibility: Option<f64>,
+    history_note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Latest {
+    signal_date: NaiveDate,
+    exit_date: NaiveDate,
+    long: Vec<String>,
+    short: Vec<String>,
+    taifex: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct PaperFile {
+    as_of: Option<NaiveDate>,
+    #[serde(default)]
+    strategies: BTreeMap<String, Meta>,
+    #[serde(default)]
+    latest: BTreeMap<String, Latest>,
+    #[serde(default)]
+    results: BTreeMap<String, PaperRecord>,
+}
+
+/// 讀取 `path`（`paper_trading.json`）整理成操作建議；檔案不存在時回傳空的報告。
+/// 排序：歷史可行機率高的在前（相同時依策略名稱）。
+pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
+    if !path.exists() {
+        return Ok(AdviceReport {
+            as_of: None,
+            strategies: Vec::new(),
+        });
+    }
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("無法讀取 {}", path.display()))?;
+    let file: PaperFile =
+        serde_json::from_str(&text).with_context(|| format!("{} 格式錯誤", path.display()))?;
+    let names: HashMap<String, String> = store
+        .securities()?
+        .into_iter()
+        .map(|s| (s.stock_id, s.name))
+        .collect();
+    let as_of = file.as_of;
+    let mut out = Vec::new();
+    for (strategy, latest) in file.latest {
+        let Some(meta) = file.strategies.get(&strategy) else {
+            continue;
+        };
+        let on = as_of.unwrap_or(latest.signal_date).max(latest.signal_date);
+        let picks = |ids: &[String]| -> Result<Vec<Pick>> {
+            ids.iter()
+                .map(|id| {
+                    let close = last_close(store, id, on)?;
+                    Ok(Pick {
+                        stock_id: id.clone(),
+                        name: names.get(id).cloned().unwrap_or_default(),
+                        lot_value: close.map(|c| c.price * SHARES_PER_LOT),
+                        close,
+                    })
+                })
+                .collect()
+        };
+        let long = picks(&latest.long)?;
+        let short = picks(&latest.short)?;
+        let one_lot_notional = long.iter().chain(&short).filter_map(|p| p.lot_value).sum();
+        out.push(StrategyAdvice {
+            version: meta.version.clone(),
+            description: meta.description.clone(),
+            history_feasibility: meta.history_feasibility,
+            history_note: meta.history_note.clone(),
+            signal_date: latest.signal_date,
+            exit_date: latest.exit_date,
+            active: as_of.is_none_or(|d| latest.exit_date > d),
+            long,
+            short,
+            taifex: latest.taifex,
+            one_lot_notional,
+            paper: file.results.get(&strategy).cloned(),
+            strategy,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.history_feasibility
+            .unwrap_or(0.0)
+            .total_cmp(&a.history_feasibility.unwrap_or(0.0))
+            .then_with(|| a.strategy.cmp(&b.strategy))
+    });
+    Ok(AdviceReport {
+        as_of,
+        strategies: out,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_is_empty_and_sorted_by_history() {
+        let store = SqliteStorage::open_in_memory().unwrap();
+        let none = advice(&store, Path::new("/不存在/paper_trading.json")).unwrap();
+        assert!(none.strategies.is_empty() && none.as_of.is_none());
+
+        let path = std::env::temp_dir().join(format!("fincial_advice_{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"as_of": "2026-11-30",
+                "strategies": {"A": {"version": "規則版", "description": "a", "history_feasibility": 0.62},
+                               "C2": {"version": "v2", "description": "c", "history_feasibility": 0.98},
+                               "B": {"version": "規則版", "description": "b"}},
+                "latest": {"A": {"signal_date": "2026-11-27", "hold_days": 10, "exit_date": "2026-12-14", "long": ["2330"], "short": ["2317"], "taifex": null},
+                           "B": {"signal_date": "2026-11-20", "hold_days": 5, "exit_date": "2026-11-28", "long": ["2330"], "short": [], "taifex": -1.0},
+                           "C2": {"signal_date": "2026-11-30", "hold_days": 13, "exit_date": "2026-12-18", "long": [], "short": [], "taifex": 0.3},
+                           "X": {"signal_date": "2026-11-30", "hold_days": 1, "exit_date": "2026-12-02", "long": [], "short": [], "taifex": null}},
+                "results": {"A": {"已完成期數": 0, "持有中": 1, "累計淨報酬": 0.0, "每期平均": null, "可行機率": null}}}"#,
+        )
+        .unwrap();
+        let r = advice(&store, &path).unwrap();
+        std::fs::remove_file(&path).ok();
+        // 沒有說明的策略（X）略過；依歷史可行機率排序，沒有的排最後
+        let order: Vec<&str> = r.strategies.iter().map(|s| s.strategy.as_str()).collect();
+        assert_eq!(order, ["C2", "A", "B"]);
+        assert!(r.strategies[0].active && r.strategies[1].active && !r.strategies[2].active);
+        assert_eq!(r.strategies[0].taifex, Some(0.3));
+        assert_eq!(r.strategies[1].paper.as_ref().map(|p| p.open), Some(1));
+        assert!(r.strategies[1].long[0].close.is_none() && r.strategies[1].one_lot_notional == 0.0);
+    }
+}

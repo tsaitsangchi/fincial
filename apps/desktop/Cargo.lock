@@ -822,6 +822,7 @@ dependencies = [
  "fincial-features",
  "fincial-storage",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -290,6 +290,88 @@ async function loadEvaluation() {
   }));
 }
 
+// ---------------------------------------------------------------- 操作建議
+
+const money = (x) => (x == null ? "—" : `${Math.round(x).toLocaleString("zh-TW")}`);
+
+function pickTable(title, picks, asOf) {
+  const wrap = document.createElement("div");
+  const h = document.createElement("h3");
+  h.textContent = `${title}（${picks.length} 檔）`;
+  const table = document.createElement("table");
+  table.className = "stocks";
+  const head = document.createElement("thead");
+  head.innerHTML = '<tr><th>代號</th><th>名稱</th><th class="num">收盤價</th><th class="num" title="收盤價 × 2,000 股">1 口名目</th></tr>';
+  const body = document.createElement("tbody");
+  body.replaceChildren(...picks.map((p) => {
+    const tr = document.createElement("tr");
+    tr.append(cell(p.stock_id), cell(p.name), closeCell(p.close, asOf), cell(money(p.lot_value), "num"));
+    return tr;
+  }));
+  table.append(head, body);
+  wrap.append(h, table);
+  return wrap;
+}
+
+function paperText(r) {
+  if (!r) return "尚無紀錄";
+  const done = `已完成 ${r["已完成期數"]} 期、持有中 ${r["持有中"]} 期`;
+  if (!r["已完成期數"]) return `${done}（結果尚未實現）`;
+  const feas = r["可行機率"] == null ? "累積不足 10 期" : `可行機率 ${pct(r["可行機率"])}`;
+  return `${done}；累計 ${pct(r["累計淨報酬"], 2)}、每期平均 ${pct(r["每期平均"], 2)}；${feas}`;
+}
+
+function taifexText(x) {
+  if (x == null || Math.abs(x) < 0.005) return null;
+  return `${x > 0 ? "做多" : "放空"} ${Math.abs(x).toFixed(2)} 倍（股票部位名目金額的倍數）`;
+}
+
+let adviceLoaded = false;
+async function loadAdvice() {
+  if (adviceLoaded) return;
+  const r = await invoke("advice");
+  adviceLoaded = true;
+  $("advice-asof").textContent = r.as_of ? `資料到 ${r.as_of}` : "";
+  if (!r.strategies.length) {
+    $("advice-list").replaceChildren(Object.assign(document.createElement("p"), {
+      className: "muted", textContent: "還沒有紙上交易名單：請先執行 fincial daily（需要 Python 環境）或 ml/paper_trade.py。",
+    }));
+    return;
+  }
+  $("advice-list").replaceChildren(...r.strategies.map((s) => {
+    const card = document.createElement("div");
+    card.className = "card advice";
+    const h = document.createElement("h2");
+    h.textContent = `${s.strategy}｜${s.version} `;
+    const badge = document.createElement("span");
+    badge.className = `badge ${s.active ? "Normal" : "Elevated"}`;
+    badge.textContent = s.active ? "持有中" : "已到期，等待下一次訊號";
+    h.append(badge);
+    const pairs = [
+      ["歷史可行機率", s.history_feasibility == null ? "—" : `${pct(s.history_feasibility)}（${s.history_note ?? ""}）`],
+      ["紙上交易", paperText(s.paper)],
+      ["名單日期", `${s.signal_date} 收盤後產生，下一個交易日開盤進場`],
+      ["預計換股", `${s.exit_date} 開盤（以平日估計，遇假日順延）`],
+    ];
+    const tx = taifexText(s.taifex);
+    if (tx) pairs.push(["台指期對沖", tx]);
+    pairs.push(["每檔各 1 口", `名目金額合計約 ${money(s.one_lot_notional)} 元`]);
+    const tables = document.createElement("div");
+    tables.className = "grid2";
+    tables.append(pickTable("做多", s.long, r.as_of));
+    if (s.short.length) tables.append(pickTable("做空", s.short, r.as_of));
+    const more = document.createElement("details");
+    const sum = document.createElement("summary");
+    sum.textContent = "規則";
+    const desc = document.createElement("p");
+    desc.className = "muted small";
+    desc.textContent = s.description;
+    more.append(sum, desc);
+    card.append(h, dl(pairs), tables, more);
+    return card;
+  }));
+}
+
 // ---------------------------------------------------------------- 分頁
 
 function selectTab(name) {
@@ -300,6 +382,7 @@ function selectTab(name) {
     s.hidden = s.id !== `tab-${name}`;
   }
   if (name === "eval") loadEvaluation().catch(showError);
+  if (name === "advice") loadAdvice().catch(showError);
 }
 
 window.addEventListener("DOMContentLoaded", () => {

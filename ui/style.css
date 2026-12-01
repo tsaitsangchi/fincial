@@ -149,3 +149,10 @@ footer { text-align: center; padding: 8px 20px 20px; }
   .top { padding-top: max(12px, env(safe-area-inset-top)); padding-left: max(20px, env(safe-area-inset-left)); padding-right: max(20px, env(safe-area-inset-right)); }
   footer { padding-bottom: max(20px, env(safe-area-inset-bottom)); }
 }
+#advice-list .card h2 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#advice-list .grid2 { margin-top: 12px; }
+#advice-list h3 { font-size: 14px; margin: 0 0 6px; }
+#advice-list details { margin-top: 8px; }
+.advice dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; font-variant-numeric: tabular-nums; }
+.advice dt { color: var(--muted); }
+.advice dd { margin: 0; }

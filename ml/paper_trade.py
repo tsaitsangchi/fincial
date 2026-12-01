@@ -50,6 +50,14 @@ STRATEGIES = {
            "對沖損益以選股範圍等權重報酬計、成本 |h| × 0.01%。理由：盲測 2023 起空方每期皆虧，多空差混有大盤曝險，"
            "而大盤方向可行機率僅 0–28%；預期平均報酬不變、波動下降。事先設定：docs/preregistration/c2_beta_hedge.md"),
 }
+# 建立前的歷史可行機率（docs/FEASIBILITY.md；股票期貨成本 1 跳動、資金不限）。只供參考，紙上交易結果才是確認。
+HISTORY = {
+    "A": {"history_feasibility": 0.62, "history_note": "2015 起 289 期，年化 +2.0%"},
+    "A2": {"history_feasibility": 0.77, "history_note": "2015 起 289 期，年化 +5.1%"},
+    "B": {"history_feasibility": 0.62, "history_note": "2015 起，年化 +1.1%（掛單 89%）"},
+    "C1": {"history_feasibility": 0.95, "history_note": "盲測 2023 起 94 期（10 日換股），年化 +21.8%；權重設計時已看過這段資料，偏樂觀"},
+    "C2": {"history_feasibility": 0.98, "history_note": "2023 起 94 期描述性檢查，年化 +29.7%；多出的部分主要來自淨多大盤曝險"},
+}
 C1_WEIGHTS = {"score": 0.5, "foreign_ratio_chg_60": 0.2, "foreign_ratio": 0.1, "rev_yoy": 0.1, "accruals_ttm": -0.1}
 HIGH_RISK_VOL = 0.80
 BETA_WINDOW, BETA_MIN, RET_CLIP = 120, 60, 0.10
@@ -316,6 +324,30 @@ def evaluate(con, raw, dates: np.ndarray, prices: dict, closes: pd.DataFrame) ->
     return out
 
 
+def latest_positions(con, raw: pd.DataFrame, closes: pd.DataFrame) -> dict:
+    """各策略最新一次名單（依名次）、預計出場日（約，以平日計）與台指期部位（名目金額倍數，正 = 做多）。"""
+    out = {}
+    for strategy in STRATEGIES:
+        d = con.execute("SELECT MAX(signal_date) FROM paper_signals WHERE strategy = ?", (strategy,)).fetchone()[0]
+        if d is None:
+            continue
+        rows = con.execute("SELECT stock_id, side, hold_days FROM paper_signals WHERE strategy = ? AND signal_date = ? ORDER BY side, rank",
+                           (strategy, d)).fetchall()
+        L = [s for s, side, _ in rows if side == "long"]
+        S = [s for s, side, _ in rows if side == "short"]
+        hold = int(rows[0][2])
+        # t 日收盤後產生 → t+1 開盤進場 → 持有 hold 個交易日後的開盤出場
+        exit_date = str(np.busday_offset(np.datetime64(d), hold + 1, roll="forward"))
+        taifex = None
+        if strategy == "B":
+            taifex = -1.0
+        elif strategy == "C2":
+            t = pd.Timestamp(d)
+            taifex = -hedge_ratio(closes, raw[raw["date"] == t]["stock_id"].tolist(), t, L, S)
+        out[strategy] = {"signal_date": d, "hold_days": hold, "exit_date": exit_date, "long": L, "short": S, "taifex": taifex}
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--report", action="store_true")
@@ -330,14 +362,11 @@ def main() -> None:
     closes = px.pivot(index="date", columns="stock_id", values="close").sort_index()
     msgs = [] if args.report else generate(con, raw, feats, dates, prices, closes)
     ev = evaluate(con, raw, dates, prices, closes)
-    latest = {}
-    for strategy in STRATEGIES:
-        d, L, S = last_signal(con, strategy)
-        if d:
-            latest[strategy] = {"signal_date": d, "long": sorted(L), "short": sorted(S)}
+    latest = latest_positions(con, raw, closes)
     con.close()
-    OUT.write_text(json.dumps({"as_of": str(pd.Timestamp(dates[-1]).date()), "today": msgs, "latest": latest, "results": ev},
-                              ensure_ascii=False, indent=1, default=str))
+    meta = {k: {"version": v, "description": d, **HISTORY.get(k, {})} for k, (v, d) in STRATEGIES.items()}
+    OUT.write_text(json.dumps({"as_of": str(pd.Timestamp(dates[-1]).date()), "today": msgs, "strategies": meta, "latest": latest,
+                               "results": ev}, ensure_ascii=False, indent=1, default=str))
     print(f"# 紙上交易（資料到 {pd.Timestamp(dates[-1]).date()}；股票期貨成本：價差 1 跳動、轉倉價差單）")
     for line in msgs:
         print(f"- {line}")

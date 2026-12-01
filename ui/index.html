@@ -25,6 +25,7 @@
     <nav class="tabs" role="tablist">
       <button role="tab" data-tab="risk" aria-selected="true">今日風險</button>
       <button role="tab" data-tab="holdings" aria-selected="false">我的持股</button>
+      <button role="tab" data-tab="advice" aria-selected="false">操作建議</button>
       <button role="tab" data-tab="eval" aria-selected="false">紙上交易評估</button>
     </nav>
   </header>
@@ -98,6 +99,16 @@
           <p class="muted small">β：股票部位漲跌 1% 時，它約變動 β%；反向 ETF 的 β 為負，可降低整體波動。反向與槓桿 ETF 每日重設，持有超過一天後報酬會偏離指數倍數，盤勢震盪時偏離更大，較適合短期避險。</p>
         </div>
       </div>
+    </section>
+
+    <section id="tab-advice" class="tab" hidden>
+      <div class="card">
+        <h2>操作建議（紙上交易名單）</h2>
+        <p class="muted small" id="advice-asof"></p>
+        <p class="muted small">各策略規則在建立後固定，每天收盤後依規則產生名單：t 日收盤後產生、t+1 日開盤進場，以股票期貨執行（每口 2,000 股）。
+          「歷史可行機率」是建立前的回測，只供參考；紙上交易累積 10 期以上的結果才是確認。這不是投資建議，請自行評估資金與風險。</p>
+      </div>
+      <div id="advice-list"><p class="muted">載入中…</p></div>
     </section>
 
     <section id="tab-eval" class="tab" hidden>

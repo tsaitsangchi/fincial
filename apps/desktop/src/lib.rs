@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use fincial_app::{DecisionReport, RiskReport, VersionEvaluation};
+use fincial_app::{AdviceReport, DecisionReport, RiskReport, VersionEvaluation};
 use fincial_storage::SqliteStorage;
 use serde::Serialize;
 
@@ -80,6 +80,17 @@ async fn evaluation() -> Result<Vec<VersionEvaluation>, String> {
     blocking(|| fincial_app::evaluate(&open()?).map_err(|e| format!("{e:#}"))).await
 }
 
+/// 操作建議：讀取資料庫旁的 `paper_trading.json`（由 `fincial daily` 的紙上交易步驟產生）。
+#[tauri::command]
+async fn advice() -> Result<AdviceReport, String> {
+    blocking(|| {
+        let db = find_db()?;
+        let file = db.parent().unwrap_or(Path::new(".")).join(fincial_app::ADVICE_FILE);
+        fincial_app::advice(&open()?, &file).map_err(|e| format!("{e:#}"))
+    })
+    .await
+}
+
 /// 前端的診斷訊息（錯誤、頁面載入）。
 #[tauri::command]
 fn ui_log(message: String) {
@@ -96,7 +107,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, ui_log])
+        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, ui_log])
         .run(tauri::generate_context!())
         .expect("無法啟動 fincial");
 }

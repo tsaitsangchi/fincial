@@ -7,7 +7,7 @@
 
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -132,6 +132,10 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
             fincial_app::decision_report(&open()?, args.target_vol, &holdings).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}"))
         }
         "evaluation" => fincial_app::evaluate(&open()?).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}")),
+        "advice" => {
+            let file = cfg.db.parent().unwrap_or(Path::new(".")).join(fincial_app::ADVICE_FILE);
+            fincial_app::advice(&open()?, &file).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}"))
+        }
         "ui_log" => Ok(Reply { status: 204, content_type: "text/plain", body: Vec::new(), cache: false }),
         _ => Ok(Reply::text(404, "找不到這個功能")),
     })();
