@@ -541,6 +541,38 @@ function simpleTable(headers, rows) {
   return table;
 }
 
+// 權證組合的紙上交易：每天的前 10 名，下一個交易日收盤以賣價進場，持有後以買價賣出；比較實際與模型預估
+function warrantPaperCard(p, horizon) {
+  const card = document.createElement("div");
+  card.className = "card";
+  const h = document.createElement("h2");
+  h.textContent = "紙上交易（驗證這一頁的機率）";
+  if (!p || p.first_signal == null) {
+    card.append(h, Object.assign(document.createElement("p"), { className: "muted", textContent: "還沒有紙上交易紀錄。" }));
+    return card;
+  }
+  const pairs = [
+    ["開始日期", `${p.first_signal}（每天記錄前 10 名，下一個交易日收盤以賣價進場，持有 ${horizon} 個交易日後以收盤買價賣出）`],
+    ["目前", `待進場 ${p.pending} 組、持有中 ${p.holding} 組、已結算 ${p.settled} 組（${p.signal_days} 個名單日）${p.failed ? `、無法進場 ${p.failed} 組` : ""}`],
+  ];
+  if (p.settled) {
+    pairs.push(
+      ["平均報酬", `實際 ${signedPct(p.mean)}；模型預估 ${signedPct(p.pred_mean)}`],
+      ["獲利比例", `實際 ${pct(p.win)}；模型預估 ${pct(p.pred_p_win)}`],
+      ["可行機率", p.feasibility == null ? `累積不足 6 個月（目前 ${p.months} 個月）；模型預估 ${pct(p.pred_feasibility)}` : `${pct(p.feasibility)}（模型預估 ${pct(p.pred_feasibility)}）`],
+    );
+  } else {
+    pairs.push(["結果", `第一批要 ${horizon} 個交易日後才會結算`]);
+  }
+  card.append(h, dl(pairs));
+  if (p.recent?.length) {
+    card.append(simpleTable([["名單日"], ["名次", "num"], ["標的"], ["認購"], ["認售"], ["實際", "num"], ["模型預估", "num"]],
+      p.recent.map((x) => [[x.signal_date], [String(x.rank), "num"], [x.stock_id], [x.call_code], [x.put_code],
+        [signedPct(x.net), "num"], [signedPct(x.pred_mean), "num"]])));
+  }
+  return card;
+}
+
 async function loadWarrants() {
   const r = await invoke("warrants");
   $("warrants-asof").textContent = r.as_of
@@ -559,6 +591,7 @@ async function loadWarrants() {
       textContent: `目前沒有可行機率 ≥ 80% 的組合（最高 ${pct(r.top[0].feasibility)}）：認售權證的隱含波動率普遍比模型預測的波動高，買進跨式平均是虧的。`,
     }));
   }
+  cards.push(warrantPaperCard(r.paper, r.horizon));
   if (r.groups?.length) {
     const card = document.createElement("div");
     card.className = "card";

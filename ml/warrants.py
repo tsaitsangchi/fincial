@@ -140,12 +140,129 @@ def forward_returns(con, today_vol: dict[str, float]) -> dict[str, np.ndarray]:
     return out
 
 
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS warrant_quotes (
+    date     TEXT NOT NULL,   -- 報價日期（收盤）
+    code     TEXT NOT NULL,
+    stock_id TEXT NOT NULL,
+    type     TEXT NOT NULL,   -- 認購 / 認售
+    strike   REAL NOT NULL,
+    ratio    REAL NOT NULL,   -- 每單位權證對應的股數
+    last_day TEXT NOT NULL,   -- 最後交易日
+    spot     REAL,
+    bid      REAL,
+    ask      REAL,
+    last     REAL,
+    iv_bid   REAL,
+    iv_ask   REAL,
+    PRIMARY KEY (date, code)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS warrant_paper (
+    signal_date   TEXT    NOT NULL,  -- 名單產生日（收盤後）
+    rank          INTEGER NOT NULL,
+    stock_id      TEXT    NOT NULL,
+    call_code     TEXT    NOT NULL,
+    put_code      TEXT    NOT NULL,
+    call_lots     INTEGER NOT NULL,
+    put_lots      INTEGER NOT NULL,
+    pred_feasibility REAL,
+    pred_mean     REAL,
+    pred_p_win    REAL,
+    status        TEXT    NOT NULL,  -- 待進場 / 持有中 / 已結算 / 無法進場
+    entry_date    TEXT,              -- 下一個交易日收盤，以賣價買進
+    call_entry    REAL,
+    put_entry     REAL,
+    exit_date     TEXT,              -- 持有 H 個交易日後收盤，以買價賣出
+    call_exit     REAL,
+    put_exit      REAL,
+    net           REAL,              -- 扣手續費與交易稅
+    PRIMARY KEY (signal_date, rank)
+) WITHOUT ROWID;
+"""
+SETTLE_GRACE = 5  # 到期時沒有買價：最多延後 5 個交易日，之後沒有買價的一邊以 0 計
+
+
+def save_quotes(db, qd: str, rows: pd.DataFrame) -> int:
+    db.executemany("INSERT OR REPLACE INTO warrant_quotes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   [(qd, r.權證代號, r.stock_id, r.權證類型, float(r.K), float(r.ratio), str(r.last_day.date()),
+                     None if pd.isna(r.S) else float(r.S), r.bid, r.ask, r.last,
+                     None if pd.isna(r.iv_bid) else float(r.iv_bid), None if pd.isna(r.iv_ask) else float(r.iv_ask))
+                    for r in rows.itertuples()])
+    return len(rows)
+
+
+def paper_update(db, qd: str, q: dict, top: list[dict]) -> list[str]:
+    """紙上交易：前一天的名單在今天收盤以賣價進場；持有滿 H 個交易日後在收盤以買價賣出；再記下今天的前 10 名。"""
+    msgs = []
+    cal = [r[0] for r in db.execute("SELECT DISTINCT date FROM warrant_quotes ORDER BY date")]
+    pos = {d: i for i, d in enumerate(cal)}
+    for sd, rank, cc, pc in db.execute("SELECT signal_date, rank, call_code, put_code FROM warrant_paper WHERE status = '待進場' AND signal_date < ?",
+                                       (qd,)).fetchall():
+        ca, pa = q.get(cc, {}).get("ask"), q.get(pc, {}).get("ask")
+        if ca and pa:
+            db.execute("UPDATE warrant_paper SET status = '持有中', entry_date = ?, call_entry = ?, put_entry = ? WHERE signal_date = ? AND rank = ?",
+                       (qd, ca, pa, sd, rank))
+        else:
+            db.execute("UPDATE warrant_paper SET status = '無法進場' WHERE signal_date = ? AND rank = ?", (sd, rank))
+    settled = 0
+    for sd, rank, cc, pc, cl, pl, ed, ce, pe in db.execute(
+            "SELECT signal_date, rank, call_code, put_code, call_lots, put_lots, entry_date, call_entry, put_entry FROM warrant_paper "
+            "WHERE status = '持有中'").fetchall():
+        held = pos.get(qd, len(cal)) - pos.get(ed, len(cal))
+        if held < H:
+            continue
+        cb, pb = q.get(cc, {}).get("bid"), q.get(pc, {}).get("bid")
+        if (cb is None or pb is None) and held < H + SETTLE_GRACE:
+            continue
+        cb, pb = cb or 0.0, pb or 0.0
+        cost = (cl * ce + pl * pe) * 1000 * (1 + FEE)
+        value = (cl * cb + pl * pb) * 1000 * (1 - FEE - TAX)
+        db.execute("UPDATE warrant_paper SET status = '已結算', exit_date = ?, call_exit = ?, put_exit = ?, net = ? WHERE signal_date = ? AND rank = ?",
+                   (qd, cb, pb, value / cost - 1, sd, rank))
+        settled += 1
+    db.executemany("INSERT OR IGNORE INTO warrant_paper (signal_date, rank, stock_id, call_code, put_code, call_lots, put_lots, "
+                   "pred_feasibility, pred_mean, pred_p_win, status) VALUES (?,?,?,?,?,?,?,?,?,?, '待進場')",
+                   [(qd, k + 1, c["stock_id"], c["legs"][0]["code"], c["legs"][1]["code"], c["lots"][0], c["lots"][1],
+                     c["feasibility"], c["mean"], c["p_win"]) for k, c in enumerate(top)])
+    db.commit()
+    msgs.append(f"紙上交易：今天結算 {settled} 筆，新增名單 {len(top)} 組（{qd} 收盤後）")
+    return msgs
+
+
+def paper_summary(con) -> dict:
+    """權證組合紙上交易的結果：實際 vs 模型預估。可行機率以月份分組 bootstrap，滿 6 個月才計算。"""
+    try:
+        t = pd.read_sql("SELECT * FROM warrant_paper", con)
+    except Exception:  # noqa: BLE001
+        return {}
+    if t.empty:
+        return {}
+    done = t[t["status"] == "已結算"]
+    out = {"first_signal": t["signal_date"].min(), "pending": int((t["status"] == "待進場").sum()),
+           "holding": int((t["status"] == "持有中").sum()), "failed": int((t["status"] == "無法進場").sum()),
+           "settled": int(len(done)), "signal_days": int(done["signal_date"].nunique())}
+    if len(done):
+        months = pd.to_datetime(done["signal_date"]).dt.to_period("M")
+        by_month = done.groupby(months)["net"].mean().to_numpy()
+        out.update({"mean": float(done["net"].mean()), "win": float((done["net"] > 0).mean()),
+                    "pred_mean": float(done["pred_mean"].mean()), "pred_p_win": float(done["pred_p_win"].mean()),
+                    "pred_feasibility": float(done["pred_feasibility"].mean()), "months": int(len(by_month)),
+                    "feasibility": fs.boot_p(by_month) if len(by_month) >= 6 else None,
+                    "recent": done.sort_values(["exit_date", "rank"]).tail(10)[
+                        ["signal_date", "rank", "stock_id", "call_code", "put_code", "net", "pred_mean"]].to_dict(orient="records")})
+    return out
+
+
 def main() -> None:
     con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
-    if "--cached" in sys.argv and CACHE.exists():  # 重算機率時沿用上次抓的報價（不再連線證交所）
+    if "--cached" in sys.argv and CACHE.exists():  # 重算機率時沿用上次抓的報價（不再連線證交所，也不更新紙上交易）
         w, spot, vol, quote_date = pd.read_pickle(CACHE)
         stock_names = {v: k for k, v in dict(con.execute("SELECT name, stock_id FROM securities WHERE market = 'twse'").fetchall()).items()}
-        return score(con, w, spot, vol, quote_date, stock_names)
+        paper = paper_summary(con)
+        out = score(con, w, spot, vol, quote_date, stock_names)
+        out["paper"] = paper
+        OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1, default=str))
+        return
     names = dict(con.execute("SELECT name, stock_id FROM securities WHERE market = 'twse'").fetchall())
     stock_names = {v: k for k, v in names.items()}
     latest_uni = con.execute("SELECT MAX(rebalance_date) FROM universe").fetchone()[0]
@@ -156,11 +273,15 @@ def main() -> None:
 
     basic = pd.DataFrame(get_json(BASIC))
     basic["stock_id"] = basic["標的證券/指數"].map(names)
+    db = sqlite3.connect(s1.DB, timeout=120)
+    db.executescript(SCHEMA)
+    open_codes = {c for row in db.execute("SELECT call_code, put_code FROM warrant_paper WHERE status IN ('待進場', '持有中')") for c in row}
+    basic["call"] = basic["權證類型"] == "認購"
+    basic["K"] = pd.to_numeric(basic["最新履約價格(元)/履約指數"], errors="coerce")
+    basic["ratio"] = pd.to_numeric(basic["最新標的履約配發數量(每仟單位權證)"], errors="coerce") / 1000
+    basic["last_day"] = basic["最後交易日"].map(roc)
+    held = basic[basic["權證代號"].isin(open_codes)].copy()  # 紙上交易持有中的權證：即使不再符合篩選也要報價
     w = basic[(basic["類別"] == "一般型") & basic["stock_id"].isin(universe & set(vol))].copy()
-    w["call"] = w["權證類型"] == "認購"
-    w["K"] = pd.to_numeric(w["最新履約價格(元)/履約指數"], errors="coerce")
-    w["ratio"] = pd.to_numeric(w["最新標的履約配發數量(每仟單位權證)"], errors="coerce") / 1000
-    w["last_day"] = w["最後交易日"].map(roc)
     today = pd.Timestamp(date.today())
     w = w[(w["last_day"] - today).dt.days >= MIN_DAYS]
     ids = sorted(w["stock_id"].unique())
@@ -180,23 +301,38 @@ def main() -> None:
     w = w[w["S"].notna() & w["K"].gt(0) & w["ratio"].gt(0) & (w["money"].abs() <= MAX_MONEY)]
     print(f"上市權證 {len(basic):,} 檔；標的在選股範圍內、一般型、距到期 ≥ {MIN_DAYS} 天、價內外 ±{MAX_MONEY:.0%}：{len(w):,} 檔", flush=True)
 
-    q = quotes(w["權證代號"].tolist())
-    w["bid"] = w["權證代號"].map(lambda c: q.get(c, {}).get("bid"))
-    w["ask"] = w["權證代號"].map(lambda c: q.get(c, {}).get("ask"))
+    q = quotes(sorted(set(w["權證代號"]) | open_codes))
     quote_date = next((v["date"] for v in q.values() if v.get("date")), None)
+    qd = f"{quote_date[:4]}-{quote_date[4:6]}-{quote_date[6:]}"
+    # 保存當天所有報價過的權證（含紙上交易持有中的），累積自己的歷史資料
+    allq = pd.concat([w, held[~held["權證代號"].isin(w["權證代號"])]])
+    allq["S"] = allq["stock_id"].map(spot)
+    for k in ("bid", "ask", "last"):
+        allq[k] = allq["權證代號"].map(lambda c, k=k: q.get(c, {}).get(k))
+    allq["T"] = (allq["last_day"] - today).dt.days / 365
+    for side in ("bid", "ask"):
+        allq[f"iv_{side}"] = [implied(x / r, S, K, T, c) if x and x > 0 and S and S == S and r > 0 else float("nan")
+                              for x, r, S, K, T, c in zip(allq[side], allq["ratio"], allq["S"], allq["K"], allq["T"], allq["call"])]
+    n = save_quotes(db, qd, allq.dropna(subset=["stock_id", "K", "ratio"]))
+    db.commit()
+    print(f"已保存 {qd} 權證報價 {n:,} 筆（warrant_quotes）", flush=True)
+    w = allq[allq["權證代號"].isin(w["權證代號"])].copy()
     w = w[w["bid"].notna() & w["ask"].notna() & (w["bid"] > 0)]
     w = w[(w["ask"] / w["bid"] - 1) <= MAX_SPREAD]
-    w["T"] = (w["last_day"] - today).dt.days / 365
     w["T1"] = w["T"] - H * 365 / 252 / 365
-    w["iv_ask"] = [implied(a / r, S, K, T, c) for a, r, S, K, T, c in zip(w["ask"], w["ratio"], w["S"], w["K"], w["T"], w["call"])]
-    w["iv_bid"] = [implied(b / r, S, K, T, c) for b, r, S, K, T, c in zip(w["bid"], w["ratio"], w["S"], w["K"], w["T"], w["call"])]
     w = w.dropna(subset=["iv_ask", "iv_bid"])
     pd.to_pickle((w, spot, vol, quote_date), CACHE)
     print(f"有買賣報價、價差 ≤ {MAX_SPREAD:.0%}：{len(w):,} 檔", flush=True)
-    score(con, w, spot, vol, quote_date, stock_names)
+    out = score(con, w, spot, vol, quote_date, stock_names)
+    for m in paper_update(db, qd, q, out["top"]):
+        print(m)
+    out["paper"] = paper_summary(db)
+    db.close()
+    OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1, default=str))
+    print(f"已寫入 {OUT}")
 
 
-def score(con, w, spot, vol, quote_date, stock_names) -> None:
+def score(con, w, spot, vol, quote_date, stock_names) -> dict:
     """每檔標的找出最好的「認購＋認售」配對（Delta 中性），依可行機率排序。"""
     dist = forward_returns(con, {s: vol[s] for s in w["stock_id"].unique()})
     con.close()
@@ -285,7 +421,6 @@ def score(con, w, spot, vol, quote_date, stock_names) -> None:
            "note": "權證沒有免費的歷史報價，機率為模型推算：標的漲跌取歷史上預測波動相近的個股日（平均報酬調成 0，不押方向），"
                    "發行商隱含波動率假設不變；張數比讓 Delta 中性（不押方向）。",
            "groups": groups, "top": [item(b) for b in best[:TOP]], "all": [item(b) for b in best]}
-    OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))
     print(f"候選 {len(w):,} 檔、{len(best)} 檔標的、配對 {out['pairs']:,} 個；前 {TOP}：")
     for c in out["top"]:
         legs = "＋".join(f"{x['code']} {x['name']}（賣價 {x['ask']}，隱波 {x['iv_ask']:.0%}）" for x in c["legs"])
@@ -298,7 +433,7 @@ def score(con, w, spot, vol, quote_date, stock_names) -> None:
     if x:
         print(f"  3443 創意：第 {out['all'].index(x) + 1} 名，可行 {x['feasibility']:.0%}、平均 {x['mean']:+.1%}、"
               + "＋".join(f"{l['code']}（{l['ask']}，隱波 {l['iv_ask']:.0%}）" for l in x["legs"]))
-    print(f"已寫入 {OUT}")
+    return out
 
 if __name__ == "__main__":
     main()
