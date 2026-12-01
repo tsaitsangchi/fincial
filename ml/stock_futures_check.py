@@ -43,7 +43,11 @@ def fetch(dataset: str, **params) -> list[dict]:
     token = os.environ.get("FINMIND_TOKEN", "")
     query = urllib.parse.urlencode({"dataset": dataset, **params})
     for attempt in range(30):
-        req = urllib.request.Request(f"{API}?{query}", headers={"Authorization": f"Bearer {token}"} if token else {})
+        # Python 預設的 User-Agent（Python-urllib）會被擋（HTTP 403），改用一般的用戶端名稱
+        headers = {"User-Agent": "fincial/0.1"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(f"{API}?{query}", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 body = json.loads(r.read())
