@@ -94,6 +94,7 @@ def main() -> None:
         sid = names.get(nm)
         if sid:
             futures[sid] = x["code"]
+    all_futures = sorted(futures)  # 所有有標準股票期貨的股票（不限選股範圍）
     in_universe = [s for s in universe if s in futures]
     print(f"可對應到股票的股票期貨 {len(futures)} 檔；最新選股範圍 {len(universe)} 檔中有期貨的 {len(in_universe)} 檔")
 
@@ -126,7 +127,7 @@ def main() -> None:
         yearly = PERIODS_PER_YEAR * 2 * ROUND1_TURNOVER * cost
         print(f"  以第一輪換股率估算，{label}每年交易成本約 {yearly:.1%}（第一輪毛報酬差約 +17.5%/年）")
     OUT.write_text(json.dumps({"run_at": str(date.today()), "universe": len(universe), "with_futures": len(in_universe),
-                               "rows": t.to_dict(orient="records")}, ensure_ascii=False, indent=1))
+                               "all_futures": all_futures, "rows": t.to_dict(orient="records")}, ensure_ascii=False, indent=1))
     print(f"\n已寫入 {OUT}")
     pd.set_option("display.width", 200)
     print(t.head(25).to_string(index=False, float_format=lambda v: f"{v:,.3f}" if v < 1 else f"{v:,.0f}"))
