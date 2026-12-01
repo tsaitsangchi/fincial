@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import c6
 import futures_strategies as fs
 import market_model as mm
 import reversal_high_vol as rv
@@ -55,6 +56,10 @@ STRATEGIES["C4"] = ("Claude v4（2026-12-01）",
                      "其餘同 C1：排除預測波動 ≥ 80%、只用股票期貨流動性名單、做多前 10／做空後 10、緩衝前 30 名、等權重、"
                      "每月到期後換股（首次建立時立即進場）。事先設定：docs/preregistration/c4_revenue_foreign.md")
 C4_WEIGHTS = {"rev_yoy": 0.5, "foreign_ratio_chg_60": 0.5}
+STRATEGIES["C6"] = ("Claude v6（2026-12-01）",
+                     "同 C4，但營收分數改為三項排名平均（近 3 個月營收年增、當月營收 ÷ 前 11 個月最高、營收年增加速），"
+                     "而且每個特徵都在同產業內排名（不到 5 檔的產業合併）。分數 = 營收分數 50% ＋ 外資持股 60 日變化 50%。"
+                     "事先設定：docs/preregistration/c6_revenue_industry.md")
 # C3（Claude v3）：C1 的分數與排除 ＋ 股票期貨流動性名單 ＋ 整數口數；三個資金規模（每邊名目金額）同時記錄
 C3_CAPITALS = {"C3-100": 1e6, "C3-300": 3e6, "C3-1000": 1e7}
 C3_BUFFER, C3_MAX_OVER = 30, 1.5
@@ -81,6 +86,7 @@ HISTORY = {
     "C1": {"history_feasibility": 0.95, "history_note": "盲測 2023 起 94 期（10 日換股），年化 +21.8%；權重設計時已看過這段資料，偏樂觀"},
     "C2": {"history_feasibility": 0.98, "history_note": "2023 起 94 期描述性檢查，年化 +29.7%；多出的部分主要來自淨多大盤曝險"},
     "C4": {"history_feasibility": 0.97, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期，只用當時已有股票期貨的股票，年化 +14.2%（用現在名單 98–99%、同期 C1 62%）；2023 起 99%"},
+    "C6": {"history_feasibility": 0.89, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期（當時名單），年化 +8.7%，比 C4 差（P(優於 C4) 16%）；產業中立是拖累的部分"},
     "C5-300": {"history_feasibility": 0.99, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期（當時名單），年化 +17.8%；但 2023 起只有 77%（高價股常被跳過）"},
     "C5-1000": {"history_feasibility": 0.97, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期（當時名單），年化 +13.4%；2023 起 94%、年化 +18.5%"},
     "C3-100": {"history_feasibility": 0.16, "history_note": "2023 起每月 46 期（有股票期貨的股票），年化 −13.6%；常湊不滿 10 檔（舊版模型分數 13%）"},
@@ -267,7 +273,7 @@ def scores_today(raw: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
     today = data[data["day"] == last_day][["stock_id"]].copy()
     today["score"] = today["stock_id"].map(smooth)
     last = raw[raw["date"] == raw["date"].max()].set_index("stock_id")
-    for f in C1_WEIGHTS:
+    for f in (*C1_WEIGHTS, "rev_yoy_3m", "rev_accel"):
         if f != "score" and f in last.columns:
             today[f] = today["stock_id"].map(last[f])
     return today.dropna(subset=["score"])
@@ -327,11 +333,15 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict, closes: pd.DataFr
         msgs.append(f"{strategy}：做多 {'、'.join(longs)}｜做空 {'、'.join(shorts)}（持有 {hold} 日）")
 
     # C1（Claude v1）、C2（C1 選股 ＋ 台指期貝他對沖）
-    for strategy in ("C1", "C2", "C4"):
+    for strategy in ("C1", "C2", "C4", "C6"):
         last, prev_l, prev_s = last_signal(con, strategy)
         if last == ds or not (last is None or first_after_expiry(today, dates)):
             continue
-        x = c1_composite(sc, con, ds, C4_WEIGHTS if strategy == "C4" else C1_WEIGHTS)
+        x = c1_composite(sc, con, ds, C1_WEIGHTS if strategy in ("C1", "C2") else C4_WEIGHTS)
+        if strategy == "C6":
+            x = x.reset_index(drop=True)
+            x["rev_high_12"] = c6.high_asof(c6.revenue_high(con), today, x["stock_id"]).reindex(x["stock_id"]).to_numpy()
+            x["score"] = c6.score(x, c6.industries(con), refined=True)
         hold = hold_to_next_expiry(today)
         longs = s1.pick(x, prev_l, fs.N_SIDE, 30, ascending=False)["stock_id"].tolist()
         shorts = s1.pick(x, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
@@ -427,7 +437,7 @@ def evaluate(con, raw, dates: np.ndarray, prices: dict, closes: pd.DataFrame) ->
                     prev[side_name] = held
                 periods.append({"date": d, "status": "已完成", "net": float(net)})
                 continue
-            rolls = 0 if strategy in ("A2", "C1", "C2", "C4") else mk.rolls(i, hold)
+            rolls = 0 if strategy in ("A2", "C1", "C2", "C4", "C6") else mk.rolls(i, hold)
             net = 0.0
             for side_name, sign in (("long", 1), ("short", -1)):
                 ids = batch[batch["side"] == side_name].sort_values("rank")["stock_id"].tolist()
