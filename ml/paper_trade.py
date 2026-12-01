@@ -50,6 +50,11 @@ STRATEGIES = {
            "對沖損益以選股範圍等權重報酬計、成本 |h| × 0.01%。理由：盲測 2023 起空方每期皆虧，多空差混有大盤曝險，"
            "而大盤方向可行機率僅 0–28%；預期平均報酬不變、波動下降。事先設定：docs/preregistration/c2_beta_hedge.md"),
 }
+STRATEGIES["C4"] = ("Claude v4（2026-12-01）",
+                     "分數 = 營收年增 50% ＋ 外資持股 60 日變化 50%（排名加權，缺值以中間名次計），不用模型分數；"
+                     "其餘同 C1：排除預測波動 ≥ 80%、只用股票期貨流動性名單、做多前 10／做空後 10、緩衝前 30 名、等權重、"
+                     "每月到期後換股（首次建立時立即進場）。事先設定：docs/preregistration/c4_revenue_foreign.md")
+C4_WEIGHTS = {"rev_yoy": 0.5, "foreign_ratio_chg_60": 0.5}
 # C3（Claude v3）：C1 的分數與排除 ＋ 股票期貨流動性名單 ＋ 整數口數；三個資金規模（每邊名目金額）同時記錄
 C3_CAPITALS = {"C3-100": 1e6, "C3-300": 3e6, "C3-1000": 1e7}
 C3_BUFFER, C3_MAX_OVER = 30, 1.5
@@ -66,6 +71,7 @@ HISTORY = {
     "B": {"history_feasibility": 0.62, "history_note": "2015 起，年化 +1.1%（掛單 89%）"},
     "C1": {"history_feasibility": 0.95, "history_note": "盲測 2023 起 94 期（10 日換股），年化 +21.8%；權重設計時已看過這段資料，偏樂觀"},
     "C2": {"history_feasibility": 0.98, "history_note": "2023 起 94 期描述性檢查，年化 +29.7%；多出的部分主要來自淨多大盤曝險"},
+    "C4": {"history_feasibility": 0.99, "history_note": "事先設定的主要檢驗 2015–2022 每月 96 期，年化 +16.2%（同期 C1 62%）；2023 起 99%、年化 +29.8%"},
     "C3-100": {"history_feasibility": 0.16, "history_note": "2023 起每月 46 期（有股票期貨的股票），年化 −13.6%；常湊不滿 10 檔（舊版模型分數 13%）"},
     "C3-300": {"history_feasibility": 0.95, "history_note": "同上，年化 +19.8%（舊版模型分數 60%）"},
     "C3-1000": {"history_feasibility": 0.98, "history_note": "同上，年化 +25.8%（舊版模型分數 66%）"},
@@ -256,16 +262,17 @@ def scores_today(raw: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
     return today.dropna(subset=["score"])
 
 
-def c1_composite(sc: pd.DataFrame, con, ds: str) -> pd.DataFrame:
-    """C1 的排名加權分數（排除預測波動 ≥ 80%；缺預測值的保留）。"""
+def c1_composite(sc: pd.DataFrame, con, ds: str, weights: dict[str, float] | None = None) -> pd.DataFrame:
+    """C1（或指定權重，例如 C4）的排名加權分數（排除預測波動 ≥ 80%；缺預測值的保留）。"""
+    weights = C1_WEIGHTS if weights is None else weights
     x = sc.copy()
     x["pred_vol"] = x["stock_id"].map(latest_pred_vol(con, ds))
     x = x[~(x["pred_vol"] >= HIGH_RISK_VOL)]
     composite = np.zeros(len(x))
-    for f, w in C1_WEIGHTS.items():
+    for f, w in weights.items():
         r = x[f].rank(pct=True).fillna(0.5).to_numpy() if f in x else np.full(len(x), 0.5)
         composite += w * (r if w > 0 else (1 - r) * -1)
-    x["score"] = composite / sum(abs(w) for w in C1_WEIGHTS.values())
+    x["score"] = composite / sum(abs(w) for w in weights.values())
     return x
 
 
@@ -309,11 +316,11 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict, closes: pd.DataFr
         msgs.append(f"{strategy}：做多 {'、'.join(longs)}｜做空 {'、'.join(shorts)}（持有 {hold} 日）")
 
     # C1（Claude v1）、C2（C1 選股 ＋ 台指期貝他對沖）
-    for strategy in ("C1", "C2"):
+    for strategy in ("C1", "C2", "C4"):
         last, prev_l, prev_s = last_signal(con, strategy)
         if last == ds or not (last is None or first_after_expiry(today, dates)):
             continue
-        x = c1_composite(sc, con, ds)
+        x = c1_composite(sc, con, ds, C4_WEIGHTS if strategy == "C4" else C1_WEIGHTS)
         hold = hold_to_next_expiry(today)
         longs = s1.pick(x, prev_l, fs.N_SIDE, 30, ascending=False)["stock_id"].tolist()
         shorts = s1.pick(x, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
@@ -409,7 +416,7 @@ def evaluate(con, raw, dates: np.ndarray, prices: dict, closes: pd.DataFrame) ->
                     prev[side_name] = held
                 periods.append({"date": d, "status": "已完成", "net": float(net)})
                 continue
-            rolls = 0 if strategy in ("A2", "C1", "C2") else mk.rolls(i, hold)
+            rolls = 0 if strategy in ("A2", "C1", "C2", "C4") else mk.rolls(i, hold)
             net = 0.0
             for side_name, sign in (("long", 1), ("short", -1)):
                 ids = batch[batch["side"] == side_name].sort_values("rank")["stock_id"].tolist()
