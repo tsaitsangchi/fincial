@@ -404,7 +404,9 @@ function directionCard(d) {
   }
   if (d.long.length) {
     const f = d.stock_feasibility;
-    pairs.push([`個股 ${d.stock_horizon ?? ""} 日`, `相對大盤；整組多空的可行機率 ${f ? `${pct(f[0])}–${pct(f[1])}（依模型版本）` : "—"}`]);
+    const fr = !f ? "—" : f[0] === f[1] ? pct(f[0]) : `${pct(f[0])}–${pct(f[1])}`;
+    const who = d.stock_strategy ? `${d.stock_strategy} 選股，` : "";
+    pairs.push([`個股 ${d.stock_horizon ?? ""} 日`, `${who}到下次換股，相對大盤；整組多空的可行機率 ${fr}；單檔機率為歷史同名次的命中率`]);
   }
   const note = document.createElement("p");
   note.className = "muted small";

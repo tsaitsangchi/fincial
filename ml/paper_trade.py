@@ -453,14 +453,12 @@ RISK_FEASIBILITY_FILE = Path("data/feasibility_risk.json")
 # 大盤方向只顯示回測中最好的模型（2023 起預測準確度優於亂猜的機率約 89%；依預測進出場的可行機率仍只有 15–28%）
 BEST_MARKET_MODEL = "邏輯迴歸（全部特徵）"
 BIG_UP_BASE = 0.215  # 2010 起 10 日大漲 > +3% 的歷史頻率（與 crates/app/src/evaluate.rs 的 UP_BASE 相同）
-# 整組個股多空（C1）的可行機率：2023 起每月換股、只用有股票期貨的股票（ml/c3_check.py）。
-# 依 GBDT 模型分數的版本而不同：2026-11-30 面板重建前的分數 79%、目前的分數 98%，所以顯示範圍。
-STOCK_SET_FEASIBILITY = [0.79, 0.98]
+C4_CHECK = Path("data/c4_check.json")
 SAME_BASIS_FILE = Path("data/same_basis.json")
 
 
 def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
-    """操作建議頁的方向機率：大盤（最佳模型的上漲機率、風險模型的大漲機率）與個股（C1 分數前 10／後 10，附 GBDT 跑贏大盤機率）。"""
+    """操作建議頁的方向機率：大盤（最佳模型的上漲機率、風險模型的大漲機率）與個股（C4 前 10／後 10，附歷史命中率）。"""
     out = {"date": ds}
     if DIRECTION_FILE.exists():
         d = json.loads(DIRECTION_FILE.read_text())
@@ -484,14 +482,18 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
         rf = json.loads(RISK_FEASIBILITY_FILE.read_text()) if RISK_FEASIBILITY_FILE.exists() else {}
         f = next((v["可行機率"] for k, v in rf.items() if k.startswith("大盤 10 日大漲")), None)
         out["big_up"] = {"date": row[0], "p": float(row[1]), "base": BIG_UP_BASE, "feasibility": f}
+    # 個股：C4 的選股（營收年增＋外資持股變化），機率 = 2015–2022 同名次的歷史命中率（ml/c4_check.py）
     allowed = allowed_ids(ds)
     pool = sc if allowed is None else sc[sc["stock_id"].isin(allowed)]
-    if len(pool) >= 2 * fs.N_SIDE:
-        x = c1_composite(pool, con, ds).sort_values("score")
-        prob = dict(zip(sc["stock_id"], sc["score"]))
-        out["stocks"] = {"horizon": HOLD_A, "feasibility": STOCK_SET_FEASIBILITY,
-                         "long": [{"stock_id": s, "p": float(prob[s])} for s in x["stock_id"].tail(fs.N_SIDE)[::-1]],
-                         "short": [{"stock_id": s, "p": float(1 - prob[s])} for s in x["stock_id"].head(fs.N_SIDE)]}
+    if len(pool) >= 2 * fs.N_SIDE and C4_CHECK.exists():
+        c4 = json.loads(C4_CHECK.read_text())
+        rates = c4["命中率（2015–2022）"]
+        feas = c4["2015–2022（主要檢驗）"]["C4"]["可行機率"]
+        x = c1_composite(pool, con, ds, C4_WEIGHTS).sort_values("score")
+        grp = lambda r: "1-5" if r <= 5 else "6-10"  # noqa: E731
+        out["stocks"] = {"strategy": "C4", "horizon": hold_to_next_expiry(pd.Timestamp(ds)), "feasibility": [feas, feas],
+                         "long": [{"stock_id": s, "p": rates["long"][grp(r)]} for r, s in enumerate(x["stock_id"].tail(fs.N_SIDE)[::-1], 1)],
+                         "short": [{"stock_id": s, "p": rates["short"][grp(r)]} for r, s in enumerate(x["stock_id"].head(fs.N_SIDE), 1)]}
     return out
 
 

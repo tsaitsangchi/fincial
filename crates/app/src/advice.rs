@@ -108,6 +108,8 @@ pub struct Direction {
     /// 期間（交易日數，例如 "10"、"20"）→ 大盤方向
     pub market: BTreeMap<String, MarketDirection>,
     pub big_up: Option<BigMove>,
+    /// 個股名單用的策略（例如 C4）
+    pub stock_strategy: Option<String>,
     /// 個股機率的期間（交易日數）
     pub stock_horizon: Option<u32>,
     /// 整組個股多空的可行機率（範圍：依模型版本而不同）
@@ -151,6 +153,7 @@ struct StockProb {
 
 #[derive(Deserialize)]
 struct StockSet {
+    strategy: Option<String>,
     horizon: Option<u32>,
     feasibility: Option<(f64, f64)>,
     long: Vec<StockProb>,
@@ -200,11 +203,11 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
                 .map(|x| StockDirection { name: names.get(&x.stock_id).cloned().unwrap_or_default(), stock_id: x.stock_id, p: x.p })
                 .collect()
         };
-        let (stock_horizon, stock_feasibility, long, short) = match d.stocks {
-            Some(s) => (s.horizon, s.feasibility, named(s.long), named(s.short)),
-            None => (None, None, Vec::new(), Vec::new()),
+        let (stock_strategy, stock_horizon, stock_feasibility, long, short) = match d.stocks {
+            Some(s) => (s.strategy, s.horizon, s.feasibility, named(s.long), named(s.short)),
+            None => (None, None, None, Vec::new(), Vec::new()),
         };
-        Direction { date: d.date, market: d.market, big_up: d.big_up, stock_horizon, stock_feasibility, long, short }
+        Direction { date: d.date, market: d.market, big_up: d.big_up, stock_strategy, stock_horizon, stock_feasibility, long, short }
     });
     let mut out = Vec::new();
     for (strategy, latest) in file.latest {
@@ -300,7 +303,7 @@ mod tests {
                 "direction": {"date": "2026-11-30",
                               "market": {"10": {"date": "2026-11-30", "model": "m", "up": 0.395, "base": 0.605, "feasibility": [0.0015, 0.151]}},
                               "big_up": {"date": "2026-11-30", "p": 0.62, "base": 0.215, "feasibility": 0.9755},
-                              "stocks": {"horizon": 10, "feasibility": [0.79, 0.98],
+                              "stocks": {"strategy": "C4", "horizon": 10, "feasibility": [0.79, 0.98],
                                          "long": [{"stock_id": "2609", "p": 0.63}], "short": [{"stock_id": "2344", "p": 0.63}]}}}"#,
         )
         .unwrap();
@@ -311,6 +314,7 @@ mod tests {
         assert_eq!(d.market["10"].model.as_deref(), Some("m"));
         assert_eq!(d.big_up.as_ref().map(|b| (b.p, b.feasibility)), Some((0.62, Some(0.9755))));
         assert_eq!((d.stock_horizon, d.stock_feasibility), (Some(10), Some((0.79, 0.98))));
+        assert_eq!(d.stock_strategy.as_deref(), Some("C4"));
         assert_eq!((d.long[0].stock_id.as_str(), d.short.len()), ("2609", 1));
         assert!(r.strategies.is_empty());
     }

@@ -41,7 +41,7 @@ def main() -> None:
     signals = sorted({pd.Timestamp(dates[dates > e][0]) for e in fs.EXPIRIES
                       if e >= pd.Timestamp("2015-01-01") and (dates > e).any()})
     prev = {k: {"long": set(), "short": set()} for k in ("C1", "C4")}
-    rows = []
+    rows, hits = [], []
     for a, b in zip(signals[:-1], signals[1:]):
         i, hold = idx[a], idx[b] - idx[a]
         if i + 1 + hold >= len(dates) or a not in by_raw:
@@ -69,6 +69,15 @@ def main() -> None:
             gl, cl, _, prev[k]["long"] = fs.side(mk, L, i, hold, prev[k]["long"], None, 1, False, 0)
             gs, cs, _, prev[k]["short"] = fs.side(mk, S, i, hold, prev[k]["short"], None, 1, False, 0)
             row[k] = float(gl - cl - gs - cs)
+            if k == "C4":
+                # 每檔是否跑贏（做多）／跑輸（做空）選股範圍等權重：依分數名次分組，作為操作建議頁的個股機率
+                bench = float(np.nanmean([mk.hold(s, i, hold) for s in uni]))
+                rank = dict(zip(y.sort_values("score", ascending=False)["stock_id"], range(len(y))))
+                for side_name, ids, sign in (("long", L, 1), ("short", S, -1)):
+                    order = sorted(ids, key=lambda s: rank[s] if sign > 0 else -rank[s])
+                    for r, s in enumerate(order, 1):
+                        ex = sign * (mk.hold(s, i, hold) - bench)
+                        hits.append({"date": a, "side": side_name, "rank": r, "hit": ex > 0, "excess": ex})
         rows.append(row)
     t = pd.DataFrame(rows)
     out = {}
@@ -85,6 +94,14 @@ def main() -> None:
         res["P(C4 優於 C1)"] = fs.boot_p(d)
         print(f"  P(C4 優於 C1)：{res['P(C4 優於 C1)']:.0%}")
         out[name] = res
+    h = pd.DataFrame(hits)
+    h = h[(h["date"] >= "2015-01-01") & (h["date"] <= "2022-12-31")]
+    h["group"] = np.where(h["rank"] <= 5, "1-5", "6-10")
+    rates = {side: {g: float(v) for g, v in grp.groupby("group")["hit"].mean().items()} for side, grp in h.groupby("side")}
+    out["命中率（2015–2022）"] = rates
+    out["單檔平均超額（2015–2022）"] = {side: {"平均": float(g["excess"].mean()), "中位數": float(g["excess"].median())} for side, g in h.groupby("side")}
+    print(f"單檔超額（做空為放空的獲利）：{out['單檔平均超額（2015–2022）']}")
+    print(f"C4 個股命中率（2015–2022，跑贏／跑輸選股範圍等權重）：{rates}")
     main_ = out["2015–2022（主要檢驗）"]["C4"]
     out["主要檢驗通過"] = bool(main_["可行機率"] >= 0.8 and main_["每期"] > 0)
     print(f"主要檢驗（可行機率 ≥ 80% 且每期 > 0）：{'通過' if out['主要檢驗通過'] else '未通過'}")
