@@ -441,24 +441,40 @@ def evaluate(con, raw, dates: np.ndarray, prices: dict, closes: pd.DataFrame) ->
 
 
 DIRECTION_FILE = Path("data/direction_today.json")
+FEASIBILITY_FILE = Path("data/feasibility.json")
+RISK_FEASIBILITY_FILE = Path("data/feasibility_risk.json")
+# 大盤方向只顯示回測中最好的模型（2023 起預測準確度優於亂猜的機率約 89%；依預測進出場的可行機率仍只有 15–28%）
+BEST_MARKET_MODEL = "邏輯迴歸（全部特徵）"
+BIG_UP_BASE = 0.215  # 2010 起 10 日大漲 > +3% 的歷史頻率（與 crates/app/src/evaluate.rs 的 UP_BASE 相同）
 # 整組個股多空的可行機率：2023 起每月換股、只用有股票期貨的股票（ml/c3_check.py 與獨立的拆解腳本一致）
 STOCK_SET_FEASIBILITY = 0.79
 
 
 def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
-    """操作建議頁的方向機率：大盤（三個模型平均）與個股（C1 分數前 10／後 10，附 GBDT 跑贏大盤機率）。"""
+    """操作建議頁的方向機率：大盤（最佳模型的上漲機率、風險模型的大漲機率）與個股（C1 分數前 10／後 10，附 GBDT 跑贏大盤機率）。"""
     out = {"date": ds}
     if DIRECTION_FILE.exists():
         d = json.loads(DIRECTION_FILE.read_text())
+        feas = json.loads(FEASIBILITY_FILE.read_text())["market"] if FEASIBILITY_FILE.exists() else {}
         market = {}
         for h, v in d.items():
-            models = [x for x in v.values() if isinstance(x, dict)]
-            if not models:
+            m = v.get(BEST_MARKET_MODEL)
+            if not isinstance(m, dict):
                 continue
-            market[h] = {"date": v.get("資料日期"), "up": float(np.mean([x["上漲機率"] for x in models])), "base": v.get("歷史上漲比例"),
-                         "feasibility": [float(min(x["依預測進出場的可行機率"] for x in models)),
-                                         float(max(x["依預測進出場的可行機率"] for x in models))]}
+            # 依預測進出場（台指期）的歷史可行機率：全期與 2023 起的最小、最大
+            fv = [x["可行機率"] for per in ("合計", "2023 起") for k, x in feas.get(h, {}).get(BEST_MARKET_MODEL, {}).get(per, {}).get("交易", {}).items()
+                  if "台指期" in k]
+            market[h] = {"date": v.get("資料日期"), "model": BEST_MARKET_MODEL, "up": float(m["上漲機率"]), "base": v.get("歷史上漲比例"),
+                         "feasibility": [float(min(fv)), float(max(fv))] if fv else [float(m["依預測進出場的可行機率"])] * 2}
         out["market"] = market
+    # 已驗證的大盤 10 日大漲（> +3%）機率：風險模型（每日 risk_predictions）
+    row = con.execute("SELECT date, value FROM risk_predictions WHERE scope = 'market' AND metric = 'p_up3_10' "
+                      "AND substr(model_version, 1, 9) = 'risk-v1-2' AND date <= ? ORDER BY date DESC, model_version DESC LIMIT 1",
+                      (ds,)).fetchone()
+    if row:
+        rf = json.loads(RISK_FEASIBILITY_FILE.read_text()) if RISK_FEASIBILITY_FILE.exists() else {}
+        f = next((v["可行機率"] for k, v in rf.items() if k.startswith("大盤 10 日大漲")), None)
+        out["big_up"] = {"date": row[0], "p": float(row[1]), "base": BIG_UP_BASE, "feasibility": f}
     allowed = allowed_ids(ds)
     pool = sc if allowed is None else sc[sc["stock_id"].isin(allowed)]
     if len(pool) >= 2 * fs.N_SIDE:

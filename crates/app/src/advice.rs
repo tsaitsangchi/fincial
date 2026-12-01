@@ -70,12 +70,26 @@ pub struct StrategyAdvice {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarketDirection {
     pub date: Option<NaiveDate>,
-    /// 三個模型的平均上漲機率
+    /// 使用的模型（回測中最好的一個）
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 上漲機率
     pub up: f64,
     /// 歷史上漲比例
     pub base: Option<f64>,
-    /// 依預測進出場的歷史可行機率（各模型的最小、最大）
+    /// 依預測進出場的歷史可行機率（全期與 2023 起的最小、最大）
     pub feasibility: (f64, f64),
+}
+
+/// 風險模型的大盤 10 日大漲（> +3%）機率（已驗證：比歷史頻率準）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BigMove {
+    pub date: NaiveDate,
+    pub p: f64,
+    /// 歷史頻率
+    pub base: f64,
+    /// 預測比歷史頻率準的可行機率
+    pub feasibility: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +105,7 @@ pub struct Direction {
     pub date: NaiveDate,
     /// 期間（交易日數，例如 "10"、"20"）→ 大盤方向
     pub market: BTreeMap<String, MarketDirection>,
+    pub big_up: Option<BigMove>,
     /// 個股機率的期間（交易日數）
     pub stock_horizon: Option<u32>,
     /// 整組個股多空的可行機率
@@ -144,6 +159,7 @@ struct DirectionFile {
     date: NaiveDate,
     #[serde(default)]
     market: BTreeMap<String, MarketDirection>,
+    big_up: Option<BigMove>,
     stocks: Option<StockSet>,
 }
 
@@ -185,7 +201,7 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
             Some(s) => (s.horizon, s.feasibility, named(s.long), named(s.short)),
             None => (None, None, Vec::new(), Vec::new()),
         };
-        Direction { date: d.date, market: d.market, stock_horizon, stock_feasibility, long, short }
+        Direction { date: d.date, market: d.market, big_up: d.big_up, stock_horizon, stock_feasibility, long, short }
     });
     let mut out = Vec::new();
     for (strategy, latest) in file.latest {
@@ -281,7 +297,8 @@ mod tests {
             &path,
             r#"{"as_of": "2026-11-30",
                 "direction": {"date": "2026-11-30",
-                              "market": {"10": {"date": "2026-11-30", "up": 0.503, "base": 0.605, "feasibility": [0.0015, 0.151]}},
+                              "market": {"10": {"date": "2026-11-30", "model": "m", "up": 0.395, "base": 0.605, "feasibility": [0.0015, 0.151]}},
+                              "big_up": {"date": "2026-11-30", "p": 0.62, "base": 0.215, "feasibility": 0.9755},
                               "stocks": {"horizon": 10, "feasibility": 0.79,
                                          "long": [{"stock_id": "2609", "p": 0.63}], "short": [{"stock_id": "2344", "p": 0.63}]}}}"#,
         )
@@ -290,6 +307,8 @@ mod tests {
         std::fs::remove_file(&path).ok();
         let d = r.direction.unwrap();
         assert_eq!(d.market["10"].feasibility, (0.0015, 0.151));
+        assert_eq!(d.market["10"].model.as_deref(), Some("m"));
+        assert_eq!(d.big_up.as_ref().map(|b| (b.p, b.feasibility)), Some((0.62, Some(0.9755))));
         assert_eq!((d.stock_horizon, d.stock_feasibility), (Some(10), Some(0.79)));
         assert_eq!((d.long[0].stock_id.as_str(), d.short.len()), ("2609", 1));
         assert!(r.strategies.is_empty());

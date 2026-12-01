@@ -392,8 +392,14 @@ function directionCard(d) {
     const gap = m.base == null ? "" : Math.round((m.up - m.base) * 100);
     const vs = m.base == null ? "" : gap === 0 ? "，與平常相同" : `，比平常${gap > 0 ? "高" : "低"} ${Math.abs(gap)} 個百分點`;
     const base = m.base == null ? "" : `（歷史平均 ${pct(m.base)}）`;
-    return [`大盤 ${days} 日`, `上漲機率 ${pct(m.up)}${base}：${tilt}${vs}；依此進出場的可行機率 ${pct(m.feasibility[0])}–${pct(m.feasibility[1])}`];
+    return [`大盤 ${days} 日上漲`, `${pct(m.up)}${base}：${tilt}${vs}｜依此進出場的可行機率 ${pct(m.feasibility[0])}–${pct(m.feasibility[1])}`
+      + (m.model ? `（${m.model}）` : "")];
   });
+  if (d.big_up) {
+    const b = d.big_up;
+    const f = b.feasibility == null ? "" : `｜預測比歷史頻率準的可行機率 ${pct(b.feasibility)}`;
+    pairs.push(["大盤 10 日大漲 > 3%", `${pct(b.p)}（歷史平均 ${pct(b.base)}）${f}`]);
+  }
   if (d.long.length) {
     pairs.push([`個股 ${d.stock_horizon ?? ""} 日`, `相對大盤；整組多空的可行機率 ${pct(d.stock_feasibility)}`]);
   }
