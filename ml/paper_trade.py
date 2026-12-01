@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 
 import c6
+import direction_model as dmod
 import futures_strategies as fs
 import market_model as mm
 import prediction_ledger as pl
@@ -286,7 +287,8 @@ def scores_today(raw: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
     today = data[data["day"] == last_day][["stock_id"]].copy()
     today["score"] = today["stock_id"].map(smooth)
     last = raw[raw["date"] == raw["date"].max()].set_index("stock_id")
-    for f in (*C1_WEIGHTS, "rev_yoy_3m", "rev_accel", "ret_20", "mom_12_1", "vol_60", "sbl_ratio", "lend_fee_20"):
+    for f in (*C1_WEIGHTS, "rev_yoy_3m", "rev_accel", "ret_20", "mom_12_1", "vol_60", "sbl_ratio", "lend_fee_20",
+              "ret_5", "max_ret_20", "volume_ratio_5_60", "ta_rsi_6", "gap_ma20", "ind_rel_20", "foreign_net_20", "eps_yoy", "gross_margin_chg_yoy"):
         if f != "score" and f in last.columns:
             today[f] = today["stock_id"].map(last[f])
     return today.dropna(subset=["score"])
@@ -296,6 +298,8 @@ def c1_composite(sc: pd.DataFrame, con, ds: str, weights: dict[str, float] | Non
     """C1（或指定權重，例如 C4）的排名加權分數（排除預測波動 ≥ 80%；缺預測值的保留）。"""
     weights = C1_WEIGHTS if weights is None else weights
     x = sc.copy()
+    if "gbdt" not in x:
+        x["gbdt"] = x["score"]  # GBDT 10 日分數（個股方向集成模型的特徵；下面 score 會被組合分數取代）
     x["pred_vol"] = x["stock_id"].map(latest_pred_vol(con, ds))
     x = x[~(x["pred_vol"] >= HIGH_RISK_VOL)]
     composite = np.zeros(len(x))
@@ -581,13 +585,12 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
         if DIRECTION_MODEL.exists():
             dm = json.loads(DIRECTION_MODEL.read_text())
             # 每檔各自的機率（ml/stock_direction.py；事先設定 docs/preregistration/stock_direction_model.md）
-            y = x.reset_index(drop=True)
-            y["rev_high_12"] = c6.high_asof(c6.revenue_high(con), pd.Timestamp(ds), y["stock_id"]).reindex(y["stock_id"]).to_numpy()
-            X = np.column_stack([(y[f].rank(pct=True) - 0.5).fillna(0.0).to_numpy() if f in y else np.zeros(len(y)) for f in dm["features"]])
-            sig = lambda m: 1 / (1 + np.exp(-(X @ np.array(m["coef"]) + m["intercept"])))  # noqa: E731
-            p_rel = dict(zip(y["stock_id"], sig(dm["上線模型"]["relative"])))
-            p_up = dict(zip(y["stock_id"], sig(dm["上線模型"]["absolute"])))
+            pc = direction_probs(con, x, ds, dm).set_index("stock_id")
+            p_rel, p_up = pc["p_rel"].to_dict(), pc["p_up"].to_dict()
+            ph = {h: pc[f"p{h}"].to_dict() for h in dm.get("horizons", {})}
             chk = dm["檢驗"]
+            out["stocks"]["relative_name"] = dm.get("relative_name", "跑贏大盤")
+            out["stocks"]["short_base"] = {h: v["base"] for h, v in dm.get("horizons", {}).items()}
             out["stocks"]["base_beat"] = chk["相對（跑贏大盤）"]["訓練期比例"]
             out["stocks"]["base_up"] = chk["絕對（會漲）"]["訓練期比例"]
             out["stocks"]["up_auc"] = chk["絕對（會漲）"]["AUC"]
@@ -595,6 +598,8 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
             for side, flip in (("long", False), ("short", True)):
                 for it in out["stocks"][side]:
                     it["p_up"] = float(p_up[it["stock_id"]])
+                    for h, m in ph.items():  # 5／10 日跑贏（做空那邊為跑輸）
+                        it[f"p{h}"] = float(1 - m[it["stock_id"]] if flip else m[it["stock_id"]])
                     if dm.get("相對機率改用模型"):
                         it["p"] = float(1 - p_rel[it["stock_id"]] if flip else p_rel[it["stock_id"]])
             if dm.get("相對機率改用模型"):
@@ -607,7 +612,8 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
             excess_se = lambda p: next((b[3] for b in bins if p <= b[1] and len(b) > 3), None)  # noqa: E731
             probs = probs.sort_values("p_rel")
             mk_item = lambda r, flip: {"stock_id": r.stock_id, "p": float(1 - r.p_rel if flip else r.p_rel), "p_up": float(r.p_up),  # noqa: E731
-                                       "excess": excess(r.p_rel)}
+                                       "excess": excess(r.p_rel),
+                                       **{f"p{h}": float(1 - getattr(r, f"p{h}") if flip else getattr(r, f"p{h}")) for h in dm.get("horizons", {})}}
             out["stocks"]["model_long"] = [mk_item(r, False) for r in probs.tail(fs.N_SIDE)[::-1].itertuples()]
             out["stocks"]["model_short"] = [mk_item(r, True) for r in probs.head(fs.N_SIDE).itertuples()]
             out["stocks"]["model_pool"] = int(len(probs))
@@ -620,12 +626,17 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
 
 
 def direction_probs(con, frame: pd.DataFrame, ds: str, dm: dict) -> pd.DataFrame:
-    """個股方向模型：frame 內排名後的跑贏大盤機率（p_rel）與上漲機率（p_up）。"""
+    """個股方向模型（ml/direction_model.py，與訓練相同的算法）：frame 內排名後的
+    p_rel（一個月相對機率；集成與校準依檢驗結果）、p_up（上漲機率）、p5／p10（短期相對機率，通過檢驗才有）。"""
     y = frame.reset_index(drop=True).copy()
     y["rev_high_12"] = c6.high_asof(c6.revenue_high(con), pd.Timestamp(ds), y["stock_id"]).reindex(y["stock_id"]).to_numpy()
-    X = np.column_stack([(y[f].rank(pct=True) - 0.5).fillna(0.0).to_numpy() if f in y else np.zeros(len(y)) for f in dm["features"]])
-    sig = lambda m: 1 / (1 + np.exp(-(X @ np.array(m["coef"]) + m["intercept"])))  # noqa: E731
-    return pd.DataFrame({"stock_id": y["stock_id"], "p_rel": sig(dm["上線模型"]["relative"]), "p_up": sig(dm["上線模型"]["absolute"])})
+    y = dmod.add_derived(y)
+    spec = lambda m: m if "type" in m else {"type": "logit", "features": dm["features"], **m}  # noqa: E731  舊版設定只有係數
+    out = pd.DataFrame({"stock_id": y["stock_id"], "p_rel": dmod.predict(spec(dm["上線模型"]["relative"]), x=y),
+                        "p_up": dmod.predict(spec(dm["上線模型"]["absolute"]), x=y)})
+    for h, m in dm.get("horizons", {}).items():
+        out[f"p{h}"] = dmod.predict(m, x=y)
+    return out
 
 
 def latest_positions(con, raw: pd.DataFrame, closes: pd.DataFrame) -> dict:

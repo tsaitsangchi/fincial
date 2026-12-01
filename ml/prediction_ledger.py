@@ -4,6 +4,7 @@
 結果的定義（收盤對收盤、價格報酬，與各模型的定義略有不同，只用來檢查校準）：
 - 大盤 h 日上漲：加權指數 h 個交易日後的收盤 > 當天收盤；大漲／大跌：漲跌幅 > +3% ／ < −5%
 - 個股跑贏大盤：h 個交易日的報酬 > 當天選股範圍等權重平均；上漲：報酬 > 0
+- 個股跑贏加權指數：個股收盤價報酬（不含息）> 加權指數含息報酬（除息月份對個股略為不利）
 由 ml/paper_trade.py 呼叫。
 """
 
@@ -39,16 +40,22 @@ def record(con, d: dict) -> int:
         rows.append((ds, "大盤 10 日大跌 < −5%", "TAIEX", 10, float(d["big_down"]["p"]), d["big_down"].get("base")))
     st = d.get("stocks") or {}
     h = int(st.get("horizon") or 0)
+    rel = st.get("relative_name") or "跑贏大盤"
+    rel = "跑贏加權指數" if "加權指數" in rel else "跑贏大盤"  # 對帳時依名稱決定比較基準
     if h > 0:
         for side in ("model_long", "model_short"):
             for it in st.get(side, []):
                 beat = it["p"] if side == "model_long" else 1 - it["p"]
-                rows.append((ds, "個股跑贏大盤（方向型名單）", it["stock_id"], h, float(beat), st.get("base_beat")))
+                rows.append((ds, f"個股{rel}（方向型名單）", it["stock_id"], h, float(beat), st.get("base_beat")))
+                for hh, base in (st.get("short_base") or {}).items():  # 5／10 日（通過檢驗才有）
+                    if it.get(f"p{hh}") is not None:
+                        b = it[f"p{hh}"] if side == "model_long" else 1 - it[f"p{hh}"]
+                        rows.append((ds, f"個股 {hh} 日跑贏加權指數（方向型名單）", it["stock_id"], int(hh), float(b), base))
     if h > 0:
         for side in ("long", "short"):
             for it in st.get(side, []):
                 beat = it["p"] if side == "long" else 1 - it["p"]
-                rows.append((ds, "個股跑贏大盤", it["stock_id"], h, float(beat), st.get("base_beat")))
+                rows.append((ds, f"個股{rel}", it["stock_id"], h, float(beat), st.get("base_beat")))
                 if it.get("p_up") is not None:
                     rows.append((ds, "個股上漲", it["stock_id"], h, float(it["p_up"]), st.get("base_up")))
     con.executescript(SCHEMA)
@@ -67,6 +74,7 @@ def resolve(con, raw: pd.DataFrame) -> int:
     cal = tx["date"].tolist()
     pos = {d: i for i, d in enumerate(cal)}
     tclose = dict(zip(tx["date"], tx["close"]))
+    tri = dict(con.execute("SELECT date, value FROM market_series WHERE series_id = 'tri:TAIEX:price'").fetchall())  # 含息報酬指數
     done = 0
     stock_cache: dict[tuple[str, str], float | None] = {}
 
@@ -93,6 +101,10 @@ def resolve(con, raw: pd.DataFrame) -> int:
             ret = b / a - 1
             if r.kind == "個股上漲":
                 y = ret > 0
+            elif "加權指數" in r.kind:
+                if r.date not in tri or end not in tri:
+                    continue
+                y = ret > tri[end] / tri[r.date] - 1
             else:
                 key = (r.date, r.horizon)
                 if key not in pool_mean:

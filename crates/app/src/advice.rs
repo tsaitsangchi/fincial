@@ -118,6 +118,9 @@ pub struct StockDirection {
     pub p_up: Option<f64>,
     /// 預期一個月超額報酬（2023 起同機率組的平均；方向型名單才有）
     pub excess: Option<f64>,
+    /// 5／10 個交易日的相對機率（通過檢驗才有；做空那邊為跑輸的機率）
+    pub p5: Option<f64>,
+    pub p10: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -147,6 +150,10 @@ pub struct Direction {
     pub model_long: Vec<StockDirection>,
     pub model_short: Vec<StockDirection>,
     pub model_pool: Option<u32>,
+    /// 相對機率的比較基準名稱（例如「跑贏加權指數」）
+    pub stock_relative_name: Option<String>,
+    /// 5／10 日相對機率的平常比例（通過檢驗的期間才有）
+    pub stock_short_base: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -203,6 +210,10 @@ struct StockProb {
     p_up: Option<f64>,
     #[serde(default)]
     excess: Option<f64>,
+    #[serde(default)]
+    p5: Option<f64>,
+    #[serde(default)]
+    p10: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -228,6 +239,10 @@ struct StockSet {
     model_short: Vec<StockProb>,
     #[serde(default)]
     model_pool: Option<u32>,
+    #[serde(default)]
+    relative_name: Option<String>,
+    #[serde(default)]
+    short_base: BTreeMap<String, f64>,
 }
 
 #[derive(Deserialize)]
@@ -274,7 +289,7 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
     let direction = file.direction.map(|d| {
         let named = |v: Vec<StockProb>| -> Vec<StockDirection> {
             v.into_iter()
-                .map(|x| StockDirection { name: names.get(&x.stock_id).cloned().unwrap_or_default(), stock_id: x.stock_id, p: x.p, p_up: x.p_up, excess: x.excess })
+                .map(|x| StockDirection { name: names.get(&x.stock_id).cloned().unwrap_or_default(), stock_id: x.stock_id, p: x.p, p_up: x.p_up, excess: x.excess, p5: x.p5, p10: x.p10 })
                 .collect()
         };
         let mut dir = Direction {
@@ -295,6 +310,8 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
             model_long: Vec::new(),
             model_short: Vec::new(),
             model_pool: None,
+            stock_relative_name: None,
+            stock_short_base: BTreeMap::new(),
         };
         if let Some(s) = d.stocks {
             dir.stock_strategy = s.strategy;
@@ -310,6 +327,8 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
             dir.model_long = named(s.model_long);
             dir.model_short = named(s.model_short);
             dir.model_pool = s.model_pool;
+            dir.stock_relative_name = s.relative_name;
+            dir.stock_short_base = s.short_base;
         }
         dir
     });

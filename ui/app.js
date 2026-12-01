@@ -372,7 +372,7 @@ function adviceOverview(list, title) {
   return card;
 }
 
-function probTable(title, label, list, upLabel, flipUp, withExcess) {
+function probTable(title, label, list, upLabel, flipUp, withExcess, shortLabel) {
   const wrap = document.createElement("div");
   const h = document.createElement("h3");
   h.textContent = title;
@@ -380,12 +380,16 @@ function probTable(title, label, list, upLabel, flipUp, withExcess) {
   table.className = "stocks";
   const head = document.createElement("thead");
   const hasUp = upLabel && list.some((x) => x.p_up != null);
-  head.innerHTML = `<tr><th>代號</th><th>名稱</th><th class="num">${label}</th>${hasUp ? `<th class="num">${upLabel}</th>` : ""}`
+  const shorts = ["5", "10"].filter((h) => list.some((x) => x[`p${h}`] != null));
+  head.innerHTML = `<tr><th>代號</th><th>名稱</th><th class="num">${label}</th>`
+    + shorts.map((h) => `<th class="num">${h} 日${shortLabel ?? ""}</th>`).join("")
+    + `${hasUp ? `<th class="num">${upLabel}</th>` : ""}`
     + `${withExcess ? "<th class=\"num\" title=\"2023 起同機率組一個月的平均超額報酬（相對大盤）\">預期超額</th>" : ""}</tr>`;
   const body = document.createElement("tbody");
   body.replaceChildren(...list.map((x) => {
     const tr = document.createElement("tr");
     tr.append(cell(x.stock_id), cell(x.name), cell(pct(x.p), "num"));
+    for (const h of shorts) tr.append(cell(pct(x[`p${h}`]), "num"));
     if (hasUp) tr.append(cell(x.p_up == null ? "—" : pct(flipUp ? 1 - x.p_up : x.p_up), "num"));
     if (withExcess) tr.append(cell(x.excess == null ? "—" : signedPct(x.excess), "num"));
     return tr;
@@ -451,7 +455,9 @@ function directionCard(d) {
     pairs.push([`個股 ${d.stock_horizon ?? ""} 日`, `${who}到下次換股，相對大盤；整組多空的可行機率 ${fr}；${how}`]);
     if (d.stock_base_beat != null) {
       const auc = d.stock_up_auc == null ? "" : `（AUC ${d.stock_up_auc.toFixed(2)}，接近 0.5 表示幾乎沒有預測力）`;
-      pairs.push(["平常的比例", `跑贏大盤約 ${pct(d.stock_base_beat)}（少數大漲股拉高平均，所以低於 50%）；上漲約 ${pct(d.stock_base_up)}。`
+      const nm = d.stock_relative_name?.includes("加權指數") ? "跑贏加權指數（含息）" : "跑贏大盤（等權重平均）";
+      const sb = Object.entries(d.stock_short_base ?? {}).map(([h, b]) => `${h} 日 ${pct(b)}`).join("、");
+      pairs.push(["平常的比例", `${nm}約 ${pct(d.stock_base_beat)}${sb ? `（短期：${sb}）` : ""}；上漲約 ${pct(d.stock_base_up)}。`
         + `上漲／下跌機率主要反映這個平常比例${auc}`]);
     }
     if (d.stock_up_calibration?.length) {
@@ -466,7 +472,10 @@ function directionCard(d) {
   if (d.long.length) {
     const tables = document.createElement("div");
     tables.className = "grid2";
-    tables.append(probTable("做多", "跑贏大盤機率", d.long, "上漲機率", false), probTable("做空", "跑輸大盤機率", d.short, "下跌機率", true));
+    const win = d.stock_relative_name?.includes("加權指數") ? "跑贏加權指數" : "跑贏大盤";
+    const lose = win.replace("跑贏", "跑輸");
+    tables.append(probTable("做多", `${win}機率`, d.long, "上漲機率", false, false, win.replace("跑贏加權指數", "跑贏")),
+      probTable("做空", `${lose}機率`, d.short, "下跌機率", true, false, lose.replace("跑輸加權指數", "跑輸")));
     card.append(tables);
   }
   if (d.model_long?.length) {
@@ -474,8 +483,9 @@ function directionCard(d) {
     h3.textContent = `個股方向型名單（整個選股範圍 ${d.model_pool ?? ""} 檔中，模型機率最高／最低的 10 檔；到下次換股）`;
     const tables = document.createElement("div");
     tables.className = "grid2";
-    tables.append(probTable("看多", "跑贏大盤機率", d.model_long, "上漲機率", false, true),
-      probTable("看空", "跑輸大盤機率", d.model_short, "下跌機率", true, true));
+    const win2 = d.stock_relative_name?.includes("加權指數") ? "跑贏加權指數" : "跑贏大盤";
+    tables.append(probTable("看多", `${win2}機率`, d.model_long, "上漲機率", false, true, "跑贏"),
+      probTable("看空", `${win2.replace("跑贏", "跑輸")}機率`, d.model_short, "下跌機率", true, true, "跑輸"));
     card.append(h3, tables, Object.assign(document.createElement("p"), {
       className: "muted small",
       textContent: "不限股票期貨名單，可用現股或權證操作。預期超額是 2023 起同機率組一個月的平均（最高組 +1.1%、最低組 −0.9%）；單檔的不確定性遠大於這個數字。",
@@ -776,13 +786,15 @@ async function loadSummary() {
     }
     cards.push(summaryCard("大盤", [simpleTable([["預測"], ["機率", "num"], ["平常", "num"], ["可行機率", "num"]], rows)]));
     if (d.model_long?.length) {
-      const list = (xs, flip) => simpleTable([["代號"], ["名稱"], [flip ? "跑輸大盤" : "跑贏大盤", "num"], [flip ? "下跌" : "上漲", "num"]],
+      const tx = d.stock_relative_name?.includes("加權指數");
+      const list = (xs, flip) => simpleTable([["代號"], ["名稱"], [flip ? (tx ? "跑輸加權指數" : "跑輸大盤") : (tx ? "跑贏加權指數" : "跑贏大盤"), "num"],
+        [flip ? "下跌" : "上漲", "num"]],
         xs.slice(0, 5).map((x) => [[x.stock_id], [x.name], [pct(x.p), "num"], [x.p_up == null ? "—" : pct(flip ? 1 - x.p_up : x.p_up), "num"]]));
       const grid = document.createElement("div");
       grid.className = "grid2";
       const col = (t, el) => { const box = document.createElement("div"); box.append(Object.assign(document.createElement("h3"), { textContent: t }), el); return box; };
       grid.append(col("看多前 5", list(d.model_long, false)), col("看空前 5", list(d.model_short, true)));
-      cards.push(summaryCard(`個股方向（到下次換股；平常跑贏大盤約 ${pct(d.stock_base_beat)}）`, [grid]));
+      cards.push(summaryCard(`個股方向（到下次換股；平常${tx ? "跑贏加權指數" : "跑贏大盤"}約 ${pct(d.stock_base_beat)}）`, [grid]));
     }
   }
   const strat = (a.strategies ?? []).filter((s) => !isLow(s)).slice(0, 3);
