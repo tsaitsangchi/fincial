@@ -108,6 +108,17 @@ def implied(price_per_share, S, K, T, call):
         return float("nan")
 
 
+def newer_than_data(con, quote_date: str | None) -> str | None:
+    """證交所報價的日期（YYYYMMDD）比資料庫的資料日期新時，回傳略過的說明；否則 None。"""
+    data_date, = con.execute("SELECT MAX(date) FROM daily_bars WHERE stock_id = 'TAIEX'").fetchone()
+    if not quote_date or not data_date:
+        return None
+    qd = f"{quote_date[:4]}-{quote_date[4:6]}-{quote_date[6:]}"
+    if qd <= data_date:
+        return None
+    return f"報價日期 {qd} 比資料日期 {data_date} 新（盤中、開盤前試撮或漏跑後補跑），略過權證組合與紙上交易，等收盤後的每日更新"
+
+
 def quotes(codes: list[str], ex: dict[str, str]) -> dict:
     """最佳一檔買價、賣價與最近成交價（證交所即時報價；收盤後為當天最後的報價）。"""
     out = {}
@@ -520,6 +531,11 @@ def main() -> None:
         f"WHERE stock_id IN ({','.join('?' * len(ids))}) GROUP BY stock_id)", ids))}
     # 標的今天的收盤（即時報價；資料庫要晚上才更新）
     live = quotes([f"{s}" for s in ids], ex_of)
+    # 報價日期要和資料日期相同：盤中（或開盤前試撮、漏跑後隔天補跑）的報價比資料新，用了會讓紙上交易以盤中價格進出。
+    # 先用標的的報價檢查，不必再抓上千檔權證的報價
+    if newer := newer_than_data(con, next((v["date"] for v in live.values() if v.get("date")), None)):
+        print(newer)
+        return
     for s in ids:
         q = live.get(s, {})
         if q.get("last"):
@@ -533,7 +549,13 @@ def main() -> None:
 
     q = quotes(sorted(set(w["權證代號"]) | open_codes), ex_of)
     quote_date = next((v["date"] for v in q.values() if v.get("date")), None)
+    if quote_date is None:
+        print("沒有取得權證報價，略過")
+        return
     qd = f"{quote_date[:4]}-{quote_date[4:6]}-{quote_date[6:]}"
+    if newer := newer_than_data(con, quote_date):
+        print(newer)
+        return
     # 保存當天所有報價過的權證（含紙上交易持有中的），累積自己的歷史資料
     allq = pd.concat([w, held[~held["權證代號"].isin(w["權證代號"])]])
     allq["S"] = allq["stock_id"].map(spot)

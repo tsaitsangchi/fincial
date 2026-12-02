@@ -1039,6 +1039,7 @@ async function loadHealth() {
   let text = !d ? "每日更新：還沒有紀錄"
     : d.running ? `每日更新進行中（${d.started} 開始，已完成 ${d.steps.length} 步）`
       : `每日更新 ${d.finished}：${d.ok ? "全部成功" : `失敗：${d.failed.join("、")}`}`;
+  if (h.missed) text = `漏跑 ${h.missed} 22:30 的每日更新：開機後或下一個整點會自動補跑（只能補最近一天）｜${text}`;
   if (stale.length) text += `｜資料可能過期：${stale.map((x) => `${x.name}（${x.date ?? "無"}）`).join("、")}`;
   const badModels = (h.models ?? []).filter((m) => m.warning);
   if (badModels.length) text += `｜模型需要注意：${badModels.map((m) => m.name).join("、")}`;
@@ -1056,7 +1057,9 @@ async function loadHealth() {
       d.steps.map((s) => [[s.name], [s.ok ? "成功" : "失敗", s.ok ? "" : "neg"], [s.started.slice(11)], [String(s.seconds), "num"]])));
   }
   detail.push(Object.assign(document.createElement("p"), {
-    className: "muted small", textContent: "預期日期以平日估計（不含國定假日）；落後 2 個平日以上標為可能過期。紀錄檔：data/logs/daily_日期.log",
+    className: "muted small", textContent: "預期日期以平日估計（不含國定假日）；落後 2 個平日以上標為可能過期。"
+      + "22:30 電腦關機或睡眠時，開機後（或每小時檢查時）會自動補跑最近一天，同步只抓到那一天；連續多天沒開，之前的日子無法事後補記。"
+      + "紀錄檔：data/logs/daily_日期.log",
   }));
   $("health-detail").replaceChildren(...detail);
   box.hidden = false;

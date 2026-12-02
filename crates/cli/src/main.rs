@@ -125,6 +125,13 @@ enum Command {
         /// 不從 FinMind 同步（只用已有資料重算）
         #[arg(long)]
         skip_sync: bool,
+        /// 漏跑補跑（排程在開機後與每小時執行）：最近一個平日 22:30 的每日更新沒有開始或中途中斷時才執行，
+        /// 而且同步只抓到那一天（不混入之後或盤中的資料）；不需要補跑時立即結束
+        #[arg(long)]
+        catch_up: bool,
+        /// 只檢查是否需要補跑：需要時結束碼為 0，不需要時為 1（scripts/daily.sh 用來決定要不要編譯與執行）
+        #[arg(long, requires = "catch_up")]
+        check: bool,
     },
     /// 自選清單：選股範圍以外也要每天同步的股票或 ETF（例如 0050、00632R）
     #[command(subcommand)]
@@ -317,8 +324,17 @@ async fn main() -> Result<()> {
         Command::Serve { bind, password } => serve::run(serve::Config { db: cli.db.clone(), password }, &bind)?,
         Command::Evaluate { json } => evaluate::report(&store, json)?,
         Command::Train { dry_run, out } => train::run(&mut store, dry_run, out.as_deref())?,
-        Command::Daily { python, holdings, target_vol, skip_sync } => {
-            let opts = daily::Options { db: cli.db.clone(), python: python.or_else(daily::default_python), holdings, target_vol, skip_sync };
+        Command::Daily { python, holdings, target_vol, skip_sync, catch_up, check } => {
+            let missed = if catch_up { fincial_app::missed_daily(&daily::data_dir(&cli.db)) } else { None };
+            if check {
+                std::process::exit(if missed.is_some() { 0 } else { 1 });
+            }
+            if catch_up && missed.is_none() {
+                println!("不需要補跑：最近一次排程的每日更新已經開始過");
+                return Ok(());
+            }
+            let python = python.or_else(daily::default_python);
+            let opts = daily::Options { db: cli.db.clone(), python, holdings, target_vol, skip_sync, catch_up: missed };
             daily::run(&store, &opts)?
         }
         Command::Status => {

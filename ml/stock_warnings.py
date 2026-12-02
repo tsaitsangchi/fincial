@@ -94,8 +94,8 @@ def main() -> None:
     rep["轉折線索"] = clues
     out = {"trained_on": str(pd.Timestamp.today().date()), "檢驗": rep, "上線模型": specs}
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))
-    mh.record("個股大漲大跌預警", rep["大漲"]["採用"] or rep["大跌"]["採用"],
-              {"大漲": rep["大漲"]["P(比歷史頻率準)"], "大跌": rep["大跌"]["P(比歷史頻率準)"]})
+    # 一次性檢驗（沒有排進每日更新）：結果只寫在 OUT 與事先設定文件，不記進 data/model_history.json
+    # （那是每月重訓模型的健康狀態；未通過的一次性檢驗記在那裡，健康頁會一直顯示「需要注意」）
     for side in ("大漲", "大跌"):
         r = rep[side]
         print(f"{side}：平常 {r['平常比例（訓練期）']:.1%}／實際 {r['實際比例（檢驗期）']:.1%}，AUC {r['AUC']:.3f}，Brier {r['Brier 模型']:.4f} vs {r['Brier 歷史頻率']:.4f}，"

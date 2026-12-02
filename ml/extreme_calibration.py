@@ -100,8 +100,8 @@ def main() -> None:
         print(f"{name}：{r['期數']} 期，Brier {r['Brier 校準前']:.4f} → {r['Brier 校準後']:.4f}，P {r['P(校準後較準)']:.0%}；"
               f"最高 10% 預測 {r['最高 10% 預測：校準前平均']:.1%} → {r['校準後平均']:.1%}（實際 {r['實際']:.1%}）｜{'採用' if r['採用'] else '不採用'}")
     OUT.write_text(json.dumps(rep, ensure_ascii=False, indent=1))
-    mh.record("大盤機率校準", any(v["採用"] for k, v in rep.items() if isinstance(v, dict)),
-              {k: v["P(校準後較準)"] for k, v in rep.items() if isinstance(v, dict)})
+    # 一次性檢驗（沒有排進每日更新）：結果只寫在 OUT 與事先設定文件，不記進 data/model_history.json
+    # （那是每月重訓模型的健康狀態；未通過的一次性檢驗記在那裡，健康頁會一直顯示「需要注意」）
 
 
 if __name__ == "__main__":

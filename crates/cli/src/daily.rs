@@ -30,6 +30,8 @@ pub struct Options {
     pub holdings: Option<String>,
     pub target_vol: f64,
     pub skip_sync: bool,
+    /// 補跑漏掉的這一天：同步只抓到這一天（子程序的環境變數 `FINCIAL_SYNC_UNTIL`，見 fincial_data 的 FinMind 用戶端）
+    pub catch_up: Option<chrono::NaiveDate>,
 }
 
 struct Log {
@@ -116,10 +118,16 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
 
     let exe = std::env::current_exe().context("找不到本程式的路徑")?;
     let db = opts.db.to_string_lossy().into_owned();
+    if let Some(e) = opts.catch_up {
+        log.line(&format!("--- 補跑：{e} 22:30 的每日更新沒有開始或中途中斷；同步只抓到 {e}（之後的日子留給正常排程）"));
+    }
     // 執行本程式的子指令；stdout 寫到 `out`（預設為紀錄檔）
     let fincial = |log: &mut Log, name: &str, args: &[&str], out: Option<&Path>| -> bool {
         let mut cmd = Command::new(&exe);
         cmd.arg("--db").arg(&db).args(args);
+        if let Some(e) = opts.catch_up {
+            cmd.env(fincial_data::finmind::SYNC_UNTIL_ENV, e.to_string());
+        }
         step(log, name, cmd, out)
     };
 

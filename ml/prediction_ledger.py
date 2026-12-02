@@ -1,10 +1,13 @@
 """預測對帳：每天把操作建議頁上的機率存進資料庫，到期後自動比對實際結果。
 
-記錄（prediction_log）：大盤 10／20 日上漲、大盤 10 日大漲 > 3%（與大跌 < −5%，若有）、C4 名單個股的跑贏大盤與上漲機率。
-結果的定義（收盤對收盤、價格報酬，與各模型的定義略有不同，只用來檢查校準）：
-- 大盤 h 日上漲：加權指數 h 個交易日後的收盤 > 當天收盤；大漲／大跌：漲跌幅 > +3% ／ < −5%
-- 個股跑贏大盤：h 個交易日的報酬 > 當天選股範圍等權重平均；上漲：報酬 > 0
-- 個股跑贏加權指數：個股收盤價報酬（不含息）> 加權指數含息報酬（除息月份對個股略為不利）
+記錄（prediction_log）：大盤 10／20 日上漲、大盤 10 日大漲 > 3%（與大跌 < −5%，若有）、20 日內漲／跌 ≥ 8%、各種個股名單。
+結果的定義（與各模型的標籤相同）：
+- 大盤 h 日上漲：加權指數 h 個交易日後的收盤 > 當天收盤；大漲／大跌：漲跌幅 > +3% ／ < −5%；20 日內：期間任何一天的收盤
+- 個股（2026-12-02 起，任何結果到期前改成與 ml/stock_direction.py 的標籤相同）：t 日收盤後決定、t+1 開盤進、t+1+h 開盤出，
+  含息與減資／分割還原（ml/returns.py）；停牌或價格斷點而無法計算時視為報酬 0（與模型相同）。
+  - 跑贏加權指數：報酬 > 加權指數含息報酬（開盤值 = 含息報酬指數 × 開盤 ÷ 收盤）
+  - 跑贏大盤：報酬 > 當天選股範圍等權重平均；上漲：報酬 > 0
+  （原本用不含息的收盤價比含息的加權指數，除息的股票會被算成跑輸，除息旺季會低估命中率。）
 由 ml/paper_trade.py 呼叫。
 """
 
@@ -12,6 +15,8 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+
+from returns import Returns
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS prediction_log (
@@ -93,33 +98,46 @@ def record_lights(con, rows: list[tuple]) -> int:
     return len(rows)
 
 
+def due_index(kind_id: str, i: int, horizon: int) -> int:
+    """對答案需要的最後一個交易日（在交易日曆中的位置）：大盤是 t+h 的收盤；個股是 t+1+h 的開盤。"""
+    return i + horizon if kind_id == "TAIEX" else i + 1 + horizon
+
+
 def resolve(con, raw: pd.DataFrame) -> int:
-    """到期的預測補上結果。交易日曆用加權指數的日 K。"""
+    """到期的預測補上結果（定義見檔案開頭）。交易日曆用加權指數的日 K。"""
     con.executescript(SCHEMA)
     open_ = pd.read_sql("SELECT date, kind, id, horizon FROM prediction_log WHERE outcome IS NULL", con)
     if open_.empty:
         return 0
-    tx = pd.read_sql("SELECT date, close FROM daily_bars WHERE stock_id = 'TAIEX' ORDER BY date", con)
+    tx = pd.read_sql("SELECT date, open, close FROM daily_bars WHERE stock_id = 'TAIEX' ORDER BY date", con)
     cal = tx["date"].tolist()
     pos = {d: i for i, d in enumerate(cal)}
+    last = len(cal) - 1
     tclose = dict(zip(tx["date"], tx["close"]))
     tri = dict(con.execute("SELECT date, value FROM market_series WHERE series_id = 'tri:TAIEX:price'").fetchall())  # 含息報酬指數
-    done = 0
-    stock_cache: dict[tuple[str, str], float | None] = {}
+    # 含息報酬指數的開盤值（與 ml/stock_direction.py 相同：當天沒有除息，用加權指數的開盤／收盤比例換算）
+    tro = {d: tri[d] * o / c for d, o, c in zip(tx["date"], tx["open"], tx["close"]) if d in tri and o and c}
+    open_["i"] = open_["date"].map(pos)
+    open_ = open_.dropna(subset=["i"])
+    open_["i"] = open_["i"].astype(int)
+    due = open_[[due_index(r.id, r.i, r.horizon) <= last for r in open_.itertuples()]]
+    stocks = due[due["id"] != "TAIEX"]
+    rt = None
+    if len(stocks):
+        pool_days = pd.to_datetime(stocks.loc[stocks["kind"].str.contains("跑贏大盤"), "date"].unique())
+        ids = set(stocks["id"]) | set(raw.loc[raw["date"].isin(pool_days), "stock_id"])
+        start = str((pd.Timestamp(stocks["date"].min()) - pd.Timedelta(days=120)).date())  # 價格斷點的判斷需要事件前幾天的資料
+        rt = Returns(con, sorted(ids), pd.to_datetime(cal).to_numpy(), start=start)
 
-    def close(sid, d):
-        k = (sid, d)
-        if k not in stock_cache:
-            r = con.execute("SELECT close FROM daily_bars WHERE stock_id = ? AND date = ?", (sid, d)).fetchone()
-            stock_cache[k] = r[0] if r and r[0] else None
-        return stock_cache[k]
+    def hold(sid: str, i: int, h: int) -> float:
+        r = rt.hold(sid, i, h)
+        return 0.0 if np.isnan(r) else r  # 停牌或價格斷點：視為 0（與模型的標籤相同，不排除）
 
     pool_mean: dict[tuple[str, int], float] = {}
-    for r in open_.itertuples():
-        i = pos.get(r.date)
-        if i is None or i + r.horizon >= len(cal):
-            continue
-        end = cal[i + r.horizon]
+    done = 0
+    for r in due.itertuples():
+        i = r.i
+        end = cal[due_index(r.id, i, r.horizon)]
         if r.id == "TAIEX" and "日內" in r.kind:  # 拐點燈號的預警：期間內任何一天的收盤（路徑）
             path = [tclose[cal[k]] / tclose[r.date] - 1 for k in range(i + 1, i + r.horizon + 1)]
             y = min(path) <= -0.08 if "跌" in r.kind else max(path) >= 0.08
@@ -127,22 +145,19 @@ def resolve(con, raw: pd.DataFrame) -> int:
             ret = tclose[end] / tclose[r.date] - 1
             y = ret > (0.03 if "大漲" in r.kind else 0) if "大跌" not in r.kind else ret < -0.05
         else:
-            a, b = close(r.id, r.date), close(r.id, end)
-            if not a or not b:
-                continue
-            ret = b / a - 1
+            ret = hold(r.id, i, r.horizon)
             if r.kind == "個股上漲":
                 y = ret > 0
             elif "加權指數" in r.kind:
-                if r.date not in tri or end not in tri:
+                e0 = cal[i + 1]
+                if e0 not in tro or end not in tro:
                     continue
-                y = ret > tri[end] / tri[r.date] - 1
-            else:
+                y = ret > tro[end] / tro[e0] - 1
+            else:  # 跑贏大盤：選股範圍等權重平均
                 key = (r.date, r.horizon)
                 if key not in pool_mean:
-                    ids = raw[raw["date"] == pd.Timestamp(r.date)]["stock_id"].tolist()
-                    rs = [close(s, end) / close(s, r.date) - 1 for s in ids if close(s, r.date) and close(s, end)]
-                    pool_mean[key] = float(np.mean(rs)) if rs else np.nan
+                    members = raw.loc[raw["date"] == pd.Timestamp(r.date), "stock_id"].tolist()
+                    pool_mean[key] = float(np.mean([hold(s, i, r.horizon) for s in members])) if members else np.nan
                 if np.isnan(pool_mean[key]):
                     continue
                 y = ret > pool_mean[key]

@@ -1,9 +1,10 @@
 //! 每日更新的健康狀態：最近一次 `fincial daily` 各步驟是否成功（`daily_status.json`），以及各項資料的日期是否過期。
 
+use std::fs::OpenOptions;
 use std::path::Path;
 
 use anyhow::Result;
-use chrono::{Datelike, Duration, Local, NaiveDate, Timelike, Weekday};
+use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike, Weekday};
 use fincial_storage::{RiskStorage, SqliteStorage, Storage};
 use serde::Serialize;
 
@@ -43,8 +44,43 @@ pub struct Health {
     /// 最近一次每日更新的紀錄（daily_status.json 原樣）
     pub daily: Option<serde_json::Value>,
     pub data: Vec<DataAge>,
-    /// 有失敗的步驟或過期的資料
+    /// 漏跑的每日更新（應在這一天 22:30 開始卻沒有開始、或中途中斷）；排程會在開機後或下一個整點自動補跑
+    pub missed: Option<NaiveDate>,
+    /// 有失敗的步驟、過期的資料或漏跑
     pub warning: bool,
+}
+
+/// 每日更新的排程時間（與 scripts/install_cron.sh 相同：週一到週五 22:30）。
+pub const SCHEDULE: (u32, u32) = (22, 30);
+
+/// 漏跑檢查：E = 最近一個排程時間已過的平日。上次開始的時間早於 E 的排程時間（電腦沒開、睡眠），
+/// 或上次中途中斷（`interrupted`），就回傳 E，代表需要補跑 E 的每日更新。
+pub fn missed_run(now: NaiveDateTime, last_started: Option<NaiveDateTime>, interrupted: bool) -> Option<NaiveDate> {
+    let at = |d: NaiveDate| d.and_hms_opt(SCHEDULE.0, SCHEDULE.1, 0).expect("固定時間");
+    let mut e = now.date();
+    while !is_weekday(e) || at(e) > now {
+        e -= Duration::days(1);
+    }
+    (interrupted || last_started.is_none_or(|s| s < at(e))).then_some(e)
+}
+
+/// 依資料目錄的 `daily_status.json` 與 `logs/daily.lock` 判斷是否漏跑（見 [`missed_run`]）。
+pub fn missed_daily(dir: &Path) -> Option<NaiveDate> {
+    let status = std::fs::read_to_string(dir.join(STATUS_FILE)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let field = |k: &str| status.as_ref().and_then(|s| s.get(k).cloned());
+    let started = field("started").and_then(|v| v.as_str().and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok()));
+    // 狀態是「進行中」但鎖沒有被占用：上次在中途中斷（例如關機）
+    let running = field("running").and_then(|v| v.as_bool()).unwrap_or(false);
+    let interrupted = running && lock_free(&dir.join("logs").join("daily.lock"));
+    missed_run(Local::now().naive_local(), started, interrupted)
+}
+
+/// 每日更新的檔案鎖目前沒有人占用（`fincial daily` 執行中會一直持有）。
+fn lock_free(path: &Path) -> bool {
+    match OpenOptions::new().write(true).open(path) {
+        Ok(f) => f.try_lock().is_ok(), // 拿到的鎖在 f 關閉時釋放
+        Err(_) => true,
+    }
 }
 
 fn is_weekday(d: NaiveDate) -> bool {
@@ -100,8 +136,9 @@ pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
         .collect();
     let failed = daily.as_ref().and_then(|d| d.get("failed")).and_then(|f| f.as_array()).is_some_and(|f| !f.is_empty());
     let models = model_status(dir);
-    let warning = failed || data.iter().any(|d| d.stale) || models.iter().any(|m| m.warning);
-    Ok(Health { expected, models, daily, data, warning })
+    let missed = missed_daily(dir);
+    let warning = failed || missed.is_some() || data.iter().any(|d| d.stale) || models.iter().any(|m| m.warning);
+    Ok(Health { expected, models, daily, data, missed, warning })
 }
 
 /// 每個模型最近一次的訓練與驗證結果。
@@ -139,5 +176,25 @@ mod tests {
         // 週一早上 → 上週五
         assert_eq!(expected_date(d("2026-11-30").and_hms_opt(9, 0, 0).unwrap()), d("2026-11-27"));
         assert_eq!(weekdays_between(d("2026-11-27"), d("2026-12-01")), 2);
+    }
+
+    #[test]
+    fn missed_run_detects_skipped_and_interrupted_runs() {
+        let t = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap();
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        // 週二 22:30 有跑：週三早上不用補跑
+        assert_eq!(missed_run(t("2026-12-02 08:15:00"), Some(t("2026-12-01 22:30:04")), false), None);
+        // 週二 22:30 沒跑（上次是週一）：週三早上補跑週二
+        assert_eq!(missed_run(t("2026-12-02 08:15:00"), Some(t("2026-11-30 22:30:04")), false), Some(d("2026-12-01")));
+        // 週三 22:00：當天的排程還沒到，看週二
+        assert_eq!(missed_run(t("2026-12-02 22:00:00"), Some(t("2026-12-01 22:30:04")), false), None);
+        // 週三 23:15：當天 22:30 沒開始 → 補跑週三
+        assert_eq!(missed_run(t("2026-12-02 23:15:00"), Some(t("2026-12-01 22:30:04")), false), Some(d("2026-12-02")));
+        // 週六早上：週五 22:30 沒跑 → 補跑週五；週一早上：週五有跑 → 不用
+        assert_eq!(missed_run(t("2026-12-05 09:00:00"), Some(t("2026-12-03 22:30:00")), false), Some(d("2026-12-04")));
+        assert_eq!(missed_run(t("2026-12-07 09:00:00"), Some(t("2026-12-04 22:30:00")), false), None);
+        // 中途中斷（狀態仍是進行中、但鎖沒人占用）：補跑；從來沒跑過：補跑
+        assert_eq!(missed_run(t("2026-12-02 08:15:00"), Some(t("2026-12-01 22:30:04")), true), Some(d("2026-12-01")));
+        assert_eq!(missed_run(t("2026-12-02 08:15:00"), None, false), Some(d("2026-12-01")));
     }
 }

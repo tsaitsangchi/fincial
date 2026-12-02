@@ -120,10 +120,11 @@ def ledger_items(con, cal: list[str], pos: dict[str, int]) -> list[dict]:
         days = sorted(hz)
         res = g.dropna(subset=["outcome"])
         stats = {d: s for d, gd in res.groupby("date") if (s := day_stat(gd, typ)) is not None}
-        done = [q for q in periods(days, hz, pos) if pos[q[-1]] + hz[q[-1]] <= last and any(d in stats for d in q)]
+        who = "TAIEX" if market else "stock"  # 大盤 t+h 收盤對答案；個股 t+1+h 開盤（prediction_ledger.due_index）
+        done = [q for q in periods(days, hz, pos) if pl.due_index(who, pos[q[-1]], hz[q[-1]]) <= last and any(d in stats for d in q)]
         x = np.array([np.mean([stats[d][0] for d in q if d in stats]) for q in done])
         e = float(np.mean([np.mean([stats[d][1] for d in q if d in stats]) for q in done])) if done else 0.0
-        due = g["date"].map(pos) + g["horizon"] + OVERDUE <= last
+        due = g["date"].map(pos) + g["horizon"] + (0 if market else 1) + OVERDUE <= last
         overdue = g[g["outcome"].isna() & due]
         item = {"group": "大盤機率" if market else "個股名單", "name": kind, "type": typ, "horizon": int(max(hz.values())),
                 "first": days[0], "resolved": int(len(res)), "pending": int(g["outcome"].isna().sum()),

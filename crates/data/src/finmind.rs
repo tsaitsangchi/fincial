@@ -18,6 +18,25 @@ pub const DATASET_DELISTING: &str = "TaiwanStockDelisting";
 pub const DATASET_PRICE: &str = "TaiwanStockPrice";
 pub const DATASET_DIVIDEND_RESULT: &str = "TaiwanStockDividendResult";
 
+/// 補跑時同步只抓到這一天（YYYY-MM-DD）的環境變數：`fincial daily --catch-up` 設定給同步子程序，
+/// 讓漏跑後隔天才補跑時，不會混入之後（甚至盤中）的資料。
+pub const SYNC_UNTIL_ENV: &str = "FINCIAL_SYNC_UNTIL";
+/// 那一天的交易在台股收盤後才開始的海外資料：正常 22:30 的更新還拿不到當天的，補跑時只抓到前一天。
+const OVERSEAS: [&str; 5] = ["USStockPrice", "GovernmentBondsYield", "InterestRate", "CrudeOilPrices", "GoldPrice"];
+
+/// 依補跑上限 `until` 調整請求的結束日；回傳 None 代表開始日已超過上限、不必送出請求。
+/// 沒有日期的資料（基本資料、下市名單、分割等）不受影響。
+fn capped_end(dataset: &str, start: Option<NaiveDate>, end: Option<NaiveDate>, until: Option<NaiveDate>) -> Option<Option<NaiveDate>> {
+    let Some(until) = until.filter(|_| start.is_some() || end.is_some()) else {
+        return Some(end);
+    };
+    let until = if OVERSEAS.contains(&dataset) { until.pred_opt().unwrap_or(until) } else { until };
+    if start.is_some_and(|s| s > until) {
+        return None;
+    }
+    Some(Some(end.map_or(until, |e| e.min(until))))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FinMindError {
     #[error("網路請求失敗：{0}")]
@@ -69,6 +88,10 @@ impl FinMindClient {
         start: Option<NaiveDate>,
         end: Option<NaiveDate>,
     ) -> Result<Vec<T>> {
+        let until = std::env::var(SYNC_UNTIL_ENV).ok().and_then(|s| s.parse().ok());
+        let Some(end) = capped_end(dataset, start, end, until) else {
+            return Ok(Vec::new());
+        };
         let mut query: Vec<(&str, String)> = vec![("dataset", dataset.to_string())];
         if let Some(id) = data_id {
             query.push(("data_id", id.to_string()));
@@ -293,6 +316,24 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
+
+    #[test]
+    fn catch_up_caps_end_dates() {
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let until = Some(d("2026-12-01"));
+        // 沒有補跑：原樣
+        assert_eq!(capped_end(DATASET_PRICE, Some(d("2026-11-01")), None, None), Some(None));
+        // 台股：結束日最多到那一天；沒有結束日的也補上
+        assert_eq!(capped_end(DATASET_PRICE, Some(d("2026-11-01")), Some(d("2026-12-02")), until), Some(Some(d("2026-12-01"))));
+        assert_eq!(capped_end(DATASET_PRICE, Some(d("2026-11-01")), None, until), Some(Some(d("2026-12-01"))));
+        assert_eq!(capped_end(DATASET_PRICE, Some(d("2026-11-01")), Some(d("2026-11-20")), until), Some(Some(d("2026-11-20"))));
+        // 已經是最新的（開始日超過上限）：不送出請求
+        assert_eq!(capped_end(DATASET_PRICE, Some(d("2026-12-02")), Some(d("2026-12-02")), until), None);
+        // 海外資料：到前一天
+        assert_eq!(capped_end("USStockPrice", Some(d("2026-11-01")), Some(d("2026-12-02")), until), Some(Some(d("2026-11-30"))));
+        // 沒有日期的資料不受影響
+        assert_eq!(capped_end(DATASET_STOCK_INFO, None, None, until), Some(None));
+    }
 
     #[test]
     fn parses_price_rows() {
