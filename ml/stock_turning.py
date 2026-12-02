@@ -1,0 +1,244 @@
+"""個股拐點名單（事先設定 docs/preregistration/stock_turning_list.md）。
+
+價量型態模型判斷每檔股票「目前在 20% 波段的低檔區／高檔區」的機率：
+- 檢驗：2016–2020 訓練，2021 起每月第一個交易日產生低檔區、高檔區各 10 檔的名單，持有 20 個交易日，和加權指數含息報酬比較。
+- 上線：用全部已確認的資料重新訓練，產生今天的名單，寫入 data/stock_turning.json；通過條件的名單納入預測對帳。
+
+用法：ml/.venv/bin/python ml/stock_turning.py
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import LogisticRegression
+
+sys.path.insert(0, "ml")
+import futures_strategies as fs  # noqa: E402
+import prediction_ledger as pl  # noqa: E402
+import stock_model as s1  # noqa: E402
+import stock_turning_check as stc  # noqa: E402
+import turning_points as tp  # noqa: E402
+
+OUT = Path("data/stock_turning.json")
+TRAIN_FROM, SPLIT = pd.Timestamp("2016-01-01"), pd.Timestamp("2021-01-01")
+H, TOP, COST = 20, 10, 0.003
+KIND_LOW, KIND_HIGH = "個股 20 日跑贏加權指數（拐點低檔名單）", "個股 20 日跑贏加權指數（拐點高檔名單）"
+
+
+def zigzag_var(c: pd.Series, th: pd.Series) -> tuple[np.ndarray, list[tuple]]:
+    """門檻隨時間變動的轉折（心法三：門檻 = 該股的合理波動）。回傳每天的多空狀態與轉折點 [(型別, 日期, 價格, 確認日)]。"""
+    state, pts, mode, ext, ext_d = np.empty(len(c)), [], "up", c.iloc[0], c.index[0]
+    for k, (dt, v) in enumerate(c.items()):
+        t = th.iloc[k]
+        if mode == "up":
+            if v > ext:
+                ext, ext_d = v, dt
+            elif v <= ext * (1 - t):
+                pts.append(("H", ext_d, ext, dt))
+                mode, ext, ext_d = "down", v, dt
+        else:
+            if v < ext:
+                ext, ext_d = v, dt
+            elif v >= ext * (1 + t):
+                pts.append(("L", ext_d, ext, dt))
+                mode, ext, ext_d = "up", v, dt
+        state[k] = 1 if mode == "up" else -1
+    return state, pts
+
+
+def frames(con, ids: list[str]) -> tuple[pd.DataFrame, dict]:
+    """所有股票的型態特徵、波段位置標籤（2016 起）與燈號的多空狀態；以及每檔最新一天的細節。"""
+    rows, latest = [], {}
+    for sid in ids:
+        b = stc.stock_frame(con, sid)
+        if b is None:
+            continue
+        c = b["close"]
+        d = tp.indicators(b)
+        lab = tp.swing_labels(c, tp.zigzag(c, 0.20))
+        th = (2 * d["sig"] * np.sqrt(20)).clip(lower=0.10).fillna(0.10)  # 轉折門檻 = max(10%, 2 × 20 日合理波動)
+        state, pts = zigzag_var(c, th)
+        x = d[tp.PATTERN].copy()
+        x["pos"], x["conf"], x["stock_id"], x["state"] = lab["pos"], lab["conf"], sid, state
+        rows.append(x[x.index >= TRAIN_FROM])
+        lastp = pts[-1] if pts else None
+        latest[sid] = {"state": int(state[-1]), "threshold": float(th.iloc[-1]), "z20": float(d["z20"].iloc[-1]),
+                       "move20": float(d["sig"].iloc[-1] * np.sqrt(20)),
+                       "flags": [tp.FLAG_NAMES[k] for k in tp.FLAG_NAMES if d[k].iloc[-1] > 0],
+                       "since": None if lastp is None else {"type": "低點" if lastp[0] == "L" else "高點", "date": str(lastp[1].date()),
+                                                             "confirmed": str(lastp[3].date()), "change": float(c.iloc[-1] / lastp[2] - 1)}}
+    return pd.concat(rows), latest
+
+
+def color(state: float, low: bool, high: bool) -> str:
+    if state > 0:
+        return "黃燈" if high else "綠燈"
+    return "藍燈" if low else "紅燈"
+
+
+def fit(tr: pd.DataFrame) -> dict:
+    """低檔區、高檔區兩個模型，與訓練期機率的第 90 百分位（名單門檻）。"""
+    X = tr[tp.PATTERN]
+    mu, sd = X.mean(), X.std().replace(0, 1)
+    out = {"mu": mu, "sd": sd}
+    for name, y in (("low", tr["pos"] <= 0.2), ("high", tr["pos"] >= 0.8)):
+        m = LogisticRegression(C=0.1, max_iter=2000).fit((X - mu) / sd, y)
+        out[name] = m
+        out[f"q90_{name}"] = float(np.quantile(m.predict_proba((X - mu) / sd)[:, 1], 0.9))
+    return out
+
+
+def predict(models: dict, X: pd.DataFrame) -> pd.DataFrame:
+    Z = (X[tp.PATTERN] - models["mu"]) / models["sd"]
+    return pd.DataFrame({"p_low": models["low"].predict_proba(Z)[:, 1], "p_high": models["high"].predict_proba(Z)[:, 1]}, index=X.index)
+
+
+def lists(day: pd.DataFrame, models: dict) -> tuple[list[str], list[str]]:
+    """day：當天各股的 p_low／p_high（index 為股票代號）。"""
+    low = day[day["p_low"] >= models["q90_low"]].nlargest(TOP, "p_low").index.tolist()
+    high = day[day["p_high"] >= models["q90_high"]].nlargest(TOP, "p_high").index.tolist()
+    return low, high
+
+
+def taiex_open_tr(con) -> pd.Series:
+    tri = pd.read_sql("SELECT date, value FROM market_series WHERE series_id = 'tri:TAIEX:price'", con).set_index("date")["value"]
+    px = pd.read_sql("SELECT date, open, close FROM daily_bars WHERE stock_id = 'TAIEX'", con).set_index("date")
+    s = (tri * px["open"] / px["close"]).dropna()
+    s.index = pd.to_datetime(s.index)
+    return s
+
+
+def main() -> None:
+    raw, _ = s1.load_panel()
+    con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+    names = dict(con.execute("SELECT stock_id, name FROM securities").fetchall())
+    allx, latest = frames(con, sorted(raw["stock_id"].unique()))
+    tro = taiex_open_tr(con)
+    con.close()
+    allx = allx.dropna(subset=tp.PATTERN)
+    labeled = allx[allx["pos"].notna()]
+
+    # ---------------- 檢驗：2016–2020 訓練，2021 起每月一次
+    models = fit(labeled[(labeled.index < SPLIT) & (labeled["conf"] < SPLIT)])
+    test = allx[allx.index >= SPLIT].copy()
+    test[["p_low", "p_high"]] = predict(models, test)
+    mk = fs.Market(raw, {})
+    dates = mk.dates
+    idx = {pd.Timestamp(d): i for i, d in enumerate(dates)}
+    members = {d: set(g["stock_id"]) for d, g in raw.groupby("date")}
+    months = sorted({pd.Timestamp(d) for d in dates if pd.Timestamp(d) >= SPLIT})
+    firsts = pd.Series(months).groupby(pd.Series(months).dt.to_period("M")).min().tolist()
+    rec, lights = [], []
+    for a in firsts:
+        i = idx[a]
+        if i + 1 + H >= len(dates) or a not in members:
+            continue
+        e0, e1 = pd.Timestamp(dates[i + 1]), pd.Timestamp(dates[i + 1 + H])
+        if e0 not in tro.index or e1 not in tro.index:
+            continue
+        bench = tro[e1] / tro[e0] - 1
+        day = test[test.index == a].set_index("stock_id")
+        day = day[day.index.isin(members[a])]
+        if day.empty:
+            continue
+        low, high = lists(day[["p_low", "p_high"]], models)
+        pool = [mk.hold(s, i, H) for s in members[a]]
+        pool_mean = float(np.mean(pool))
+        for s_, r_ in day.iterrows():  # 個股燈號：每檔的燈號與之後 20 日的超額
+            col = color(r_["state"], r_["p_low"] >= models["q90_low"], r_["p_high"] >= models["q90_high"])
+            lights.append({"date": a, "color": col, "excess": mk.hold(s_, i, H) - bench})
+        all_ex = [r - bench for r in pool]
+        for side, ids in (("low", low), ("high", high)):
+            for s in ids:
+                r = mk.hold(s, i, H)
+                rec.append({"date": a, "side": side, "stock_id": s, "ret": r, "excess": r - bench, "vs_pool": r - pool_mean})
+        rec.append({"date": a, "side": "all", "stock_id": "", "ret": np.nan, "excess": float(np.mean(all_ex)),
+                    "beat": float(np.mean(np.array(all_ex) > 0))})
+    t = pd.DataFrame(rec)
+    allm = t[t["side"] == "all"]
+    base_beat = float(allm["beat"].mean())
+    val = {"期間": [str(t["date"].min().date()), str(t["date"].max().date())], "月數": int(t["date"].nunique()),
+           "選股範圍跑贏加權指數的平均比例": base_beat, "門檻": {"低檔": models["q90_low"], "高檔": models["q90_high"]}}
+    for side, sign, nm in (("low", 1, "低檔區名單"), ("high", -1, "高檔區名單")):
+        g = t[t["side"] == side]
+        monthly = g.groupby("date")["excess"].mean()
+        p = fs.boot_p(sign * monthly.to_numpy())
+        hit = float((g["excess"] > 0).mean()) if side == "low" else float((g["excess"] < 0).mean())
+        val[nm] = {"筆數": int(len(g)), "月數": int(len(monthly)), "平均每月檔數": float(g.groupby("date").size().mean()),
+                   "平均 20 日超額（月平均）": float(monthly.mean()), "平均 20 日超額（每筆平均）": float(g["excess"].mean()),
+                   "相對選股範圍": float(g["vs_pool"].mean()),
+                   "扣成本 0.3% 後（月平均）": float(monthly.mean() - COST) if side == "low" else float(-monthly.mean() - COST),
+                   "命中率": hit, "可行機率": p, "成立": bool(sign * monthly.mean() > 0 and p >= 0.8)}
+
+    # 個股燈號的檢驗
+    L = pd.DataFrame(lights)
+    by = L.groupby(["date", "color"])["excess"].mean().unstack()
+    lv = {"各燈號": {k: {"股數（每月平均）": float(L[L["color"] == k].groupby("date").size().mean()), "平均 20 日超額（月平均）": float(by[k].mean())}
+                   for k in ("綠燈", "黃燈", "紅燈", "藍燈") if k in by}}
+    if {"黃燈", "綠燈"} <= set(by):
+        dy = (by["黃燈"] - by["綠燈"]).dropna()
+        lv["黃燈比綠燈"] = {"月數": int(len(dy)), "平均差": float(dy.mean()), "P(黃燈較差)": fs.boot_p(-dy.to_numpy())}
+        lv["黃燈轉空提醒成立"] = bool(lv["黃燈比綠燈"]["P(黃燈較差)"] >= 0.8)
+    if {"藍燈", "紅燈"} <= set(by):
+        db = (by["藍燈"] - by["紅燈"]).dropna()
+        lv["藍燈比紅燈"] = {"月數": int(len(db)), "平均差": float(db.mean()), "P(藍燈較好)": fs.boot_p(db.to_numpy())}
+        lv["藍燈轉多提醒成立"] = bool(lv["藍燈比紅燈"]["P(藍燈較好)"] >= 0.8)
+    bull = L[L["color"].isin(["綠燈", "黃燈"])].groupby("date")["excess"].mean()
+    bear = L[L["color"].isin(["紅燈", "藍燈"])].groupby("date")["excess"].mean()
+    dd = (bull - bear).dropna()
+    lv["多頭比空頭"] = {"月數": int(len(dd)), "平均差": float(dd.mean()), "P(多頭較好)": fs.boot_p(dd.to_numpy())}
+
+    # ---------------- 上線：全部已確認資料重新訓練，產生今天的名單
+    last = allx.index.max()
+    live = fit(labeled[labeled["conf"] <= last])
+    today = allx[allx.index == last].set_index("stock_id")
+    today = today[today.index.isin(members.get(last, set()))]
+    pt = predict(live, today)
+    low, high = lists(pt, live)
+    item = lambda s, k: {"stock_id": s, "name": names.get(s, ""), "p": float(pt.loc[s, k])}  # noqa: E731
+    stocks = []
+    for s_ in pt.index:
+        info = latest.get(s_, {})
+        col = color(info.get("state", 1), pt.loc[s_, "p_low"] >= live["q90_low"], pt.loc[s_, "p_high"] >= live["q90_high"])
+        stocks.append({"stock_id": s_, "name": names.get(s_, ""), "light": col, "p_low": float(pt.loc[s_, "p_low"]),
+                       "p_high": float(pt.loc[s_, "p_high"]), **info})
+    order = {"藍燈": 0, "黃燈": 1, "紅燈": 2, "綠燈": 3}
+    stocks.sort(key=lambda x: (order[x["light"]], -max(x["p_low"], x["p_high"])))
+    counts = {k: sum(x["light"] == k for x in stocks) for k in order}
+    out = {"as_of": str(last.date()), "horizon": H, "universe": int(len(pt)),
+           "base": {"低檔區": float((labeled["pos"] <= 0.2).mean()), "高檔區": float((labeled["pos"] >= 0.8).mean())},
+           "threshold": {"低檔": live["q90_low"], "高檔": live["q90_high"]},
+           "low": [item(s, "p_low") for s in low], "high": [item(s, "p_high") for s in high], "validation": val,
+           "stocks": stocks, "counts": counts, "light_validation": lv}
+    OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))
+
+    # 預測對帳：成立的名單，機率 = 2021 起的命中率
+    rows = []
+    if val["低檔區名單"]["成立"]:
+        rows += [(str(last.date()), KIND_LOW, s, H, val["低檔區名單"]["命中率"], base_beat) for s in low]
+    if val["高檔區名單"]["成立"]:
+        rows += [(str(last.date()), KIND_HIGH, s, H, 1 - val["高檔區名單"]["命中率"], base_beat) for s in high]
+    if rows:
+        w = sqlite3.connect(s1.DB, timeout=120)
+        pl.record_rows(w, rows)
+        w.close()
+
+    print(f"檢驗 {val['期間'][0]}～{val['期間'][1]}，{val['月數']} 個月；選股範圍跑贏加權指數的平均比例 {base_beat:.0%}")
+    for nm in ("低檔區名單", "高檔區名單"):
+        r = val[nm]
+        print(f"  {nm}：{r['筆數']} 筆（每月 {r['平均每月檔數']:.1f} 檔）、20 日超額 月平均 {r['平均 20 日超額（月平均）']:+.2%}"
+              f"（每筆 {r['平均 20 日超額（每筆平均）']:+.2%}）、命中 {r['命中率']:.0%}、可行機率 {r['可行機率']:.0%}｜{'成立' if r['成立'] else '不成立'}")
+    print("個股燈號：" + json.dumps(lv, ensure_ascii=False))
+    print("今天各燈號股數：" + json.dumps(counts, ensure_ascii=False))
+    print(f"今天（{last.date()}，{len(pt)} 檔）低檔區：" + "、".join(f"{x['stock_id']} {x['name']} {x['p']:.0%}" for x in out["low"]))
+    print(f"高檔區：" + "、".join(f"{x['stock_id']} {x['name']} {x['p']:.0%}" for x in out["high"]))
+
+
+if __name__ == "__main__":
+    main()

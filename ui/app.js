@@ -832,10 +832,21 @@ function turningCard(t) {
 }
 
 async function loadSummary() {
-  const [a, w, tp] = await Promise.all([invoke("advice"), invoke("warrants").catch(() => ({})), invoke("turning").catch(() => ({}))]);
+  const [a, w, tp, stl] = await Promise.all([invoke("advice"), invoke("warrants").catch(() => ({})), invoke("turning").catch(() => ({})),
+    invoke("stock_turning").catch(() => ({}))]);
   $("summary-asof").textContent = a.as_of ? `資料到 ${a.as_of}${w.as_of ? `；權證報價 ${w.as_of}` : ""}` : "";
   const cards = [];
   if (tp?.light) cards.push(turningCard(tp));
+  if (stl?.counts) {
+    const c = stl.counts;
+    const bull = (c["綠燈"] ?? 0) + (c["黃燈"] ?? 0);
+    const total = Object.values(c).reduce((s, x) => s + x, 0);
+    cards.push(summaryCard(`個股燈號分布（${stl.as_of}，${total} 檔）`, [
+      simpleTable([["綠燈"], ["黃燈"], ["紅燈"], ["藍燈"], ["多頭比例", "num"]],
+        [[[String(c["綠燈"] ?? 0)], [String(c["黃燈"] ?? 0)], [String(c["紅燈"] ?? 0)], [String(c["藍燈"] ?? 0)], [pct(bull / total), "num"]]]),
+      Object.assign(document.createElement("p"), { className: "muted small", textContent: "每檔的燈號與檢驗在「個股燈號」分頁；個股的多空狀態有資料支持，黃燈、藍燈的轉折提醒沒有。" }),
+    ]));
+  }
   const d = a.direction;
   if (d) {
     const rows = Object.entries(d.market).map(([days, m]) => [[`大盤 ${days} 日上漲`], [pct(m.up), "num"], [pct(m.base), "num"],
@@ -878,6 +889,62 @@ async function loadSummary() {
     cards.push(summaryCard(`權證（持有 ${w.horizon ?? 20} 個交易日）`, [simpleTable([["類型"], ["標的"], ["權證"], ["可行機率", "num"], ["平均報酬", "num"]], rows)]));
   }
   $("summary-list").replaceChildren(...cards);
+}
+
+// ---------------------------------------------------------------- 個股拐點燈號
+
+async function loadStockLights() {
+  const r = await invoke("stock_turning");
+  if (!r?.stocks?.length) {
+    $("stocklights-list").replaceChildren(Object.assign(document.createElement("p"), {
+      className: "muted", textContent: "還沒有個股燈號：請先執行 fincial daily 或 ml/stock_turning.py。",
+    }));
+    return;
+  }
+  $("stocklights-asof").textContent = `資料到 ${r.as_of}；選股範圍 ${r.universe} 檔`;
+  const lv = r.light_validation ?? {};
+  const cls = { 綠燈: "Normal", 黃燈: "Elevated", 紅燈: "Extreme", 藍燈: "" };
+  const cards = [];
+  // 今天各燈號股數與檢驗
+  const sum = document.createElement("div");
+  sum.className = "card";
+  sum.append(Object.assign(document.createElement("h2"), { textContent: "今天各燈號的股數與歷史檢驗（2021 起，之後 20 日相對加權指數）" }));
+  const each = lv["各燈號"] ?? {};
+  sum.append(simpleTable([["燈號"], ["今天股數", "num"], ["歷史每月平均股數", "num"], ["之後 20 日平均超額", "num"]],
+    ["綠燈", "黃燈", "紅燈", "藍燈"].map((k) => [[k], [String(r.counts?.[k] ?? 0), "num"],
+      [each[k] ? each[k]["股數（每月平均）"].toFixed(0) : "—", "num"], [each[k] ? signedPct(each[k]["平均 20 日超額（月平均）"]) : "—", "num"]])));
+  const lines = [];
+  if (lv["多頭比空頭"]) lines.push(`多空狀態有效：多頭（綠＋黃）比空頭（紅＋藍）之後 20 日平均多 ${signedPct(lv["多頭比空頭"]["平均差"])}，可行機率 ${pct(lv["多頭比空頭"]["P(多頭較好)"])}。`);
+  if (lv["黃燈比綠燈"]) lines.push(`黃燈的「轉空提醒」${lv["黃燈轉空提醒成立"] ? "成立" : "不成立"}：黃燈比綠燈 ${signedPct(lv["黃燈比綠燈"]["平均差"])}`
+    + `（黃燈較差的機率 ${pct(lv["黃燈比綠燈"]["P(黃燈較差)"])}）${lv["黃燈轉空提醒成立"] ? "" : "——接近高檔的強勢股之後通常還是比較強。"}`);
+  if (lv["藍燈比紅燈"]) lines.push(`藍燈的「轉多提醒」${lv["藍燈轉多提醒成立"] ? "成立" : "不成立"}：藍燈比紅燈 ${signedPct(lv["藍燈比紅燈"]["平均差"])}`
+    + `（藍燈較好的機率 ${pct(lv["藍燈比紅燈"]["P(藍燈較好)"])}）${lv["藍燈轉多提醒成立"] ? "" : "——接近低檔的弱勢股之後通常還是比較弱。"}`);
+  for (const t of lines) sum.append(Object.assign(document.createElement("p"), { className: "muted small", textContent: t }));
+  cards.push(sum);
+  // 名單
+  const v = r.validation ?? {};
+  const listTable = (title, xs, key) => {
+    const vv = v[key] ?? {};
+    const box = document.createElement("div");
+    box.append(Object.assign(document.createElement("h3"), {
+      textContent: `${title}（${vv["成立"] ? "成立" : "未成立"}；2021 起 20 日超額月平均 ${vv["平均 20 日超額（月平均）"] == null ? "—" : signedPct(vv["平均 20 日超額（月平均）"])}）`,
+    }));
+    box.append(simpleTable([["代號"], ["名稱"], ["機率", "num"]], xs.map((x) => [[x.stock_id], [x.name], [pct(x.p), "num"]])));
+    return box;
+  };
+  const grid = document.createElement("div");
+  grid.className = "grid2";
+  grid.append(listTable("低檔區名單（轉多候選）", r.low ?? [], "低檔區名單"), listTable("高檔區名單（轉空候選）", r.high ?? [], "高檔區名單"));
+  cards.push(summaryCard("型態模型的名單", [grid]));
+  // 每檔股票
+  const rows = r.stocks.map((x) => {
+    const since = x.since ? `${x.since.type} ${x.since.date}（${signedPct(x.since.change)}）` : "—";
+    return [[x.stock_id], [x.name], [x.light, cls[x.light] ? "" : ""], [x.state > 0 ? "多頭" : "空頭"], [since], [pct(x.p_low), "num"], [pct(x.p_high), "num"],
+      [x.flags?.length ? x.flags.join("、") : "—"], [`${x.z20 >= 0 ? "+" : ""}${x.z20.toFixed(1)}`, "num"], [pct(x.threshold), "num"]];
+  });
+  cards.push(summaryCard("每檔股票", [simpleTable([["代號"], ["名稱"], ["燈號"], ["多空"], ["上一個轉折（至今）"], ["低檔機率", "num"], ["高檔機率", "num"],
+    ["今天的型態"], ["乖離（合理波動）", "num"], ["轉折門檻", "num"]], rows)]));
+  $("stocklights-list").replaceChildren(...cards);
 }
 
 // ---------------------------------------------------------------- 每日更新的健康狀態
@@ -926,6 +993,7 @@ function selectTab(name) {
   if (name === "advice") loadAdvice().catch(showError);
   if (name === "warrants") loadWarrants().catch(showError);
   if (name === "summary") loadSummary().catch(showError);
+  if (name === "stocklights") loadStockLights().catch(showError);
 }
 
 window.addEventListener("DOMContentLoaded", () => {

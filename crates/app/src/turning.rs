@@ -5,6 +5,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 pub const TURNING_FILE: &str = "turning_points.json";
+/// 個股拐點燈號與名單（由 `ml/stock_turning.py` 產生）
+pub const STOCK_TURNING_FILE: &str = "stock_turning.json";
 
 /// 檔案不存在時回傳 `{}`。
 pub fn turning(path: &Path) -> Result<serde_json::Value> {

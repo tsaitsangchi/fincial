@@ -175,6 +175,9 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         // 拐點燈號（價量、乖離、波動三模組與預警；結果寫入 data/turning_points.json，預警機率納入預測對帳）
         let out = dir.join(format!("turning_points_{today}.txt"));
         step(&mut log, "拐點燈號", python(py, "ml/turning_points.py", &opts.db), Some(&out));
+        // 個股拐點燈號與名單（價量型態模型；data/stock_turning.json）
+        let out = dir.join(format!("stock_turning_{today}.txt"));
+        step(&mut log, "個股拐點燈號", python(py, "ml/stock_turning.py", &opts.db), Some(&out));
         let out = dir.join(format!("paper_report_{today}.txt"));
         step(&mut log, "紙上交易", python(py, "ml/paper_trade.py", &opts.db), Some(&out));
         // 權證組合（權證組合頁籤）：證交所的權證條件與收盤報價，需要網路

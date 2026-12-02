@@ -28,6 +28,7 @@
       <button role="tab" data-tab="risk" aria-selected="false">今日風險</button>
       <button role="tab" data-tab="holdings" aria-selected="false">我的持股</button>
       <button role="tab" data-tab="advice" aria-selected="false">操作建議</button>
+      <button role="tab" data-tab="stocklights" aria-selected="false">個股燈號</button>
       <button role="tab" data-tab="warrants" aria-selected="false">權證組合</button>
       <button role="tab" data-tab="eval" aria-selected="false">紙上交易評估</button>
     </nav>
@@ -121,6 +122,16 @@
           「歷史可行機率」是建立前的回測，只供參考；紙上交易累積 10 期以上的結果才是確認。這不是投資建議，請自行評估資金與風險。</p>
       </div>
       <div id="advice-list"><p class="muted">載入中…</p></div>
+    </section>
+
+    <section id="tab-stocklights" class="tab" hidden>
+      <div class="card">
+        <h2>個股拐點燈號</h2>
+        <p class="muted small" id="stocklights-asof"></p>
+        <p class="muted small">每檔股票：多空狀態依自己的合理波動確認轉折（門檻 = max(10%, 2 × 20 日合理波動)）；價量型態模型判斷是否接近波段低檔或高檔。
+          綠燈 = 多頭、黃燈 = 多頭但接近高檔、紅燈 = 空頭、藍燈 = 空頭但接近低檔。下方列出各燈號的歷史檢驗：哪些有資料支持、哪些沒有。這不是投資建議。</p>
+      </div>
+      <div id="stocklights-list"><p class="muted">載入中…</p></div>
     </section>
 
     <section id="tab-warrants" class="tab" hidden>
