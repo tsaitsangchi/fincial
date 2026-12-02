@@ -56,6 +56,12 @@ def record(con, d: dict) -> int:
                     if it.get(f"p{hh}") is not None:
                         b = it[f"p{hh}"] if side == "model_long" else 1 - it[f"p{hh}"]
                         rows.append((ds, f"個股 {hh} 日跑贏加權指數（方向型名單）", it["stock_id"], int(hh), float(b), base))
+    if h > 0:  # 全部股票（約 72 檔）的機率：檢查模型在整個選股範圍是否準，不只名單上的前後 10 檔
+        for it in st.get("model_all", []):
+            rows.append((ds, f"個股{rel}（全部股票）", it["stock_id"], h, float(it["p"]), st.get("base_beat")))
+            for hh, base in (st.get("short_base") or {}).items():
+                if it.get(f"p{hh}") is not None:
+                    rows.append((ds, f"個股 {hh} 日跑贏加權指數（全部股票）", it["stock_id"], int(hh), float(it[f"p{hh}"]), base))
     if h > 0:
         for side in ("long", "short"):
             for it in st.get(side, []):

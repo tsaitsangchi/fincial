@@ -121,6 +121,17 @@ const STRATEGY_PLAIN = {
 };
 const strategyPlain = (s) => STRATEGY_PLAIN[s.strategy] ?? STRATEGY_PLAIN[s.strategy.split("-")[0]] ?? null;
 
+// 快要確認轉向的股票：離「確認轉向的價位」不到 5%，依差距由小到大（只是整理現在的價格，不是預測）
+const NEAR_TURN = 0.05;
+function nearTurn(stocks) {
+  return (stocks ?? []).filter((x) => x.position)
+    .map((x) => ({ x, gap: Math.abs(x.position.confirm / x.position.latest - 1) }))
+    .filter((v) => v.gap < NEAR_TURN).sort((a, b) => a.gap - b.gap);
+}
+const nearTarget = (p) => `${p.from_high ? "漲到" : "跌到"} ${priceFmt(p.confirm)} 就確認${p.from_high ? "轉成上漲" : "轉成下跌"}`;
+const nearNote = (lv) => "這只是整理現在的價格，不是預測：真的漲到（或跌到）那個價位，燈號才會轉向。"
+  + (lv?.["多頭比空頭"] ? `過去檢驗過，上漲趨勢的股票之後一個月平均比下跌趨勢的${moreLess(lv["多頭比空頭"]["平均差"])}。` : "");
+
 // ---------------------------------------------------------------- 今日風險
 
 async function loadRisk() {
@@ -1014,6 +1025,18 @@ async function loadSummary() {
         textContent: "每檔的燈號和現在的位置在「個股燈號」分頁。上漲／下跌趨勢有歷史驗證；黃燈、藍燈的「快轉向」提醒沒有。",
       }),
     ]));
+    const near = nearTurn(stl.stocks);
+    if (near.length) {
+      cards.push(summaryCard(`快要確認轉向的股票（還差不到 ${pct(NEAR_TURN)}，共 ${near.length} 檔）`, [
+        simpleTable([["股票"], ["燈號"], ["現在"], ["要到"], ["還差", "num"]],
+          near.slice(0, 5).map(({ x, gap }) => [[`${x.stock_id} ${x.name}`], [x.light], [priceFmt(x.position.latest)],
+            [nearTarget(x.position)], [pct(gap, 1), "num"]])),
+        Object.assign(document.createElement("p"), {
+          className: "muted small",
+          textContent: `${near.length > 5 ? `只列最接近的 5 檔，` : ""}完整清單在「個股燈號」分頁。${nearNote(stl.light_validation)}`,
+        }),
+      ]));
+    }
   }
   const d = a.direction;
   if (d) {
@@ -1107,6 +1130,16 @@ async function loadStockLights() {
   }
   for (const t of lines) sum.append(Object.assign(document.createElement("p"), { className: "muted small", textContent: t }));
   cards.push(sum);
+  // 快要確認轉向的股票
+  const near = nearTurn(r.stocks);
+  cards.push(summaryCard(`快要確認轉向的股票（還差不到 ${pct(NEAR_TURN)}，共 ${near.length} 檔）`, [
+    near.length
+      ? simpleTable([["代號"], ["名稱"], ["燈號"], ["現在"], ["要到"], ["還差", "num"]],
+        near.map(({ x, gap }) => [[x.stock_id], [x.name], [`${x.light}（${x.state > 0 ? "上漲趨勢" : "下跌趨勢"}）`],
+          [priceFmt(x.position.latest)], [nearTarget(x.position)], [pct(gap, 1), "num"]]))
+      : Object.assign(document.createElement("p"), { className: "muted", textContent: `今天沒有股票離確認轉向不到 ${pct(NEAR_TURN)}。` }),
+    Object.assign(document.createElement("p"), { className: "muted small", textContent: nearNote(lv) }),
+  ]));
   // 每檔股票：燈號與現在的位置
   const position = (x) => (x.position ? swingSentence({
     fromHigh: x.position.from_high, pivotDate: x.position.pivot_date, pivotPrice: x.position.pivot_price,

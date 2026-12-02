@@ -617,6 +617,10 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
             out["stocks"]["model_long"] = [mk_item(r, False) for r in probs.tail(fs.N_SIDE)[::-1].itertuples()]
             out["stocks"]["model_short"] = [mk_item(r, True) for r in probs.head(fs.N_SIDE).itertuples()]
             out["stocks"]["model_pool"] = int(len(probs))
+            # 預測對帳用：全部股票的跑贏加權指數機率（不只名單上的前後 10 檔；docs/preregistration/live_review.md 的補充）
+            out["stocks"]["model_all"] = [{"stock_id": r.stock_id, "p": float(r.p_rel),
+                                           **{f"p{h}": float(getattr(r, f"p{h}")) for h in dm.get("horizons", {})}}
+                                          for r in probs.itertuples()]
             # 給 ml/warrants.py 的方向型權證名單用：整個範圍每檔的機率
             STOCK_DIR_TODAY.write_text(json.dumps({"date": ds, "base_beat": out["stocks"]["base_beat"], "stocks": {
                 r.stock_id: {"p_rel": float(r.p_rel), "p_up": float(r.p_up), "excess": excess(r.p_rel), "excess_se": excess_se(r.p_rel)}
