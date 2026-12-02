@@ -94,7 +94,7 @@ def frames(con, ids: list[str]) -> tuple[pd.DataFrame, dict]:
                        "since": None if lastp is None else {"type": "低點" if lastp[0] == "L" else "高點", "date": str(lastp[1].date()),
                                                              "confirmed": str(lastp[3].date()), "change": float(c.iloc[-1] / lastp[2] - 1)},
                        "position": position}
-    return pd.concat(rows), latest
+    return (pd.concat(rows) if rows else pd.DataFrame()), latest
 
 
 def color(state: float, low: bool, high: bool) -> str:
@@ -176,6 +176,11 @@ def main() -> None:
     con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
     names = dict(con.execute("SELECT stock_id, name FROM securities").fetchall())
     allx, latest = frames(con, sorted(raw["stock_id"].unique()))
+    # 自選清單裡不在選股範圍的股票（例如 0050）：只算上漲／下跌趨勢與現在的位置，給「我的持股」卡片用；
+    # 不放進型態模型的訓練、名單與預測對帳
+    has_watch = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'watchlist'").fetchone()
+    extra = [r[0] for r in con.execute("SELECT stock_id FROM watchlist ORDER BY stock_id")] if has_watch else []
+    _, latest_watch = frames(con, [x for x in extra if x not in latest])
     tro = taiex_open_tr(con)
     con.close()
     allx = allx.dropna(subset=tp.PATTERN)
@@ -274,6 +279,8 @@ def main() -> None:
            "threshold": {"低檔": live["q90_low"], "高檔": live["q90_high"]},
            "low": [item(s, "p_low") for s in low], "high": [item(s, "p_high") for s in high], "validation": val,
            "stocks": stocks, "counts": counts, "light_validation": lv, "rebound": rebound,
+           "watch": [{"stock_id": s_, "name": names.get(s_, ""), "light": "綠燈" if info["state"] > 0 else "紅燈",
+                      **{k: v for k, v in info.items() if k != "short"}} for s_, info in latest_watch.items()],
            # 「最近確認轉向」的範圍：最近 5 個交易日（含今天）
            "recent_since": str(pd.Timestamp([d for d in dates if pd.Timestamp(d) <= last][-5]).date())}
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))

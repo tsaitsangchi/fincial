@@ -94,7 +94,8 @@ function swingSentence(s, asOf) {
   const d = (x) => dateShort(x, asOf);
   const move = pct(Math.abs(s.extPrice / s.pivotPrice - 1));
   const back = Math.abs(s.latest / s.extPrice - 1);
-  const need = pct(Math.abs(s.confirm / s.latest - 1));
+  const gap = Math.abs(s.confirm / s.latest - 1);
+  const need = pct(gap, gap < 0.01 ? 1 : 0); // 不到 1% 時多一位小數，避免顯示成「還差 0%」
   if (s.fromHigh) {
     return `${d(s.pivotDate)} 最高 ${priceFmt(s.pivotPrice)}，跌到 ${d(s.extDate)} 最低 ${priceFmt(s.extPrice)}，跌了 ${move}；`
       + `現在 ${priceFmt(s.latest)}，${back < 0.005 ? "就在最低點附近" : `已從最低點反彈 ${pct(back)}`}。`
@@ -146,6 +147,42 @@ function turnSentence(p, asOf) {
     : `${d(p.pivot_date)} 最低 ${priceFmt(p.pivot_price)}，${d(p.confirmed_date)} 漲到 ${priceFmt(p.confirmed_price)}，確認轉成上漲；`
       + `現在 ${priceFmt(p.latest)}，比最低點${vs(p.latest, p.pivot_price)}。`;
 }
+// 我的持股：「我的持股」分頁輸入的股票（只存在這個瀏覽器），每檔的燈號、現在的位置，以及快要轉向或剛轉向的提醒
+function myHoldingsCard(stl) {
+  let held = [];
+  try {
+    held = parseHoldings(localStorage.getItem(HOLDINGS_KEY) ?? "");
+  } catch (_) {
+    /* 讀不到時略過 */
+  }
+  if (!held.length || !stl?.stocks) return null;
+  const all = new Map([...(stl.stocks ?? []), ...(stl.watch ?? [])].map((x) => [x.stock_id, x]));
+  const rows = held.map((id) => {
+    const x = all.get(id);
+    if (!x) return [[id], ["—"], ["不在觀察的股票，也不在自選清單：要先加入自選清單（fincial watch add 代號）才會有資料"], [""]];
+    const p = x.position;
+    const trend = x.state > 0 ? "上漲趨勢" : "下跌趨勢";
+    if (!p) return [[`${x.stock_id} ${x.name}`], [`${x.light}（${trend}）`], ["—"], [""]];
+    const gap = Math.abs(p.confirm / p.latest - 1);
+    const recent = stl.recent_since && p.confirmed_date && p.confirmed_date >= stl.recent_since;
+    const tag = recent ? `最近確認${x.state > 0 ? "轉成上漲" : "轉成下跌"}（${dateShort(p.confirmed_date, stl.as_of)}）`
+      : gap < NEAR_TURN ? `快要確認${p.from_high ? "轉成上漲" : "轉成下跌"}（還差 ${pct(gap, 1)}）` : "";
+    const where = swingSentence({
+      fromHigh: p.from_high, pivotDate: p.pivot_date, pivotPrice: p.pivot_price,
+      extDate: p.ext_date, extPrice: p.ext_price, latest: p.latest, confirm: p.confirm,
+    }, stl.as_of);
+    return [[`${x.stock_id} ${x.name}`], [`${x.light}（${trend}）`], [where], [tag]];
+  });
+  return summaryCard(`我的持股（${held.length} 檔，資料到 ${stl.as_of}）`, [
+    simpleTable([["股票"], ["燈號"], ["現在的位置"], ["提醒"]], rows),
+    Object.assign(document.createElement("p"), {
+      className: "muted small",
+      textContent: "持股是你在「我的持股」分頁輸入的（只存在這個瀏覽器）。每檔股票要漲跌多少才算轉向，依它最近的漲跌幅度而定（至少 10%）；"
+        + "大盤燈號則是漲跌 10% 就算轉向，所以 0050 的燈號可能和大盤燈號不一樣。價格是還原除權息後的價格。這是模型的判斷，不是投資建議。",
+    }),
+  ]);
+}
+
 const turnNote = (lv) => "確認轉向 = 從最低點漲回（或從最高點跌回）超過這檔股票的轉向門檻。"
   + (lv?.["多頭比空頭"] ? `過去檢驗過，上漲趨勢的股票之後一個月平均比下跌趨勢的${moreLess(lv["多頭比空頭"]["平均差"])}。` : "");
 const nearNote = (lv) => "這只是整理現在的價格，不是預測：真的漲到（或跌到）那個價位，燈號才會轉向。"
@@ -1031,6 +1068,8 @@ async function loadSummary() {
     invoke("stock_turning").catch(() => ({})), invoke("live_review").catch(() => ({}))]);
   $("summary-asof").textContent = a.as_of ? `資料到 ${a.as_of}${w.as_of ? `；權證報價 ${w.as_of}` : ""}` : "";
   const cards = [];
+  const mine = myHoldingsCard(stl);
+  if (mine) cards.push(mine);
   if (tp?.light) cards.push(turningCard(tp));
   if (stl?.counts) {
     const c = stl.counts;
@@ -1120,6 +1159,11 @@ async function loadSummary() {
         + (next ? `；下次正式檢討 ${next.date}（${next.name}）` : "") + (flagged.length ? `；需注意：${flagged.join("、")}` : "")
         + "。詳細在「操作建議」分頁。",
     })]));
+  }
+  if (!mine && stl?.stocks) {
+    cards.push(Object.assign(document.createElement("p"), {
+      className: "muted small", textContent: "在「我的持股」分頁輸入股票後，這一頁最上面會顯示每檔的燈號和現在的位置。",
+    }));
   }
   $("summary-list").replaceChildren(...cards);
 }
