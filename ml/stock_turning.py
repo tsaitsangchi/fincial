@@ -274,11 +274,24 @@ def main() -> None:
     order = {"藍燈": 0, "黃燈": 1, "紅燈": 2, "綠燈": 3}
     stocks.sort(key=lambda x: (order[x["light"]], -max(x["p_low"], x["p_high"])))
     counts = {k: sum(x["light"] == k for x in stocks) for k in order}
+    # 所有個股的加權上漲比例（大盤燈號卡片的參考；docs/preregistration/breadth_turn_light.md：檢驗過，沒有比大盤燈號可靠）
+    ids_today = [x["stock_id"] for x in stocks]
+    rc = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+    to = pd.read_sql(f"SELECT stock_id, date, turnover FROM daily_bars WHERE stock_id IN ({','.join('?' * len(ids_today))}) "
+                     "AND date >= ? AND date < ? ORDER BY date", rc,
+                     params=[*ids_today, str((last - pd.Timedelta(days=150)).date()), str(last.date())])
+    rc.close()
+    wt = to.groupby("stock_id")["turnover"].apply(lambda v: v.astype(float).tail(60).mean())  # 過去 60 個交易日（不含當天）
+    up = pd.Series({x["stock_id"]: float(x.get("state", 1) > 0) for x in stocks})
+    wt = wt.reindex(up.index).dropna()
+    breadth = {"weighted": float((wt * up[wt.index]).sum() / wt.sum()) if wt.sum() > 0 else None, "equal": float(up.mean()),
+               "stocks": int(len(up)), "up_at": 0.55, "down_at": 0.45}
     out = {"as_of": str(last.date()), "horizon": H, "universe": int(len(pt)),
            "base": {"低檔區": float((labeled["pos"] <= 0.2).mean()), "高檔區": float((labeled["pos"] >= 0.8).mean())},
            "threshold": {"低檔": live["q90_low"], "高檔": live["q90_high"]},
            "low": [item(s, "p_low") for s in low], "high": [item(s, "p_high") for s in high], "validation": val,
            "stocks": stocks, "counts": counts, "light_validation": lv, "rebound": rebound,
+           "breadth": breadth,
            "watch": [{"stock_id": s_, "name": names.get(s_, ""), "light": "綠燈" if info["state"] > 0 else "紅燈",
                       **{k: v for k, v in info.items() if k != "short"}} for s_, info in latest_watch.items()],
            # 「最近確認轉向」的範圍：最近 5 個交易日（含今天）

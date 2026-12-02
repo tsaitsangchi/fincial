@@ -227,8 +227,8 @@ async function loadRisk() {
   $("m-exp").textContent = pct(m.exposure);
 
   const sorted = [...r.stocks].sort((a, b) => b.pred_vol - a.pred_vol);
-  fillStocks($("high"), sorted.slice(0, 10));
-  fillStocks($("low"), sorted.slice(-10).reverse());
+  fillStocks($("high"), sorted.slice(0, 20));
+  fillStocks($("low"), sorted.slice(-20).reverse());
   search();
 }
 
@@ -995,7 +995,7 @@ const RULE_PLAIN = {
   R6: "價量、漲多跌多、波動三方面綜合判斷",
 };
 
-function turningCard(t) {
+function turningCard(t, breadth) {
   const card = document.createElement("div");
   card.className = "card advice";
   const h = document.createElement("h2");
@@ -1061,6 +1061,9 @@ function turningCard(t) {
     ["短線（10 天內）", shortTerm],
     ["在這一波的位置", `接近高點的機會 ${chance("會議高檔")}；接近低點的機會 ${chance("會議低檔")}（僅供參考：用來抓轉折時機，過去沒有及格）。`],
     ["7 種判斷方法", rules],
+    ...(breadth?.weighted != null ? [["所有個股加權（參考）", `上漲趨勢的股票按成交金額加權占 ${pct(breadth.weighted)}（每檔相同權重 ${pct(breadth.equal)}，共 ${breadth.stocks} 檔）；`
+      + `用「${pct(breadth.up_at)} 以上算偏多、${pct(breadth.down_at)} 以下算偏空」來看，現在${breadth.weighted >= breadth.up_at ? "偏多" : breadth.weighted <= breadth.down_at ? "偏空" : "在中間"}。`
+      + "檢驗過，用這個判斷大盤沒有比現在的燈號可靠，只供參考。"]] : []),
     ["照燈號操作（你的設計）", `偏多買 0050、偏空改買 00632R → 現在對應 ${t.holding}。${past}`
       + (t.show_history ? "" : "這套切換沒有通過你的及格標準。")],
   ];
@@ -1095,7 +1098,7 @@ async function loadSummary() {
   const cards = [];
   const mine = myHoldingsCard(stl);
   if (mine) cards.push(mine);
-  if (tp?.light) cards.push(turningCard(tp));
+  if (tp?.light) cards.push(turningCard(tp, stl?.breadth));
   if (stl?.counts) {
     const c = stl.counts;
     const bull = (c["綠燈"] ?? 0) + (c["黃燈"] ?? 0);
