@@ -45,8 +45,9 @@ RANKED = ["rev_yoy", "rev_yoy_3m", "rev_accel", "rev_high_12", "foreign_ratio_ch
 SHORT_EXTRA = ["ret_5", "max_ret_20", "volume_ratio_5_60", "ta_rsi_6", "gap_ma20"]
 V2_EXTRA = ["sbl_ratio", "lend_fee_20", "ind_rel_20", "foreign_net_20", "eps_yoy", "gross_margin_chg_yoy"]
 PAIR = ["c4", "gbdt"]
-ALL = list(dict.fromkeys(RANKED + SHORT_EXTRA + V2_EXTRA + PAIR))
-RAW_COLS = [f for f in ALL if f not in ("rev_high_12", "pred_vol", "c4", "gbdt")]
+STATE = ["state", "dist"]  # 事先設定 stock_warnings_state.md 第 2 項：依合理波動確認的多空狀態、離上一個轉折的距離
+ALL = list(dict.fromkeys(RANKED + SHORT_EXTRA + V2_EXTRA + PAIR + STATE))
+RAW_COLS = [f for f in ALL if f not in ("rev_high_12", "pred_vol", "c4", "gbdt", *STATE)]
 SPLIT = pd.Timestamp("2023-01-01")
 CAL_YEARS = range(2018, 2023)
 HORIZONS = (5, 10)
@@ -67,8 +68,17 @@ def context() -> dict:
     tro = (tri * px["open"] / px["close"]).dropna()  # 含息報酬指數的「開盤值」：當天沒有除息，用加權指數的開盤／收盤比例換算
     tro.index = pd.to_datetime(tro.index)
     mk = fs.Market(raw, {})
+    import free_turning as ft
+    pan = ft.build()[["date", "stock_id", "state", "dist", "sig"]]
+    st_map = {d: g.set_index("stock_id")[["state", "dist", "sig"]] for d, g in pan.groupby("date")}
+    # 市場情境（第 4 項）：加權指數 20 日波動 ≥ 過去 5 年第 80 百分位 = 高波動時期
+    con2 = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+    tx = pd.read_sql("SELECT date, close FROM daily_bars WHERE stock_id = 'TAIEX' ORDER BY date", con2, parse_dates=["date"]).set_index("date")["close"]
+    con2.close()
+    v20 = tx.pct_change().rolling(20).std()
+    regime = (v20.rolling(1250, min_periods=250).apply(lambda a: (a[:-1] < a[-1]).mean(), raw=True) >= 0.8).astype(float)
     return {
-        "raw": raw, "mk": mk, "high": high, "tro": tro,
+        "raw": raw, "mk": mk, "high": high, "tro": tro, "st_map": st_map, "regime": regime,
         "first": {s: pd.Timestamp("2000-01-01") if v["first_date"] == "before-2015" else pd.Timestamp(v["first_date"])
                   for s, v in listing.items() if v["first_date"]},
         "by_raw": {d: g.set_index("stock_id") for d, g in raw.groupby("date")},
@@ -100,6 +110,12 @@ def dataset(ctx: dict, step: int | None = None) -> pd.DataFrame:
         x["rev_high_12"] = c6.high_asof(ctx["high"], a, uni).reindex(uni).to_numpy()
         x["pred_vol"] = ctx["by_pv"].get(a, pd.Series(dtype=float)).reindex(uni).to_numpy()
         x["gbdt"] = ctx["by_sc"].get(a, pd.Series(dtype=float)).reindex(uni).to_numpy()
+        sm = ctx["st_map"].get(a)
+        for f in STATE:
+            x[f] = sm[f].reindex(uni).to_numpy() if sm is not None else np.nan
+        x["sig_raw"] = sm["sig"].reindex(uni).to_numpy() if sm is not None else np.nan
+        x["regime"] = float(ctx["regime"].get(a, 0.0))
+        x["hold"] = hold
         x = x[~(x["pred_vol"] >= pt.HIGH_RISK_VOL)].reset_index(drop=True)
         if len(x) < 2 * fs.N_SIDE:
             continue
@@ -121,7 +137,7 @@ def dataset(ctx: dict, step: int | None = None) -> pd.DataFrame:
                 order = x.set_index("stock_id").loc[ids, "score"].sort_values(ascending=(side_name == "short")).index
                 for r, s in enumerate(order, 1):
                     x.loc[x["stock_id"] == s, ["side", "rank"]] = side_name, r
-        keep = ["stock_id", "ret", "bench_pool", "bench_taiex", "beat_pool", "beat_taiex", "up", "side", "rank"]
+        keep = ["stock_id", "ret", "bench_pool", "bench_taiex", "beat_pool", "beat_taiex", "up", "side", "rank", "sig_raw", "regime", "hold"]
         rows.append(pd.concat([x[keep].assign(date=a), pd.DataFrame(dmod.ranks(x, ALL), columns=[f"f_{f}" for f in ALL])], axis=1))
     d = pd.concat(rows, ignore_index=True)
     return d.dropna(subset=["beat_taiex"]).reset_index(drop=True)
@@ -130,13 +146,33 @@ def dataset(ctx: dict, step: int | None = None) -> pd.DataFrame:
 # ---------------------------------------------------------------- 模型
 
 def Xof(d: pd.DataFrame) -> dict[str, np.ndarray]:
-    return {f: d[f"f_{f}"].to_numpy() for f in ALL}
+    X = {f: d[f"f_{f}"].to_numpy() for f in ALL}
+    if "regime" in d:
+        X["regime_raw"] = d["regime"].to_numpy()
+    return X
 
 
 def logit(feats: list[str], label: str):
     def build(d: pd.DataFrame) -> dict:
         m = LogisticRegression(C=1.0, max_iter=1000).fit(d[[f"f_{f}" for f in feats]].to_numpy(), d[label].to_numpy())
         return {"type": "logit", "features": feats, "coef": list(map(float, m.coef_[0])), "intercept": float(m.intercept_[0])}
+    return build
+
+
+def logit_weighted(feats: list[str], label: str):
+    """第 3 項：樣本權重 = min(|超額 ÷ 該股合理波動|, 2)（超額相對同一個比較基準）。"""
+    def build(d: pd.DataFrame) -> dict:
+        bench = d["bench_taiex"] if label == "beat_taiex" else d["bench_pool"]
+        z = ((d["ret"] - bench).abs() / (d["sig_raw"] * np.sqrt(d["hold"]))).clip(upper=2).fillna(1.0)
+        m = LogisticRegression(C=1.0, max_iter=1000).fit(d[[f"f_{f}" for f in feats]].to_numpy(), d[label].to_numpy(), sample_weight=z.to_numpy())
+        return {"type": "logit", "features": feats, "coef": list(map(float, m.coef_[0])), "intercept": float(m.intercept_[0])}
+    return build
+
+
+def regime_split(feats: list[str], label: str):
+    """第 4 項：高波動時期與一般時期各一個邏輯迴歸。"""
+    def build(d: pd.DataFrame) -> dict:
+        return {"type": "regime", "high": logit(feats, label)(d[d["regime"] > 0]), "low": logit(feats, label)(d[d["regime"] <= 0])}
     return build
 
 
@@ -258,6 +294,21 @@ def main() -> None:
     en_ok = bool(p_better >= 0.8 and en["result"]["校準 ±5 點"])
     chk["4 集成"] = {**en["result"], "P(較單一模型準)": p_better, "通過": en_ok}
     chosen, build = (en, ensemble(label)) if en_ok else (single, logit(RANKED, label))
+    # 事先設定 stock_warnings_state.md 第 2 項：加入多空狀態與離轉折的距離
+    sv = evaluate(logit(RANKED + STATE, label), dM, label)
+    p_sv = month_p((chosen["p"] - sv["y"]) ** 2 - (sv["p"] - sv["y"]) ** 2, sv["dates"])
+    sv_ok = bool(p_sv >= 0.8 and sv["result"]["校準 ±5 點"])
+    chk["多空狀態（一個月）"] = {**sv["result"], "P(較目前模型準)": p_sv, "通過": sv_ok}
+    if sv_ok:
+        chosen, build = sv, logit(RANKED + STATE, label)
+    # 事先設定 weights_regime_calibration.md 第 3、4 項：波動加權、依市場情境分開訓練（都和目前選用的模型比）
+    for key, cand in (("波動加權（一個月）", logit_weighted(RANKED, label)), ("依情境分開（一個月）", regime_split(RANKED, label))):
+        cv = evaluate(cand, dM, label)
+        p_cv = month_p((chosen["p"] - cv["y"]) ** 2 - (cv["p"] - cv["y"]) ** 2, cv["dates"])
+        cv_ok = bool(p_cv >= 0.8 and cv["result"]["校準 ±5 點"])
+        chk[key] = {**cv["result"], "P(較目前模型準)": p_cv, "通過": cv_ok}
+        if cv_ok:
+            chosen, build = cv, cand
 
     out["relative_label"] = label
     out["relative_name"] = NAMES[label]
@@ -272,7 +323,8 @@ def main() -> None:
         s_ = (p >= edges[k]) & (p <= edges[k + 1])
         monthly = pd.Series(ex[s_]).groupby(te["date"].to_numpy()[s_]).mean()
         bins.append([float(edges[k]), float(edges[k + 1]), float(ex[s_].mean()), float(monthly.std(ddof=1) / np.sqrt(len(monthly)))])
-    rel = {**chosen["result"], "超額報酬依機率分組": bins, "模型": "集成" if en_ok else "邏輯迴歸", "標籤": NAMES[label]}
+    rel = {**chosen["result"], "超額報酬依機率分組": bins, "模型": ("集成" if en_ok else "邏輯迴歸") + ("＋多空狀態" if sv_ok else ""),
+           "標籤": NAMES[label]}
 
     # 絕對（會漲）：不變
     ab = evaluate(logit(RANKED, "up"), dM, "up")
@@ -287,11 +339,18 @@ def main() -> None:
     out["horizons"] = {}
     for h in HORIZONS:
         dh = dataset(ctx, h)
-        r = evaluate(logit(RANKED + SHORT_EXTRA, "beat_taiex"), dh, "beat_taiex")
+        feats_h = RANKED + SHORT_EXTRA
+        r = evaluate(logit(feats_h, "beat_taiex"), dh, "beat_taiex")
         ok = bool(r["result"]["P(比固定比例準)"] >= 0.8 and r["result"]["校準 ±5 點"])
         chk[f"2 {h} 日跑贏加權指數"] = {**r["result"], "通過": ok}
+        rs = evaluate(logit(feats_h + STATE, "beat_taiex"), dh, "beat_taiex")
+        p_hs = month_p((r["p"] - rs["y"]) ** 2 - (rs["p"] - rs["y"]) ** 2, rs["dates"])
+        hs_ok = bool(ok and p_hs >= 0.8 and rs["result"]["校準 ±5 點"])
+        chk[f"多空狀態（{h} 日）"] = {**rs["result"], "P(較目前模型準)": p_hs, "通過": hs_ok}
+        if hs_ok:
+            feats_h, r = feats_h + STATE, rs
         if ok:
-            spec = live(logit(RANKED + SHORT_EXTRA, "beat_taiex"), dh, "beat_taiex", r["use_cal"])
+            spec = live(logit(feats_h, "beat_taiex"), dh, "beat_taiex", r["use_cal"])
             out["horizons"][str(h)] = {**spec, "base": float(dh["beat_taiex"].mean()), "AUC": r["result"]["AUC"]}
 
     # 上線模型
@@ -302,6 +361,7 @@ def main() -> None:
     out["trained_on"] = str(pd.Timestamp.today().date())
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))
     mh.record("個股方向模型", out["相對機率改用模型"], {"標籤": NAMES[label], "模型": rel["模型"], "AUC": rel["AUC"], "Brier": rel["Brier"],
+                                               "多空狀態": {k: chk[k]["通過"] for k in chk if k.startswith("多空狀態")},
                                                "短期通過": list(out["horizons"]), "檢驗筆數": int(len(te))})
     for k, r in chk.items():
         flags = "、".join(f"{n} {r[n]}" for n in ("採用校準", "校準 ±5 點", "通過", "通過（v1 條件）") if n in r)

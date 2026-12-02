@@ -68,6 +68,21 @@ def stock_daily(con, sid: str) -> pd.DataFrame | None:
             near_hi[m] = 1
             conf_hi[m] = cdt
     d["near_lo"], d["near_hi"] = near_lo, near_hi
+    # 多空狀態（依合理波動確認，同個股燈號）與離上一個轉折的距離（以 20 日合理波動計）
+    c = b["close"]
+    th = (2 * d["sig"] * np.sqrt(20)).clip(lower=0.10).fillna(0.10)
+    state, vpts = st.zigzag_var(c, th)
+    d["state"] = state
+    last_px = pd.Series(np.nan, index=c.index)
+    for _, _, px, cdt in vpts:
+        last_px[cdt] = px
+    d["dist"] = np.log(c / last_px.ffill()) / (d["sig"] * np.sqrt(20))
+    # 大漲／大跌標籤：未來 20 個交易日內任一天收盤 ≥ +1.5 或 ≤ −1.5 個 20 日合理波動
+    fmax = pd.concat([c.shift(-k) for k in range(1, 21)], axis=1).max(axis=1, skipna=False)
+    fmin = pd.concat([c.shift(-k) for k in range(1, 21)], axis=1).min(axis=1, skipna=False)
+    band = 1.5 * d["sig"] * np.sqrt(20)
+    d["up20"] = ((fmax / c - 1) >= band).astype(float).where(fmax.notna())
+    d["dn20"] = ((fmin / c - 1) <= -band).astype(float).where(fmin.notna())
     # 尚未確認的期間沒有標籤：用該股最後一個轉折的確認日之後即為未知
     last_conf = pts[-1][3] if pts else b.index[0]
     d["lab_known_until"] = last_conf

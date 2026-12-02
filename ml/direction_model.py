@@ -43,6 +43,9 @@ def predict_raw(spec: dict, X: dict[str, np.ndarray] | None = None, x: pd.DataFr
     t = spec["type"]
     if t == "ensemble":
         return np.mean([predict(m, X, x) for m in spec["members"]], axis=0)
+    if t == "regime":  # 依市場情境選用（regime：1 = 高波動時期）
+        r = X["regime_raw"] if X is not None else x["regime"].to_numpy()
+        return np.where(r > 0, predict(spec["high"], X, x), predict(spec["low"], X, x))
     M = np.column_stack([X[f] for f in spec["features"]]) if X is not None else ranks(x, spec["features"])
     if t == "logit":
         return 1 / (1 + np.exp(-(M @ np.array(spec["coef"]) + spec["intercept"])))
