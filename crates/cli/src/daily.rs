@@ -187,6 +187,10 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         // 權證組合（權證組合頁籤）：證交所的權證條件與收盤報價，需要網路
         let out = dir.join(format!("warrants_{today}.txt"));
         step(&mut log, "權證組合", python(py, "ml/warrants.py", &opts.db), Some(&out));
+        // 實際結果檢討（預測對帳、燈號、紙上交易、權證和模型說的比較；docs/preregistration/live_review.md）：
+        // 放在最後，才有當天全部的紀錄；正式檢討日的結果存進資料庫
+        let out = dir.join(format!("live_review_{today}.txt"));
+        step(&mut log, "實際結果檢討", python(py, "ml/live_review.py", &opts.db), Some(&out));
     }
 
     if let Some(h) = opts.holdings.as_deref().filter(|h| !h.trim().is_empty()) {

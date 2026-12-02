@@ -496,8 +496,61 @@ function directionCard(d) {
 }
 
 // 每次切到這個分頁都重新讀取（紙上交易每天收盤後更新，策略也可能新增）
+// 實際結果檢討：上線後的實際結果和模型說的比較（ml/live_review.py；標準在看到結果前寫好：docs/preregistration/live_review.md）
+const REVIEW_BAD = new Set(["低於預期", "明顯低於預期"]);
+
+function reviewStatus(i) {
+  return i.status.startsWith("累積中") && i.ready_by ? `${i.status}，約 ${i.ready_by} 可判定` : i.status;
+}
+
+function reviewCard(r) {
+  const card = document.createElement("div");
+  card.className = "card";
+  const h = document.createElement("h2");
+  h.textContent = `實際結果檢討（${r.since} 起）`;
+  const ms = (r.milestones ?? []).map((m) => `${m.date}（${m.name}${m.done ? `，已存檔${m.flagged?.length ? `；需注意：${m.flagged.join("、")}` : ""}` : ""}）`);
+  card.append(h, Object.assign(document.createElement("p"), { className: "small", textContent: `正式檢討：${ms.join("、")}` }));
+  const rows = (r.items ?? []).map((i) => [
+    [i.name + (i.overdue ? `（到期未對帳 ${i.overdue} 筆）` : "")],
+    [String(i.periods), "num"],
+    [i.compare ?? "—"],
+    [i.p_feasible == null ? "—" : pct(i.p_feasible), "num"],
+    [reviewStatus(i), REVIEW_BAD.has(i.status) || i.overdue ? "neg" : i.status === "實際確認有效" ? "pos" : ""],
+  ]);
+  card.append(simpleTable([["項目"], ["期數", "num"], ["實際 vs 模型說的"], ["實際可行機率", "num"], ["狀態"]], rows));
+  const ml = r.market_light ?? {};
+  card.append(Object.assign(document.createElement("p"), {
+    className: "small",
+    textContent: ml.days
+      ? `大盤燈號（${ml.first} 起）：今天${ml.light_today}、持有 ${ml.holding_today}；${ml.days} 天、切換 ${ml.switches} 次，`
+        + `依燈號 ${signedPct(ml.follow)}、一直持有 0050 ${signedPct(ml.hold_0050)}。${ml.note}`
+      : `大盤燈號：${ml.note ?? "尚無紀錄"}`,
+  }));
+  const prog = [
+    ...(r.paper ?? []).map((p) => [[`紙上交易 ${p.name}${p.retired ? "（已淘汰）" : ""}`], [`${p.periods} 期（持有中 ${p.holding}）`, "num"],
+      [p.mean == null ? "—" : signedPct(p.mean), "num"], [p.p_feasible == null ? "—" : pct(p.p_feasible), "num"],
+      [p.note ?? (p.ready_by ? `約 ${p.ready_by} 滿 12 期` : "")]]),
+    ...(r.warrants ?? []).map((w) => [[w.name], [`${w.settled} 筆（持有中 ${w.holding}、待進場 ${w.pending}）`, "num"],
+      [w.mean == null ? "—" : `${signedPct(w.mean)}（預估 ${signedPct(w.pred_mean)}）`, "num"], [w.p_feasible == null ? "—" : pct(w.p_feasible), "num"],
+      [w.ready_by ? `約 ${w.ready_by} 滿 6 個月` : ""]]),
+  ];
+  if (prog.length) {
+    const box = document.createElement("details");
+    box.append(Object.assign(document.createElement("summary"), { textContent: "紙上交易與權證的進度（沿用原本的規則）" }),
+      simpleTable([["項目"], ["已完成", "num"], ["每期平均", "num"], ["可行機率", "num"], ["何時可判斷"]], prog));
+    card.append(box);
+  }
+  card.append(Object.assign(document.createElement("p"), {
+    className: "muted small",
+    textContent: "持有期間重疊的預測算同一期；滿 5 期顯示實際可行機率，滿 10 期才判定。實際可行機率：大盤機率是「比平常比例準」的機率，"
+      + "名單是「機率高的一半比低的一半表現好」的機率，燈號是「多頭比空頭好」的機率。判定標準在看到結果前寫好（docs/preregistration/live_review.md）；"
+      + "低於預期時是否暫停使用由你決定。這是模型的判斷與機率，不是投資建議。",
+  }));
+  return card;
+}
+
 async function loadAdvice() {
-  const r = await invoke("advice");
+  const [r, review] = await Promise.all([invoke("advice"), invoke("live_review").catch(() => ({}))]);
   $("advice-asof").textContent = r.as_of ? `資料到 ${r.as_of}` : "";
   if (!r.strategies.length) {
     $("advice-list").replaceChildren(Object.assign(document.createElement("p"), {
@@ -507,6 +560,7 @@ async function loadAdvice() {
   }
   const top = r.direction ? [directionCard(r.direction)] : [];
   if (r.ledger?.kinds?.length) top.push(ledgerCard(r.ledger));
+  if (review?.items?.length) top.push(reviewCard(review));
   const main = r.strategies.filter((s) => !isLow(s));
   const low = r.strategies.filter(isLow);
   const card = (s) => strategyCard(s, r.as_of);
@@ -832,8 +886,8 @@ function turningCard(t) {
 }
 
 async function loadSummary() {
-  const [a, w, tp, stl] = await Promise.all([invoke("advice"), invoke("warrants").catch(() => ({})), invoke("turning").catch(() => ({})),
-    invoke("stock_turning").catch(() => ({}))]);
+  const [a, w, tp, stl, rv] = await Promise.all([invoke("advice"), invoke("warrants").catch(() => ({})), invoke("turning").catch(() => ({})),
+    invoke("stock_turning").catch(() => ({})), invoke("live_review").catch(() => ({}))]);
   $("summary-asof").textContent = a.as_of ? `資料到 ${a.as_of}${w.as_of ? `；權證報價 ${w.as_of}` : ""}` : "";
   const cards = [];
   if (tp?.light) cards.push(turningCard(tp));
@@ -887,6 +941,18 @@ async function loadSummary() {
         [pct(c.feasibility), "num"], [signedPct(c.mean), "num"]]),
     ];
     cards.push(summaryCard(`權證（持有 ${w.horizon ?? 20} 個交易日）`, [simpleTable([["類型"], ["標的"], ["權證"], ["可行機率", "num"], ["平均報酬", "num"]], rows)]));
+  }
+  if (rv?.items?.length) {
+    const counts = {};
+    for (const i of rv.items) counts[i.status] = (counts[i.status] ?? 0) + 1;
+    const next = (rv.milestones ?? []).find((m) => !m.done);
+    const flagged = rv.items.filter((i) => REVIEW_BAD.has(i.status) || i.overdue).map((i) => i.name);
+    cards.push(summaryCard("實際結果檢討", [Object.assign(document.createElement("p"), {
+      className: "small",
+      textContent: `${rv.since} 起累積：${Object.entries(counts).map(([k, v]) => `${k} ${v} 項`).join("、")}`
+        + (next ? `；下次正式檢討 ${next.date}（${next.name}）` : "") + (flagged.length ? `；需注意：${flagged.join("、")}` : "")
+        + "。詳細在「操作建議」分頁。",
+    })]));
   }
   $("summary-list").replaceChildren(...cards);
 }

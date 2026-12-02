@@ -163,3 +163,4 @@ footer { text-align: center; padding: 8px 20px 20px; }
 .advice dt { color: var(--muted); }
 .advice dd { margin: 0; }
 td.neg { color: var(--bad); }
+td.pos { color: var(--ok); }

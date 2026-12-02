@@ -124,6 +124,17 @@ async fn stock_turning() -> Result<serde_json::Value, String> {
     .await
 }
 
+/// 實際結果檢討：讀取資料庫旁的 `live_review.json`（由 `fincial daily` 的實際結果檢討步驟產生）。
+#[tauri::command]
+async fn live_review() -> Result<serde_json::Value, String> {
+    blocking(|| {
+        let db = find_db()?;
+        let file = db.parent().unwrap_or(Path::new(".")).join(fincial_app::LIVE_REVIEW_FILE);
+        fincial_app::turning(&file).map_err(|e| format!("{e:#}"))
+    })
+    .await
+}
+
 /// 每日更新的健康狀態（各步驟是否成功、資料是否過期）。
 #[tauri::command]
 async fn health() -> Result<fincial_app::Health, String> {
@@ -150,7 +161,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, health, turning, stock_turning, ui_log])
+        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, health, turning, stock_turning, live_review, ui_log])
         .run(tauri::generate_context!())
         .expect("無法啟動 fincial");
 }

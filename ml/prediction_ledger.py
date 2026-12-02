@@ -72,6 +72,27 @@ def record_rows(con, rows: list[tuple]) -> int:
     return len(rows)
 
 
+LIGHT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS light_log (
+    date    TEXT    NOT NULL,   -- 資料日期（燈號依這天收盤後的資料）
+    id      TEXT    NOT NULL,   -- TAIEX（大盤拐點燈號）或個股代號（個股燈號）
+    light   TEXT    NOT NULL,   -- 綠燈／黃燈／紅燈／藍燈
+    state   INTEGER NOT NULL,   -- 1 多頭、−1 空頭、0 空手（大盤乖離模組等待中）
+    holding TEXT,               -- 大盤：0050／00632R／空手
+    PRIMARY KEY (date, id)
+) WITHOUT ROWID;
+"""
+
+
+def record_lights(con, rows: list[tuple]) -> int:
+    """記錄當天頁面上的燈號 (date, id, light, state, holding)；同一天只留第一次（與預測對帳相同）。
+    用於實際結果檢討（ml/live_review.py，docs/preregistration/live_review.md）。"""
+    con.executescript(LIGHT_SCHEMA)
+    con.executemany("INSERT OR IGNORE INTO light_log (date, id, light, state, holding) VALUES (?,?,?,?,?)", rows)
+    con.commit()
+    return len(rows)
+
+
 def resolve(con, raw: pd.DataFrame) -> int:
     """到期的預測補上結果。交易日曆用加權指數的日 K。"""
     con.executescript(SCHEMA)

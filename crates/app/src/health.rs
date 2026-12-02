@@ -89,6 +89,7 @@ pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
         ("個股面板", store.latest_panel_date()?),
         ("紙上交易與方向機率", json_date(dir, crate::ADVICE_FILE, "as_of")),
         ("權證報價", json_date(dir, crate::WARRANTS_FILE, "as_of")),
+        ("實際結果檢討", json_date(dir, crate::LIVE_REVIEW_FILE, "as_of")),
     ];
     let data: Vec<DataAge> = items
         .into_iter()

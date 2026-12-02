@@ -28,7 +28,7 @@ pub fn last_close(store: &fincial_storage::SqliteStorage, stock_id: &str, on_or_
 
 pub use advice::{ADVICE_FILE, AdviceReport, advice};
 pub use health::{Health, STATUS_FILE, health};
-pub use turning::{STOCK_TURNING_FILE, TURNING_FILE, turning};
+pub use turning::{LIVE_REVIEW_FILE, STOCK_TURNING_FILE, TURNING_FILE, turning};
 pub use warrants::{WARRANTS_FILE, warrants};
 pub use decision::{DecisionReport, decision_report};
 pub use evaluate::{VersionEvaluation, evaluate};

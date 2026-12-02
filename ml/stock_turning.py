@@ -268,10 +268,12 @@ def main() -> None:
         rows += [(str(last.date()), KIND_HIGH, s, H, 1 - val["高檔區名單"]["命中率"], base_beat) for s in high]
     if rebound.get("adopted"):  # 短期反彈名單（不花錢五項的第 4 項）：機率 = 2021 起的命中率
         rows += [(str(last.date()), KIND_REBOUND, x["stock_id"], 5, rebound["hit_rate"], rebound["base"]) for x in rebound["list"]]
+    w = sqlite3.connect(s1.DB, timeout=120)
     if rows:
-        w = sqlite3.connect(s1.DB, timeout=120)
         pl.record_rows(w, rows)
-        w.close()
+    # 實際結果檢討：記下每檔今天的燈號（綠、黃燈 = 多頭；紅、藍燈 = 空頭；docs/preregistration/live_review.md）
+    pl.record_lights(w, [(str(last.date()), x["stock_id"], x["light"], 1 if x["light"] in ("綠燈", "黃燈") else -1, None) for x in stocks])
+    w.close()
 
     print(f"檢驗 {val['期間'][0]}～{val['期間'][1]}，{val['月數']} 個月；選股範圍跑贏加權指數的平均比例 {base_beat:.0%}")
     for nm in ("低檔區名單", "高檔區名單"):

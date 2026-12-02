@@ -439,6 +439,8 @@ def main() -> None:
     wcon = sqlite3.connect(s1.DB, timeout=120)
     pl.record_rows(wcon, [(str(last.date()), "大盤 20 日內跌 ≥ 8%", "TAIEX", 20, today["轉空預警"], live["轉空預警"]["base"]),
                           (str(last.date()), "大盤 20 日內漲 ≥ 8%", "TAIEX", 20, today["轉多預警"], live["轉多預警"]["base"])])
+    # 實際結果檢討：記下今天的燈號與持有（docs/preregistration/live_review.md）
+    pl.record_lights(wcon, [(str(last.date()), "TAIEX", light, state_today, out["holding"])])
     wcon.close()
 
     # 摘要
