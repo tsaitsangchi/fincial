@@ -83,6 +83,7 @@ def frames(con, ids: list[str]) -> tuple[pd.DataFrame, dict]:
             else:  # 上漲波段：之後的最高點；跌回 門檻 才確認轉成下跌
                 ext_d, ext_v, confirm = after.idxmax(), after.max(), after.max() * (1 - th.iloc[-1])
             position = {"from_high": lastp[0] == "H", "pivot_date": str(lastp[1].date()), "pivot_price": float(lastp[2] * scale),
+                        "confirmed_date": str(lastp[3].date()), "confirmed_price": float(c.loc[lastp[3]] * scale),
                         "ext_date": str(ext_d.date()), "ext_price": float(ext_v * scale), "latest": float(raw_close[0]),
                         "confirm": float(confirm * scale)}
         latest[sid] = {"short": {k: float(last_row[k]) for k in ("z5", "volreg", "vr5_20", "f_hold", "f_shrinkbreak", "dd60s", "gap20", "newlow")}
@@ -272,7 +273,9 @@ def main() -> None:
            "base": {"低檔區": float((labeled["pos"] <= 0.2).mean()), "高檔區": float((labeled["pos"] >= 0.8).mean())},
            "threshold": {"低檔": live["q90_low"], "高檔": live["q90_high"]},
            "low": [item(s, "p_low") for s in low], "high": [item(s, "p_high") for s in high], "validation": val,
-           "stocks": stocks, "counts": counts, "light_validation": lv, "rebound": rebound}
+           "stocks": stocks, "counts": counts, "light_validation": lv, "rebound": rebound,
+           # 「最近確認轉向」的範圍：最近 5 個交易日（含今天）
+           "recent_since": str(pd.Timestamp([d for d in dates if pd.Timestamp(d) <= last][-5]).date())}
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))
 
     # 預測對帳：成立的名單，機率 = 2021 起的命中率

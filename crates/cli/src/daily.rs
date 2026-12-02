@@ -172,6 +172,8 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     // 紙上交易（研究用、需要 Python）：先算今天的大盤方向機率（操作建議頁使用），
     // 再依各策略版本的規則產生當天名單並評估已完成的部位
     if let Some(py) = &opts.python {
+        // 休市日（證交所公布的休市日＋過去實際沒有交易的平日）：換股日、持有天數與健康檢查使用；網路失敗時沿用上次的資料
+        step(&mut log, "更新休市日", python(py, "ml/market_calendar.py", &opts.db), None);
         // 個股方向與大盤大跌模型：每 30 天重新訓練（--if-stale：未過期時立即結束），結果記在 data/model_history.json
         let mut cmd = python(py, "ml/stock_direction.py", &opts.db);
         cmd.arg("--if-stale");

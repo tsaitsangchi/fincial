@@ -129,6 +129,25 @@ function nearTurn(stocks) {
     .filter((v) => v.gap < NEAR_TURN).sort((a, b) => a.gap - b.gap);
 }
 const nearTarget = (p) => `${p.from_high ? "漲到" : "跌到"} ${priceFmt(p.confirm)} 就確認${p.from_high ? "轉成上漲" : "轉成下跌"}`;
+
+// 最近確認轉向的股票：最近 5 個交易日內漲（跌）過確認價位、燈號轉向的，新的在前
+function recentTurns(r) {
+  if (!r?.recent_since) return [];
+  return (r.stocks ?? []).filter((x) => x.position?.confirmed_date && x.position.confirmed_date >= r.recent_since)
+    .sort((a, b) => b.position.confirmed_date.localeCompare(a.position.confirmed_date));
+}
+// 例如「11/20 最低 2,000，12/1 漲到 2,300，確認轉成上漲；現在 2,280，比最低點高 14%。」
+function turnSentence(p, asOf) {
+  const d = (x) => dateShort(x, asOf);
+  const vs = (a, b) => `${a >= b ? "高" : "低"} ${pct(Math.abs(a / b - 1))}`;
+  return p.from_high
+    ? `${d(p.pivot_date)} 最高 ${priceFmt(p.pivot_price)}，${d(p.confirmed_date)} 跌到 ${priceFmt(p.confirmed_price)}，確認轉成下跌；`
+      + `現在 ${priceFmt(p.latest)}，比最高點${vs(p.latest, p.pivot_price)}。`
+    : `${d(p.pivot_date)} 最低 ${priceFmt(p.pivot_price)}，${d(p.confirmed_date)} 漲到 ${priceFmt(p.confirmed_price)}，確認轉成上漲；`
+      + `現在 ${priceFmt(p.latest)}，比最低點${vs(p.latest, p.pivot_price)}。`;
+}
+const turnNote = (lv) => "確認轉向 = 從最低點漲回（或從最高點跌回）超過這檔股票的轉向門檻。"
+  + (lv?.["多頭比空頭"] ? `過去檢驗過，上漲趨勢的股票之後一個月平均比下跌趨勢的${moreLess(lv["多頭比空頭"]["平均差"])}。` : "");
 const nearNote = (lv) => "這只是整理現在的價格，不是預測：真的漲到（或跌到）那個價位，燈號才會轉向。"
   + (lv?.["多頭比空頭"] ? `過去檢驗過，上漲趨勢的股票之後一個月平均比下跌趨勢的${moreLess(lv["多頭比空頭"]["平均差"])}。` : "");
 
@@ -665,7 +684,7 @@ function strategyCard(s, asOf) {
         + `${s.open_pnl.entry_date} 開盤進場，到 ${s.open_pnl.as_of} 收盤共 ${s.open_pnl.days} 個交易日；只算股價，不含股利和成本`
       : "還沒進場（下一個交易日開盤進場）"],
     ["名單日期", `${s.signal_date} 收盤後產生，下一個交易日開盤進場`],
-    ["預計換股", `${s.exit_date} 開盤（以平日估計，遇到假日順延）`],
+    ["預計換股", `${s.exit_date} 開盤（已扣掉國定假日；颱風假等臨時休市會再順延）`],
   ];
   const tx = taifexText(s.taifex);
   if (tx) pairs.push(["用台指期抵銷大盤漲跌", tx]);
@@ -1037,6 +1056,17 @@ async function loadSummary() {
         }),
       ]));
     }
+    const recent = recentTurns(stl);
+    if (recent.length) {
+      cards.push(summaryCard(`最近確認轉向的股票（最近 5 個交易日，共 ${recent.length} 檔）`, [
+        simpleTable([["股票"], ["現在的燈號"], ["怎麼轉的"]],
+          recent.slice(0, 5).map((x) => [[`${x.stock_id} ${x.name}`], [x.light], [turnSentence(x.position, stl.as_of)]])),
+        Object.assign(document.createElement("p"), {
+          className: "muted small",
+          textContent: `${recent.length > 5 ? "只列最新的 5 檔，" : ""}完整清單在「個股燈號」分頁。${turnNote(stl.light_validation)}`,
+        }),
+      ]));
+    }
   }
   const d = a.direction;
   if (d) {
@@ -1140,6 +1170,15 @@ async function loadStockLights() {
       : Object.assign(document.createElement("p"), { className: "muted", textContent: `今天沒有股票離確認轉向不到 ${pct(NEAR_TURN)}。` }),
     Object.assign(document.createElement("p"), { className: "muted small", textContent: nearNote(lv) }),
   ]));
+  // 最近確認轉向的股票
+  const recent = recentTurns(r);
+  cards.push(summaryCard(`最近確認轉向的股票（最近 5 個交易日，共 ${recent.length} 檔）`, [
+    recent.length
+      ? simpleTable([["代號"], ["名稱"], ["現在的燈號"], ["怎麼轉的"]],
+        recent.map((x) => [[x.stock_id], [x.name], [`${x.light}（${x.state > 0 ? "上漲趨勢" : "下跌趨勢"}）`], [turnSentence(x.position, r.as_of)]]))
+      : Object.assign(document.createElement("p"), { className: "muted", textContent: "最近 5 個交易日沒有股票確認轉向。" }),
+    Object.assign(document.createElement("p"), { className: "muted small", textContent: turnNote(lv) }),
+  ]));
   // 每檔股票：燈號與現在的位置
   const position = (x) => (x.position ? swingSentence({
     fromHigh: x.position.from_high, pivotDate: x.position.pivot_date, pivotPrice: x.position.pivot_price,
@@ -1215,7 +1254,7 @@ async function loadHealth() {
   if (badModels.length) text += `｜模型需要注意：${badModels.map((m) => m.name).join("、")}`;
   $("health-summary").textContent = text;
   box.classList.toggle("warn", h.warning);
-  const rows = h.data.map((x) => [[x.name], [x.date ?? "—"], [x.behind == null ? "—" : x.behind === 0 ? "最新" : `落後 ${x.behind} 個平日`, x.stale ? "neg" : ""]]);
+  const rows = h.data.map((x) => [[x.name], [x.date ?? "—"], [x.behind == null ? "—" : x.behind === 0 ? "最新" : `落後 ${x.behind} 個交易日`, x.stale ? "neg" : ""]]);
   const detail = [simpleTable([["資料"], ["日期"], [`應該更新到 ${h.expected}`]], rows)];
   if (h.models?.length) {
     detail.push(simpleTable([["模型（每月重訓）"], ["最近訓練"], ["最近驗證"]],
@@ -1227,7 +1266,7 @@ async function loadHealth() {
       d.steps.map((s) => [[s.name], [s.ok ? "成功" : "失敗", s.ok ? "" : "neg"], [s.started.slice(11)], [String(s.seconds), "num"]])));
   }
   detail.push(Object.assign(document.createElement("p"), {
-    className: "muted small", textContent: "預期日期以平日估計（不含國定假日）；落後 2 個平日以上標為可能過期。"
+    className: "muted small", textContent: "預期日期已扣掉國定假日（颱風假等臨時休市事先不知道）；落後 2 個交易日以上標為可能過期。"
       + "22:30 電腦關機或睡眠時，開機後（或每小時檢查時）會自動補跑最近一天，同步只抓到那一天；連續多天沒開，之前的日子無法事後補記。"
       + "紀錄檔：data/logs/daily_日期.log",
   }));

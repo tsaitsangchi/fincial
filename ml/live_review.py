@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, "ml")
+import market_calendar as mc  # noqa: E402
 import prediction_ledger as pl  # noqa: E402
 import stock_model as s1  # noqa: E402
 from returns import Returns  # noqa: E402
@@ -46,8 +47,8 @@ CREATE TABLE IF NOT EXISTS live_review_snapshots (
 
 
 def eta(first: str, tdays: float) -> str:
-    """從 first 起第 tdays 個交易日的大約日期（每年約 245 個交易日）。"""
-    return str((pd.Timestamp(first) + pd.Timedelta(days=math.ceil(tdays * 365 / 245))).date())
+    """從 first 起第 tdays 個交易日的日期（扣掉休市日；颱風假等臨時休市無法預知）。"""
+    return str(np.busday_offset(np.datetime64(first), math.ceil(tdays), roll="forward", holidays=mc.holidays()))
 
 
 def periods(days: list[str], hz: dict[str, int], pos: dict[str, int]) -> list[list[str]]:

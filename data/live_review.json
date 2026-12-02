@@ -20,7 +20,7 @@
    "p_vs_expected": null,
    "status": "累積中",
    "idle_days": 0,
-   "ready_by": "2027-04-30"
+   "ready_by": "2027-05-07"
   },
   {
    "group": "個股名單",
@@ -39,7 +39,7 @@
    "p_vs_expected": null,
    "status": "累積中",
    "idle_days": 0,
-   "ready_by": "2027-02-14"
+   "ready_by": "2027-02-22"
   },
   {
    "group": "個股名單",
@@ -58,7 +58,7 @@
    "p_vs_expected": null,
    "status": "累積中",
    "idle_days": 0,
-   "ready_by": "2027-09-29"
+   "ready_by": "2027-10-01"
   },
   {
    "group": "個股名單",
@@ -77,7 +77,7 @@
    "p_vs_expected": null,
    "status": "累積中",
    "idle_days": 0,
-   "ready_by": "2027-09-29"
+   "ready_by": "2027-10-01"
   },
   {
    "group": "個股名單",
@@ -96,7 +96,7 @@
    "p_vs_expected": null,
    "status": "累積中",
    "idle_days": 0,
-   "ready_by": "2027-09-29"
+   "ready_by": "2027-10-01"
   },
   {
    "group": "個股名單",
@@ -115,7 +115,7 @@
    "p_vs_expected": null,
    "status": "累積中",
    "idle_days": 1,
-   "ready_by": "2027-06-14"
+   "ready_by": "2027-06-21"
   },
   {
    "group": "個股名單",
@@ -134,7 +134,7 @@
    "p_vs_expected": null,
    "status": "累積中",
    "idle_days": 1,
-   "ready_by": "2027-06-14"
+   "ready_by": "2027-06-21"
   },
   {
    "group": "大盤機率",
@@ -153,7 +153,7 @@
    "p_vs_expected": null,
    "status": "累積中",
    "idle_days": 0,
-   "ready_by": "2027-04-30"
+   "ready_by": "2027-05-07"
   },
   {
    "group": "大盤機率",
@@ -172,7 +172,7 @@
    "p_vs_expected": null,
    "status": "累積中",
    "idle_days": 0,
-   "ready_by": "2027-04-30"
+   "ready_by": "2027-05-07"
   },
   {
    "group": "大盤機率",
@@ -191,7 +191,7 @@
    "p_vs_expected": null,
    "status": "累積中",
    "idle_days": 0,
-   "ready_by": "2027-04-30"
+   "ready_by": "2027-05-07"
   },
   {
    "group": "大盤機率",
@@ -210,7 +210,7 @@
    "p_vs_expected": null,
    "status": "累積中",
    "idle_days": 0,
-   "ready_by": "2027-09-26"
+   "ready_by": "2027-09-29"
   },
   {
    "group": "大盤機率",
@@ -229,7 +229,7 @@
    "p_vs_expected": null,
    "status": "累積中",
    "idle_days": 0,
-   "ready_by": "2027-09-26"
+   "ready_by": "2027-09-29"
   },
   {
    "group": "大盤機率",
@@ -248,7 +248,7 @@
    "p_vs_expected": null,
    "status": "累積中",
    "idle_days": 0,
-   "ready_by": "2027-09-26"
+   "ready_by": "2027-09-29"
   },
   {
    "group": "燈號",
@@ -267,7 +267,7 @@
    "pending": 1,
    "overdue": 0,
    "compare": "已記錄 1 天，第一批 20 個交易日後對答案（過去平均多 1.38%）",
-   "ready_by": "2027-09-27"
+   "ready_by": "2027-09-30"
   }
  ],
  "market_light": {
@@ -289,7 +289,7 @@
    "p_feasible": null,
    "history_feasibility": 0.62,
    "retired": false,
-   "ready_by": "2027-05-25"
+   "ready_by": "2027-06-02"
   },
   {
    "name": "A2",
@@ -301,7 +301,7 @@
    "p_feasible": null,
    "history_feasibility": 0.77,
    "retired": false,
-   "ready_by": "2027-12-08"
+   "ready_by": "2027-12-10"
   },
   {
    "name": "B",
@@ -325,7 +325,7 @@
    "p_feasible": null,
    "history_feasibility": 0.95,
    "retired": false,
-   "ready_by": "2027-12-08"
+   "ready_by": "2027-12-10"
   },
   {
    "name": "C2",
@@ -337,7 +337,7 @@
    "p_feasible": null,
    "history_feasibility": 0.98,
    "retired": false,
-   "ready_by": "2027-12-11"
+   "ready_by": "2027-12-13"
   },
   {
    "name": "C4",
@@ -349,7 +349,7 @@
    "p_feasible": null,
    "history_feasibility": 0.97,
    "retired": false,
-   "ready_by": "2027-12-11"
+   "ready_by": "2027-12-13"
   },
   {
    "name": "C6",
@@ -361,7 +361,7 @@
    "p_feasible": null,
    "history_feasibility": 0.89,
    "retired": false,
-   "ready_by": "2027-12-11"
+   "ready_by": "2027-12-13"
   },
   {
    "name": "C8",
@@ -373,7 +373,7 @@
    "p_feasible": null,
    "history_feasibility": 0.98,
    "retired": false,
-   "ready_by": "2027-12-11"
+   "ready_by": "2027-12-13"
   },
   {
    "name": "C7",
@@ -385,7 +385,7 @@
    "p_feasible": null,
    "history_feasibility": 0.99,
    "retired": false,
-   "ready_by": "2027-12-11"
+   "ready_by": "2027-12-13"
   },
   {
    "name": "C3-100",
@@ -397,7 +397,7 @@
    "p_feasible": null,
    "history_feasibility": 0.16,
    "retired": false,
-   "ready_by": "2027-12-11"
+   "ready_by": "2027-12-13"
   },
   {
    "name": "C3-300",
@@ -409,7 +409,7 @@
    "p_feasible": null,
    "history_feasibility": 0.95,
    "retired": false,
-   "ready_by": "2027-12-11"
+   "ready_by": "2027-12-13"
   },
   {
    "name": "C3-1000",
@@ -421,7 +421,7 @@
    "p_feasible": null,
    "history_feasibility": 0.98,
    "retired": false,
-   "ready_by": "2027-12-11"
+   "ready_by": "2027-12-13"
   },
   {
    "name": "C5-300",
@@ -433,7 +433,7 @@
    "p_feasible": null,
    "history_feasibility": 0.99,
    "retired": false,
-   "ready_by": "2027-12-11"
+   "ready_by": "2027-12-13"
   },
   {
    "name": "C5-1000",
@@ -445,7 +445,7 @@
    "p_feasible": null,
    "history_feasibility": 0.97,
    "retired": false,
-   "ready_by": "2027-12-11"
+   "ready_by": "2027-12-13"
   }
  ],
  "warrants": [

@@ -1,5 +1,6 @@
 //! 每日更新的健康狀態：最近一次 `fincial daily` 各步驟是否成功（`daily_status.json`），以及各項資料的日期是否過期。
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::path::Path;
 
@@ -10,10 +11,12 @@ use serde::Serialize;
 
 pub const STATUS_FILE: &str = "daily_status.json";
 const MODEL_HISTORY_FILE: &str = "model_history.json";
+/// 休市日（`ml/market_calendar.py` 每晚寫入：證交所公布的休市日＋過去實際沒有交易的平日）；沒有這個檔案時，平日都當作交易日
+pub const HOLIDAYS_FILE: &str = "market_holidays.json";
 /// 每日更新大約在這個時間之後完成（cron 22:30 開始）
 const DAILY_DONE_HOUR: u32 = 23;
-/// 落後這麼多個平日以上才視為過期（容許一天假日）
-const STALE_WEEKDAYS: i64 = 2;
+/// 落後這麼多個交易日以上才視為過期（容許颱風假等事先不知道的休市）
+const STALE_DAYS: i64 = 2;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DataAge {
@@ -53,12 +56,12 @@ pub struct Health {
 /// 每日更新的排程時間（與 scripts/install_cron.sh 相同：週一到週五 22:30）。
 pub const SCHEDULE: (u32, u32) = (22, 30);
 
-/// 漏跑檢查：E = 最近一個排程時間已過的平日。上次開始的時間早於 E 的排程時間（電腦沒開、睡眠），
+/// 漏跑檢查：E = 最近一個排程時間已過的交易日（休市日不算）。上次開始的時間早於 E 的排程時間（電腦沒開、睡眠），
 /// 或上次中途中斷（`interrupted`），就回傳 E，代表需要補跑 E 的每日更新。
-pub fn missed_run(now: NaiveDateTime, last_started: Option<NaiveDateTime>, interrupted: bool) -> Option<NaiveDate> {
+pub fn missed_run(now: NaiveDateTime, last_started: Option<NaiveDateTime>, interrupted: bool, holidays: &HashSet<NaiveDate>) -> Option<NaiveDate> {
     let at = |d: NaiveDate| d.and_hms_opt(SCHEDULE.0, SCHEDULE.1, 0).expect("固定時間");
     let mut e = now.date();
-    while !is_weekday(e) || at(e) > now {
+    while !is_trading(e, holidays) || at(e) > now {
         e -= Duration::days(1);
     }
     (interrupted || last_started.is_none_or(|s| s < at(e))).then_some(e)
@@ -72,7 +75,20 @@ pub fn missed_daily(dir: &Path) -> Option<NaiveDate> {
     // 狀態是「進行中」但鎖沒有被占用：上次在中途中斷（例如關機）
     let running = field("running").and_then(|v| v.as_bool()).unwrap_or(false);
     let interrupted = running && lock_free(&dir.join("logs").join("daily.lock"));
-    missed_run(Local::now().naive_local(), started, interrupted)
+    missed_run(Local::now().naive_local(), started, interrupted, &holidays(dir))
+}
+
+/// 休市日（見 [`HOLIDAYS_FILE`]）；讀不到時是空的，所有平日都當作交易日。
+fn holidays(dir: &Path) -> HashSet<NaiveDate> {
+    std::fs::read_to_string(dir.join(HOLIDAYS_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("holidays")?.as_array().map(|a| a.iter().filter_map(|d| d.as_str()?.parse().ok()).collect()))
+        .unwrap_or_default()
+}
+
+fn is_trading(d: NaiveDate, holidays: &HashSet<NaiveDate>) -> bool {
+    is_weekday(d) && !holidays.contains(&d)
 }
 
 /// 每日更新的檔案鎖目前沒有人占用（`fincial daily` 執行中會一直持有）。
@@ -87,24 +103,25 @@ fn is_weekday(d: NaiveDate) -> bool {
     !matches!(d.weekday(), Weekday::Sat | Weekday::Sun)
 }
 
-/// 預期的最新交易日：每日更新完成後是今天，之前是上一個平日。
-fn expected_date(now: chrono::NaiveDateTime) -> NaiveDate {
+/// 預期的最新交易日：每日更新完成後是今天，之前是上一個交易日（休市日不算）。
+fn expected_date(now: chrono::NaiveDateTime, holidays: &HashSet<NaiveDate>) -> NaiveDate {
     let mut d = now.date();
     if now.hour() < DAILY_DONE_HOUR {
         d -= Duration::days(1);
     }
-    while !is_weekday(d) {
+    while !is_trading(d, holidays) {
         d -= Duration::days(1);
     }
     d
 }
 
-fn weekdays_between(a: NaiveDate, b: NaiveDate) -> i64 {
+/// a 之後到 b（含）有幾個交易日。
+fn trading_days_between(a: NaiveDate, b: NaiveDate, holidays: &HashSet<NaiveDate>) -> i64 {
     let mut n = 0;
     let mut d = a;
     while d < b {
         d += Duration::days(1);
-        if is_weekday(d) {
+        if is_trading(d, holidays) {
             n += 1;
         }
     }
@@ -118,7 +135,8 @@ fn json_date(dir: &Path, file: &str, key: &str) -> Option<NaiveDate> {
 }
 
 pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
-    let expected = expected_date(Local::now().naive_local());
+    let holidays = holidays(dir);
+    let expected = expected_date(Local::now().naive_local(), &holidays);
     let daily = std::fs::read_to_string(dir.join(STATUS_FILE)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     let items = [
         ("加權指數", store.daily_bars("TAIEX", None, None)?.last().map(|b| b.date)),
@@ -130,8 +148,8 @@ pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
     let data: Vec<DataAge> = items
         .into_iter()
         .map(|(name, date)| {
-            let behind = date.map(|d| weekdays_between(d, expected));
-            DataAge { name: name.to_string(), date, behind, stale: behind.is_none_or(|b| b >= STALE_WEEKDAYS) }
+            let behind = date.map(|d| trading_days_between(d, expected, &holidays));
+            DataAge { name: name.to_string(), date, behind, stale: behind.is_none_or(|b| b >= STALE_DAYS) }
         })
         .collect();
     let failed = daily.as_ref().and_then(|d| d.get("failed")).and_then(|f| f.as_array()).is_some_and(|f| !f.is_empty());
@@ -170,31 +188,46 @@ mod tests {
     #[test]
     fn expected_date_before_and_after_daily_run() {
         let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let none = HashSet::new();
         // 2026-12-01 是週二
-        assert_eq!(expected_date(d("2026-12-01").and_hms_opt(10, 0, 0).unwrap()), d("2026-11-30"));
-        assert_eq!(expected_date(d("2026-12-01").and_hms_opt(23, 30, 0).unwrap()), d("2026-12-01"));
+        assert_eq!(expected_date(d("2026-12-01").and_hms_opt(10, 0, 0).unwrap(), &none), d("2026-11-30"));
+        assert_eq!(expected_date(d("2026-12-01").and_hms_opt(23, 30, 0).unwrap(), &none), d("2026-12-01"));
         // 週一早上 → 上週五
-        assert_eq!(expected_date(d("2026-11-30").and_hms_opt(9, 0, 0).unwrap()), d("2026-11-27"));
-        assert_eq!(weekdays_between(d("2026-11-27"), d("2026-12-01")), 2);
+        assert_eq!(expected_date(d("2026-11-30").and_hms_opt(9, 0, 0).unwrap(), &none), d("2026-11-27"));
+        assert_eq!(trading_days_between(d("2026-11-27"), d("2026-12-01"), &none), 2);
     }
 
     #[test]
     fn missed_run_detects_skipped_and_interrupted_runs() {
         let t = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap();
         let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let none = HashSet::new();
         // 週二 22:30 有跑：週三早上不用補跑
-        assert_eq!(missed_run(t("2026-12-02 08:15:00"), Some(t("2026-12-01 22:30:04")), false), None);
+        assert_eq!(missed_run(t("2026-12-02 08:15:00"), Some(t("2026-12-01 22:30:04")), false, &none), None);
         // 週二 22:30 沒跑（上次是週一）：週三早上補跑週二
-        assert_eq!(missed_run(t("2026-12-02 08:15:00"), Some(t("2026-11-30 22:30:04")), false), Some(d("2026-12-01")));
+        assert_eq!(missed_run(t("2026-12-02 08:15:00"), Some(t("2026-11-30 22:30:04")), false, &none), Some(d("2026-12-01")));
         // 週三 22:00：當天的排程還沒到，看週二
-        assert_eq!(missed_run(t("2026-12-02 22:00:00"), Some(t("2026-12-01 22:30:04")), false), None);
+        assert_eq!(missed_run(t("2026-12-02 22:00:00"), Some(t("2026-12-01 22:30:04")), false, &none), None);
         // 週三 23:15：當天 22:30 沒開始 → 補跑週三
-        assert_eq!(missed_run(t("2026-12-02 23:15:00"), Some(t("2026-12-01 22:30:04")), false), Some(d("2026-12-02")));
+        assert_eq!(missed_run(t("2026-12-02 23:15:00"), Some(t("2026-12-01 22:30:04")), false, &none), Some(d("2026-12-02")));
         // 週六早上：週五 22:30 沒跑 → 補跑週五；週一早上：週五有跑 → 不用
-        assert_eq!(missed_run(t("2026-12-05 09:00:00"), Some(t("2026-12-03 22:30:00")), false), Some(d("2026-12-04")));
-        assert_eq!(missed_run(t("2026-12-07 09:00:00"), Some(t("2026-12-04 22:30:00")), false), None);
+        assert_eq!(missed_run(t("2026-12-05 09:00:00"), Some(t("2026-12-03 22:30:00")), false, &none), Some(d("2026-12-04")));
+        assert_eq!(missed_run(t("2026-12-07 09:00:00"), Some(t("2026-12-04 22:30:00")), false, &none), None);
         // 中途中斷（狀態仍是進行中、但鎖沒人占用）：補跑；從來沒跑過：補跑
-        assert_eq!(missed_run(t("2026-12-02 08:15:00"), Some(t("2026-12-01 22:30:04")), true), Some(d("2026-12-01")));
-        assert_eq!(missed_run(t("2026-12-02 08:15:00"), None, false), Some(d("2026-12-01")));
+        assert_eq!(missed_run(t("2026-12-02 08:15:00"), Some(t("2026-12-01 22:30:04")), true, &none), Some(d("2026-12-01")));
+        assert_eq!(missed_run(t("2026-12-02 08:15:00"), None, false, &none), Some(d("2026-12-01")));
+    }
+
+    #[test]
+    fn holidays_are_not_trading_days() {
+        let t = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap();
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        // 2026-12-25（週五）休市：週一早上預期的最新交易日是 12/24；12/24 晚上有跑就不必補跑
+        let h: HashSet<NaiveDate> = [d("2026-12-25")].into_iter().collect();
+        assert_eq!(expected_date(t("2026-12-28 09:00:00"), &h), d("2026-12-24"));
+        assert_eq!(missed_run(t("2026-12-26 09:00:00"), Some(t("2026-12-24 22:30:00")), false, &h), None);
+        assert_eq!(missed_run(t("2026-12-26 09:00:00"), Some(t("2026-12-24 22:30:00")), false, &HashSet::new()), Some(d("2026-12-25")));
+        // 12/24 到 12/28：中間只有 12/28 是交易日
+        assert_eq!(trading_days_between(d("2026-12-24"), d("2026-12-28"), &h), 1);
     }
 }

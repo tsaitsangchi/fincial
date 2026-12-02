@@ -28,6 +28,7 @@ import pandas as pd
 import c6
 import direction_model as dmod
 import futures_strategies as fs
+import market_calendar as mc
 import market_model as mm
 import prediction_ledger as pl
 import reversal_high_vol as rv
@@ -162,15 +163,24 @@ def latest_pred_vol(con, date: str) -> dict[str, float]:
     return dict(rows)
 
 
+# 休市日（data/market_holidays.json，ml/market_calendar.py 每晚更新）：換股日與持有天數扣掉國定假日；沒有檔案時退回平日估計
+HOLIDAYS = mc.holidays()
+
+
+def expiry_day(e: pd.Timestamp) -> pd.Timestamp:
+    """實際的到期日：第三個星期三遇到休市時順延到下一個交易日（只影響之後的日期；過去的休市日由實際交易資料推得）。"""
+    return pd.Timestamp(np.busday_offset(e.date(), 0, roll="forward", holidays=HOLIDAYS))
+
+
 def first_after_expiry(today: pd.Timestamp, dates: np.ndarray) -> bool:
-    exp = [e for e in fs.EXPIRIES if e < today]
+    exp = [expiry_day(e) for e in fs.EXPIRIES if expiry_day(e) < today]
     prev_trading = pd.Timestamp(dates[-2]) if len(dates) > 1 else today
     return bool(exp) and prev_trading <= exp[-1] < today
 
 
 def hold_to_next_expiry(today: pd.Timestamp) -> int:
-    nxt = [e for e in fs.EXPIRIES if e >= today]
-    return int(np.busday_count(today.date(), nxt[0].date())) + 1 if nxt else 20
+    nxt = [expiry_day(e) for e in fs.EXPIRIES if expiry_day(e) >= today]
+    return int(np.busday_count(today.date(), nxt[0].date(), holidays=HOLIDAYS)) + 1 if nxt else 20
 
 
 def last_signal(con, strategy: str) -> tuple[str | None, set[str], set[str]]:
@@ -656,7 +666,7 @@ def latest_positions(con, raw: pd.DataFrame, closes: pd.DataFrame) -> dict:
         S = [s for s, side, _ in rows if side == "short"]
         hold = int(rows[0][2])
         # t 日收盤後產生 → t+1 開盤進場 → 持有 hold 個交易日後的開盤出場
-        exit_date = str(np.busday_offset(np.datetime64(d), hold + 1, roll="forward"))
+        exit_date = str(np.busday_offset(np.datetime64(d), hold + 1, roll="forward", holidays=HOLIDAYS))
         taifex = None
         if strategy == "B":
             taifex = -1.0
