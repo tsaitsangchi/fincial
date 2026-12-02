@@ -936,6 +936,22 @@ async function loadStockLights() {
   grid.className = "grid2";
   grid.append(listTable("低檔區名單（轉多候選）", r.low ?? [], "低檔區名單"), listTable("高檔區名單（轉空候選）", r.high ?? [], "高檔區名單"));
   cards.push(summaryCard("型態模型的名單", [grid]));
+  // 短期反彈名單（5 日）
+  const rb = r.rebound;
+  if (rb?.validation) {
+    const vv = rb.validation;
+    const body = rb.list?.length
+      ? simpleTable([["代號"], ["名稱"], ["5 日跌幅（合理波動）", "num"], ["反彈機率", "num"]],
+        rb.list.map((x) => [[x.stock_id], [x.name], [x.z5.toFixed(1), "num"], [pct(x.p), "num"]]))
+      : Object.assign(document.createElement("p"), { className: "muted", textContent: `今天（${rb.as_of}）沒有 5 日跌幅 ≥ 2 個合理波動的股票。` });
+    cards.push(summaryCard(`短期反彈名單（5 日；${rb.adopted ? "勉強通過，紙上交易確認中" : "未通過"}）`, [body,
+      Object.assign(document.createElement("p"), {
+        className: "muted small",
+        textContent: `條件：5 日跌幅 ≥ 2 個 5 日合理波動。2021 起每 5 個交易日的名單：5 日平均超額 ${signedPct(vv["平均超額"])}、命中率 ${pct(vv["命中率"])}、`
+          + `可行機率 ${pct(vv["可行機率"])}、扣股票期貨成本 0.3% 後 ${signedPct(vv["扣成本 0.3%"])}；平常股票 5 日跑贏加權指數的比例約 ${pct(rb.base)}。`
+          + "模型挑的和全部短期大跌股差不多，效果主要來自「大跌後短期反彈」本身。",
+      })]));
+  }
   // 每檔股票
   const rows = r.stocks.map((x) => {
     const since = x.since ? `${x.since.type} ${x.since.date}（${signedPct(x.since.change)}）` : "—";

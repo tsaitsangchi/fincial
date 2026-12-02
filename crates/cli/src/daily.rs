@@ -175,6 +175,10 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         // 拐點燈號（價量、乖離、波動三模組與預警；結果寫入 data/turning_points.json，預警機率納入預測對帳）
         let out = dir.join(format!("turning_points_{today}.txt"));
         step(&mut log, "拐點燈號", python(py, "ml/turning_points.py", &opts.db), Some(&out));
+        // 不花錢轉折五項的模型（短期反彈）：每 30 天重建資料、重新訓練（--if-stale）
+        let mut cmd = python(py, "ml/free_turning.py", &opts.db);
+        cmd.arg("--if-stale");
+        step(&mut log, "短期反彈模型（每月重訓）", cmd, None);
         // 個股拐點燈號與名單（價量型態模型；data/stock_turning.json）
         let out = dir.join(format!("stock_turning_{today}.txt"));
         step(&mut log, "個股拐點燈號", python(py, "ml/stock_turning.py", &opts.db), Some(&out));

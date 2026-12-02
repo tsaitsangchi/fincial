@@ -28,6 +28,8 @@ import turning_points as tp  # noqa: E402
 OUT = Path("data/stock_turning.json")
 TRAIN_FROM, SPLIT = pd.Timestamp("2016-01-01"), pd.Timestamp("2021-01-01")
 H, TOP, COST = 20, 10, 0.003
+KIND_REBOUND = "個股 5 日跑贏加權指數（短期反彈名單）"
+FREE = Path("data/free_turning.json")
 KIND_LOW, KIND_HIGH = "個股 20 日跑贏加權指數（拐點低檔名單）", "個股 20 日跑贏加權指數（拐點高檔名單）"
 
 
@@ -68,7 +70,10 @@ def frames(con, ids: list[str]) -> tuple[pd.DataFrame, dict]:
         x["pos"], x["conf"], x["stock_id"], x["state"] = lab["pos"], lab["conf"], sid, state
         rows.append(x[x.index >= TRAIN_FROM])
         lastp = pts[-1] if pts else None
-        latest[sid] = {"state": int(state[-1]), "threshold": float(th.iloc[-1]), "z20": float(d["z20"].iloc[-1]),
+        last_row = d.iloc[-1]
+        latest[sid] = {"short": {k: float(last_row[k]) for k in ("z5", "volreg", "vr5_20", "f_hold", "f_shrinkbreak", "dd60s", "gap20", "newlow")}
+                       | {"z1": float(c.pct_change().iloc[-1] / last_row["sig"]) if last_row["sig"] > 0 else 0.0},
+                       "state": int(state[-1]), "threshold": float(th.iloc[-1]), "z20": float(d["z20"].iloc[-1]),
                        "move20": float(d["sig"].iloc[-1] * np.sqrt(20)),
                        "flags": [tp.FLAG_NAMES[k] for k in tp.FLAG_NAMES if d[k].iloc[-1] > 0],
                        "since": None if lastp is None else {"type": "低點" if lastp[0] == "L" else "高點", "date": str(lastp[1].date()),
@@ -112,6 +117,42 @@ def taiex_open_tr(con) -> pd.Series:
     s = (tri * px["open"] / px["close"]).dropna()
     s.index = pd.to_datetime(s.index)
     return s
+
+
+def short_rebound(latest: dict, universe, names: dict, last: pd.Timestamp) -> dict:
+    """短期反彈名單：今天 5 日跌幅 ≥ 2 個合理波動的股票，用 ml/free_turning.py 存下的模型排序（事先設定 free_turning_v1.md 第 4 項）。"""
+    if not FREE.exists():
+        return {}
+    rep = json.loads(FREE.read_text())["第 4 項"]
+    spec = rep.get("上線模型")
+    if not spec:
+        return {}
+    con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+    tx = pd.read_sql("SELECT date, close, volume FROM daily_bars WHERE stock_id = 'TAIEX' AND volume > 0 ORDER BY date", con,
+                     parse_dates=["date"]).set_index("date")
+    con.close()
+    ti = tp.indicators(tx)
+    vol20 = tx["close"].pct_change().rolling(20).std()
+    hv = float((vol20.iloc[-1250:-1] < vol20.iloc[-1]).mean() >= 0.8)
+    today = {s_: latest[s_]["short"] for s_ in universe if s_ in latest and "short" in latest[s_]}
+    b20 = float(np.mean([v["gap20"] > 0 for v in today.values()]))
+    bnl = float(np.mean([v["newlow"] > 0 for v in today.values()]))
+    mkt = {"m_z5": float(ti["z5"].iloc[-1]), "m_volreg": float(ti["volreg"].iloc[-1]), "m_hv": hv, "b20": b20, "bnl": bnl}
+    items = []
+    for s_, v in today.items():
+        if v["z5"] > -2:
+            continue
+        row = {**v, **mkt}
+        z = (np.array([row[f] for f in spec["features"]]) - np.array(spec["mean"])) / np.array(spec["std"])
+        p = float(1 / (1 + np.exp(-(np.nan_to_num(z) @ np.array(spec["coef"]) + spec["intercept"]))))
+        items.append({"stock_id": s_, "name": names.get(s_, ""), "p": p, "z5": v["z5"]})
+    items.sort(key=lambda x: -x["p"])
+    lst = rep["短期反彈名單"]
+    dm = Path("data/stock_direction_model.json")
+    base5 = json.loads(dm.read_text()).get("horizons", {}).get("5", {}).get("base", 0.466) if dm.exists() else 0.466  # 一般股票 5 日跑贏的比例
+    return {"as_of": str(last.date()), "candidates": len(items), "list": items[:TOP], "adopted": bool(rep.get("採用")),
+            "hit_rate": lst["命中率"], "base": base5, "candidate_base": spec["base"], "validation": {k: lst[k] for k in ("期數", "平均超額", "樣本其他平均", "命中率", "可行機率", "扣成本 0.3%")},
+            "all_candidates_excess": rep["大跌後 5 日平均超額（全部）"], "auc": rep["AUC"]}
 
 
 def main() -> None:
@@ -208,6 +249,7 @@ def main() -> None:
         col = color(info.get("state", 1), pt.loc[s_, "p_low"] >= live["q90_low"], pt.loc[s_, "p_high"] >= live["q90_high"])
         stocks.append({"stock_id": s_, "name": names.get(s_, ""), "light": col, "p_low": float(pt.loc[s_, "p_low"]),
                        "p_high": float(pt.loc[s_, "p_high"]), **info})
+    rebound = short_rebound(latest, pt.index, names, last)
     order = {"藍燈": 0, "黃燈": 1, "紅燈": 2, "綠燈": 3}
     stocks.sort(key=lambda x: (order[x["light"]], -max(x["p_low"], x["p_high"])))
     counts = {k: sum(x["light"] == k for x in stocks) for k in order}
@@ -215,7 +257,7 @@ def main() -> None:
            "base": {"低檔區": float((labeled["pos"] <= 0.2).mean()), "高檔區": float((labeled["pos"] >= 0.8).mean())},
            "threshold": {"低檔": live["q90_low"], "高檔": live["q90_high"]},
            "low": [item(s, "p_low") for s in low], "high": [item(s, "p_high") for s in high], "validation": val,
-           "stocks": stocks, "counts": counts, "light_validation": lv}
+           "stocks": stocks, "counts": counts, "light_validation": lv, "rebound": rebound}
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))
 
     # 預測對帳：成立的名單，機率 = 2021 起的命中率
@@ -224,6 +266,8 @@ def main() -> None:
         rows += [(str(last.date()), KIND_LOW, s, H, val["低檔區名單"]["命中率"], base_beat) for s in low]
     if val["高檔區名單"]["成立"]:
         rows += [(str(last.date()), KIND_HIGH, s, H, 1 - val["高檔區名單"]["命中率"], base_beat) for s in high]
+    if rebound.get("adopted"):  # 短期反彈名單（不花錢五項的第 4 項）：機率 = 2021 起的命中率
+        rows += [(str(last.date()), KIND_REBOUND, x["stock_id"], 5, rebound["hit_rate"], rebound["base"]) for x in rebound["list"]]
     if rows:
         w = sqlite3.connect(s1.DB, timeout=120)
         pl.record_rows(w, rows)
