@@ -183,6 +183,28 @@ function myHoldingsCard(stl) {
   ]);
 }
 
+// 個股燈號對照（觀察的股票＋自選清單）：代號 → 燈號資料；side（看多／看空）有給時，另外標出和模型一不一致
+const lightMap = (stl) => new Map([...(stl?.stocks ?? []), ...(stl?.watch ?? [])].map((x) => [x.stock_id, x]));
+// 方向型權證和燈號一不一致的白話說明
+function lightAgree(top, lights) {
+  const count = (side) => {
+    const xs = top.filter((c) => c.side === side && lights.get(c.stock_id));
+    return [xs.filter((c) => (lights.get(c.stock_id).state > 0) === (side === "看多")).length, xs.length];
+  };
+  const [ua, un] = count("看多");
+  const [da, dn] = count("看空");
+  if (!un && !dn) return "";
+  return `和個股燈號比：看好的 ${un} 檔中 ${ua} 檔一致、不看好的 ${dn} 檔中 ${da} 檔一致。`
+    + "一致不代表比較準：檢驗過，燈號的資訊已經包含在方向模型裡；不一致代表兩邊意見不同，可以自己多留意。";
+}
+
+function lightText(x, side) {
+  if (!x) return "—";
+  const trend = x.state > 0 ? "上漲趨勢" : "下跌趨勢";
+  if (!side) return `${x.light}（${trend}）`;
+  return `${x.light}・${trend}（${(x.state > 0) === (side === "看多") ? "一致" : "不一致"}）`;
+}
+
 const turnNote = (lv) => "確認轉向 = 從最低點漲回（或從最高點跌回）超過這檔股票的轉向門檻。"
   + (lv?.["多頭比空頭"] ? `過去檢驗過，上漲趨勢的股票之後一個月平均比下跌趨勢的${moreLess(lv["多頭比空頭"]["平均差"])}。` : "");
 const nearNote = (lv) => "這只是整理現在的價格，不是預測：真的漲到（或跌到）那個價位，燈號才會轉向。"
@@ -827,13 +849,14 @@ function warrantPaperCard(p, horizon) {
 }
 
 // 方向型權證：依個股方向模型看多買認購、看空買認售（每檔標的一檔權證）
-function directionalCard(d, paper, horizon) {
+function directionalCard(d, paper, horizon, lights = new Map()) {
   const card = document.createElement("div");
   card.className = "card";
   const h = document.createElement("h2");
   h.textContent = `方向型權證：看好的買認購、不看好的買認售（各前 5 名；放 ${horizon} 個交易日）`;
   const rows = d.top.map((c, k) => [
     [String(k + 1), "num"], [`${c.stock_id} ${c.stock_name}`], [c.side === "看多" ? "看好" : c.side === "看空" ? "不看好" : c.side],
+    [lightText(lights.get(c.stock_id), c.side)],
     [pct(c.p_dir), "num"], [c.excess == null ? "—" : signedPct(c.excess), "num"],
     [`${c.leg.code} ${c.leg.name}`], [c.leg.ask.toFixed(2), "num"], [pct(c.leg.iv_ask), "num"], [pct(c.pred_vol), "num"],
     [Math.round(c.leg.volume).toLocaleString("zh-TW"), "num"],
@@ -842,7 +865,7 @@ function directionalCard(d, paper, horizon) {
     [c.expiry ? String(c.expiry.days) : "—", "num"], [c.expiry ? pct(c.expiry.vol) : "—", "num"],
     [c.expiry ? `${pct(c.expiry.feasibility)}／${signedPct(c.expiry.mean)}／${signedPct(c.expiry.median)}／${pct(c.expiry.p_win)}` : "—", "num"],
   ]);
-  card.append(h, simpleTable([["#", "num"], ["股票"], ["方向"], ["方向猜對的機會", "num"], ["預期比大盤（一個月）", "num"], ["權證"], ["買進價（賣價）", "num"],
+  card.append(h, simpleTable([["#", "num"], ["股票"], ["方向"], ["燈號（和模型比）"], ["方向猜對的機會", "num"], ["預期比大盤（一個月）", "num"], ["權證"], ["買進價（賣價）", "num"],
     ["價格裡的漲跌幅度（一年）", "num"], ["模型預估的漲跌幅度（一年）", "num"], ["當天成交（張）", "num"], ["掛買／掛賣（張）", "num"], ["可行機率", "num"],
     ["單次賺錢的機會", "num"], ["平均報酬", "num"], ["離到期還有幾個交易日", "num"], ["到期前預估的漲跌幅度（一年）", "num"],
     ["放到到期：可行機率／平均／中間值／賺錢機會", "num"]], rows));
@@ -850,6 +873,7 @@ function directionalCard(d, paper, horizon) {
     "「可行機率、單次賺錢的機會、平均報酬」是放 20 個交易日後賣掉的結果；最後一欄是一直放到到期：大多數時候會虧（賺錢的機會常常只有 2–3 成），"
       + "平均報酬靠少數大漲撐起來，數字很不穩定。",
     "權證價格裡的漲跌幅度比模型預估的大，代表權證偏貴。",
+    lightAgree(d.top, lights),
     d.bullish == null ? "" : `今天有權證的 ${d.stocks} 檔股票中，模型看好 ${d.bullish} 檔、不看好 ${d.bearish} 檔（不猜大盤方向）。`
       + "認售權證通常比認購貴，所以不看好那邊的可行機率通常比較低。",
     d.note ?? "",
@@ -866,7 +890,8 @@ function directionalCard(d, paper, horizon) {
 }
 
 async function loadWarrants() {
-  const r = await invoke("warrants");
+  const [r, stl] = await Promise.all([invoke("warrants"), invoke("stock_turning").catch(() => ({}))]);
+  const lights = lightMap(stl);
   $("warrants-asof").textContent = r.as_of
     ? `報價日期 ${r.as_of}；比較了 ${r.stocks} 檔股票的 ${r.pairs.toLocaleString("zh-TW")} 種組合（權證 ${r.candidates.toLocaleString("zh-TW")} 檔）；假設買進後放 ${r.horizon} 個交易日`
     : "";
@@ -884,7 +909,7 @@ async function loadWarrants() {
         + "同時買認購和認售，平均是虧的。",
     }));
   }
-  if (r.directional?.top?.length) cards.push(directionalCard(r.directional, r.directional_paper, r.horizon));
+  if (r.directional?.top?.length) cards.push(directionalCard(r.directional, r.directional_paper, r.horizon, lights));
   cards.push(warrantPaperCard(r.paper, r.horizon));
   if (r.groups?.length) {
     const card = document.createElement("div");
@@ -1137,16 +1162,18 @@ async function loadSummary() {
         [`${s.long.length}／${s.short.length}`, "num"]]))]));
   }
   const dir = w.directional?.top ?? [];
+  const lights = lightMap(stl);
   if (dir.length || w.top?.length) {
     const rows = [
-      ...dir.filter((c) => c.side === "看多").slice(0, 3).map((c) => [["方向型・看好"], [`${c.stock_id} ${c.stock_name}`], [`${c.leg.code} ${c.leg.name}`],
+      ...dir.filter((c) => c.side === "看多").slice(0, 3).map((c) => [["方向型・看好"], [`${c.stock_id} ${c.stock_name}`], [lightText(lights.get(c.stock_id), c.side)], [`${c.leg.code} ${c.leg.name}`],
         [pct(c.feasibility), "num"], [signedPct(c.mean), "num"]]),
-      ...dir.filter((c) => c.side === "看空").slice(0, 3).map((c) => [["方向型・不看好"], [`${c.stock_id} ${c.stock_name}`], [`${c.leg.code} ${c.leg.name}`],
+      ...dir.filter((c) => c.side === "看空").slice(0, 3).map((c) => [["方向型・不看好"], [`${c.stock_id} ${c.stock_name}`], [lightText(lights.get(c.stock_id), c.side)], [`${c.leg.code} ${c.leg.name}`],
         [pct(c.feasibility), "num"], [signedPct(c.mean), "num"]]),
-      ...(w.top ?? []).slice(0, 3).map((c) => [["跨式"], [`${c.stock_id} ${c.stock_name}`], [c.legs.map((x) => x.code).join("＋")],
+      ...(w.top ?? []).slice(0, 3).map((c) => [["跨式"], [`${c.stock_id} ${c.stock_name}`], [lightText(lights.get(c.stock_id))], [c.legs.map((x) => x.code).join("＋")],
         [pct(c.feasibility), "num"], [signedPct(c.mean), "num"]]),
     ];
-    cards.push(summaryCard(`權證（放 ${w.horizon ?? 20} 個交易日）`, [simpleTable([["類型"], ["股票"], ["權證"], ["可行機率", "num"], ["平均報酬", "num"]], rows)]));
+    cards.push(summaryCard(`權證（放 ${w.horizon ?? 20} 個交易日）`, [simpleTable([["類型"], ["股票"], ["燈號"], ["權證"], ["可行機率", "num"], ["平均報酬", "num"]], rows),
+      Object.assign(document.createElement("p"), { className: "muted small", textContent: lightAgree([...dir.filter((c) => c.side === "看多").slice(0, 3), ...dir.filter((c) => c.side === "看空").slice(0, 3)], lights) })]));
   }
   if (rv?.items?.length) {
     const counts = {};
