@@ -429,8 +429,8 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
               f"成交 {c['leg']['volume']:.0f} 張）")
     return {"base_beat": base, "stocks": len(best), "bullish": sum(c["side"] == "看多" for c in best),
             "bearish": sum(c["side"] == "看空" for c in best), "top": top,
-            "note": "依個股方向模型（跑贏大盤機率；2023 起 AUC 0.54）看多買認購、看空買認售；股價分布另加同機率組一個月的平均超額報酬；"
-                    "可行機率已納入超額報酬估計的誤差；不押大盤方向；發行商隱含波動率假設不變；不計手續費。"}
+            "note": "做法：模型看好的股票買認購、不看好的買認售；股價的漲跌用過去同樣機率的股票一個月的平均表現推算（已考慮這個平均本身的誤差）。"
+                    "不猜大盤方向；假設權證的貴度不變；機率沒算手續費。"}
 
 
 def dir_paper_update(db, qd: str, q: dict, spot: dict, top: list[dict]) -> str:
@@ -634,9 +634,9 @@ def score(con, w, spot, vol, quote_date, stock_names) -> dict:
 
     # 依預測波動分組：高風險（預測波動最高的 10 檔，與「今日風險」頁相同）是否比較適合做跨式
     ranked_vol = sorted(vol, key=lambda s: -vol[s])
-    tier = {s: ("高風險前 10" if k < 10 else "預測波動第 11–30" if k < 30 else "其他") for k, s in enumerate(ranked_vol)}
+    tier = {s: ("最會漲跌的前 10 檔" if k < 10 else "第 11–30 名" if k < 30 else "其他") for k, s in enumerate(ranked_vol)}
     groups = []
-    for name in ("高風險前 10", "預測波動第 11–30", "其他"):
+    for name in ("最會漲跌的前 10 檔", "第 11–30 名", "其他"):
         xs = [b for b in best if tier.get(b["stock_id"]) == name]
         if not xs:
             continue
@@ -678,8 +678,8 @@ def score(con, w, spot, vol, quote_date, stock_names) -> dict:
 
     out = {"as_of": quote_date and f"{quote_date[:4]}-{quote_date[4:6]}-{quote_date[6:]}", "horizon": H,
            "candidates": int(len(w)), "stocks": len(best), "pairs": int(sum(b["pairs"] for b in best)),
-           "note": "權證沒有免費的歷史報價，機率為模型推算：標的漲跌取歷史上預測波動相近的個股日（平均報酬調成 0，不押方向），"
-                   "發行商隱含波動率假設不變；張數比讓 Delta 中性（不押方向）；不計手續費。",
+           "note": "權證沒有免費的歷史價格，這頁的機率是模型推算的：股價的漲跌用過去「漲跌幅度相近」的股票來模擬（不猜方向），"
+                   "假設權證的貴度不變；兩邊張數配好、不押方向；機率沒算手續費。",
            "groups": groups, "top": [item(b) for b in best[:TOP]], "all": [item(b) for b in best]}
     print(f"候選 {len(w):,} 檔、{len(best)} 檔標的、配對 {out['pairs']:,} 個；前 {TOP}：")
     for c in out["top"]:

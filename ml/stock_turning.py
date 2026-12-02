@@ -71,13 +71,28 @@ def frames(con, ids: list[str]) -> tuple[pd.DataFrame, dict]:
         rows.append(x[x.index >= TRAIN_FROM])
         lastp = pts[-1] if pts else None
         last_row = d.iloc[-1]
+        # 頁面上的「現在的位置」：價格換算成還原股價（以最新實際收盤為準），和大盤燈號用同樣的句子
+        raw_close = con.execute("SELECT close FROM daily_bars WHERE stock_id = ? AND date = ?",
+                                (sid, str(c.index[-1].date()))).fetchone()
+        scale = float(raw_close[0]) / float(c.iloc[-1]) if raw_close and raw_close[0] else None
+        position = None
+        if lastp is not None and scale:
+            after = c[c.index > lastp[1]]
+            if lastp[0] == "H":  # 下跌波段：之後的最低點；漲回 門檻 才確認轉成上漲
+                ext_d, ext_v, confirm = after.idxmin(), after.min(), after.min() * (1 + th.iloc[-1])
+            else:  # 上漲波段：之後的最高點；跌回 門檻 才確認轉成下跌
+                ext_d, ext_v, confirm = after.idxmax(), after.max(), after.max() * (1 - th.iloc[-1])
+            position = {"from_high": lastp[0] == "H", "pivot_date": str(lastp[1].date()), "pivot_price": float(lastp[2] * scale),
+                        "ext_date": str(ext_d.date()), "ext_price": float(ext_v * scale), "latest": float(raw_close[0]),
+                        "confirm": float(confirm * scale)}
         latest[sid] = {"short": {k: float(last_row[k]) for k in ("z5", "volreg", "vr5_20", "f_hold", "f_shrinkbreak", "dd60s", "gap20", "newlow")}
                        | {"z1": float(c.pct_change().iloc[-1] / last_row["sig"]) if last_row["sig"] > 0 else 0.0},
                        "state": int(state[-1]), "threshold": float(th.iloc[-1]), "z20": float(d["z20"].iloc[-1]),
                        "move20": float(d["sig"].iloc[-1] * np.sqrt(20)),
                        "flags": [tp.FLAG_NAMES[k] for k in tp.FLAG_NAMES if d[k].iloc[-1] > 0],
                        "since": None if lastp is None else {"type": "低點" if lastp[0] == "L" else "高點", "date": str(lastp[1].date()),
-                                                             "confirmed": str(lastp[3].date()), "change": float(c.iloc[-1] / lastp[2] - 1)}}
+                                                             "confirmed": str(lastp[3].date()), "change": float(c.iloc[-1] / lastp[2] - 1)},
+                       "position": position}
     return pd.concat(rows), latest
 
 

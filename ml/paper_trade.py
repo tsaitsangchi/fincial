@@ -436,7 +436,7 @@ def retirement(con, ev: dict) -> dict:
                 retired, since = False, today
         con.execute("INSERT OR REPLACE INTO paper_status VALUES (?, ?, ?)", (k, int(retired), since))
         out[k] = {"retired": retired, "since": since,
-                  "reason": f"紙上交易 {n} 期、可行機率 {f:.0%}（< 30% 汰換，≥ 50% 恢復）" if retired and f is not None else None}
+                  "reason": f"紙上交易 {n} 次、可行機率 {f:.0%}（低於 30% 淘汰，回到 50% 以上才恢復）" if retired and f is not None else None}
     con.commit()
     return out
 

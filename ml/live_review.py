@@ -134,11 +134,12 @@ def ledger_items(con, cal: list[str], pos: dict[str, int]) -> list[dict]:
             mp, ar, mb = float(res["p"].mean()), float(res["outcome"].mean()), float(res["base"].mean())
             item.update({"mean_p": mp, "actual_rate": ar, "base": None if math.isnan(mb) else mb})
             if typ == "market":
-                item["compare"] = f"預測平均 {mp:.0%}，實際 {ar:.0%}" + ("" if math.isnan(mb) else f"（平常 {mb:.0%}）")
+                item["compare"] = f"平均說 {mp:.0%}，實際發生 {ar:.0%}" + ("" if math.isnan(mb) else f"（平常 {mb:.0%}）")
             elif typ == "spread" and item["actual"] is not None:
-                item["compare"] = f"機率高的一半比低的一半多 {item['actual'] * 100:+.0f} 個百分點發生（模型說 {item['expected'] * 100:+.0f}）"
+                item["compare"] = (f"看好的一半，實際發生的比例比另一半{'高' if item['actual'] >= 0 else '低'} {abs(item['actual']) * 100:.0f} 個百分點"
+                                   f"（模型說高 {item['expected'] * 100:.0f} 個百分點）")
             elif typ == "one" and not math.isnan(mb):
-                item["compare"] = f"實際 {ar:.0%}（平常 {mb:.0%}，模型說 {mp:.0%}）"
+                item["compare"] = f"實際發生 {ar:.0%}（平常 {mb:.0%}，模型說 {mp:.0%}）"
         item["idle_days"] = latest - pos[days[-1]]
         if item["idle_days"] > 5 and item["status"].startswith("累積中"):
             # 名單或模型更換（例如「跑贏大盤」改成「跑贏加權指數」）、或只在特定情況才有的預測（例如高波動時期的反彈名單）
@@ -157,7 +158,7 @@ def stock_light_item(con, cal: list[str], pos: dict[str, int]) -> dict:
     if STOCK_TURNING_FILE.exists():
         lv = json.loads(STOCK_TURNING_FILE.read_text()).get("light_validation", {}).get("多頭比空頭", {})
         expected = lv.get("平均差")
-    item = {"group": "燈號", "name": "個股燈號：多頭比空頭（20 日超額）", "type": "light", "horizon": LIGHT_H,
+    item = {"group": "燈號", "name": "個股燈號：上漲趨勢比下跌趨勢（之後一個月）", "type": "light", "horizon": LIGHT_H,
             "expected_backtest": expected, **judge(np.array([]), 0.0)}
     lg = pd.read_sql("SELECT date, id, state FROM light_log WHERE id != 'TAIEX'", con)
     lg = lg[lg["date"].isin(pos)]
@@ -181,8 +182,8 @@ def stock_light_item(con, cal: list[str], pos: dict[str, int]) -> dict:
     x = np.array([np.mean([stats[d] for d in q if d in stats]) for q in done])
     e = float(expected) if expected is not None else 0.0
     item.update({"first": days[0], "resolved": len(stats), "pending": len(days) - len(stats), "overdue": 0, **judge(x, e)})
-    item["compare"] = (f"多頭比空頭 {item['actual']:+.2%}（回測 {e:+.2%}）" if item["actual"] is not None
-                       else f"已記錄 {len(days)} 天，第一批 {LIGHT_H} 日後對帳（回測 {e:+.2%}）")
+    item["compare"] = (f"上漲趨勢的股票比下跌趨勢的{'多' if item['actual'] >= 0 else '少'}賺 {abs(item['actual']):.2%}（過去平均多 {e:.2%}）"
+                       if item["actual"] is not None else f"已記錄 {len(days)} 天，第一批 {LIGHT_H} 個交易日後對答案（過去平均多 {e:.2%}）")
     if item["periods"] < MIN_JUDGE:
         item["ready_by"] = eta(days[0], MIN_JUDGE * LIGHT_H + 1)
     return item
@@ -208,7 +209,7 @@ def market_light(con, cal: list[str], pos: dict[str, int]) -> dict:
             bench.append(b)
     switches = sum(1 for a, b in zip(hist, hist[1:]) if a != b)
     out = {"days": len(follow), "first": lg["date"].iloc[0], "light_today": lg["light"].iloc[-1], "holding_today": lg["holding"].iloc[-1],
-           "switches": switches, "note": "只描述，不下判定：燈號一年只切換幾次，要好幾年才能判斷（歷史回測見拐點燈號頁）"}
+           "switches": switches, "note": "燈號一年只換幾次，要好幾年才看得出好壞，這裡只記錄。"}
     if follow:
         out.update({"follow": float(np.prod(1 + np.array(follow)) - 1), "hold_0050": float(np.prod(1 + np.array(bench)) - 1)})
     return out
@@ -230,7 +231,7 @@ def paper_items(con) -> list[dict]:
                 "history_feasibility": meta.get("history_feasibility"), "retired": bool(meta.get("retired"))}
         h = hold.get(k)
         if k == "B":
-            item["note"] = "只在大盤高波動時期才有名單"
+            item["note"] = "只在大盤特別會漲跌的時期才有名單"
         elif n < 12 and k in first and h:
             item["ready_by"] = eta(first[k], 12 * (21 if h >= 12 else h))  # 每月換股的策略一期約 21 個交易日
         out.append(item)

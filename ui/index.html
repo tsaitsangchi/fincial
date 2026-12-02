@@ -30,7 +30,7 @@
       <button role="tab" data-tab="advice" aria-selected="false">操作建議</button>
       <button role="tab" data-tab="stocklights" aria-selected="false">個股燈號</button>
       <button role="tab" data-tab="warrants" aria-selected="false">權證組合</button>
-      <button role="tab" data-tab="eval" aria-selected="false">紙上交易評估</button>
+      <button role="tab" data-tab="eval" aria-selected="false">風險預測對帳</button>
     </nav>
   </header>
 
@@ -41,7 +41,7 @@
       <div class="card">
         <h2>今日重點</h2>
         <p class="muted small" id="summary-asof"></p>
-        <p class="muted small">只列數字：大盤機率、個股方向、可行機率最高的策略、權證。細節與說明在各分頁。模型算出的機率，不是投資建議。</p>
+        <p class="muted small">每天收盤後更新，細節在各分頁。這些都是模型算出來的機率，不是投資建議。</p>
       </div>
       <div id="summary-list"><p class="muted">載入中…</p></div>
     </section>
@@ -53,21 +53,21 @@
           <span id="state" class="badge">—</span>
         </div>
         <div class="metrics">
-          <div><span class="label">預測未來 20 日波動</span><span id="m-vol" class="value">—</span><span id="m-past" class="hint"></span></div>
-          <div><span class="label">10 日大漲 &gt; +3% 機率</span><span id="m-up" class="value">—</span><span class="hint">歷史平均約 22%</span></div>
-          <div><span class="label">10 日大跌 &lt; −5% 機率</span><span id="m-down" class="value">—</span><span class="hint">未通過驗證，只作參考</span></div>
-          <div><span class="label">維持 15% 波動的持股比例</span><span id="m-exp" class="value">—</span><span class="hint">風險控制用，不會提高報酬</span></div>
+          <div><span class="label">未來一個月，大盤大約上下（模型預估）</span><span id="m-vol" class="value">—</span><span id="m-past" class="hint"></span></div>
+          <div><span class="label">兩週內大漲超過 3% 的機會</span><span id="m-up" class="value">—</span><span class="hint">平常約 22%</span></div>
+          <div><span class="label">兩週內大跌超過 5% 的機會</span><span id="m-down" class="value">—</span><span class="hint">沒有通過驗證，僅供參考</span></div>
+          <div><span class="label">想讓風險和平常差不多，股票可放</span><span id="m-exp" class="value">—</span><span class="hint">其餘放現金；只控制風險，不會提高報酬</span></div>
         </div>
       </div>
 
       <div class="grid2">
         <div class="card">
-          <h2>高風險 10 檔 <span class="muted small">容易暴漲暴跌：部位要小、避免放空</span></h2>
-          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">收盤價</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="high"></tbody></table>
+          <h2>最會漲跌的 10 檔 <span class="muted small">容易暴漲暴跌：買少一點、不要放空</span></h2>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">收盤價</th><th class="num">一個月約上下</th><th class="num">暴漲暴跌機會</th></tr></thead><tbody id="high"></tbody></table>
         </div>
         <div class="card">
-          <h2>低風險 10 檔</h2>
-          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">收盤價</th><th class="num">預測波動</th><th class="num">極端漲跌</th></tr></thead><tbody id="low"></tbody></table>
+          <h2>最穩的 10 檔</h2>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">收盤價</th><th class="num">一個月約上下</th><th class="num">暴漲暴跌機會</th></tr></thead><tbody id="low"></tbody></table>
         </div>
       </div>
 
@@ -76,9 +76,10 @@
           <h2>查詢個股</h2>
           <input id="search" type="search" placeholder="代號或名稱，例如 2330 或 台積電" autocomplete="off">
         </div>
-        <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">收盤價</th><th class="num">預測波動</th><th class="num">極端漲跌</th><th class="num" title="描述用，不是買賣訊號">RSI 6</th><th class="num" title="描述用，不是買賣訊號">RSI 12</th></tr></thead><tbody id="found"></tbody></table>
-        <p class="muted small">極端漲跌 = 未來 20 日超額報酬落在前後 10%（基準 10%）；高風險股大漲與大跌的機率都高，不代表方向。</p>
-        <p class="muted small">RSI（6、12 日，含息還原價）只作描述，<strong>不是買賣訊號</strong>。已檢驗：大盤 2003–2022 年 RSI 超買或超賣之後，5／20／40 日報酬沒有顯著差異；個股 2012–2022 年 RSI 與未來超額報酬的相關都很弱（IC &lt; 0.035），扣除交易成本後沒有用。</p>
+        <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="industry">產業</th><th class="num">收盤價</th><th class="num">一個月約上下</th><th class="num">暴漲暴跌機會</th><th class="num" title="只是描述，不是買賣訊號">RSI 6</th><th class="num" title="只是描述，不是買賣訊號">RSI 12</th></tr></thead><tbody id="found"></tbody></table>
+        <p class="muted small">「一個月約上下 X%」：大約三分之二的時候，這檔股票一個月的漲跌會在這個範圍內。</p>
+        <p class="muted small">「暴漲暴跌機會」：未來一個月，漲跌幅排在所有股票最前面或最後面的機會（平常約 10%）。這個數字高，只代表會大漲或大跌，不代表方向。</p>
+        <p class="muted small">RSI 只是描述最近漲多還是跌多，<strong>不是買賣訊號</strong>：過去檢驗過，RSI 很高或很低之後，大盤和個股的漲跌都沒有明顯不同。</p>
       </div>
     </section>
 
@@ -86,15 +87,15 @@
       <div class="card">
         <h2>輸入持股</h2>
         <form id="hold-form" class="hold-form" onsubmit="return false">
-          <label class="grow">股票代號（逗號或空白分隔）
+          <label class="grow">股票代號（用逗號或空白隔開）
             <input id="holdings" type="text" placeholder="例如 2330, 2317, 2454" autocomplete="off">
           </label>
-          <label>目標年化波動
+          <label>能接受一年上下幾 %
             <span class="with-unit"><input id="target" type="number" min="1" max="100" step="1" value="15"><span>%</span></span>
           </label>
           <button id="calc" type="button" class="primary">計算</button>
         </form>
-        <p class="muted small">本工具不預測漲跌：只依已驗證的風險預測決定「分散、權重、整體風險」。留空則以整個選股範圍示範。</p>
+        <p class="muted small">這裡不猜漲跌，只幫你分配：每檔買多少、股票總共放幾成，讓整體的漲跌在你能接受的範圍內。沒填股票時，用觀察中的股票示範。</p>
       </div>
       <div id="decision" hidden>
         <div class="card">
@@ -102,14 +103,14 @@
           <div id="warnings"></div>
         </div>
         <div class="card">
-          <h2>每檔建議權重 <span class="muted small">股票部位內；波動越高權重越低，預測波動 ≥ 80% 上限減半</span></h2>
-          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="num">收盤價</th><th>權重</th><th class="num">預測波動</th><th class="num">極端漲跌</th><th></th></tr></thead><tbody id="positions"></tbody></table>
+          <h2>每檔建議比例 <span class="muted small">在股票部位裡；越會漲跌的股票比例越低，特別會漲跌的上限再減半</span></h2>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="num">收盤價</th><th>比例</th><th class="num">一個月約上下</th><th class="num">暴漲暴跌機會</th><th></th></tr></thead><tbody id="positions"></tbody></table>
           <p id="missing" class="muted small"></p>
         </div>
         <div class="card" id="hedges-card" hidden>
-          <h2>反向／槓桿 ETF <span class="muted small">不放進權重；本工具不建議避險比例（那等於預測方向）</span></h2>
-          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>類型</th><th class="num">收盤價</th><th class="num">近 60 日波動</th><th class="num">與股票部位相關</th><th class="num">β</th></tr></thead><tbody id="hedges"></tbody></table>
-          <p class="muted small">β：股票部位漲跌 1% 時，它約變動 β%；反向 ETF 的 β 為負，可降低整體波動。反向與槓桿 ETF 每日重設，持有超過一天後報酬會偏離指數倍數，盤勢震盪時偏離更大，較適合短期避險。</p>
+          <h2>反向／槓桿 ETF <span class="muted small">不算進比例；要不要避險、避多少等於在猜方向，這裡不建議</span></h2>
+          <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th>類型</th><th class="num">收盤價</th><th class="num">一個月約上下</th><th class="num">和你的股票同漲同跌的程度</th><th class="num">漲跌倍數</th></tr></thead><tbody id="hedges"></tbody></table>
+          <p class="muted small">漲跌倍數：你的股票漲跌 1% 時，它大約漲跌幾 %；負數代表方向相反，可以抵銷一部分漲跌。反向和槓桿 ETF 每天重新計算，放久了會和指數的倍數越差越多，盤勢上下震盪時更明顯，比較適合短期使用。</p>
         </div>
       </div>
     </section>
@@ -118,43 +119,43 @@
       <div class="card">
         <h2>操作建議（紙上交易名單）</h2>
         <p class="muted small" id="advice-asof"></p>
-        <p class="muted small">各策略規則在建立後固定，每天收盤後依規則產生名單：t 日收盤後產生、t+1 日開盤進場，以股票期貨執行（每口 2,000 股）。
-          「歷史可行機率」是建立前的回測，只供參考；紙上交易累積 10 期以上的結果才是確認。這不是投資建議，請自行評估資金與風險。</p>
+        <p class="muted small">每個策略的規則定好後就不再改。每天收盤後照規則產生名單，假設隔天開盤用股票期貨（每口 2,000 股）買進或放空。
+          「建立前的回測」是用過去資料算的，只供參考；要等紙上交易累積 10 次以上的結果才算確認。這不是投資建議，請自己評估資金和風險。</p>
       </div>
       <div id="advice-list"><p class="muted">載入中…</p></div>
     </section>
 
     <section id="tab-stocklights" class="tab" hidden>
       <div class="card">
-        <h2>個股拐點燈號</h2>
+        <h2>個股燈號</h2>
         <p class="muted small" id="stocklights-asof"></p>
-        <p class="muted small">每檔股票：多空狀態依自己的合理波動確認轉折（門檻 = max(10%, 2 × 20 日合理波動)）；價量型態模型判斷是否接近波段低檔或高檔。
-          綠燈 = 多頭、黃燈 = 多頭但接近高檔、紅燈 = 空頭、藍燈 = 空頭但接近低檔。下方列出各燈號的歷史檢驗：哪些有資料支持、哪些沒有。這不是投資建議。</p>
+        <p class="muted small">每檔股票依自己平常的漲跌幅度，判斷是上漲還是下跌趨勢：越會漲跌的股票，要漲跌更多才算轉向（至少 10%）。
+          綠燈 = 上漲趨勢、黃燈 = 上漲但接近高點、紅燈 = 下跌趨勢、藍燈 = 下跌但接近低點。下面寫了哪些燈號過去有用、哪些沒用。這不是投資建議。</p>
       </div>
       <div id="stocklights-list"><p class="muted">載入中…</p></div>
     </section>
 
     <section id="tab-warrants" class="tab" hidden>
       <div class="card">
-        <h2>權證跨式組合 前 10 名（同一標的認購＋認售，依可行機率）</h2>
+        <h2>權證：同一檔股票同時買認購和認售（跨式）的前 10 名</h2>
         <p class="muted small" id="warrants-asof"></p>
-        <p class="muted small">每天收盤後，從上市權證中，每檔標的找出最好的「認購＋認售」配對（張數比讓 Delta 中性，不押方向；只選當天成交 ≥ 10 張、最佳買賣價各掛 ≥ 10 張、價差 ≤ 5% 的權證），買進後持有 20 個交易日，依可行機率排出前 10 名。
-          可行機率 = 重複這樣交易時平均報酬大於 0 的機率；獲利機率 = 單次交易賺錢的機率。
-          權證沒有免費的歷史報價可回測，這些是模型推算：股價漲跌用風險模型的波動預測（不押方向），發行商隱含波動率假設不變。這不是投資建議。</p>
+        <p class="muted small">每天收盤後，替每檔股票找出最好的「認購＋認售」組合：兩邊張數配好，小漲小跌時盈虧互抵，不押方向。只挑當天成交至少 10 張、買賣價各掛至少 10 張、買賣價差不超過 5% 的權證，假設買進後放 20 個交易日（約一個月）。
+          可行機率 = 一直這樣做會賺錢的機率；單次賺錢的機會 = 做一次會賺錢的機率。
+          權證沒有免費的歷史價格可以回測，這些數字是用模型推算的。這不是投資建議。</p>
       </div>
       <div id="warrants-list"><p class="muted">載入中…</p></div>
     </section>
 
     <section id="tab-eval" class="tab" hidden>
       <div class="card">
-        <h2>紙上交易評估</h2>
-        <p class="muted small">每個模型版本分開計算，只用結果已經實現的預測（大盤 10 日、個股 20 日後）。</p>
+        <h2>風險預測對帳</h2>
+        <p class="muted small">風險模型每天的預測，到期後和實際結果比對：大盤看 10 個交易日後、個股看 20 個交易日後。每個模型版本分開算。</p>
         <div id="eval-list"><p class="muted">載入中…</p></div>
       </div>
     </section>
   </main>
 
-  <footer class="muted small">驗證只代表歷史上成立，不是保證。資料：FinMind；計算與 CLI（fincial）相同。</footer>
+  <footer class="muted small">驗證只代表過去有效，不保證未來。資料來源：FinMind。</footer>
   <script src="app.js"></script>
 </body>
 </html>
