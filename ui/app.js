@@ -824,63 +824,118 @@ function summaryCard(title, children) {
   return card;
 }
 
-// 拐點燈號：價量、乖離、波動三模組與預警（ml/turning_points.py）
+// 大盤燈號：用白話說明今天的判斷，並標出哪些數字有歷史驗證（ml/turning_points.py）
+const LIGHT_MEANING = {
+  綠燈: "偏多：目前算上漲趨勢",
+  黃燈: "偏多，但要小心大跌：目前算上漲趨勢，不過一個月內大跌的機會比平常高很多",
+  紅燈: "偏空：目前算下跌趨勢",
+  藍燈: "偏空，但可能大漲：目前算下跌趨勢，不過一個月內大漲的機會比平常高很多",
+};
+const RULE_PLAIN = {
+  R1: "站上 200 日平均價格就算多",
+  R2: "站上 120 日平均價格就算多",
+  R3: "從最低點反彈超過 10% 就算轉多，從最高點拉回超過 10% 就算轉空",
+  R4: "看價格和成交量的變化",
+  R4v: "看價格和成交量的變化，並扣掉正常的波動",
+  R5: "電腦學過去的價量型態",
+  R6: "價量、漲多跌多、波動三方面綜合判斷",
+};
+const mmdd = (d) => `${+d.slice(5, 7)}/${+d.slice(8, 10)}`;
+
 function turningCard(t) {
   const card = document.createElement("div");
   card.className = "card advice";
   const h = document.createElement("h2");
   const cls = { 綠燈: "Normal", 黃燈: "Elevated", 紅燈: "Extreme" }[t.light] ?? "";
-  h.append(document.createTextNode(`拐點燈號（${t.as_of}） `),
+  h.append(document.createTextNode(`大盤燈號（${t.as_of}） `),
     Object.assign(document.createElement("span"), { className: `badge ${cls}`, textContent: t.light }));
-  const pp = (k) => `${pct(t.today[k])}（平常 ${pct(t.bases[k])}）`;
-  const warnF = (k) => t.warnings?.[k] ? `；比歷史頻率準 ${pct(t.warnings[k]["可行機率"])}` : "";
-  const flags = Object.entries(t.flags ?? {}).filter(([, v]) => v).map(([k]) => k);
-  const z = t.z20;
-  const zText = Math.abs(z) < 1 ? "在合理範圍內" : Math.abs(z) < 2 ? (z > 0 ? "偏高" : "偏低") : (z > 0 ? "明顯偏高（漲太多）" : "明顯偏低（跌太多）");
-  const sw = t.swing ?? {};
-  const prev = sw["上一個 20% 轉折"];
-  const ext = sw["之後極值"];
-  const swingText = prev && ext
-    ? `${prev["日期"]} ${prev["型別"]} ${money(prev["指數"])} → ${ext["日期"]} ${prev["型別"] === "高點" ? "低點" : "高點"} ${money(ext["指數"])}`
-      + `（${signedPct(ext["指數"] / prev["指數"] - 1)}）；最新 ${money(sw["最新"])}（離${prev["型別"] === "高點" ? "低點" : "高點"} ${signedPct(sw["最新"] / ext["指數"] - 1)}）；`
-      + `${prev["型別"] === "高點" ? "漲到" : "跌到"} ${money(sw["確認反轉的價位（20%）"])} 確認反轉（20%）`
-    : "—";
+  const chance = (k) => `${pct(t.today[k])}（平常 ${pct(t.bases[k])}）`;
+  const high = (k) => t.today[k] >= 2 * t.bases[k];
+  const DN = "轉空預警（20 日內跌 ≥ 8%）", UP = "轉多預警（20 日內漲 ≥ 8%）";
+  const verified = (k) => Boolean(t.warnings?.[k]?.["通過"]);
+  const ruleName = (k) => k.replace(/^R\d+v?\s*/, "");
+  const ruleCode = (k) => k.split(" ")[0];
+
+  // 一句話
+  const bothHigh = high("轉空預警") && high("轉多預警") && verified(DN) && verified(UP);
+  const summary = `${LIGHT_MEANING[t.light] ?? t.light}。`
+    + (bothHigh ? "漲或跌的方向沒有把握；比較有把握的是：接下來一個月大漲、大跌都比平常容易發生。" : "");
+  // 接下來一個月
+  const month = `從今天起跌超過 8% 的機會 ${chance("轉空預警")}；漲超過 8% 的機會 ${chance("轉多預警")}。`
+    + (verified(DN) && verified(UP) ? "這兩個機率有歷史驗證。" : "這兩個機率沒有通過歷史驗證，僅供參考。");
+  // 正常的漲跌幅度
   const rm = t.reasonable_move ?? {};
-  const states = Object.entries(t.rule_states ?? {}).map(([k, v]) => `${k.split(" ")[0]} ${v > 0 ? "多" : "空"}`).join("、");
-  const pairs = [
-    ["燈號", `${t.light}：確認層（${t.rule}）判斷${t.base_state > 0 ? "多方" : "空方"}；`
-      + "綠燈 = 多方、黃燈 = 多方但轉空預警、紅燈 = 空方、藍燈 = 空方但轉多預警"],
-    ["預警", `20 日內跌 ≥ 8%：${pp("轉空預警")}${warnF("轉空預警（20 日內跌 ≥ 8%）")}｜20 日內漲 ≥ 8%：${pp("轉多預警")}${warnF("轉多預警（20 日內漲 ≥ 8%）")}`],
-    ["價量模組", `型態模型：低檔區 ${pp("型態低檔")}、高檔區 ${pp("型態高檔")}；今天的型態：${flags.length ? flags.join("、") : "無"}`],
-    ["乖離模組", `乖離（以合理波動計）${z >= 0 ? "+" : ""}${z.toFixed(2)}，${zText}；追多的回檔壓力 ${pp("回檔壓力")}、追空的反彈壓力 ${pp("反彈壓力")}`],
-    ["波動模組", `目前的合理波動：1 日 ±${money(rm["1 日"])} 點、5 日 ±${money(rm["5 日"])} 點、20 日 ±${money(rm["20 日"])} 點`],
-    ["三模組會議", `低檔區 ${pp("會議低檔")}、高檔區 ${pp("會議高檔")}`],
-    ["目前波段", swingText],
-    ["各規則現在的判斷", states],
-    ["對應的部位（你的設計）", `多方 0050、空方 00632R → 目前 ${t.holding}${t.show_history ? "" : "（這套切換未通過歷史檢驗，見下方）"}`],
-  ];
-  card.append(h, dl(pairs));
-  // 歷史檢驗
-  const box = document.createElement("details");
-  box.append(Object.assign(document.createElement("summary"), { textContent: "歷史檢驗（2012–2022，模型為樣本外；你的及格標準）" }));
+  const level = t.swing?.["最新"];
+  const normal = `一天上下約 ${money(rm["1 日"])} 點；一個月上下約 ${money(rm["20 日"])} 點`
+    + (level ? `（約 ${pct(rm["20 日"] / level)}）` : "") + "。在這個範圍內的漲跌都算正常，不代表轉向。";
+  // 現在的位置
+  const sw = t.swing ?? {};
+  const prev = sw["上一個 20% 轉折"], ext = sw["之後極值"];
+  let where = "—";
+  if (prev && ext) {
+    const fromHigh = prev["型別"] === "高點";
+    const confirm = sw["確認反轉的價位（20%）"];
+    where = `${mmdd(prev["日期"])} ${fromHigh ? "最高" : "最低"} ${money(prev["指數"])} → ${mmdd(ext["日期"])} ${fromHigh ? "最低" : "最高"} ${money(ext["指數"])}`
+      + `（${fromHigh ? "跌" : "漲"}了 ${pct(Math.abs(ext["指數"] / prev["指數"] - 1))}）；現在 ${money(sw["最新"])}，`
+      + `${fromHigh ? "從最低點反彈了" : "從最高點拉回了"} ${pct(Math.abs(sw["最新"] / ext["指數"] - 1))}。`
+      + `要${fromHigh ? "漲" : "跌"}到 ${money(confirm)}（還差 ${pct(Math.abs(confirm / sw["最新"] - 1))}）才算確認${fromHigh ? "轉成上漲" : "轉成下跌"}的大波段。`;
+  }
+  // 漲太多或跌太多
+  const z = t.z20;
+  const stretched = Math.abs(z) < 1 ? "沒有，和最近的平均價格相比還在正常範圍"
+    : Math.abs(z) < 2 ? (z > 0 ? "漲得有點多" : "跌得有點多") : (z > 0 ? "漲太多了，追高要小心" : "跌太多了，殺低要小心");
+  // 短線
+  const shortTerm = `10 天內回檔 3% 以上的機會 ${chance("回檔壓力")}；反彈 3% 以上的機會 ${chance("反彈壓力")}`
+    + (high("回檔壓力") && high("反彈壓力") ? "。兩個都高，代表短線容易上下震盪" : "") + "（僅供參考）。";
+  // 各種判斷方法
+  const ups = [], downs = [];
+  for (const [k, v] of Object.entries(t.rule_states ?? {})) (v > 0 ? ups : downs).push(ruleName(k));
+  const rules = `看漲 ${ups.length} 種${ups.length ? `（${ups.join("、")}）` : ""}、看跌 ${downs.length} 種${downs.length ? `（${downs.join("、")}）` : ""}。`
+    + `燈號用的是「${ruleName(t.rule)}」：${RULE_PLAIN[ruleCode(t.rule)] ?? ""}。`;
+  const flags = Object.entries(t.flags ?? {}).filter(([, v]) => v).map(([k]) => k);
+  // 照燈號操作的過去成績（燈號採用的方法；數字直接取自檢驗結果）
   const key = "2012–2022（主要檢驗）";
   const ev = t.evaluation ?? {};
   const bh = ev["一直持有 0050"]?.[key];
-  const g = (x) => (x?.["及格率"] == null ? "—" : `${pct(x["及格率"])}（${x["段數"]} 段；進場 ${pct(x["進場及格率"])}、出場 ${pct(x["出場及格率"])}）`);
+  const mine = ev[t.bias_module ? `${t.rule}＋乖離模組` : t.rule]?.[key];
+  const past = mine && bh
+    ? `過去（2012–2022）照這個燈號：空時買 00632R 每年平均 ${signedPct(mine["0050／00632R"]["年化"])}、最大虧損 ${pct(mine["0050／00632R"]["最大回撤"])}；`
+      + `空時改成空手（不放空）每年 ${signedPct(mine["空方空手"]["年化"])}、最大虧損 ${pct(mine["空方空手"]["最大回撤"])}；`
+      + `一直抱著 0050 每年 ${signedPct(bh["年化"])}、最大虧損 ${pct(bh["最大回撤"])}。`
+    : "";
+  const pairs = [
+    ["一句話", summary],
+    ["接下來一個月", month],
+    ["正常的漲跌幅度", normal],
+    ["現在的位置", where],
+    ["漲太多或跌太多了嗎", stretched],
+    ...(flags.length ? [["今天的價量型態", flags.join("、")]] : []),
+    ["短線（10 天內）", shortTerm],
+    ["在這一波的位置", `接近高點的機會 ${chance("會議高檔")}；接近低點的機會 ${chance("會議低檔")}（僅供參考：用來抓轉折時機，過去沒有及格）。`],
+    ["7 種判斷方法", rules],
+    ["照燈號操作（你的設計）", `偏多買 0050、偏空改買 00632R → 現在對應 ${t.holding}。${past}`
+      + (t.show_history ? "" : "這套切換沒有通過你的及格標準。")],
+  ];
+  card.append(h, dl(pairs));
+  // 過去的成績
+  const box = document.createElement("details");
+  box.append(Object.assign(document.createElement("summary"), { textContent: "過去的成績（2012–2022，照你的及格標準）" }));
+  const g = (x) => (x?.["及格率"] == null ? "—" : `${pct(x["及格率"])}（共 ${x["段數"]} 段；買點 ${pct(x["進場及格率"])}、賣點 ${pct(x["出場及格率"])}）`);
   const rows = Object.entries(ev).filter(([k]) => k !== "一直持有 0050").map(([k, v]) => {
     const r = v[key];
-    return [[k], [g(r["及格（20% 波段）"])], [g(r["及格（10% 波段）"])],
+    return [[ruleName(k) || k], [g(r["及格（20% 波段）"])], [g(r["及格（10% 波段）"])],
       [`${signedPct(r["0050／00632R"]["年化"])}／${pct(r["0050／00632R"]["最大回撤"])}`, "num"],
       [`${signedPct(r["空方空手"]["年化"])}／${pct(r["空方空手"]["最大回撤"])}`, "num"]];
   });
-  if (bh) rows.unshift([["一直持有 0050"], ["—"], ["—"], [`${signedPct(bh["年化"])}／${pct(bh["最大回撤"])}`, "num"], ["—", "num"]]);
-  box.append(simpleTable([["規則"], ["及格率（20% 波段）"], ["及格率（10% 波段）"], ["0050／00632R：年化／最大回撤", "num"], ["空方空手：年化／最大回撤", "num"]], rows),
-    Object.assign(document.createElement("p"), {
-      className: "muted small",
-      textContent: "及格 = 上漲段在谷底往上 20% 內進場、在山頂 80% 以上出場（下跌段反過來），而且要在下一段結束前出場。"
-        + "七個規則在 2012 年以來的 20% 波段都沒有及格；0050／00632R 切換都輸給一直持有 0050，空方改為空手則能把回撤減半以上。"
-        + "預警（20 日內跌或漲 ≥ 8%）比歷史頻率準，是目前可靠的部分。燈號是模型的判斷與機率，不是投資建議。",
-    }));
+  if (bh) rows.unshift([["一直抱著 0050"], ["—"], ["—"], [`${signedPct(bh["年化"])}／${pct(bh["最大回撤"])}`, "num"], ["—", "num"]]);
+  box.append(simpleTable([["判斷方法"], ["及格率（大波段 20%）"], ["及格率（小波段 10%）"], ["多買 0050、空買 00632R：每年平均／最大虧損", "num"],
+    ["多買 0050、空時空手：每年平均／最大虧損", "num"]], rows),
+  Object.assign(document.createElement("p"), {
+    className: "muted small",
+    textContent: "及格 = 上漲時在離谷底 20% 以內買進、在離山頂 20% 以內賣出（下跌時反過來），而且要在下一段結束前出場。"
+      + "7 種方法在大波段都沒有及格；不論空時買 00632R 或改成空手，每年平均都比一直抱著 0050 少；空時空手的好處是最大虧損多半比較小。"
+      + "比較可靠的是「一個月內漲或跌超過 8%」的機率。這是模型的判斷與機率，不是投資建議。",
+  }));
   card.append(box);
   return card;
 }
