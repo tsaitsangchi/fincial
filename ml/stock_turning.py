@@ -30,6 +30,48 @@ TRAIN_FROM, SPLIT = pd.Timestamp("2016-01-01"), pd.Timestamp("2021-01-01")
 H, TOP, COST = 20, 10, 0.003
 KIND_REBOUND = "個股 5 日跑贏加權指數（短期反彈名單）"
 FREE = Path("data/free_turning.json")
+TURN_CHECK = Path("data/turn_probability_check.json")
+STOCK_DIR_TODAY = Path("data/stock_direction_today.json")
+
+
+def future_probs(items: list[dict]) -> None:
+    """未來一個月的機率（docs/preregistration/turn_probability.md），每檔加上 prob：
+    turn = 20 個交易日內確認轉向（隨機漫步碰到確認價位；用風險模型的漲跌幅度預測）、beat = 跑贏加權指數（個股方向模型）、
+    extreme = 暴漲暴跌機會（風險模型）。自選清單的 ETF 沒有風險模型預測，用最近三個月的漲跌幅度估計（僅供參考）。"""
+    from scipy.stats import norm
+    check = json.loads(TURN_CHECK.read_text()).get("stock", {}).get("turn", {}) if TURN_CHECK.exists() else {}
+    label, curve = check.get("判定", "僅供參考"), check.get("curve")
+    rc = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+    last, = rc.execute("SELECT MAX(date) FROM risk_predictions WHERE scope = 'stock' AND metric = 'pred_vol_20'").fetchone()
+    vol, ext = {}, {}
+    for sid, m, v in rc.execute("SELECT id, metric, value FROM risk_predictions WHERE scope = 'stock' AND date = ? "
+                                "AND metric IN ('pred_vol_20', 'p_extreme_20') ORDER BY model_version", (last,)):
+        (vol if m == "pred_vol_20" else ext)[sid] = v
+    rc.close()
+    dirs = json.loads(STOCK_DIR_TODAY.read_text()).get("stocks", {}) if STOCK_DIR_TODAY.exists() else {}
+    for x in items:
+        sid, p = x["stock_id"], x.get("position")
+        v, own = vol.get(sid), False
+        if v is None and x.get("move20"):
+            v, own = x["move20"] * np.sqrt(252 / 20), True
+        turn = None
+        if p and v:
+            g = abs(np.log(p["confirm"] / p["latest"]))
+            turn = float(np.clip(2 * (1 - norm.cdf(g / (v * np.sqrt(20 / 252)))), 0, 1))
+            if curve and not own:
+                turn = float(np.interp(turn, curve["x"], curve["y"]))
+        x["prob"] = {"turn": turn, "turn_label": "僅供參考" if own else label, "beat": dirs.get(sid, {}).get("p_rel"),
+                     "extreme": ext.get(sid), "vol_source": "最近三個月的漲跌" if own else "風險模型"}
+    # 形狀比對（docs/preregistration/shape_analog.md 通過的版本 B）：和上面的機率平均
+    import shape_analog as sa
+    shaped = [x for x in items if x.get("shape") and x["prob"]["turn"] is not None]
+    if shaped:
+        ps = sa.predict([x["shape"] for x in shaped])
+        for x, q in zip(shaped, ps):
+            x["prob"]["turn_walk"], x["prob"]["turn_shape"] = x["prob"]["turn"], float(q)
+            x["prob"]["turn"] = float((x["prob"]["turn"] + q) / 2)
+    for x in items:
+        x.pop("shape", None)  # 形狀只在計算時用，不放進頁面的資料
 KIND_LOW, KIND_HIGH = "個股 20 日跑贏加權指數（拐點低檔名單）", "個股 20 日跑贏加權指數（拐點高檔名單）"
 
 
@@ -86,6 +128,11 @@ def frames(con, ids: list[str]) -> tuple[pd.DataFrame, dict]:
                         "confirmed_date": str(lastp[3].date()), "confirmed_price": float(c.loc[lastp[3]] * scale),
                         "ext_date": str(ext_d.date()), "ext_price": float(ext_v * scale), "latest": float(raw_close[0]),
                         "confirm": float(confirm * scale)}
+        # 今天的走勢形狀（形狀比對用；ml/shape_analog.py，docs/preregistration/shape_analog.md）
+        shape = None
+        if lastp is not None:
+            import shape_analog as sa
+            shape = sa.shape_of(c.to_numpy(float), float(d["sig"].iloc[-1]), float(state[-1]), float(confirm))
         latest[sid] = {"short": {k: float(last_row[k]) for k in ("z5", "volreg", "vr5_20", "f_hold", "f_shrinkbreak", "dd60s", "gap20", "newlow")}
                        | {"z1": float(c.pct_change().iloc[-1] / last_row["sig"]) if last_row["sig"] > 0 else 0.0},
                        "state": int(state[-1]), "threshold": float(th.iloc[-1]), "z20": float(d["z20"].iloc[-1]),
@@ -93,7 +140,7 @@ def frames(con, ids: list[str]) -> tuple[pd.DataFrame, dict]:
                        "flags": [tp.FLAG_NAMES[k] for k in tp.FLAG_NAMES if d[k].iloc[-1] > 0],
                        "since": None if lastp is None else {"type": "低點" if lastp[0] == "L" else "高點", "date": str(lastp[1].date()),
                                                              "confirmed": str(lastp[3].date()), "change": float(c.iloc[-1] / lastp[2] - 1)},
-                       "position": position}
+                       "position": position, "shape": shape}
     return (pd.concat(rows) if rows else pd.DataFrame()), latest
 
 
@@ -274,6 +321,9 @@ def main() -> None:
     order = {"藍燈": 0, "黃燈": 1, "紅燈": 2, "綠燈": 3}
     stocks.sort(key=lambda x: (order[x["light"]], -max(x["p_low"], x["p_high"])))
     counts = {k: sum(x["light"] == k for x in stocks) for k in order}
+    watch = [{"stock_id": s_, "name": names.get(s_, ""), "light": "綠燈" if info["state"] > 0 else "紅燈",
+              **{k: v for k, v in info.items() if k != "short"}} for s_, info in latest_watch.items()]
+    future_probs(stocks + watch)
     # 所有個股的加權上漲比例（大盤燈號卡片的參考；docs/preregistration/breadth_turn_light.md：檢驗過，沒有比大盤燈號可靠）
     ids_today = [x["stock_id"] for x in stocks]
     rc = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
@@ -292,8 +342,7 @@ def main() -> None:
            "low": [item(s, "p_low") for s in low], "high": [item(s, "p_high") for s in high], "validation": val,
            "stocks": stocks, "counts": counts, "light_validation": lv, "rebound": rebound,
            "breadth": breadth,
-           "watch": [{"stock_id": s_, "name": names.get(s_, ""), "light": "綠燈" if info["state"] > 0 else "紅燈",
-                      **{k: v for k, v in info.items() if k != "short"}} for s_, info in latest_watch.items()],
+           "watch": watch,
            # 「最近確認轉向」的範圍：最近 5 個交易日（含今天）
            "recent_since": str(pd.Timestamp([d for d in dates if pd.Timestamp(d) <= last][-5]).date())}
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))

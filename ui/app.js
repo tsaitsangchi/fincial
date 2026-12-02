@@ -123,29 +123,43 @@ const STRATEGY_PLAIN = {
 const strategyPlain = (s) => STRATEGY_PLAIN[s.strategy] ?? STRATEGY_PLAIN[s.strategy.split("-")[0]] ?? null;
 
 // 快要確認轉向的股票：離「確認轉向的價位」不到 5%，依差距由小到大（只是整理現在的價格，不是預測）
-const NEAR_TURN = 0.05;
+// 一個月內最可能確認轉向的股票：「一個月內確認轉向的機會」≥ 50%，機會高的在前
+// （docs/preregistration/turn_probability.md：2016 年起驗證過，模型說 51% 的實際約 48%）
+const TURN_P = 0.5;
 function nearTurn(stocks) {
-  return (stocks ?? []).filter((x) => x.position)
-    .map((x) => ({ x, gap: Math.abs(x.position.confirm / x.position.latest - 1) }))
-    .filter((v) => v.gap < NEAR_TURN).sort((a, b) => a.gap - b.gap);
+  return (stocks ?? []).filter((x) => x.position && x.prob?.turn != null)
+    .map((x) => ({ x, gap: Math.abs(x.position.confirm / x.position.latest - 1), p: x.prob.turn }))
+    .filter((v) => v.p >= TURN_P).sort((a, b) => b.p - a.p);
 }
+// 機率的格子：沒有的顯示「—」；沒有通過歷史驗證的加註「僅供參考」
+const probCell = (p, label) => (p == null ? "—" : `${pct(p)}${label && !label.startsWith("有歷史驗證") ? "（僅供參考）" : ""}`);
+const turnCell = (x) => (x.position && x.prob ? `${comingDir(x.position)} ${probCell(x.prob.turn, x.prob.turn_label)}` : "—");
 const nearTarget = (p) => `${p.from_high ? "漲到" : "跌到"} ${priceFmt(p.confirm)} 就確認${p.from_high ? "轉成上漲" : "轉成下跌"}`;
+
+// 轉向的方向，用白話寫清楚：
+// 最近確認轉向的股票，上一個轉折是低點 → 已經「由跌轉漲」；是高點 → 已經「由漲轉跌」
+// 快要確認轉向的股票，現在是下跌（從高點下來）→ 可能「由跌轉漲」；現在是上漲 → 可能「由漲轉跌」
+const turnedDir = (p) => (p.from_high ? "剛轉成下跌趨勢" : "剛轉成上漲趨勢"); // 已經發生的事，不加箭頭
+const comingDir = (p) => (p.from_high ? "由跌轉漲 ↑" : "由漲轉跌 ↓"); // 接下來可能發生的轉向
+const dirCount = (xs, f) => {
+  const up = xs.filter((p) => (f === turnedDir ? !p.from_high : p.from_high)).length;
+  return f === turnedDir ? `剛轉成上漲 ${up} 檔、剛轉成下跌 ${xs.length - up} 檔` : `由跌轉漲 ${up} 檔、由漲轉跌 ${xs.length - up} 檔`;
+};
+// 剛轉向的股票：接下來一個月「轉回去」的機會，連同要漲（跌）多少才算
+const backCell = (x) => {
+  const p = x.position;
+  const need = p.confirm / p.latest - 1;
+  return `${probCell(x.prob?.turn, x.prob?.turn_label)}（要${need >= 0 ? "漲" : "跌"}到 ${priceFmt(p.confirm)}，${need >= 0 ? "+" : "−"}${pct(Math.abs(need))} 才算）`;
+};
+// 剛轉向的股票：這一段走了多少
+const legText = (p, asOf) => `${dateShort(p.pivot_date, asOf)} ${p.from_high ? "最高" : "最低"} ${priceFmt(p.pivot_price)} → 現在 ${priceFmt(p.latest)}`
+  + `（已${p.latest >= p.pivot_price ? "漲" : "跌"} ${pct(Math.abs(p.latest / p.pivot_price - 1))}）`;
 
 // 最近確認轉向的股票：最近 5 個交易日內漲（跌）過確認價位、燈號轉向的，新的在前
 function recentTurns(r) {
   if (!r?.recent_since) return [];
   return (r.stocks ?? []).filter((x) => x.position?.confirmed_date && x.position.confirmed_date >= r.recent_since)
     .sort((a, b) => b.position.confirmed_date.localeCompare(a.position.confirmed_date));
-}
-// 例如「11/20 最低 2,000，12/1 漲到 2,300，確認轉成上漲；現在 2,280，比最低點高 14%。」
-function turnSentence(p, asOf) {
-  const d = (x) => dateShort(x, asOf);
-  const vs = (a, b) => `${a >= b ? "高" : "低"} ${pct(Math.abs(a / b - 1))}`;
-  return p.from_high
-    ? `${d(p.pivot_date)} 最高 ${priceFmt(p.pivot_price)}，${d(p.confirmed_date)} 跌到 ${priceFmt(p.confirmed_price)}，確認轉成下跌；`
-      + `現在 ${priceFmt(p.latest)}，比最高點${vs(p.latest, p.pivot_price)}。`
-    : `${d(p.pivot_date)} 最低 ${priceFmt(p.pivot_price)}，${d(p.confirmed_date)} 漲到 ${priceFmt(p.confirmed_price)}，確認轉成上漲；`
-      + `現在 ${priceFmt(p.latest)}，比最低點${vs(p.latest, p.pivot_price)}。`;
 }
 // 我的持股：「我的持股」分頁輸入的股票（只存在這個瀏覽器），每檔的燈號、現在的位置，以及快要轉向或剛轉向的提醒
 function myHoldingsCard(stl) {
@@ -159,25 +173,25 @@ function myHoldingsCard(stl) {
   const all = new Map([...(stl.stocks ?? []), ...(stl.watch ?? [])].map((x) => [x.stock_id, x]));
   const rows = held.map((id) => {
     const x = all.get(id);
-    if (!x) return [[id], ["—"], ["不在觀察的股票，也不在自選清單：要先加入自選清單（fincial watch add 代號）才會有資料"], [""]];
+    if (!x) return [[id], ["—"], ["—"], ["—", "num"], ["—", "num"], ["不在觀察的股票，也不在自選清單：要先加入自選清單（fincial watch add 代號）才會有資料"], [""]];
     const p = x.position;
     const trend = x.state > 0 ? "上漲趨勢" : "下跌趨勢";
-    if (!p) return [[`${x.stock_id} ${x.name}`], [`${x.light}（${trend}）`], ["—"], [""]];
-    const gap = Math.abs(p.confirm / p.latest - 1);
+    const probs = [[turnCell(x)], [probCell(x.prob?.beat), "num"], [probCell(x.prob?.extreme), "num"]];
+    if (!p) return [[`${x.stock_id} ${x.name}`], [`${x.light}（${trend}）`], ...probs, ["—"], [""]];
     const recent = stl.recent_since && p.confirmed_date && p.confirmed_date >= stl.recent_since;
-    const tag = recent ? `最近確認${x.state > 0 ? "轉成上漲" : "轉成下跌"}（${dateShort(p.confirmed_date, stl.as_of)}）`
-      : gap < NEAR_TURN ? `快要確認${p.from_high ? "轉成上漲" : "轉成下跌"}（還差 ${pct(gap, 1)}）` : "";
+    const tag = recent ? `${turnedDir(p)}（${dateShort(p.confirmed_date, stl.as_of)} 確認）` : "";
     const where = swingSentence({
       fromHigh: p.from_high, pivotDate: p.pivot_date, pivotPrice: p.pivot_price,
       extDate: p.ext_date, extPrice: p.ext_price, latest: p.latest, confirm: p.confirm,
     }, stl.as_of);
-    return [[`${x.stock_id} ${x.name}`], [`${x.light}（${trend}）`], [where], [tag]];
+    return [[`${x.stock_id} ${x.name}`], [`${x.light}（${trend}）`], ...probs, [where], [tag]];
   });
   return summaryCard(`我的持股（${held.length} 檔，資料到 ${stl.as_of}）`, [
-    simpleTable([["股票"], ["燈號"], ["現在的位置"], ["提醒"]], rows),
+    simpleTable([["股票"], ["燈號"], ["一個月內確認轉向的機會"], ["一個月內跑贏大盤的機會", "num"], ["暴漲暴跌機會", "num"], ["現在的位置"], ["提醒"]], rows),
     Object.assign(document.createElement("p"), {
       className: "muted small",
-      textContent: "持股是你在「我的持股」分頁輸入的（只存在這個瀏覽器）。每檔股票要漲跌多少才算轉向，依它最近的漲跌幅度而定（至少 10%）；"
+      textContent: "持股是你在「我的持股」分頁輸入的（只存在這個瀏覽器）。" + PROB_NOTE + "「最近由跌轉漲」這類提醒說的是已經發生的事。"
+        + "每檔股票要漲跌多少才算轉向，依它最近的漲跌幅度而定（至少 10%）；"
         + "大盤燈號則是漲跌 10% 就算轉向，所以 0050 的燈號可能和大盤燈號不一樣。價格是還原除權息後的價格。這是模型的判斷，不是投資建議。",
     }),
   ]);
@@ -205,10 +219,14 @@ function lightText(x, side) {
   return `${x.light}・${trend}（${(x.state > 0) === (side === "看多") ? "一致" : "不一致"}）`;
 }
 
-const turnNote = (lv) => "確認轉向 = 從最低點漲回（或從最高點跌回）超過這檔股票的轉向門檻。"
-  + (lv?.["多頭比空頭"] ? `過去檢驗過，上漲趨勢的股票之後一個月平均比下跌趨勢的${moreLess(lv["多頭比空頭"]["平均差"])}。` : "");
-const nearNote = (lv) => "這只是整理現在的價格，不是預測：真的漲到（或跌到）那個價位，燈號才會轉向。"
-  + (lv?.["多頭比空頭"] ? `過去檢驗過，上漲趨勢的股票之後一個月平均比下跌趨勢的${moreLess(lv["多頭比空頭"]["平均差"])}。` : "");
+const turnNote = (lv) => "「剛轉成上漲（下跌）趨勢」是已經發生的事。接下來一個月：過去剛轉成上漲的股票，只有 47% 跑贏大盤、平均和大盤差不多"
+  + "——已經漲很多，不代表會跌回去，也不代表會繼續漲。「轉回去的機會」是一個月內跌回（或漲回）確認價位、讓趨勢再改變的機會；小幅回檔不算轉向。"
+  + (lv?.["多頭比空頭"] ? `整段上漲趨勢的股票，平均每個月比下跌趨勢${moreLess(lv["多頭比空頭"]["平均差"])}。` : "");
+// 三個未來機率的白話說明（docs/preregistration/turn_probability.md）
+const PROB_NOTE = "「一個月內確認轉向的機會」是兩個方法的平均：用預估的漲跌幅度算股價一個月內碰到確認價位的機會，"
+  + "以及找過去離確認價位差不多遠、走勢形狀最像的 200 個例子，看它們一個月內有幾成確認轉向；2016 年起驗證過（說 50% 的，實際 49%）。"
+  + "「跑贏大盤的機會」來自方向模型（準確度不高，但說 60% 的實際約 60%）；「暴漲暴跌機會」來自風險模型（平常約 10%，不代表方向）。";
+const nearNote = () => PROB_NOTE + "就算轉向了，也不代表會繼續往那個方向走：剛確認轉向後的一個月，漲跌跟丟銅板差不多。";
 
 // ---------------------------------------------------------------- 今日風險
 
@@ -1055,7 +1073,10 @@ function turningCard(t, breadth) {
     ["一句話", summary],
     ["接下來一個月", month],
     ["正常的漲跌幅度（照最近三個月算）", normal],
-    ["現在的位置", where],
+    ["現在的位置", where + (sw["一個月內確認反轉的機率"] != null && prev
+      ? `一個月內確認${prev["型別"] === "高點" ? "轉成上漲" : "轉成下跌"}的機會約 ${pct(sw["一個月內確認反轉的機率"])}`
+        + (String(sw["機率的驗證"] ?? "").startsWith("有歷史驗證") ? "（有歷史驗證）。" : "（僅供參考：這個算法用在大盤，過去沒有通過驗證）。")
+      : "")],
     ["漲太多或跌太多了嗎", stretched],
     ...(flags.length ? [["今天的價量型態", flags.join("、")]] : []),
     ["短線（10 天內）", shortTerm],
@@ -1113,21 +1134,22 @@ async function loadSummary() {
     ]));
     const near = nearTurn(stl.stocks);
     if (near.length) {
-      cards.push(summaryCard(`快要確認轉向的股票（還差不到 ${pct(NEAR_TURN)}，共 ${near.length} 檔）`, [
-        simpleTable([["股票"], ["燈號"], ["現在"], ["要到"], ["還差", "num"]],
-          near.slice(0, 5).map(({ x, gap }) => [[`${x.stock_id} ${x.name}`], [x.light], [priceFmt(x.position.latest)],
-            [nearTarget(x.position)], [pct(gap, 1), "num"]])),
+      cards.push(summaryCard(`一個月內可能確認轉向的股票（機會 ${pct(TURN_P)} 以上：可能${dirCount(near.map((v) => v.x.position), comingDir)}）`, [
+        simpleTable([["股票"], ["可能的轉向"], ["一個月內確認的機會", "num"], ["一個月內跑贏大盤的機會", "num"], ["現在"], ["要到"], ["還差", "num"]],
+          near.slice(0, 5).map(({ x, gap }) => [[`${x.stock_id} ${x.name}`], [comingDir(x.position)], [probCell(x.prob.turn, x.prob.turn_label), "num"],
+            [probCell(x.prob.beat), "num"], [priceFmt(x.position.latest)], [nearTarget(x.position)], [pct(gap, 1), "num"]])),
         Object.assign(document.createElement("p"), {
           className: "muted small",
-          textContent: `${near.length > 5 ? `只列最接近的 5 檔，` : ""}完整清單在「個股燈號」分頁。${nearNote(stl.light_validation)}`,
+          textContent: `${near.length > 5 ? `只列機會最高的 5 檔，` : ""}完整清單在「個股燈號」分頁。${nearNote()}`,
         }),
       ]));
     }
     const recent = recentTurns(stl);
     if (recent.length) {
-      cards.push(summaryCard(`最近確認轉向的股票（最近 5 個交易日，共 ${recent.length} 檔）`, [
-        simpleTable([["股票"], ["現在的燈號"], ["怎麼轉的"]],
-          recent.slice(0, 5).map((x) => [[`${x.stock_id} ${x.name}`], [x.light], [turnSentence(x.position, stl.as_of)]])),
+      cards.push(summaryCard(`最近 5 個交易日剛轉向的股票（${dirCount(recent.map((x) => x.position), turnedDir)}）`, [
+        simpleTable([["股票"], ["接下來一個月：轉回去的機會"], ["接下來一個月：跑贏大盤的機會", "num"], ["現在"], ["這一段"]],
+          recent.slice(0, 5).map((x) => [[`${x.stock_id} ${x.name}`], [backCell(x)], [probCell(x.prob?.beat), "num"],
+            [`${turnedDir(x.position)}（${dateShort(x.position.confirmed_date, stl.as_of)} 確認）`], [legText(x.position, stl.as_of)]])),
         Object.assign(document.createElement("p"), {
           className: "muted small",
           textContent: `${recent.length > 5 ? "只列最新的 5 檔，" : ""}完整清單在「個股燈號」分頁。${turnNote(stl.light_validation)}`,
@@ -1234,22 +1256,23 @@ async function loadStockLights() {
   }
   for (const t of lines) sum.append(Object.assign(document.createElement("p"), { className: "muted small", textContent: t }));
   cards.push(sum);
-  // 快要確認轉向的股票
+  // 一個月內可能確認轉向的股票
   const near = nearTurn(r.stocks);
-  cards.push(summaryCard(`快要確認轉向的股票（還差不到 ${pct(NEAR_TURN)}，共 ${near.length} 檔）`, [
+  cards.push(summaryCard(`一個月內可能確認轉向的股票（機會 ${pct(TURN_P)} 以上：可能${dirCount(near.map((v) => v.x.position), comingDir)}）`, [
     near.length
-      ? simpleTable([["代號"], ["名稱"], ["燈號"], ["現在"], ["要到"], ["還差", "num"]],
-        near.map(({ x, gap }) => [[x.stock_id], [x.name], [`${x.light}（${x.state > 0 ? "上漲趨勢" : "下跌趨勢"}）`],
-          [priceFmt(x.position.latest)], [nearTarget(x.position)], [pct(gap, 1), "num"]]))
-      : Object.assign(document.createElement("p"), { className: "muted", textContent: `今天沒有股票離確認轉向不到 ${pct(NEAR_TURN)}。` }),
-    Object.assign(document.createElement("p"), { className: "muted small", textContent: nearNote(lv) }),
+      ? simpleTable([["代號"], ["名稱"], ["可能的轉向"], ["一個月內確認的機會", "num"], ["一個月內跑贏大盤的機會", "num"], ["燈號"], ["現在"], ["要到"], ["還差", "num"]],
+        near.map(({ x, gap }) => [[x.stock_id], [x.name], [comingDir(x.position)], [probCell(x.prob.turn, x.prob.turn_label), "num"], [probCell(x.prob.beat), "num"],
+          [`${x.light}（${x.state > 0 ? "上漲趨勢" : "下跌趨勢"}）`], [priceFmt(x.position.latest)], [nearTarget(x.position)], [pct(gap, 1), "num"]]))
+      : Object.assign(document.createElement("p"), { className: "muted", textContent: `今天沒有股票一個月內確認轉向的機會達到 ${pct(TURN_P)}。` }),
+    Object.assign(document.createElement("p"), { className: "muted small", textContent: nearNote() }),
   ]));
   // 最近確認轉向的股票
   const recent = recentTurns(r);
-  cards.push(summaryCard(`最近確認轉向的股票（最近 5 個交易日，共 ${recent.length} 檔）`, [
+  cards.push(summaryCard(`最近 5 個交易日剛轉向的股票（${dirCount(recent.map((x) => x.position), turnedDir)}）`, [
     recent.length
-      ? simpleTable([["代號"], ["名稱"], ["現在的燈號"], ["怎麼轉的"]],
-        recent.map((x) => [[x.stock_id], [x.name], [`${x.light}（${x.state > 0 ? "上漲趨勢" : "下跌趨勢"}）`], [turnSentence(x.position, r.as_of)]]))
+      ? simpleTable([["代號"], ["名稱"], ["接下來一個月：轉回去的機會"], ["接下來一個月：跑贏大盤的機會", "num"], ["暴漲暴跌機會", "num"], ["現在"], ["這一段"]],
+        recent.map((x) => [[x.stock_id], [x.name], [backCell(x)], [probCell(x.prob?.beat), "num"], [probCell(x.prob?.extreme), "num"],
+          [`${turnedDir(x.position)}（${dateShort(x.position.confirmed_date, r.as_of)} 確認）`], [legText(x.position, r.as_of)]]))
       : Object.assign(document.createElement("p"), { className: "muted", textContent: "最近 5 個交易日沒有股票確認轉向。" }),
     Object.assign(document.createElement("p"), { className: "muted small", textContent: turnNote(lv) }),
   ]));
@@ -1259,9 +1282,9 @@ async function loadStockLights() {
     extDate: x.position.ext_date, extPrice: x.position.ext_price, latest: x.position.latest, confirm: x.position.confirm,
   }, r.as_of) : "—");
   const trend = (x) => (x.state > 0 ? "上漲趨勢" : "下跌趨勢");
-  cards.push(summaryCard("每檔股票的燈號與現在的位置", [
-    simpleTable([["代號"], ["名稱"], ["燈號"], ["現在的位置"]],
-      r.stocks.map((x) => [[x.stock_id], [x.name], [`${x.light}（${trend(x)}）`], [position(x)]])),
+  cards.push(summaryCard("每檔股票：一個月內確認轉向的機會與現在的位置", [
+    simpleTable([["代號"], ["名稱"], ["燈號"], ["一個月內確認轉向的機會"], ["一個月內跑贏大盤的機會", "num"], ["現在的位置"]],
+      r.stocks.map((x) => [[x.stock_id], [x.name], [`${x.light}（${trend(x)}）`], [turnCell(x)], [probCell(x.prob?.beat), "num"], [position(x)]])),
     Object.assign(document.createElement("p"), {
       className: "muted small",
       textContent: "價格是還原除權息後的價格（和看盤軟體的「還原股價」一樣），所以過去的最高、最低價可能和當時的報價不同。"

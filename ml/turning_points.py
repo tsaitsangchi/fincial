@@ -418,6 +418,17 @@ def main() -> None:
     if swing["之後極值"]:
         e = swing["之後極值"]["指數"]
         swing["確認反轉的價位（20%）"] = float(e * 1.2) if last20[0] == "H" else float(e * 0.8)
+        # 未來 20 個交易日內確認反轉的機率（docs/preregistration/turn_probability.md；隨機漫步碰到確認價位，用風險模型的大盤漲跌幅度預測）
+        from scipy.stats import norm
+        rc = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+        mv = rc.execute("SELECT value FROM risk_predictions WHERE scope = 'market' AND metric = 'pred_vol_20' ORDER BY date DESC, model_version LIMIT 1").fetchone()
+        rc.close()
+        chk = Path("data/turn_probability_check.json")
+        judged = json.loads(chk.read_text()).get("market", {}).get("turn", {}) if chk.exists() else {}
+        if mv and mv[0]:
+            g = abs(np.log(swing["確認反轉的價位（20%）"] / swing["最新"]))
+            swing["一個月內確認反轉的機率"] = float(np.clip(2 * (1 - norm.cdf(g / (mv[0] * np.sqrt(20 / 252)))), 0, 1))
+            swing["機率的驗證"] = judged.get("判定", "僅供參考")
     flags_today = {FLAG_NAMES[k]: bool(d[k].iloc[-1] > 0) for k in FLAG_NAMES}
     out = {
         "as_of": str(last.date()),
