@@ -9,6 +9,7 @@
   - 跑贏大盤：報酬 > 當天選股範圍等權重平均；上漲：報酬 > 0
   （原本用不含息的收盤價比含息的加權指數，除息的股票會被算成跑輸，除息旺季會低估命中率。）
 由 ml/paper_trade.py 呼叫。
+頁面上每檔股票的轉折、上漲（線圖比對）與四種走勢的機會，由 ml/stock_turning.py 記錄並自己對帳（SELF_RESOLVED）。
 """
 
 from __future__ import annotations
@@ -104,6 +105,11 @@ def record_lights(con, rows: list[tuple]) -> int:
     return len(rows)
 
 
+# 由 ml/stock_turning.py 的 resolve_chart 自己對帳的種類：轉折、線圖比對的上漲與四種走勢
+# （各股票自己的交易日、收盤對收盤，和各自檢驗的標籤相同；docs/preregistration/live_review.md 2026-12-03 補充）
+SELF_RESOLVED = ("確認轉向", "線圖比對")
+
+
 def due_index(kind_id: str, i: int, horizon: int) -> int:
     """對答案需要的最後一個交易日（在交易日曆中的位置）：大盤是 t+h 的收盤；個股是 t+1+h 的開盤。"""
     return i + horizon if kind_id == "TAIEX" else i + 1 + horizon
@@ -113,6 +119,7 @@ def resolve(con, raw: pd.DataFrame) -> int:
     """到期的預測補上結果（定義見檔案開頭）。交易日曆用加權指數的日 K。"""
     con.executescript(SCHEMA)
     open_ = pd.read_sql("SELECT date, kind, id, horizon FROM prediction_log WHERE outcome IS NULL", con)
+    open_ = open_[~open_["kind"].str.contains("|".join(SELF_RESOLVED))]
     if open_.empty:
         return 0
     tx = pd.read_sql("SELECT date, open, close FROM daily_bars WHERE stock_id = 'TAIEX' ORDER BY date", con)

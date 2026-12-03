@@ -34,6 +34,57 @@ TURN_CHECK = Path("data/turn_probability_check.json")
 STOCK_DIR_TODAY = Path("data/stock_direction_today.json")
 CHART_OUT = Path("data/chart_compare.json")  # 比較圖：現在的線圖和過去最像的線圖（docs/preregistration/chart_compare.md）
 CHART_CHECK = Path("data/chart_compare_check.json")
+UD_CHECK = Path("data/chart_up_down_check.json")
+# 反向 ETF → 標的：上漲機會、四種走勢與比較圖的未來走勢用標的的結果反過來算（見 future_probs）
+INVERSE = {"00632R": "0050"}
+# 預測對帳：頁面上每檔股票的三種機會（docs/preregistration/live_review.md 2026-12-03 補充），由這個程式自己對帳（resolve_chart）
+KIND_TURN = "個股 20 日內確認轉向（全部股票）"
+KIND_UP = "個股 20 日後上漲（線圖比對，全部股票）"
+SCEN_NAMES = ("一路漲", "先漲後跌", "先跌後漲", "一路跌")  # 同 ml/shape_analog.SCEN
+SCEN_H, HALF = 30, 15
+
+
+def kind_scen(name: str) -> str:
+    return f"個股 30 日走勢：{name}（線圖比對，全部股票）"
+
+
+def pair_gap(sid: str, base: str) -> float:
+    """2016 年起，標的和反向 ETF 在 20 個交易日後「一起跌」的比例減「一起漲」的比例（還原股價）。
+    反向 ETF 上漲的機會 = 1 − 標的上漲的機會 − 這個差（每天重新平衡的損耗、費用、和標的的小差異）。"""
+    con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+    try:
+        fr = {s: stc.stock_frame(con, s) for s in (sid, base)}
+    finally:
+        con.close()
+    if any(f is None for f in fr.values()):
+        return 0.0
+    w = pd.concat({s: f["close"] for s, f in fr.items()}, axis=1).dropna()
+    r = (w.shift(-H) / w - 1).dropna()
+    r = r[r.index >= TRAIN_FROM]
+    if len(r) < 250:
+        return 0.0
+    a, b = r[base] > 0, r[sid] > 0
+    return float((~a & ~b).mean() - (a & b).mean())
+
+
+def mirror(x: dict, u: dict, charts: dict, gap: float) -> None:
+    """反向 ETF x 的上漲機會、四種走勢與比較圖的未來走勢，改用標的 u 的結果反過來算。
+    價格：反向 ETF 的走勢 ≈ 標的走勢的倒數（每天 −1 倍；忽略每天重新平衡的小損耗）。過去最像的 8 張線圖仍是 x 自己的。"""
+    import shape_analog as sa
+    sid, base = x["stock_id"], u["stock_id"]
+    x["prob"].update({"up": float(np.clip(1 - u["prob"]["up"] - gap, 0.01, 0.99)), "up_raw": None, "up_label": "僅供參考",
+                      "up_from": base})
+    cu, cx = charts[base], charts[sid]
+    r0, u0 = cx["close"][-1], cu["close"][-1]
+
+    def flip(v: list[float]) -> list[float]:
+        return [sa._sig5(r0 * u0 / t) for t in v]
+
+    cx["band"] = {f"q{100 - int(k[1:])}": flip(v) for k, v in cu["band"].items()}
+    # 標的一路跌 = 反向 ETF 一路漲；標的先跌後漲 = 反向 ETF 先漲後跌（四種走勢的順序剛好倒過來）
+    cx["scenarios"] = [{**s, "name": sa.SCEN[j], "path": flip(s["path"]) if s["path"] else None}
+                       for j, s in enumerate(reversed(cu["scenarios"]))]
+    cx["mirror_of"] = {"stock_id": base, "name": u.get("name", ""), "gap": gap}
 
 
 def future_probs(items: list[dict], names: dict | None = None) -> dict:
@@ -69,8 +120,7 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
     # 形狀比對（docs/preregistration/shape_analog.md 通過的版本 B）：和上面的機率平均
     import shape_analog as sa
     # 照過去走勢比對的上漲／下跌（docs/preregistration/chart_up_down.md）：原始比例用分組平均的曲線校正
-    ud_file = Path("data/chart_up_down_check.json")
-    ud = json.loads(ud_file.read_text()) if ud_file.exists() else {}
+    ud = json.loads(UD_CHECK.read_text()) if UD_CHECK.exists() else {}
     curve = ud.get("curve")
     shaped = [x for x in items if x.get("shape") and x["prob"]["turn"] is not None]
     charts = {}
@@ -91,11 +141,85 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
                 x["prob"]["up"] = float(np.interp(u, curve["x"], curve["y"]))
                 x["prob"]["up_label"] = ud.get("判定", "僅供參考") if x["prob"]["turn_label"] != "僅供參考" else "僅供參考"
                 x["prob"]["up_raw"] = float(u)
+    # 反向 ETF（例如 00632R）：每天和標的反方向走，一個月後幾乎不可能和標的一起漲（2016 年起 20 個交易日約 1%）。
+    # 上面的機率來自一般股票的線圖經驗（長期多半上漲），不適用，所以改用標的的結果反過來算；沒有標的可以對照的就不顯示。
+    # 轉折機會保留自己的：它說的是這檔自己的燈號（門檻和標的不同）。2026-12-03，使用者發現 0050 與 00632R 漲的機會都超過 50%。
+    byid = {x["stock_id"]: x for x in items}
+    for x in items:
+        sid = x["stock_id"]
+        if sid not in INVERSE and not (sid.endswith("R") and "反" in x.get("name", "")):
+            continue
+        u = byid.get(INVERSE.get(sid, ""))
+        if u is None or u["prob"].get("up_raw") is None or u["stock_id"] not in charts or sid not in charts:
+            x["prob"].update({"up": None, "up_raw": None})
+            charts.pop(sid, None)
+            continue
+        mirror(x, u, charts, pair_gap(sid, u["stock_id"]))
     for x in items:
         for k in ("shape", "chart_close", "chart_start"):  # 只在計算時用，不放進頁面的資料（比較圖另外存）
             x.pop(k, None)
     return charts
-KIND_LOW, KIND_HIGH = "個股 20 日跑贏加權指數（拐點低檔名單）", "個股 20 日跑贏加權指數（拐點高檔名單）"
+
+
+def chart_rows(day: str, stocks: list[dict], charts: dict) -> list[tuple]:
+    """預測對帳的列 (date, kind, id, horizon, p, base)：頁面上每檔股票的轉折、上漲與四種走勢的機會
+    （docs/preregistration/live_review.md 2026-12-03 補充）。只記選股範圍裡、用風險模型預測漲跌幅度的股票（和檢驗的範圍相同）；
+    自選清單的 ETF 只供參考，不記。平常的比例取各自檢驗的基準。"""
+    tc = json.loads(TURN_CHECK.read_text()).get("stock", {}).get("turn", {}) if TURN_CHECK.exists() else {}
+    ud = json.loads(UD_CHECK.read_text()) if UD_CHECK.exists() else {}
+    cc = json.loads(CHART_CHECK.read_text()) if CHART_CHECK.exists() else {}
+    sb = cc.get("四種走勢", {}).get("平常比例（2016–2020）", {})
+    rows = []
+    for x in stocks:
+        p = x.get("prob") or {}
+        if p.get("turn_shape") is None or p.get("turn_label") == "僅供參考":
+            continue
+        sid = x["stock_id"]
+        rows.append((day, KIND_TURN, sid, H, float(p["turn"]), tc.get("平常比例（2012–2015）")))
+        if p.get("up_raw") is not None:
+            rows.append((day, KIND_UP, sid, H, float(p["up"]), ud.get("平常上漲比例（2016–2020）")))
+        for s in (charts.get(sid) or {}).get("scenarios", []):
+            rows.append((day, kind_scen(s["name"]), sid, SCEN_H, float(s["p"]), sb.get(s["name"])))
+    return rows
+
+
+def resolve_chart(con) -> int:
+    """chart_rows 記下的機會到期後對答案（其他種類由 ml/prediction_ledger.resolve 處理）。和各自檢驗的標籤相同：
+    每檔股票自己的交易日（有成交的日子）與還原收盤價；預測日沒有成交時，用之前最後一個有成交的日子（和當天頁面相同）。
+    - 轉折：之後 20 個交易日內，燈號的多空曾經改變（門檻 = max(10%, 2 × 20 日合理波動)；ml/turn_probability_check.py）。
+    - 上漲：第 20 個交易日的收盤 > 當天（ml/chart_up_down_check.py）。
+    - 四種走勢：第 15 個交易日的收盤比當天高或低、第 30 個比第 15 個高或低（ml/chart_compare_check.py）。"""
+    import turn_probability_check as tpc
+    kinds = [KIND_TURN, KIND_UP, *(kind_scen(n) for n in SCEN_NAMES)]
+    q = pd.read_sql(f"SELECT date, kind, id, horizon FROM prediction_log WHERE outcome IS NULL AND kind IN ({','.join('?' * len(kinds))})",
+                    con, params=kinds)
+    done = 0
+    for sid, g in q.groupby("id"):
+        b = stc.stock_frame(con, sid)
+        if b is None:
+            continue
+        c = b["close"].to_numpy(float)
+        th = (2 * tp.indicators(b)["sig"] * np.sqrt(20)).clip(lower=0.10).fillna(0.10).to_numpy()
+        state, _ = tpc.track(c, th)
+        for r in g.itertuples():
+            k = int(b.index.searchsorted(pd.Timestamp(r.date), side="right")) - 1
+            if k < 0 or k + r.horizon >= len(c):
+                continue  # 還沒到期
+            if r.kind == KIND_TURN:
+                y = bool((state[k + 1:k + 1 + r.horizon] != state[k]).any())
+            elif r.kind == KIND_UP:
+                y = bool(c[k + r.horizon] > c[k])
+            else:
+                first, second = c[k + HALF] > c[k], c[k + SCEN_H] > c[k + HALF]
+                y = r.kind == kind_scen(SCEN_NAMES[(0 if first else 2) + (0 if second else 1)])
+            con.execute("UPDATE prediction_log SET outcome = ?, resolved = ? WHERE date = ? AND kind = ? AND id = ?",
+                        (float(y), str(b.index[k + r.horizon].date()), r.date, r.kind, r.id))
+            done += 1
+    con.commit()
+    return done
+
+
+KIND_LOW, KIND_HIGH ="個股 20 日跑贏加權指數（拐點低檔名單）", "個股 20 日跑贏加權指數（拐點高檔名單）"
 
 
 def zigzag_var(c: pd.Series, th: pd.Series) -> tuple[np.ndarray, list[tuple]]:
@@ -352,6 +476,9 @@ def main() -> None:
     watch = [{"stock_id": s_, "name": names.get(s_, ""), "light": "綠燈" if info["state"] > 0 else "紅燈",
               **{k: v for k, v in info.items() if k != "short"}} for s_, info in latest_watch.items()]
     charts = future_probs(stocks + watch, names)
+    for x in watch:  # 自選清單的 ETF：四種走勢只在一般股票上驗證過
+        if x["stock_id"] in charts:
+            charts[x["stock_id"]]["scenario_label"] = "僅供參考"
     # 所有個股的加權上漲比例（大盤燈號卡片的參考；docs/preregistration/breadth_turn_light.md：檢驗過，沒有比大盤燈號可靠）
     ids_today = [x["stock_id"] for x in stocks]
     rc = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
@@ -398,9 +525,11 @@ def main() -> None:
         rows += [(str(last.date()), KIND_HIGH, s, H, 1 - val["高檔區名單"]["命中率"], base_beat) for s in high]
     if rebound.get("adopted"):  # 短期反彈名單（不花錢五項的第 4 項）：機率 = 2021 起的命中率
         rows += [(str(last.date()), KIND_REBOUND, x["stock_id"], 5, rebound["hit_rate"], rebound["base"]) for x in rebound["list"]]
+    rows += chart_rows(str(last.date()), stocks, charts)  # 頁面上每檔股票的轉折、上漲與四種走勢的機會
     w = sqlite3.connect(s1.DB, timeout=120)
     if rows:
         pl.record_rows(w, rows)
+    resolved = resolve_chart(w)
     # 實際結果檢討：記下每檔今天的燈號（綠、黃燈 = 多頭；紅、藍燈 = 空頭；docs/preregistration/live_review.md）
     pl.record_lights(w, [(str(last.date()), x["stock_id"], x["light"], 1 if x["light"] in ("綠燈", "黃燈") else -1, None) for x in stocks])
     w.close()
@@ -414,6 +543,8 @@ def main() -> None:
     print("今天各燈號股數：" + json.dumps(counts, ensure_ascii=False))
     print(f"今天（{last.date()}，{len(pt)} 檔）低檔區：" + "、".join(f"{x['stock_id']} {x['name']} {x['p']:.0%}" for x in out["low"]))
     print(f"高檔區：" + "、".join(f"{x['stock_id']} {x['name']} {x['p']:.0%}" for x in out["high"]))
+    n_chart = sum(r[1] == KIND_TURN for r in rows)
+    print(f"預測對帳：記錄 {len(rows)} 筆（其中 {n_chart} 檔的轉折、上漲與四種走勢），到期對帳 {resolved} 筆")
 
 
 if __name__ == "__main__":

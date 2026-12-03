@@ -329,6 +329,7 @@ def paper_summary(con) -> dict:
 
 
 STOCK_DIR = Path("data/stock_direction_today.json")
+STOCK_TURNING = Path("data/stock_turning.json")
 DIR_SCHEMA = """
 CREATE TABLE IF NOT EXISTS warrant_dir_paper (
     signal_date TEXT    NOT NULL,
@@ -353,8 +354,17 @@ CREATE TABLE IF NOT EXISTS warrant_dir_paper (
 """
 
 
+def light_states() -> tuple[str | None, dict[str, int]]:
+    """個股燈號的多空（data/stock_turning.json，同一晚個股燈號步驟產生）：代號 → 1 上漲趨勢（綠、黃燈）／−1 下跌趨勢（紅、藍燈）。"""
+    if not STOCK_TURNING.exists():
+        return None, {}
+    st = json.loads(STOCK_TURNING.read_text())
+    return st.get("as_of"), {x["stock_id"]: int(x["state"]) for x in st.get("stocks", []) + st.get("watch", []) if x.get("state") is not None}
+
+
 def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> dict:
-    """方向型名單：依個股方向模型看多買認購、看空買認售；每檔標的取最好的一檔權證，看多、看空各取可行機率最高的 5 檔。
+    """方向型名單：依個股方向模型看多買認購、看空買認售；每檔標的取最好的一檔權證，看多、看空各取可行機率最高的 5 檔
+    （2026-12-03 起只取和個股燈號一致的股票，見下）。
 
     股價分布 = 預測波動相近的歷史報酬（平均調成 0）＋ 模型機率對應的一個月平均超額報酬（2023 起樣本外）。
     """
@@ -421,14 +431,28 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
                              "moneyness": float(r.money), "volume": float(r.volume), "bid_size": float(r.bid_size),
                              "ask_size": float(r.ask_size)}})
     best.sort(key=lambda x: (-x["feasibility"], -x["mean"]))
+    # 只取和個股燈號一致的股票（使用者要求，2026-12-03 起；紙上交易也照這個名單）：看多只取上漲趨勢（綠、黃燈），
+    # 看空只取下跌趨勢（紅、藍燈），沒有燈號的不取。檢驗過，把燈號加進方向模型，準確度沒有變（燈號的資訊已經在模型裡），
+    # 所以一致不代表比較準；這是讓名單和燈號的方向不互相矛盾。沒有燈號資料（個股燈號步驟沒跑）時不篩。
+    light_as_of, lights = light_states()
+
+    def agree(c: dict) -> bool:
+        s = lights.get(c["stock_id"])
+        return not lights or (s is not None and (s > 0) == (c["side"] == "看多"))
+
     # 看多、看空各取前 5 名：認售權證的隱含波動率普遍較高，混在一起排會全部是認購，看不到看空的選擇
-    top = [c for c in best if c["side"] == "看多"][:TOP // 2] + [c for c in best if c["side"] == "看空"][:TOP // 2]
+    top = ([c for c in best if c["side"] == "看多" and agree(c)][:TOP // 2]
+           + [c for c in best if c["side"] == "看空" and agree(c)][:TOP // 2])
     for c in top:
         print(f"  方向型｜可行 {c['feasibility']:.0%}｜獲利 {c['p_win']:.0%}｜平均 {c['mean']:+.1%}｜{c['stock_id']} {c['stock_name']} {c['side']}"
               f"（方向機率 {c['p_dir']:.0%}）｜{c['leg']['code']} {c['leg']['name']}（賣價 {c['leg']['ask']}，隱波 {c['leg']['iv_ask']:.0%}，"
               f"成交 {c['leg']['volume']:.0f} 張）")
     return {"base_beat": base, "stocks": len(best), "bullish": sum(c["side"] == "看多" for c in best),
             "bearish": sum(c["side"] == "看空" for c in best), "top": top,
+            # 和燈號一致的規則：有沒有套用、燈號資料的日期、各邊一致的檔數
+            "light_rule": bool(lights), "light_as_of": light_as_of,
+            "bullish_agree": sum(c["side"] == "看多" and agree(c) for c in best) if lights else None,
+            "bearish_agree": sum(c["side"] == "看空" and agree(c) for c in best) if lights else None,
             "note": "做法：模型看好的股票買認購、不看好的買認售；股價的漲跌用過去同樣機率的股票一個月的平均表現推算（已考慮這個平均本身的誤差）。"
                     "不猜大盤方向；假設權證的貴度不變；機率沒算手續費。"}
 

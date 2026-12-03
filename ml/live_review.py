@@ -147,7 +147,9 @@ def ledger_items(con, cal: list[str], pos: dict[str, int]) -> list[dict]:
             item["status"] = f"累積中（最近 {item['idle_days']} 個交易日沒有新的預測）"
         elif item["periods"] < MIN_JUDGE:
             # 持有到下次到期的名單（每天的持有天數不同）：第一期到第一個到期日，之後一期約是一個到期週期（21 個交易日）
-            length = 21 if g["horizon"].nunique() > 1 or item["horizon"] > 20 else item["horizon"]
+            # 每天固定天數的機會（轉折、線圖比對；prediction_ledger.SELF_RESOLVED）：一期就是那個天數，例如四種走勢 30 個交易日
+            fixed = any(k in kind for k in pl.SELF_RESOLVED)
+            length = item["horizon"] if fixed else 21 if g["horizon"].nunique() > 1 or item["horizon"] > 20 else item["horizon"]
             item["ready_by"] = eta(days[0], hz[days[0]] + (MIN_JUDGE - 1) * length + 1)
         items.append(item)
     return items

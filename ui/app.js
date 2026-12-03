@@ -174,7 +174,7 @@ function myHoldingsCard(stl) {
       ["現在：位置與確認價位"]], rows),
     Object.assign(document.createElement("p"), {
       className: "muted small",
-      textContent: "持股是你在「我的持股」分頁輸入的（只存在這個瀏覽器）。" + PROB_NOTE
+      textContent: "持股是你在「我的持股」分頁輸入的（只存在這個瀏覽器）。" + PROB_NOTE + mirrorNote(held.map((id) => all.get(id)))
         + "每檔股票要漲跌多少才算轉向，依它最近的漲跌幅度而定（至少 10%）；"
         + "大盤燈號則是漲跌 10% 就算轉向，所以 0050 的燈號可能和大盤燈號不一樣。價格是還原除權息後的價格。這是模型的判斷，不是投資建議。",
     }),
@@ -183,8 +183,16 @@ function myHoldingsCard(stl) {
 
 // 個股燈號對照（觀察的股票＋自選清單）：代號 → 燈號資料；side（看多／看空）有給時，另外標出和模型一不一致
 const lightMap = (stl) => new Map([...(stl?.stocks ?? []), ...(stl?.watch ?? [])].map((x) => [x.stock_id, x]));
-// 方向型權證和燈號一不一致的白話說明
-function lightAgree(top, lights) {
+// 方向型權證和燈號一不一致的白話說明；名單已經只列一致的股票時（d.light_rule，2026-12-03 起），改說明這個規則
+function lightAgree(top, lights, d = null) {
+  if (d?.light_rule) {
+    const few = [["看多", "看好"], ["看空", "不看好"]].filter(([s]) => (d.top ?? []).filter((c) => c.side === s).length < 5).map(([, t]) => t);
+    return "名單只列和個股燈號一致的股票（你要求的規則，2026-12-03 起；紙上交易也照這個名單）：看好的只列上漲趨勢（綠、黃燈），"
+      + "不看好的只列下跌趨勢（紅、藍燈）。"
+      + (d.bullish_agree == null ? "" : `今天模型看好的 ${d.bullish} 檔中有 ${d.bullish_agree} 檔一致，不看好的 ${d.bearish} 檔中有 ${d.bearish_agree} 檔一致`)
+      + (few.length ? `；${few.join("、")}一致的不到 5 檔，只列一致的。` : "。")
+      + "一致不代表比較準：檢驗過，把燈號加進方向模型，準確度沒有變；這個規則是讓名單和燈號的方向不互相矛盾。";
+  }
   const count = (side) => {
     const xs = top.filter((c) => c.side === side && lights.get(c.stock_id));
     return [xs.filter((c) => (lights.get(c.stock_id).state > 0) === (side === "看多")).length, xs.length];
@@ -208,6 +216,9 @@ function lightText(x, side) {
 
 // 三個未來機率的白話說明（docs/preregistration/turn_probability.md）
 // 表頭只有兩種前綴：「接下來一個月」是預測；「現在」是目前的狀態。已經發生的落後資訊不放（使用者要求）
+// 反向 ETF（例如 00632R）：上漲／下跌機會是用標的（0050）的反過來算的（ml/stock_turning.py 的 mirror）
+const mirrorNote = (xs) => xs.filter((x) => x?.prob?.up_from)
+  .map((x) => `${x.stock_id} 每天和 ${x.prob.up_from} 反方向走，它的上漲／下跌機會是用 ${x.prob.up_from} 的反過來算的（僅供參考）。`).join("");
 const HEAD_NOTE = "表頭標「接下來一個月」的是預測的機率；標「現在」的是目前的趨勢、價格，以及要漲（跌）到多少才算確認轉向，不是預測。";
 const PROB_NOTE = HEAD_NOTE + "「轉折」（一個月內確認轉向的機會）是兩個方法的平均：用預估的漲跌幅度算股價一個月內碰到確認價位的機會，"
   + "以及找過去離確認價位差不多遠、走勢形狀最像的 200 個例子，看它們一個月內有幾成確認轉向；2016 年起驗證過（說 50% 的，實際 49%）。"
@@ -859,7 +870,7 @@ function directionalCard(d, paper, horizon, lights = new Map()) {
   const card = document.createElement("div");
   card.className = "card";
   const h = document.createElement("h2");
-  h.textContent = `方向型權證：看好的買認購、不看好的買認售（各前 5 名；放 ${horizon} 個交易日）`;
+  h.textContent = `方向型權證：看好的買認購、不看好的買認售（各前 5 名${d.light_rule ? "，只列和燈號一致的" : ""}；放 ${horizon} 個交易日）`;
   const rows = d.top.map((c, k) => [
     [String(k + 1), "num"], [`${c.stock_id} ${c.stock_name}`], [`${c.side === "看多" ? "看好" : c.side === "看空" ? "不看好" : c.side}${lowF(c)}`],
     [lightText(lights.get(c.stock_id), c.side)],
@@ -879,7 +890,7 @@ function directionalCard(d, paper, horizon, lights = new Map()) {
     "「可行機率、單次賺錢的機會、平均報酬」是放 20 個交易日後賣掉的結果；最後一欄是一直放到到期：大多數時候會虧（賺錢的機會常常只有 2–3 成），"
       + "平均報酬靠少數大漲撐起來，數字很不穩定。",
     "權證價格裡的漲跌幅度比模型預估的大，代表權證偏貴。",
-    lightAgree(d.top, lights),
+    lightAgree(d.top, lights, d),
     d.bullish == null ? "" : `今天有權證的 ${d.stocks} 檔股票中，模型看好 ${d.bullish} 檔、不看好 ${d.bearish} 檔（不猜大盤方向）。`
       + "認售權證通常比認購貴，所以不看好那邊的可行機率通常比較低。",
     d.note ?? "",
@@ -1175,7 +1186,7 @@ async function loadSummary() {
         [pct(c.feasibility), "num"], [signedPct(c.mean), "num"]]),
     ];
     cards.push(summaryCard(`權證（放 ${w.horizon ?? 20} 個交易日）`, [simpleTable([["類型"], ["股票"], ["燈號"], ["權證"], ["可行機率", "num"], ["平均報酬", "num"]], rows),
-      Object.assign(document.createElement("p"), { className: "muted small", textContent: lightAgree([...dir.filter((c) => c.side === "看多").slice(0, 3), ...dir.filter((c) => c.side === "看空").slice(0, 3)], lights) })]));
+      Object.assign(document.createElement("p"), { className: "muted small", textContent: lightAgree([...dir.filter((c) => c.side === "看多").slice(0, 3), ...dir.filter((c) => c.side === "看空").slice(0, 3)], lights, w.directional) })]));
   }
   if (rv?.items?.length) {
     const counts = {};
@@ -1318,7 +1329,8 @@ function chartBody(cc, id, stl) {
   const now = c.close[c.close.length - 1];
   const sc = c.scenarios.filter((s) => s.path);
   const firstUp = sc.filter((s) => SCEN_DIR[s.name][0] === "up").reduce((a, s) => a + s.p, 0);
-  const verified = String(cc.scenario_label ?? "").startsWith("有歷史驗證");
+  // 自選清單的 ETF 有自己的標示（四種走勢只在一般股票上驗證過）
+  const verified = String(c.scenario_label ?? cc.scenario_label ?? "").startsWith("有歷史驗證");
   const base = cc.scenario_check?.base ?? {};
   const lib = cc.library ?? {};
   const out = [];
@@ -1327,6 +1339,14 @@ function chartBody(cc, id, stl) {
     textContent: `接下來 30 個交易日各種走勢的機會：${sc.map((s) => `${s.name} ${pct(s.p)}`).join("、")}`
       + `（${verified ? "有歷史驗證，但每檔差別不大" : "僅供參考"}）；前 15 個交易日漲的機會 ${pct(firstUp)}、跌的機會 ${pct(1 - firstUp)}。`,
   }));
+  if (c.mirror_of) {
+    const m = c.mirror_of;
+    out.push(Object.assign(document.createElement("p"), {
+      className: "small",
+      textContent: `${id} 每天和 ${m.stock_id} ${m.name} 反方向走，一個月後兩檔幾乎不會一起漲（2016 年起約 1%）。`
+        + `所以未來走勢的範圍、彩色線、四種走勢和漲跌的機會，都是用 ${m.stock_id} 的模擬反過來算的；灰色細線（過去最像的 8 張線圖）仍是 ${id} 自己的例子。`,
+    }));
+  }
   out.push(compareSvg(c, id));
   const rangeVerified = String(cc.range_label ?? "").startsWith("有歷史驗證");
   out.push(Object.assign(document.createElement("p"), {
@@ -1370,7 +1390,7 @@ function chartBody(cc, id, stl) {
       + `${(lib.count ?? 0).toLocaleString("zh-TW")} 張過去的線圖比，找最像的 200 張（離確認轉向的價位也要差不多遠）。`
       + "它們之後 30 個交易日的走勢，照這檔股票平常的漲跌幅度換算成它的價格，就是 200 種可能的走法。"
       + `四種走勢的機率${verified ? `有歷史驗證：2021 年起，預測和實際的差距都在 ${Math.ceil((scc.max_gap ?? 0.05) * 100)} 個百分點以內，比只用平常的比例準一點`
-        : "沒有通過歷史驗證，僅供參考"}`
+        : c.scenario_label ? "只在一般股票上驗證過，這檔僅供參考" : "沒有通過歷史驗證，僅供參考"}`
       + (scc.ranges ? `；但每檔差別不大：${Object.entries(scc.ranges).map(([k, [a, b]]) => `${k} ${pct(a)}–${pct(b)}`).join("、")}。` : "。")
       + `灰色範圍${String(cc.range_label ?? "").startsWith("有歷史驗證") ? "有歷史驗證" : "僅供參考"}：`
       + `過去實際有 ${pct(rc.coverage?.["中間一半"])} 落在深色範圍內（應該是 50%），大小大致是對的，但沒有比只看這檔股票平常的漲跌幅度更準。`
