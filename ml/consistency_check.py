@@ -292,6 +292,12 @@ def linked(st: dict, cc: dict, pt: dict, tpj: dict) -> dict:
                 expect = min(0.99, max(0.01, 1 - uu - gap))
                 if abs(ux - expect) > 0.02 or (ux > 0.5 and uu > 0.5):
                     flag(BAD, f"{pair} 每天反方向走，{sid} 上漲的機會應該約 {pc(expect)}（{base} {pc(uu)} 反過來），頁面是 {pc(ux)}")
+        u30x, u30u = px.get("up30"), pu.get("up30")  # 30 天上漲的機會（2026-12-03 起）
+        if u30x is not None and u30u is not None:
+            if sign > 0 and opposite(u30x, u30u):
+                flag(BAD, f"{pair} 每天同方向走，30 天上漲的機會卻一個偏漲、一個偏跌：{pc(u30x)}、{pc(u30u)}")
+            elif sign < 0 and u30x > 0.5 and u30u > 0.5:
+                flag(BAD, f"{pair} 每天反方向走，30 天上漲的機會卻都偏漲：{pc(u30x)}、{pc(u30u)}")
         # 兩檔都跟著大盤燈號時，燈號、轉向的機會和確認價位上面已經各自對過大盤燈號
         fx, fu = sid in followed, base in followed
         if fx != fu:
@@ -318,7 +324,7 @@ def linked(st: dict, cc: dict, pt: dict, tpj: dict) -> dict:
     if worst == OK:
         how = ("（燈號、確認價位和轉向的機會都跟著大盤燈號，00632R 反過來）" if len(followed) == len(stt.MARKET_LINKED)
                else "（00632R 的燈號、確認價位和轉向的機會都照 0050 反過來算）" if mirrored_any else "")
-        return result(name, OK, f"上漲的機會、燈號、四種走勢都合理：00631L 和 0050 同方向，00632R 和 0050 反過來{how}。")
+        return result(name, OK, f"上漲的機會（20 天和 30 天）、燈號、四種走勢都合理：00631L 和 0050 同方向，00632R 和 0050 反過來{how}。")
     return result(name, worst, "連動的 ETF 有數字要注意，見下面。" if worst == NOTE else "連動的 ETF 有互相矛盾的數字。", ex)
 
 

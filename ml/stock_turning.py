@@ -37,6 +37,8 @@ CHART_CHECK = Path("data/chart_compare_check.json")
 # 灰色範圍改用風險模型的檢驗結果（ml/chart_band_check.py；docs/preregistration/chart_compare.md 2026-12-03 補充）
 BAND_CHECK = Path("data/chart_band_check.json")
 UD_CHECK = Path("data/chart_up_down_check.json")
+# 30 個交易日後上漲的機會（30 天上漲／下跌幅度排序用；docs/preregistration/chart_up_down.md 2026-12-03 補充）
+UD30_CHECK = Path("data/chart_up_down_check_30.json")
 # 反向 ETF → 標的：上漲機會、四種走勢與比較圖的未來走勢用標的的結果反過來算（見 mirror）；
 # 大盤燈號沒有算出轉向價位時，燈號、現在的位置與轉折機會也照標的反過來（見 mirror_light，備案）
 INVERSE = {"00632R": "0050"}
@@ -47,6 +49,7 @@ FLIP = {"綠燈": "紅燈", "紅燈": "綠燈", "黃燈": "藍燈", "藍燈": "�
 # 預測對帳：頁面上每檔股票的三種機會（docs/preregistration/live_review.md 2026-12-03 補充），由這個程式自己對帳（resolve_chart）
 KIND_TURN = "個股 20 日內確認轉向（全部股票）"
 KIND_UP = "個股 20 日後上漲（線圖比對，全部股票）"
+KIND_UP30, H30 = "個股 30 日後上漲（線圖比對，全部股票）", 30
 SCEN_NAMES = ("一路漲", "先漲後跌", "先跌後漲", "一路跌")  # 同 ml/shape_analog.SCEN
 SCEN_H, HALF = 30, 15
 
@@ -55,8 +58,8 @@ def kind_scen(name: str) -> str:
     return f"個股 30 日走勢：{name}（線圖比對，全部股票）"
 
 
-def pair_gap(sid: str, base: str) -> float:
-    """2016 年起，標的和反向 ETF 在 20 個交易日後「一起跌」的比例減「一起漲」的比例（還原股價）。
+def pair_gap(sid: str, base: str, h: int = H) -> float:
+    """2016 年起，標的和反向 ETF 在 h 個交易日後「一起跌」的比例減「一起漲」的比例（還原股價）。
     反向 ETF 上漲的機會 = 1 − 標的上漲的機會 − 這個差（每天重新平衡的損耗、費用、和標的的小差異）。"""
     con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
     try:
@@ -66,7 +69,7 @@ def pair_gap(sid: str, base: str) -> float:
     if any(f is None for f in fr.values()):
         return 0.0
     w = pd.concat({s: f["close"] for s, f in fr.items()}, axis=1).dropna()
-    r = (w.shift(-H) / w - 1).dropna()
+    r = (w.shift(-h) / w - 1).dropna()
     r = r[r.index >= TRAIN_FROM]
     if len(r) < 250:
         return 0.0
@@ -74,13 +77,16 @@ def pair_gap(sid: str, base: str) -> float:
     return float((~a & ~b).mean() - (a & b).mean())
 
 
-def mirror(x: dict, u: dict, charts: dict, gap: float) -> None:
+def mirror(x: dict, u: dict, charts: dict, gap: float, gap30: float = 0.0) -> None:
     """反向 ETF x 的上漲機會、四種走勢與比較圖的未來走勢，改用標的 u 的結果反過來算。
     價格：反向 ETF 的走勢 ≈ 標的走勢的倒數（每天 −1 倍；忽略每天重新平衡的小損耗）。過去最像的 8 張線圖仍是 x 自己的。"""
     import shape_analog as sa
     sid, base = x["stock_id"], u["stock_id"]
     x["prob"].update({"up": float(np.clip(1 - u["prob"]["up"] - gap, 0.01, 0.99)), "up_raw": None, "up_label": "僅供參考",
                       "up_from": base})
+    u30 = u["prob"].get("up30")
+    x["prob"].update({"up30": None if u30 is None else float(np.clip(1 - u30 - gap30, 0.01, 0.99)), "up30_raw": None,
+                      "up30_label": "僅供參考"})
     cu, cx = charts[base], charts[sid]
     r0, u0 = cx["close"][-1], cu["close"][-1]
 
@@ -217,12 +223,15 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
     # 照過去走勢比對的上漲／下跌（docs/preregistration/chart_up_down.md）：原始比例用分組平均的曲線校正
     ud = json.loads(UD_CHECK.read_text()) if UD_CHECK.exists() else {}
     curve = ud.get("curve")
+    ud30 = json.loads(UD30_CHECK.read_text()) if UD30_CHECK.exists() else {}
+    curve30 = ud30.get("curve")
     shaped = [x for x in items if x.get("shape") and x["prob"]["turn"] is not None]
     charts = {}
     cc = json.loads(CHART_CHECK.read_text()) if CHART_CHECK.exists() else {}
     scen_curves = cc.get("四種走勢", {}).get("curves")  # 四種走勢的校正曲線（ml/chart_compare_check.py）
     if shaped:
         ps, ups, nearest = sa.predict([x["shape"] for x in shaped])
+        fwd30 = sa.library()[3]["fwd"][:, H30 - 1]  # 每個例子第 30 個交易日的走勢（最近的例子還沒發生，是 NaN）
         for x, q, u, near in zip(shaped, ps, ups, nearest):
             pos = x["position"]
             if x.get("chart_close") and x.get("move20"):
@@ -236,6 +245,13 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
                 x["prob"]["up"] = float(np.interp(u, curve["x"], curve["y"]))
                 x["prob"]["up_label"] = ud.get("判定", "僅供參考") if x["prob"]["turn_label"] != "僅供參考" else "僅供參考"
                 x["prob"]["up_raw"] = float(u)
+            # 30 個交易日後上漲：同樣 200 個例子裡第 30 天比當時高的比例（還不知道結果的最近幾個例子不算），用 30 天的曲線校正
+            f30 = fwd30[near]
+            f30 = f30[~np.isnan(f30)]
+            if curve30 and len(f30):
+                raw30 = float((f30 > 0).mean())
+                x["prob"].update({"up30": float(np.interp(raw30, curve30["x"], curve30["y"])), "up30_raw": raw30,
+                                  "up30_label": ud30.get("判定", "僅供參考") if x["prob"]["turn_label"] != "僅供參考" else "僅供參考"})
     # 灰色範圍：檢驗通過時（ml/chart_band_check.py），用風險模型預測波動的股票改用風險模型的範圍（有歷史驗證）；
     # 自選清單的 ETF 沒有風險模型，維持 200 種模擬走法（僅供參考）。使用者 2026-12-03 選擇，代價是範圍上下對稱、不猜方向
     band_ok = (json.loads(BAND_CHECK.read_text()).get("判定") if BAND_CHECK.exists() else None) == "有歷史驗證"
@@ -267,20 +283,23 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
         if u is not None and x.get("light_from") == u["stock_id"]:
             x["prob"].update({k: u["prob"].get(k) for k in ("turn", "turn_walk", "turn_shape", "turn_label")}, turn_from=u["stock_id"])
         if u is None or u["prob"].get("up_raw") is None or u["stock_id"] not in charts or sid not in charts:
-            x["prob"].update({"up": None, "up_raw": None})
+            x["prob"].update({"up": None, "up_raw": None, "up30": None, "up30_raw": None})
             charts.pop(sid, None)
             continue
-        mirror(x, u, charts, pair_gap(sid, u["stock_id"]))
+        mirror(x, u, charts, pair_gap(sid, u["stock_id"]), pair_gap(sid, u["stock_id"], H30))
     # 接下來 15 個交易日的中間漲跌幅（比較圖股票清單的「15 天上漲／下跌幅度」排序；使用者 2026-12-03 選擇）：
     # 上漲機會（照過去走勢比對；對第 15 天比現在高或低也準）和漲跌幅度（風險模型；自選清單的 ETF 用最近三個月）換算。
     # 常態分布下「有 p 的機會比現在高」的中間值 = 幅度 × Φ⁻¹(p)，所以一定和上漲機會同方向（超過 50% 就是正的）。
     # 兩個數字各自有驗證，換算出來的漲跌幅沒有驗證過，僅供參考
+    # 30 天：用 30 個交易日後上漲的機會換算（docs/preregistration/chart_up_down.md 2026-12-03 補充；換算這一步僅供參考）
     for x in items:
-        p, v = x["prob"].get("up"), vol.get(x["stock_id"])
+        p, p30, v = x["prob"].get("up"), x["prob"].get("up30"), vol.get(x["stock_id"])
         if v is None and x.get("move20"):
             v = x["move20"] * np.sqrt(252 / 20)
         x["prob"]["mid15"] = (float(np.expm1(norm.ppf(np.clip(p, 0.01, 0.99)) * v * np.sqrt(15 / 252)))
                               if p is not None and v else None)
+        x["prob"]["mid30"] = (float(np.expm1(norm.ppf(np.clip(p30, 0.01, 0.99)) * v * np.sqrt(H30 / 252)))
+                              if p30 is not None and v else None)
     for x in items:
         for k in ("shape", "own", "chart_close", "chart_start", "turn_market"):  # 只在計算時用，不放進頁面的資料（比較圖另外存）
             x.pop(k, None)
@@ -293,6 +312,7 @@ def chart_rows(day: str, stocks: list[dict], charts: dict) -> list[tuple]:
     自選清單的 ETF 只供參考，不記。平常的比例取各自檢驗的基準。"""
     tc = json.loads(TURN_CHECK.read_text()).get("stock", {}).get("turn", {}) if TURN_CHECK.exists() else {}
     ud = json.loads(UD_CHECK.read_text()) if UD_CHECK.exists() else {}
+    ud30 = json.loads(UD30_CHECK.read_text()) if UD30_CHECK.exists() else {}
     cc = json.loads(CHART_CHECK.read_text()) if CHART_CHECK.exists() else {}
     sb = cc.get("四種走勢", {}).get("平常比例（2016–2020）", {})
     rows = []
@@ -304,6 +324,8 @@ def chart_rows(day: str, stocks: list[dict], charts: dict) -> list[tuple]:
         rows.append((day, KIND_TURN, sid, H, float(p["turn"]), tc.get("平常比例（2012–2015）")))
         if p.get("up_raw") is not None:
             rows.append((day, KIND_UP, sid, H, float(p["up"]), ud.get("平常上漲比例（2016–2020）")))
+        if p.get("up30_raw") is not None:  # 30 天上漲（2026-12-03 起）
+            rows.append((day, KIND_UP30, sid, H30, float(p["up30"]), ud30.get("平常上漲比例（2016–2020）")))
         for s in (charts.get(sid) or {}).get("scenarios", []):
             rows.append((day, kind_scen(s["name"]), sid, SCEN_H, float(s["p"]), sb.get(s["name"])))
     return rows
@@ -313,10 +335,10 @@ def resolve_chart(con) -> int:
     """chart_rows 記下的機會到期後對答案（其他種類由 ml/prediction_ledger.resolve 處理）。和各自檢驗的標籤相同：
     每檔股票自己的交易日（有成交的日子）與還原收盤價；預測日沒有成交時，用之前最後一個有成交的日子（和當天頁面相同）。
     - 轉折：之後 20 個交易日內，燈號的多空曾經改變（門檻 = max(10%, 2 × 20 日合理波動)；ml/turn_probability_check.py）。
-    - 上漲：第 20 個交易日的收盤 > 當天（ml/chart_up_down_check.py）。
+    - 上漲：第 20（30 天上漲是第 30）個交易日的收盤 > 當天（ml/chart_up_down_check.py）。
     - 四種走勢：第 15 個交易日的收盤比當天高或低、第 30 個比第 15 個高或低（ml/chart_compare_check.py）。"""
     import turn_probability_check as tpc
-    kinds = [KIND_TURN, KIND_UP, *(kind_scen(n) for n in SCEN_NAMES)]
+    kinds = [KIND_TURN, KIND_UP, KIND_UP30, *(kind_scen(n) for n in SCEN_NAMES)]
     q = pd.read_sql(f"SELECT date, kind, id, horizon FROM prediction_log WHERE outcome IS NULL AND kind IN ({','.join('?' * len(kinds))})",
                     con, params=kinds)
     done = 0
@@ -333,7 +355,7 @@ def resolve_chart(con) -> int:
                 continue  # 還沒到期
             if r.kind == KIND_TURN:
                 y = bool((state[k + 1:k + 1 + r.horizon] != state[k]).any())
-            elif r.kind == KIND_UP:
+            elif r.kind in (KIND_UP, KIND_UP30):
                 y = bool(c[k + r.horizon] > c[k])
             else:
                 first, second = c[k + HALF] > c[k], c[k + SCEN_H] > c[k + HALF]
@@ -664,7 +686,7 @@ def main() -> None:
         rows += [(str(last.date()), KIND_HIGH, s, H, 1 - val["高檔區名單"]["命中率"], base_beat) for s in high]
     if rebound.get("adopted"):  # 短期反彈名單（不花錢五項的第 4 項）：機率 = 2021 起的命中率
         rows += [(str(last.date()), KIND_REBOUND, x["stock_id"], 5, rebound["hit_rate"], rebound["base"]) for x in rebound["list"]]
-    rows += chart_rows(str(last.date()), stocks, charts)  # 頁面上每檔股票的轉折、上漲與四種走勢的機會
+    rows += chart_rows(str(last.date()), stocks, charts)  # 頁面上每檔股票的轉折、20 天與 30 天上漲、四種走勢的機會
     w = sqlite3.connect(s1.DB, timeout=120)
     if rows:
         pl.record_rows(w, rows)
@@ -683,7 +705,7 @@ def main() -> None:
     print(f"今天（{last.date()}，{len(pt)} 檔）低檔區：" + "、".join(f"{x['stock_id']} {x['name']} {x['p']:.0%}" for x in out["low"]))
     print(f"高檔區：" + "、".join(f"{x['stock_id']} {x['name']} {x['p']:.0%}" for x in out["high"]))
     n_chart = sum(r[1] == KIND_TURN for r in rows)
-    print(f"預測對帳：記錄 {len(rows)} 筆（其中 {n_chart} 檔的轉折、上漲與四種走勢），到期對帳 {resolved} 筆")
+    print(f"預測對帳：記錄 {len(rows)} 筆（其中 {n_chart} 檔的轉折、20 天與 30 天上漲、四種走勢），到期對帳 {resolved} 筆")
 
 
 if __name__ == "__main__":
