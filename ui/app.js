@@ -1244,7 +1244,7 @@ function niceTicks(lo, hi, n = 4) {
   return out;
 }
 
-function compareSvg(c, id) {
+function compareSvg(c, id, x) {
   const W = 760, H = 330, L = 58, R = 128, T = 22, B = 30;
   const sx = (d) => L + ((d + 60) / 90) * (W - L - R);
   // 價格範圍：現在的線圖、八成範圍、四種走勢、這檔自己過去最像的兩段；最像的例子超出時截掉，不讓少數極端的例子把圖壓扁
@@ -1274,7 +1274,7 @@ function compareSvg(c, id) {
     svg.append(svgEl("line", { x1: L, x2: W - R, y1: sy(v), y2: sy(v), class: "grid" }),
       svgEl("text", { x: L - 6, y: sy(v) + 4, "text-anchor": "end", class: "axis" }, priceFmt(v)));
   }
-  for (const [d, t] of [[-60, "−60"], [-40, "−40"], [-20, "−20"], [0, "今天"], [15, "+15"], [30, "+30"]]) {
+  for (const [d, t] of [[-60, "−60"], [-40, "−40"], [-20, "−20"], [0, "今天"], [15, "+15"], [20, "+20"], [30, "+30"]]) {
     svg.append(svgEl("text", { x: sx(d), y: H - 10, "text-anchor": "middle", class: "axis" }, t));
   }
   svg.append(svgEl("text", { x: W - R + 6, y: H - 10, class: "axis" }, "（交易日）"),
@@ -1317,16 +1317,18 @@ function compareSvg(c, id) {
     svg.append(line(days(0, 15), s.path.slice(0, 16), first), line(days(15, 30), s.path.slice(15), second));
     labels.push({ y: sy(s.path[30]), y0: sy(s.path[30]), text: `${s.name} 機會 ${pct(s.p)}` });
   }
-  // 第 15 天的分叉處：前 15 天漲、跌各自的機會（四種走勢依前 15 天加總）
-  const firstP = (dir) => c.scenarios.filter((s) => SCEN_DIR[s.name][0] === dir).reduce((a, s) => a + s.p, 0);
-  const at15 = (dir) => c.scenarios.filter((s) => s.path && SCEN_DIR[s.name][0] === dir).map((s) => sy(s.path[15]));
-  if (at15("up").length) {
-    svg.append(svgEl("text", { x: sx(15) - 4, y: Math.min(...at15("up")) - 8, "text-anchor": "end", class: "branch-label up-text" },
-      `漲的機會 ${pct(firstP("up"))}`));
-  }
-  if (at15("down").length) {
-    svg.append(svgEl("text", { x: sx(15) - 4, y: Math.max(...at15("down")) + 16, "text-anchor": "end", class: "branch-label down-text" },
-      `跌的機會 ${pct(firstP("down"))}`));
+  // 第 20 天：頁面上的上漲／下跌機會（和其他分頁相同）。不再把四種走勢加起來當「前 15 天漲的機會」：
+  // 它們各自校正、偏向平均（台積電 54% vs 上漲 65%，使用者發現）；對齊的兩段式沒通過檢驗，依事先設定改標這裡
+  // （docs/preregistration/chart_compare.md 2026-12-03 補充）
+  const up = x?.prob?.up;
+  if (up != null) {
+    const note = String(x.prob.up_label ?? "有歷史驗證").startsWith("有歷史驗證") ? "" : "（僅供參考）";
+    const top = sy(c.band.q90[20]), bottom = sy(c.band.q10[20]);
+    svg.append(svgEl("line", { x1: sx(20), x2: sx(20), y1: top, y2: bottom, class: "mark" }),
+      svgEl("text", { x: sx(20) - 4, y: Math.max(T + 12, top - 8), "text-anchor": "end", class: "branch-label up-text" },
+        `第 20 天漲的機會 ${pct(up)}${note}`),
+      svgEl("text", { x: sx(20) - 4, y: Math.min(H - B - 6, bottom + 16), "text-anchor": "end", class: "branch-label down-text" },
+        `跌的機會 ${pct(1 - up)}${note}`));
   }
   labels.sort((a, b) => a.y - b.y);
   for (let i = 1; i < labels.length; i++) labels[i].y = Math.max(labels[i].y, labels[i - 1].y + 15);
@@ -1345,16 +1347,18 @@ function chartBody(cc, id, stl) {
   const now = c.close[c.close.length - 1];
   const sc = c.scenarios.filter((s) => s.path);
   const own = c.own ?? [];
-  const firstUp = sc.filter((s) => SCEN_DIR[s.name][0] === "up").reduce((a, s) => a + s.p, 0);
   // 自選清單的 ETF 有自己的標示（四種走勢只在一般股票上驗證過）
   const verified = String(c.scenario_label ?? cc.scenario_label ?? "").startsWith("有歷史驗證");
   const base = cc.scenario_check?.base ?? {};
   const lib = cc.library ?? {};
   const out = [];
+  // 漲跌只寫一個數字：一個月的上漲／下跌機會（和其他分頁、股票清單相同）；四種走勢另外列，不加總
   out.push(Object.assign(document.createElement("p"), {
     className: "small",
-    textContent: `接下來 30 個交易日各種走勢的機會：${sc.map((s) => `${s.name} ${pct(s.p)}`).join("、")}`
-      + `（${verified ? "有歷史驗證，但每檔差別不大" : "僅供參考"}）；前 15 個交易日漲的機會 ${pct(firstUp)}、跌的機會 ${pct(1 - firstUp)}。`,
+    textContent: (x?.prob ? `接下來一個月（20 個交易日）：上漲 ${upCell(x)}、下跌 ${downCell(x)}；`
+        + `轉折 ${x.position ? `${comingDir(x.position)} ` : ""}${probCell(x.prob.turn, x.prob.turn_label)}（和其他分頁相同）。` : "")
+      + `接下來 30 個交易日的四種走勢：${sc.map((s) => `${s.name} ${pct(s.p)}`).join("、")}`
+      + `（${verified ? "有歷史驗證，但每檔差別不大" : "僅供參考"}）。`,
   }));
   if (c.mirror_of) {
     const m = c.mirror_of;
@@ -1364,7 +1368,7 @@ function chartBody(cc, id, stl) {
         + `所以未來走勢的範圍、彩色線、四種走勢和漲跌的機會，都是用 ${m.stock_id} 的模擬反過來算的；灰色細線（過去最像的 8 張線圖）和兩條虛線仍是 ${id} 自己的例子。`,
     }));
   }
-  out.push(compareSvg(c, id));
+  out.push(compareSvg(c, id, x));
   const rangeVerified = String(cc.range_label ?? "").startsWith("有歷史驗證");
   out.push(Object.assign(document.createElement("p"), {
     className: "small",
@@ -1376,8 +1380,8 @@ function chartBody(cc, id, stl) {
   legend.className = "cc-legend";
   for (const [cls, t] of [["now", "這檔股票最近 60 個交易日"], ["match", "過去最像的 8 張線圖"], ["band", "200 種模擬走法：深色是中間一半，淺色是八成"],
     ["up", "那一段漲"], ["down", "那一段跌"],
-    ...(own.some((o) => o.up) ? [["own-up", "虛線：這檔自己過去最像、之後漲的一段"]] : []),
-    ...(own.some((o) => !o.up) ? [["own-down", "虛線：這檔自己過去最像、之後跌的一段"]] : []),
+    ...(own.some((o) => o.up) ? [["own-up", "虛線：自己過去最像、之後漲的例子"]] : []),
+    ...(own.some((o) => !o.up) ? [["own-down", "虛線：自己過去最像、之後跌的例子"]] : []),
     ...(c.confirm ? [["confirm", "確認轉向的價位"]] : [])]) {
     const item = document.createElement("span");
     item.append(Object.assign(document.createElement("i"), { className: `sw ${cls}` }), document.createTextNode(t));
@@ -1394,10 +1398,12 @@ function chartBody(cc, id, stl) {
     const n = c.own_in_examples;
     out.push(Object.assign(document.createElement("p"), {
       className: "small",
-      textContent: `兩條虛線是 ${id} 自己過去最像現在的兩段：${own.map((o) => `${ymd(o.date)} 那段之後${o.up ? "漲" : "跌"}`).join("、")}。`
-        + (c.mirror_of ? `上面的機率是用 ${c.mirror_of.stock_id} 的 200 張反過來算的；`
-          : `上面的機率是用全部股票裡最像的 200 張算的${n != null ? `，其中 ${n} 張是 ${id} 自己的過去` : ""}；`)
-        + "這兩段只是讓你對照的例子，不是預測。",
+      // 使用者看到「之後跌」的虛線和偏漲的機會方向相反而困惑：寫明是刻意一漲一跌各挑一段
+      textContent: `兩條虛線是刻意各挑一段「之後漲」、一段「之後跌」的例子，都是 ${id} 自己過去最像現在的：`
+        + `${own.map((o) => `${ymd(o.date)} 那段之後${o.up ? "漲" : "跌"}`).join("、")}。`
+        + "它們讓你看兩種結果的樣子，不是預測，也不代表哪一邊機會比較大；"
+        + (c.mirror_of ? `機會是用 ${c.mirror_of.stock_id} 的 200 張反過來算的。`
+          : `機會是用全部股票裡最像的 200 張算的${n != null ? `（其中 ${n} 張是 ${id} 自己的過去）` : ""}。`),
     }));
     out.push(simpleTable([["虛線"], ["那時候（對應今天）"], ["之後 30 個交易日實際", "num"], ["走勢"], ["換算成現在，30 天後", "num"], ["像的程度"]],
       own.map((o) => {
@@ -1409,13 +1415,6 @@ function chartBody(cc, id, stl) {
       className: "muted small",
       textContent: "「很像」是說它和現在的差距，在全部股票裡最像的 200 張的範圍內。"
         + "換算成現在價格的方式和其他線相同（照這檔現在平常的漲跌幅度放大或縮小），所以和當時的實際漲跌不完全一樣。",
-    }));
-  }
-  if (x?.prob) {
-    out.push(Object.assign(document.createElement("p"), {
-      className: "small",
-      textContent: `接下來一個月（20 個交易日）：上漲 ${upCell(x)}、下跌 ${downCell(x)}；`
-        + `轉折 ${x.position ? `${comingDir(x.position)} ` : ""}${probCell(x.prob.turn, x.prob.turn_label)}。這三個機率和其他分頁相同。`,
     }));
   }
   const rc = cc.range_check ?? {};
@@ -1433,6 +1432,8 @@ function chartBody(cc, id, stl) {
       + `四種走勢的機率${verified ? `有歷史驗證：2021 年起，預測和實際的差距都在 ${Math.ceil((scc.max_gap ?? 0.05) * 100)} 個百分點以內，比只用平常的比例準一點`
         : c.scenario_label ? "只在一般股票上驗證過，這檔僅供參考" : "沒有通過歷史驗證，僅供參考"}`
       + (scc.ranges ? `；但每檔差別不大：${Object.entries(scc.ranges).map(([k, [a, b]]) => `${k} ${pct(a)}–${pct(b)}`).join("、")}。` : "。")
+      + "四種走勢是各自校正的，數字偏向平均，不要加起來看漲跌（例如一路漲＋先漲後跌）；漲跌請看一個月的上漲機會，"
+      + "它對第 15 天比現在高或低也準（2021 年起驗證，差距在 3 個百分點以內）。"
       + `灰色範圍${String(cc.range_label ?? "").startsWith("有歷史驗證") ? "有歷史驗證" : "僅供參考"}：`
       + `過去實際有 ${pct(rc.coverage?.["中間一半"])} 落在深色範圍內（應該是 50%），大小大致是對的，但沒有比只看這檔股票平常的漲跌幅度更準。`
       + "價格是還原除權息後的價格。這是模型的判斷與機率，不是投資建議。",
