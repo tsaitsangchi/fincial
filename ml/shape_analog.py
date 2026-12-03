@@ -32,23 +32,25 @@ def shape_of(c: np.ndarray, sig: float, state: float, confirm: float) -> list[fl
     return list((lc[k - sac.LOOK:k:sac.STEP] - lc[k]) / m) + [3.0 * state, float(np.log(confirm / c[k]) / m)]
 
 
-def library() -> tuple[np.ndarray, np.ndarray]:
+def library() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """圖庫：形狀、20 個交易日內有沒有確認轉向、20 個交易日後有沒有上漲。"""
     today = pd.Timestamp.today().normalize()
     if LIB.exists():
-        built, X, y = pd.read_pickle(LIB)
-        if (today - built).days <= 30:
-            return X, y
+        saved = pd.read_pickle(LIB)
+        if len(saved) == 4 and (today - saved[0]).days <= 30:
+            return saved[1], saved[2], saved[3]
     df = sac.build()
-    known = df[df["y"].notna()]
-    X, y = known[FEATS].to_numpy(float), known["y"].to_numpy(float)
-    pd.to_pickle((today, X, y), LIB)
-    return X, y
+    known = df[df["y"].notna() & df["up20"].notna()]
+    X, y, up = known[FEATS].to_numpy(float), known["y"].to_numpy(float), known["up20"].to_numpy(float)
+    pd.to_pickle((today, X, y, up), LIB)
+    return X, y, up
 
 
-def predict(shapes: list[list[float]]) -> np.ndarray:
-    """每個形狀：離確認價位差不多遠、形狀最像的 200 個過去例子裡，20 個交易日內確認轉向的比例。"""
-    X, y = library()
+def predict(shapes: list[list[float]]) -> tuple[np.ndarray, np.ndarray]:
+    """每個形狀：離確認價位差不多遠、形狀最像的 200 個過去例子裡，
+    (20 個交易日內確認轉向的比例, 20 個交易日後上漲的比例——原始比例，要再用 chart_up_down 的曲線校正)。"""
+    X, y, up = library()
     w = np.ones(X.shape[1])
     w[FEATS.index("gap")] = sac.GAP_W  # 和檢驗相同的比對方式（第二版）
     _, ind = NearestNeighbors(n_neighbors=sac.K).fit(X * w).kneighbors(np.asarray(shapes, float) * w)
-    return y[ind].mean(axis=1)
+    return y[ind].mean(axis=1), up[ind].mean(axis=1)

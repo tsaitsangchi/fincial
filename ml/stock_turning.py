@@ -61,15 +61,25 @@ def future_probs(items: list[dict]) -> None:
             if curve and not own:
                 turn = float(np.interp(turn, curve["x"], curve["y"]))
         x["prob"] = {"turn": turn, "turn_label": "僅供參考" if own else label, "beat": dirs.get(sid, {}).get("p_rel"),
+                     "up": dirs.get(sid, {}).get("p_up"),
                      "extreme": ext.get(sid), "vol_source": "最近三個月的漲跌" if own else "風險模型"}
     # 形狀比對（docs/preregistration/shape_analog.md 通過的版本 B）：和上面的機率平均
     import shape_analog as sa
+    # 照過去走勢比對的上漲／下跌（docs/preregistration/chart_up_down.md）：原始比例用分組平均的曲線校正
+    ud_file = Path("data/chart_up_down_check.json")
+    ud = json.loads(ud_file.read_text()) if ud_file.exists() else {}
+    curve = ud.get("curve")
     shaped = [x for x in items if x.get("shape") and x["prob"]["turn"] is not None]
     if shaped:
-        ps = sa.predict([x["shape"] for x in shaped])
-        for x, q in zip(shaped, ps):
+        ps, ups = sa.predict([x["shape"] for x in shaped])
+        for x, q, u in zip(shaped, ps, ups):
             x["prob"]["turn_walk"], x["prob"]["turn_shape"] = x["prob"]["turn"], float(q)
             x["prob"]["turn"] = float((x["prob"]["turn"] + q) / 2)
+            x["prob"]["up_model"] = x["prob"]["up"]  # 個股方向模型的上漲機率（參考）
+            if curve:
+                x["prob"]["up"] = float(np.interp(u, curve["x"], curve["y"]))
+                x["prob"]["up_label"] = ud.get("判定", "僅供參考") if x["prob"]["turn_label"] != "僅供參考" else "僅供參考"
+                x["prob"]["up_raw"] = float(u)
     for x in items:
         x.pop("shape", None)  # 形狀只在計算時用，不放進頁面的資料
 KIND_LOW, KIND_HIGH = "個股 20 日跑贏加權指數（拐點低檔名單）", "個股 20 日跑贏加權指數（拐點高檔名單）"
@@ -321,6 +331,8 @@ def main() -> None:
     order = {"藍燈": 0, "黃燈": 1, "紅燈": 2, "綠燈": 3}
     stocks.sort(key=lambda x: (order[x["light"]], -max(x["p_low"], x["p_high"])))
     counts = {k: sum(x["light"] == k for x in stocks) for k in order}
+    dm_file = Path("data/stock_direction_model.json")
+    dm_check = json.loads(dm_file.read_text()).get("檢驗", {}) if dm_file.exists() else {}
     watch = [{"stock_id": s_, "name": names.get(s_, ""), "light": "綠燈" if info["state"] > 0 else "紅燈",
               **{k: v for k, v in info.items() if k != "short"}} for s_, info in latest_watch.items()]
     future_probs(stocks + watch)
@@ -342,6 +354,8 @@ def main() -> None:
            "low": [item(s, "p_low") for s in low], "high": [item(s, "p_high") for s in high], "validation": val,
            "stocks": stocks, "counts": counts, "light_validation": lv, "rebound": rebound,
            "breadth": breadth,
+           # 平常的比例（個股方向模型的訓練期）：跑贏加權指數、一個月後比現在高
+           "base": {"beat": dm_check.get("相對（跑贏大盤）", {}).get("訓練期比例"), "up": dm_check.get("絕對（會漲）", {}).get("訓練期比例")},
            "watch": watch,
            # 「最近確認轉向」的範圍：最近 5 個交易日（含今天）
            "recent_since": str(pd.Timestamp([d for d in dates if pd.Timestamp(d) <= last][-5]).date())}
