@@ -85,6 +85,7 @@ def mirror(x: dict, u: dict, charts: dict, gap: float) -> None:
     cx["scenarios"] = [{**s, "name": sa.SCEN[j], "path": flip(s["path"]) if s["path"] else None}
                        for j, s in enumerate(reversed(cu["scenarios"]))]
     cx["mirror_of"] = {"stock_id": base, "name": u.get("name", ""), "gap": gap}
+    cx["own_in_examples"] = None  # 頁面上的機率改用標的的 200 個例子，這檔自己的例子數不適用（兩條虛線仍是這檔自己的）
 
 
 def future_probs(items: list[dict], names: dict | None = None) -> dict:
@@ -133,7 +134,7 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
             if x.get("chart_close") and x.get("move20"):
                 charts[x["stock_id"]] = {"name": x.get("name", ""), "confirm": pos["confirm"], "from_high": pos["from_high"],
                                          **sa.chart(pos["latest"], x["move20"], x["chart_close"], x["chart_start"], near, names or {},
-                                                    scen_curves)}
+                                                    scen_curves, sid=x["stock_id"], own=x.get("own"), shape=x["shape"])}
             x["prob"]["turn_walk"], x["prob"]["turn_shape"] = x["prob"]["turn"], float(q)
             x["prob"]["turn"] = float((x["prob"]["turn"] + q) / 2)
             x["prob"]["up_model"] = x["prob"]["up"]  # 個股方向模型的上漲機率（參考）
@@ -156,7 +157,7 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
             continue
         mirror(x, u, charts, pair_gap(sid, u["stock_id"]))
     for x in items:
-        for k in ("shape", "chart_close", "chart_start"):  # 只在計算時用，不放進頁面的資料（比較圖另外存）
+        for k in ("shape", "own", "chart_close", "chart_start"):  # 只在計算時用，不放進頁面的資料（比較圖另外存）
             x.pop(k, None)
     return charts
 
@@ -276,10 +277,12 @@ def frames(con, ids: list[str]) -> tuple[pd.DataFrame, dict]:
                         "ext_date": str(ext_d.date()), "ext_price": float(ext_v * scale), "latest": float(raw_close[0]),
                         "confirm": float(confirm * scale)}
         # 今天的走勢形狀（形狀比對用；ml/shape_analog.py，docs/preregistration/shape_analog.md）
-        shape = None
+        shape, own = None, []
         if position is not None:  # confirm 只在算出現在的位置時才有
             import shape_analog as sa
             shape = sa.shape_of(c.to_numpy(float), float(d["sig"].iloc[-1]), float(state[-1]), float(confirm))
+            # 這檔自己過去最像的兩段：之後漲的一段、跌的一段（比較圖的兩條虛線）
+            own = sa.own_segments(c.to_numpy(float), d["sig"].to_numpy(float), th.to_numpy(float), c.index, shape)
         # 比較圖用：最近 61 個收盤（60 個交易日前到今天），換算成還原股價（docs/preregistration/chart_compare.md）
         chart_close = [float(v * scale) for v in c.iloc[-61:]] if position is not None and len(c) > 61 else None
         latest[sid] = {"short": {k: float(last_row[k]) for k in ("z5", "volreg", "vr5_20", "f_hold", "f_shrinkbreak", "dd60s", "gap20", "newlow")}
@@ -289,7 +292,7 @@ def frames(con, ids: list[str]) -> tuple[pd.DataFrame, dict]:
                        "flags": [tp.FLAG_NAMES[k] for k in tp.FLAG_NAMES if d[k].iloc[-1] > 0],
                        "since": None if lastp is None else {"type": "低點" if lastp[0] == "L" else "高點", "date": str(lastp[1].date()),
                                                              "confirmed": str(lastp[3].date()), "change": float(c.iloc[-1] / lastp[2] - 1)},
-                       "position": position, "shape": shape,
+                       "position": position, "shape": shape, "own": own,
                        "chart_close": chart_close, "chart_start": str(c.index[-61].date()) if chart_close else None}
     return (pd.concat(rows) if rows else pd.DataFrame()), latest
 

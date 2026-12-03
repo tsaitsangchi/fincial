@@ -1214,6 +1214,9 @@ async function loadSummary() {
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const CHART_KEY = "fincial.chart";
+const CHART_SORT_KEY = "fincial.chart.sort";
+// 比較圖股票清單的排序（使用者要求）；上漲／下跌機會和其他分頁相同（接下來一個月，照過去走勢比對）
+const CHART_SORTS = { code: "依股票代號", up: "依上漲機會（高到低）", down: "依下跌機會（高到低）" };
 const SCEN_PLAIN = {
   一路漲: "前 15 個交易日漲，後 15 個交易日也漲",
   先漲後跌: "前 15 個交易日漲，後 15 個交易日跌",
@@ -1221,6 +1224,8 @@ const SCEN_PLAIN = {
   一路跌: "前 15 個交易日跌，後 15 個交易日也跌",
 };
 const SCEN_DIR = { 一路漲: ["up", "up"], 先漲後跌: ["up", "down"], 先跌後漲: ["down", "up"], 一路跌: ["down", "down"] };
+const ymd = (d) => d.replaceAll("-", "/");
+const chg = (r) => `${r >= 0 ? "+" : "−"}${pct(Math.abs(r), 1)}`;
 
 function svgEl(tag, attrs, text) {
   const el = document.createElementNS(SVG_NS, tag);
@@ -1242,8 +1247,10 @@ function niceTicks(lo, hi, n = 4) {
 function compareSvg(c, id) {
   const W = 760, H = 330, L = 58, R = 128, T = 22, B = 30;
   const sx = (d) => L + ((d + 60) / 90) * (W - L - R);
-  // 價格範圍：現在的線圖、八成範圍、四種走勢；最像的例子超出時截掉，不讓少數極端的例子把圖壓扁
-  const ys = [...c.close, ...c.band.q10, ...c.band.q90, ...c.scenarios.flatMap((s) => s.path ?? [])];
+  // 價格範圍：現在的線圖、八成範圍、四種走勢、這檔自己過去最像的兩段；最像的例子超出時截掉，不讓少數極端的例子把圖壓扁
+  const own = c.own ?? [];
+  const ys = [...c.close, ...c.band.q10, ...c.band.q90, ...c.scenarios.flatMap((s) => s.path ?? []),
+    ...own.flatMap((o) => [...o.back, ...o.fwd])];
   let lo = Math.min(...ys), hi = Math.max(...ys);
   const span = hi - lo || hi * 0.1;
   const showConfirm = c.confirm >= lo - 0.25 * span && c.confirm <= hi + 0.25 * span;
@@ -1256,7 +1263,7 @@ function compareSvg(c, id) {
   const days = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
 
   const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img",
-    "aria-label": `${id} 最近 60 個交易日的線圖、過去最像的線圖，以及接下來 30 個交易日的模擬走勢` });
+    "aria-label": `${id} 最近 60 個交易日的線圖、過去最像的線圖、這檔自己過去最像的兩段，以及接下來 30 個交易日的模擬走勢` });
   const clipId = `cc-clip-${id}`;
   const clip = svgEl("clipPath", { id: clipId });
   clip.append(svgEl("rect", { x: L, y: T, width: W - L - R, height: H - T - B }));
@@ -1287,6 +1294,16 @@ function compareSvg(c, id) {
     pl.append(svgEl("title", {}, `${m.name || m.stock_id} ${m.date}`));
     g.append(pl);
   }
+  // 這檔自己過去最像的兩段（之後漲、之後跌；使用者要求）：只是讓人對照的例子，不是預測，也不參與算機率
+  const labels = [];
+  for (const o of own) {
+    const pts = [[...o.back.map((_, j) => -60 + 3 * j), ...days(1, 30)], [...o.back, ...o.fwd]];
+    const og = svgEl("g", { class: o.up ? "own-up" : "own-down" });
+    og.append(svgEl("title", {}, `${id} 自己 ${ymd(o.date)} 那段：之後 30 個交易日實際 ${chg(o.ret)}（${o.scenario}）`),
+      line(...pts, "hit"), line(...pts, "own-line"));
+    g.append(og);
+    labels.push({ y: sy(o.fwd[29]), y0: sy(o.fwd[29]), text: `自己 ${ymd(o.date).slice(0, 7)} 之後${o.up ? "漲" : "跌"}`, cls: "own-label" });
+  }
   svg.append(g);
   if (showConfirm) {
     svg.append(svgEl("line", { x1: L, x2: W - R, y1: sy(c.confirm), y2: sy(c.confirm), class: "confirm" }),
@@ -1294,7 +1311,6 @@ function compareSvg(c, id) {
   }
   svg.append(line(days(-60, 0), c.close, "now"));
   // 四種走勢：每種走勢的例子每天取中間值；前 15、後 15 天依那一段漲或跌上色
-  const labels = [];
   for (const s of c.scenarios) {
     if (!s.path) continue;
     const [first, second] = SCEN_DIR[s.name];
@@ -1318,7 +1334,7 @@ function compareSvg(c, id) {
   if (over > 0) for (const l of labels) l.y -= over;
   for (const l of labels) {
     svg.append(svgEl("line", { x1: sx(30) + 2, x2: sx(30) + 8, y1: l.y0, y2: l.y - 4, class: "leader" }),
-      svgEl("text", { x: sx(30) + 10, y: l.y, class: "scen-label" }, l.text));
+      svgEl("text", { x: sx(30) + 10, y: l.y, class: l.cls ? `scen-label ${l.cls}` : "scen-label" }, l.text));
   }
   return svg;
 }
@@ -1328,6 +1344,7 @@ function chartBody(cc, id, stl) {
   const x = lightMap(stl).get(id);
   const now = c.close[c.close.length - 1];
   const sc = c.scenarios.filter((s) => s.path);
+  const own = c.own ?? [];
   const firstUp = sc.filter((s) => SCEN_DIR[s.name][0] === "up").reduce((a, s) => a + s.p, 0);
   // 自選清單的 ETF 有自己的標示（四種走勢只在一般股票上驗證過）
   const verified = String(c.scenario_label ?? cc.scenario_label ?? "").startsWith("有歷史驗證");
@@ -1344,7 +1361,7 @@ function chartBody(cc, id, stl) {
     out.push(Object.assign(document.createElement("p"), {
       className: "small",
       textContent: `${id} 每天和 ${m.stock_id} ${m.name} 反方向走，一個月後兩檔幾乎不會一起漲（2016 年起約 1%）。`
-        + `所以未來走勢的範圍、彩色線、四種走勢和漲跌的機會，都是用 ${m.stock_id} 的模擬反過來算的；灰色細線（過去最像的 8 張線圖）仍是 ${id} 自己的例子。`,
+        + `所以未來走勢的範圍、彩色線、四種走勢和漲跌的機會，都是用 ${m.stock_id} 的模擬反過來算的；灰色細線（過去最像的 8 張線圖）和兩條虛線仍是 ${id} 自己的例子。`,
     }));
   }
   out.push(compareSvg(c, id));
@@ -1358,7 +1375,10 @@ function chartBody(cc, id, stl) {
   const legend = document.createElement("div");
   legend.className = "cc-legend";
   for (const [cls, t] of [["now", "這檔股票最近 60 個交易日"], ["match", "過去最像的 8 張線圖"], ["band", "200 種模擬走法：深色是中間一半，淺色是八成"],
-    ["up", "那一段漲"], ["down", "那一段跌"], ...(c.confirm ? [["confirm", "確認轉向的價位"]] : [])]) {
+    ["up", "那一段漲"], ["down", "那一段跌"],
+    ...(own.some((o) => o.up) ? [["own-up", "虛線：這檔自己過去最像、之後漲的一段"]] : []),
+    ...(own.some((o) => !o.up) ? [["own-down", "虛線：這檔自己過去最像、之後跌的一段"]] : []),
+    ...(c.confirm ? [["confirm", "確認轉向的價位"]] : [])]) {
     const item = document.createElement("span");
     item.append(Object.assign(document.createElement("i"), { className: `sw ${cls}` }), document.createTextNode(t));
     legend.append(item);
@@ -1370,6 +1390,27 @@ function chartBody(cc, id, stl) {
       return [[s.name], [SCEN_PLAIN[s.name]], [`${pct(s.p)}${verified ? "" : "（僅供參考）"}`, "num"], [pct(base[s.name]), "num"],
         [`${priceFmt(end)}（${end >= now ? "+" : "−"}${pct(Math.abs(end / now - 1))}）`, "num"]];
     })));
+  if (own.length) {
+    const n = c.own_in_examples;
+    out.push(Object.assign(document.createElement("p"), {
+      className: "small",
+      textContent: `兩條虛線是 ${id} 自己過去最像現在的兩段：${own.map((o) => `${ymd(o.date)} 那段之後${o.up ? "漲" : "跌"}`).join("、")}。`
+        + (c.mirror_of ? `上面的機率是用 ${c.mirror_of.stock_id} 的 200 張反過來算的；`
+          : `上面的機率是用全部股票裡最像的 200 張算的${n != null ? `，其中 ${n} 張是 ${id} 自己的過去` : ""}；`)
+        + "這兩段只是讓你對照的例子，不是預測。",
+    }));
+    out.push(simpleTable([["虛線"], ["那時候（對應今天）"], ["之後 30 個交易日實際", "num"], ["走勢"], ["換算成現在，30 天後", "num"], ["像的程度"]],
+      own.map((o) => {
+        const end = o.fwd[29];
+        return [[o.up ? "之後漲" : "之後跌"], [ymd(o.date)], [chg(o.ret), "num"], [o.scenario],
+          [`${priceFmt(end)}（${chg(end / now - 1)}）`, "num"], [o.as_close == null ? "—" : o.as_close ? "很像" : "沒那麼像"]];
+      })));
+    out.push(Object.assign(document.createElement("p"), {
+      className: "muted small",
+      textContent: "「很像」是說它和現在的差距，在全部股票裡最像的 200 張的範圍內。"
+        + "換算成現在價格的方式和其他線相同（照這檔現在平常的漲跌幅度放大或縮小），所以和當時的實際漲跌不完全一樣。",
+    }));
+  }
   if (x?.prob) {
     out.push(Object.assign(document.createElement("p"), {
       className: "small",
@@ -1400,28 +1441,72 @@ function chartBody(cc, id, stl) {
 }
 
 function chartCard(cc, stl) {
-  const ids = Object.keys(cc?.stocks ?? {});
+  const ids = Object.keys(cc?.stocks ?? {}).sort();
   if (!ids.length) return null;
+  const lights = lightMap(stl);
   let held = [];
   let pick = null;
+  let sort = null;
   try {
     held = parseHoldings(localStorage.getItem(HOLDINGS_KEY) ?? "").filter((id) => cc.stocks[id]);
     pick = localStorage.getItem(CHART_KEY);
+    sort = localStorage.getItem(CHART_SORT_KEY);
   } catch (_) {
     /* 讀不到時用預設 */
   }
-  const order = [...held, ...ids.filter((id) => !held.includes(id)).sort()];
-  if (!cc.stocks[pick]) pick = held[0] ?? (cc.stocks["2330"] ? "2330" : order[0]);
+  if (!cc.stocks[pick]) pick = held[0] ?? (cc.stocks["2330"] ? "2330" : ids[0]);
   const card = document.createElement("div");
   card.className = "card cc";
   const head = document.createElement("div");
   head.className = "row-between";
   head.append(Object.assign(document.createElement("h2"), { textContent: `線圖比對與接下來 30 個交易日的模擬走勢（資料到 ${cc.as_of}）` }));
+  const sortSel = document.createElement("select");
+  sortSel.setAttribute("aria-label", "股票清單的排序");
+  for (const [k, t] of Object.entries(CHART_SORTS)) sortSel.append(Object.assign(document.createElement("option"), { value: k, textContent: t }));
+  sortSel.value = CHART_SORTS[sort] ? sort : "code";
   const sel = document.createElement("select");
   sel.setAttribute("aria-label", "選擇股票");
-  for (const id of order) sel.append(Object.assign(document.createElement("option"), { value: id, textContent: `${id} ${cc.stocks[id].name}` }));
-  sel.value = pick;
-  head.append(sel);
+  const hint = Object.assign(document.createElement("p"), { className: "muted small" });
+  // 依排序方式重排清單（選中的股票不變）；有持股時，持股另成一組放最上面，下面是全部股票
+  const fill = () => {
+    const by = sortSel.value;
+    // 校正後的機會只有幾個等級（很多檔一樣），一樣的照代號排；不用校正前的比例細分，因為驗證時那些差別不成立
+    hint.hidden = by === "code";
+    hint.textContent = by === "code" ? ""
+      : `${by === "up" ? "上漲" : "下跌"}機會和其他分頁相同（接下來一個月，照過去走勢比對）；只分幾個等級，很多檔一樣，一樣的照股票代號排。`;
+    const p = (id) => {
+      const u = lights.get(id)?.prob?.up;
+      return u == null ? null : by === "down" ? 1 - u : u;
+    };
+    const sorted = (list) => (by === "code" ? [...list] : [...list].sort((a, b) => (p(b) ?? -1) - (p(a) ?? -1) || a.localeCompare(b)));
+    const opt = (id) => {
+      const x = lights.get(id);
+      const extra = by === "code" || !x ? "" : `　${by === "up" ? `上漲 ${upCell(x)}` : `下跌 ${downCell(x)}`}`;
+      return Object.assign(document.createElement("option"), { value: id, textContent: `${id} ${cc.stocks[id].name}${extra}` });
+    };
+    const group = (label, list) => {
+      const g = document.createElement("optgroup");
+      g.label = label;
+      g.append(...sorted(list).map(opt));
+      return g;
+    };
+    const keep = sel.value || pick;
+    sel.replaceChildren(...(held.length ? [group("我的持股", held), group("全部股票", ids)] : sorted(ids).map(opt)));
+    sel.value = keep;
+  };
+  fill();
+  sortSel.addEventListener("change", () => {
+    fill();
+    try {
+      localStorage.setItem(CHART_SORT_KEY, sortSel.value);
+    } catch (_) {
+      /* 記不住排序也沒關係 */
+    }
+  });
+  const controls = document.createElement("div");
+  controls.className = "cc-controls";
+  controls.append(sortSel, sel);
+  head.append(controls);
   const body = document.createElement("div");
   const render = () => {
     body.replaceChildren(...chartBody(cc, sel.value, stl));
@@ -1433,7 +1518,7 @@ function chartCard(cc, stl) {
   };
   sel.addEventListener("change", render);
   render();
-  card.append(head, body);
+  card.append(head, hint, body);
   return card;
 }
 

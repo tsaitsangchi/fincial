@@ -82,16 +82,59 @@ def library_info() -> dict:
 
 SCEN = ["一路漲", "先漲後跌", "先跌後漲", "一路跌"]  # 前 15、後 15 個交易日各自的漲跌（ml/chart_compare_check.py）
 HALF = 15
+APART = 20  # 自己過去的兩段至少相隔幾個交易日（避免同一段只差一兩天）
+
+
+def own_segments(c: np.ndarray, sig: np.ndarray, th: np.ndarray, dates, today: list[float] | None) -> list[dict]:
+    """這檔股票自己過去最像現在的兩段（比較圖上的兩條虛線，使用者要求；只是例子，不是預測）：
+    最像的一段，以及之後結果相反（30 個交易日後漲／跌）、和它相隔至少 APART 個交易日的最像一段。
+    比對方式和 predict 相同（形狀、趨勢、離確認價位 ×GAP_W）；只取和現在的 60 個交易日不重疊的段落（之後 30 個交易日都已知）。
+    每段：日期、之後漲或跌、當時 30 個交易日的實際漲跌幅、四種走勢中的哪一種、
+    走勢（÷ 當時平常的漲跌幅度；back 是第 −60、−57…−3、0 天，fwd 是第 1–30 天）、和現在的差距（越小越像）。"""
+    n = len(c)
+    ks = np.arange(sac.LOOK, n - sac.LOOK)  # k ≤ n − 1 − 60：不和現在的 60 個交易日重疊
+    if today is None or len(ks) == 0:
+        return []
+    state, confirm = sac.tpc.track(c, th)
+    lc = np.log(c)
+    m = sig[ks] * np.sqrt(20)
+    ok = np.isfinite(m) & (m > 0)
+    ks, m = ks[ok], m[ok]
+    if len(ks) == 0:
+        return []
+    off = np.arange(-sac.LOOK, 0, sac.STEP)  # 第 −60、−57…−3 天
+    path = (lc[ks[:, None] + off[None, :]] - lc[ks][:, None]) / m[:, None]
+    X = np.column_stack([path, 3.0 * state[ks], np.log(confirm[ks] / c[ks]) / m])
+    w = np.ones(X.shape[1])
+    w[-1] = sac.GAP_W
+    dist = np.sqrt((((X - np.asarray(today, float)) * w) ** 2).sum(axis=1))
+    up = c[ks + sac.FWD] > c[ks]
+    order = np.argsort(dist, kind="stable")
+    first = int(order[0])
+    second = next((int(i) for i in order if up[i] != up[first] and abs(ks[i] - ks[first]) >= APART), None)
+    out = []
+    for i in [first] + ([second] if second is not None else []):
+        k = int(ks[i])
+        f = (lc[k + 1:k + 1 + sac.FWD] - lc[k]) / m[i]
+        code = (0 if f[HALF - 1] > 0 else 2) + (0 if f[-1] - f[HALF - 1] > 0 else 1)
+        out.append({"date": str(pd.Timestamp(dates[k]).date()), "up": bool(up[i]), "ret": float(c[k + sac.FWD] / c[k] - 1),
+                    "scenario": SCEN[code], "back": [float(v) for v in path[i]] + [0.0], "fwd": [float(v) for v in f],
+                    "dist": float(dist[i])})
+    return sorted(out, key=lambda s: not s["up"])  # 漲的在前
 
 
 def chart(latest: float, move20: float, close: list[float], start: str, nearest: np.ndarray, names: dict,
-          curves: dict | None = None) -> dict:
+          curves: dict | None = None, sid: str | None = None, own: list[dict] | None = None,
+          shape: list[float] | None = None) -> dict:
     """一檔股票的比較圖與模擬走勢（docs/preregistration/chart_compare.md）。價格都換算成這檔股票的還原股價：
     過去例子的走勢 ÷ 它當時平常的漲跌幅度 × 這檔股票現在平常的漲跌幅度。
     - close：這檔股票最近 61 個收盤（60 個交易日前到今天）。
     - band：最像的 200 個例子之後第 0–30 個交易日的百分位（200 種可能的走法）。
     - matches：最像的 8 個例子（30 天都已知；同一檔相隔不到 30 天的只取最像的一個），back 是第 −60、−57…−3、0 天，fwd 是第 1–30 天。
-    - scenarios：四種走勢各占幾成（原始比例，用 curves 校正後調回 100%），以及每種走勢每天的中間值。"""
+    - scenarios：四種走勢各占幾成（原始比例，用 curves 校正後調回 100%），以及每種走勢每天的中間值。
+    - own：這檔股票自己過去最像的兩段（own_segments，之後漲的一段、跌的一段），同樣換算成現在的價格；
+      as_close 是這一段和現在的差距有沒有在 200 個例子的範圍內（shape 是今天的形狀，用來算這個範圍；
+      圖庫每 5 個交易日才取一天，所以不用「是不是同一天」來判斷），own_in_examples 是 200 個例子裡有幾個是這檔自己的。"""
     X, _, _, meta = library()
 
     def to_price(v) -> list[float]:
@@ -121,4 +164,14 @@ def chart(latest: float, move20: float, close: list[float], start: str, nearest:
     scenarios = [{"name": SCEN[s], "p": float(cal[s]), "p_raw": float(raw[s]), "n": int((code == s).sum()),
                   "path": ([_sig5(latest)] + to_price(np.median(ff[code == s], axis=0))) if (code == s).any() else None}
                  for s in range(4)]
-    return {"start": start, "close": [_sig5(v) for v in close], "band": band, "matches": shown, "scenarios": scenarios}
+    lim = None  # 200 個例子裡最不像的一個和現在的差距（比對方式和 predict 相同）
+    if shape is not None and len(nearest):
+        w = np.ones(X.shape[1])
+        w[FEATS.index("gap")] = sac.GAP_W
+        lim = float(np.sqrt((((X[nearest] - np.asarray(shape, float)) * w) ** 2).sum(axis=1)).max())
+    own_out = [{"date": s["date"], "up": s["up"], "ret": s["ret"], "scenario": s["scenario"],
+                "back": to_price(s["back"]), "fwd": to_price(s["fwd"]),
+                "as_close": None if lim is None else bool(s["dist"] <= lim)}
+               for s in (own or [])]
+    return {"start": start, "close": [_sig5(v) for v in close], "band": band, "matches": shown, "scenarios": scenarios,
+            "own": own_out, "own_in_examples": int((meta["sid"][nearest] == sid).sum()) if sid else 0}
