@@ -11,6 +11,8 @@ use serde::Serialize;
 
 pub const STATUS_FILE: &str = "daily_status.json";
 const MODEL_HISTORY_FILE: &str = "model_history.json";
+/// 一致性檢查（`ml/consistency_check.py` 每晚寫入）：同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳
+pub const CONSISTENCY_FILE: &str = "consistency.json";
 /// 休市日（`ml/market_calendar.py` 每晚寫入：證交所公布的休市日＋過去實際沒有交易的平日）；沒有這個檔案時，平日都當作交易日
 pub const HOLIDAYS_FILE: &str = "market_holidays.json";
 /// 每日更新大約在這個時間之後完成（cron 22:30 開始）
@@ -49,7 +51,9 @@ pub struct Health {
     pub data: Vec<DataAge>,
     /// 漏跑的每日更新（應在這一天 22:30 開始卻沒有開始、或中途中斷）；排程會在開機後或下一個整點自動補跑
     pub missed: Option<NaiveDate>,
-    /// 有失敗的步驟、過期的資料或漏跑
+    /// 一致性檢查的結果（data/consistency.json 原樣：counts、checks）
+    pub consistency: Option<serde_json::Value>,
+    /// 有失敗的步驟、過期的資料、漏跑，或一致性檢查有「不一致」
     pub warning: bool,
 }
 
@@ -142,8 +146,10 @@ pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
         ("加權指數", store.daily_bars("TAIEX", None, None)?.last().map(|b| b.date)),
         ("個股面板", store.latest_panel_date()?),
         ("紙上交易與方向機率", json_date(dir, crate::ADVICE_FILE, "as_of")),
+        ("個股燈號", json_date(dir, crate::STOCK_TURNING_FILE, "as_of")),
         ("權證報價", json_date(dir, crate::WARRANTS_FILE, "as_of")),
         ("實際結果檢討", json_date(dir, crate::LIVE_REVIEW_FILE, "as_of")),
+        ("一致性檢查", json_date(dir, CONSISTENCY_FILE, "as_of")),
     ];
     let data: Vec<DataAge> = items
         .into_iter()
@@ -155,8 +161,15 @@ pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
     let failed = daily.as_ref().and_then(|d| d.get("failed")).and_then(|f| f.as_array()).is_some_and(|f| !f.is_empty());
     let models = model_status(dir);
     let missed = missed_daily(dir);
-    let warning = failed || missed.is_some() || data.iter().any(|d| d.stale) || models.iter().any(|m| m.warning);
-    Ok(Health { expected, models, daily, data, missed, warning })
+    let consistency = std::fs::read_to_string(dir.join(CONSISTENCY_FILE)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let inconsistent = consistency.as_ref().is_some_and(has_inconsistency);
+    let warning = failed || missed.is_some() || data.iter().any(|d| d.stale) || models.iter().any(|m| m.warning) || inconsistent;
+    Ok(Health { expected, models, daily, data, missed, consistency, warning })
+}
+
+/// 一致性檢查有「不一致」的項目（同一件事兩個數字，或資料出錯）；「提醒」不算。
+fn has_inconsistency(c: &serde_json::Value) -> bool {
+    c.pointer("/counts/不一致").and_then(serde_json::Value::as_u64).is_some_and(|n| n > 0)
 }
 
 /// 每個模型最近一次的訓練與驗證結果。
@@ -216,6 +229,14 @@ mod tests {
         // 中途中斷（狀態仍是進行中、但鎖沒人占用）：補跑；從來沒跑過：補跑
         assert_eq!(missed_run(t("2026-12-02 08:15:00"), Some(t("2026-12-01 22:30:04")), true, &none), Some(d("2026-12-01")));
         assert_eq!(missed_run(t("2026-12-02 08:15:00"), None, false, &none), Some(d("2026-12-01")));
+    }
+
+    #[test]
+    fn only_inconsistent_checks_raise_a_warning() {
+        let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert!(has_inconsistency(&v(r#"{"counts": {"一致": 5, "提醒": 1, "不一致": 3}}"#)));
+        assert!(!has_inconsistency(&v(r#"{"counts": {"一致": 8, "提醒": 1, "不一致": 0}}"#)));
+        assert!(!has_inconsistency(&v(r#"{"checks": []}"#)));
     }
 
     #[test]

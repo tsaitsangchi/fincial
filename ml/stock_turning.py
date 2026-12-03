@@ -34,6 +34,8 @@ TURN_CHECK = Path("data/turn_probability_check.json")
 STOCK_DIR_TODAY = Path("data/stock_direction_today.json")
 CHART_OUT = Path("data/chart_compare.json")  # 比較圖：現在的線圖和過去最像的線圖（docs/preregistration/chart_compare.md）
 CHART_CHECK = Path("data/chart_compare_check.json")
+# 灰色範圍改用風險模型的檢驗結果（ml/chart_band_check.py；docs/preregistration/chart_compare.md 2026-12-03 補充）
+BAND_CHECK = Path("data/chart_band_check.json")
 UD_CHECK = Path("data/chart_up_down_check.json")
 # 反向 ETF → 標的：上漲機會、四種走勢與比較圖的未來走勢用標的的結果反過來算（見 future_probs）
 INVERSE = {"00632R": "0050"}
@@ -81,11 +83,21 @@ def mirror(x: dict, u: dict, charts: dict, gap: float) -> None:
         return [sa._sig5(r0 * u0 / t) for t in v]
 
     cx["band"] = {f"q{100 - int(k[1:])}": flip(v) for k, v in cu["band"].items()}
+    cx["band_source"] = cu.get("band_source", "模擬走法")
     # 標的一路跌 = 反向 ETF 一路漲；標的先跌後漲 = 反向 ETF 先漲後跌（四種走勢的順序剛好倒過來）
     cx["scenarios"] = [{**s, "name": sa.SCEN[j], "path": flip(s["path"]) if s["path"] else None}
                        for j, s in enumerate(reversed(cu["scenarios"]))]
     cx["mirror_of"] = {"stock_id": base, "name": u.get("name", ""), "gap": gap}
     cx["own_in_examples"] = None  # 頁面上的機率改用標的的 200 個例子，這檔自己的例子數不適用（兩條虛線仍是這檔自己的）
+
+
+def risk_band(latest: float, vol: float) -> dict:
+    """風險模型的灰色範圍：以現在價格為中心上下對稱（不猜方向），第 t 個交易日（0–30）的百分位 =
+    現在價格 × exp(z × 年化波動 × √(t/252))；vol 是風險模型預測的 20 日波動（年化）。和 ml/chart_band_check.py 檢驗的相同。"""
+    from scipy.stats import norm
+    import shape_analog as sa
+    s = vol * np.sqrt(np.arange(SCEN_H + 1) / 252)
+    return {f"q{q}": [sa._sig5(latest * np.exp(norm.ppf(q / 100) * v)) for v in s] for q in (10, 25, 50, 75, 90)}
 
 
 def future_probs(items: list[dict], names: dict | None = None) -> dict:
@@ -142,6 +154,17 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
                 x["prob"]["up"] = float(np.interp(u, curve["x"], curve["y"]))
                 x["prob"]["up_label"] = ud.get("判定", "僅供參考") if x["prob"]["turn_label"] != "僅供參考" else "僅供參考"
                 x["prob"]["up_raw"] = float(u)
+    # 灰色範圍：檢驗通過時（ml/chart_band_check.py），用風險模型預測波動的股票改用風險模型的範圍（有歷史驗證）；
+    # 自選清單的 ETF 沒有風險模型，維持 200 種模擬走法（僅供參考）。使用者 2026-12-03 選擇，代價是範圍上下對稱、不猜方向
+    band_ok = (json.loads(BAND_CHECK.read_text()).get("判定") if BAND_CHECK.exists() else None) == "有歷史驗證"
+    for x in shaped:
+        sid = x["stock_id"]
+        if sid not in charts:
+            continue
+        use = band_ok and x["prob"]["vol_source"] == "風險模型" and vol.get(sid)
+        if use:
+            charts[sid]["band"] = risk_band(x["position"]["latest"], vol[sid])
+        charts[sid]["band_source"] = "風險模型" if use else "模擬走法"
     # 反向 ETF（例如 00632R）：每天和標的反方向走，一個月後幾乎不可能和標的一起漲（2016 年起 20 個交易日約 1%）。
     # 上面的機率來自一般股票的線圖經驗（長期多半上漲），不適用，所以改用標的的結果反過來算；沒有標的可以對照的就不顯示。
     # 轉折機會保留自己的：它說的是這檔自己的燈號（門檻和標的不同）。2026-12-03，使用者發現 0050 與 00632R 漲的機會都超過 50%。
@@ -506,11 +529,15 @@ def main() -> None:
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))
     import shape_analog as sa
     cc = json.loads(CHART_CHECK.read_text()) if CHART_CHECK.exists() else {}
+    bc = json.loads(BAND_CHECK.read_text()) if BAND_CHECK.exists() else {}
     r30, sc = cc.get("30 日範圍", {}), cc.get("四種走勢", {})
     CHART_OUT.write_text(json.dumps({
         "as_of": str(last.date()), "library": sa.library_info(),
         # 範圍（第 30 個交易日）與四種走勢機率的檢驗結果（docs/preregistration/chart_compare.md）
         "range_label": r30.get("判定", "僅供參考"),
+        # 風險模型的灰色範圍（一般股票；每檔的 band_source 說是哪一種）：判定與 2021 起第 10、20、30 個交易日的涵蓋率
+        "band_label": bc.get("判定", "僅供參考"),
+        "band_check": {d: bc.get("各天", {}).get(d, {}).get("涵蓋率（2021 起）") for d in ("10", "20", "30")},
         "range_check": {"coverage": r30.get("1 涵蓋率（2021 起）"), "calibrated": r30.get("通過 1"), "better": r30.get("通過 2"),
                         "p_better": r30.get("2 區間分數（2021 起，兩邊都有的日子）", {}).get("P(形狀比對較好)")},
         "scenario_label": sc.get("判定", "僅供參考"),

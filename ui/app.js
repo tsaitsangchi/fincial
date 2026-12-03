@@ -230,7 +230,7 @@ const nearNote = () => PROB_NOTE + "就算轉向了，也不代表會繼續往�
 // ---------------------------------------------------------------- 今日風險
 
 async function loadRisk() {
-  const r = await invoke("risk");
+  const [r, adv] = await Promise.all([invoke("risk"), invoke("advice").catch(() => null)]);
   riskReport = r;
   $("meta").textContent = `大盤資料到 ${r.market_date}・個股資料到 ${r.panel_date}`;
   const m = r.market;
@@ -240,7 +240,17 @@ async function loadRisk() {
   $("m-vol").textContent = monthly(m.pred_vol);
   $("m-past").textContent = `最近一個月實際約上下 ${monthly(m.past_vol)}；平常約上下 4–6%`;
   $("m-up").textContent = pct(m.p_up);
-  $("m-down").textContent = pct(m.p_down);
+  // 大跌超過 5%：和今日重點、操作建議同一個數字（大跌模型，有歷史驗證）；風險模型自己的大跌機率沒有通過驗證，
+  // 只留在紀錄裡（風險預測對帳）。大跌模型沒有資料時才退回風險模型的數字（一致性檢查發現兩個數字，使用者 2026-12-03 決定統一）
+  const bd = adv?.direction?.big_down;
+  if (bd?.p != null) {
+    const high = bd.calib_max != null && bd.p > bd.calib_max ? "；比過去驗證過的都高，實際可能比較低" : "";
+    $("m-down").textContent = pct(bd.p);
+    $("m-down-hint").textContent = `有歷史驗證（大跌模型）；平常約 ${pct(bd.base)}${high}${bd.date && bd.date !== r.market_date ? `（${bd.date} 的資料）` : ""}`;
+  } else {
+    $("m-down").textContent = pct(m.p_down);
+    $("m-down-hint").textContent = "大跌模型今天沒有資料，暫時顯示風險模型的數字（沒有通過驗證，僅供參考）";
+  }
   $("m-exp").textContent = pct(m.exposure);
 
   const sorted = [...r.stocks].sort((a, b) => b.pred_vol - a.pred_vol);
@@ -522,14 +532,21 @@ function adviceOverview(list, title) {
   return card;
 }
 
-function probTable(title, label, list, upLabel, flipUp, withExcess, shortLabel) {
+// 上漲／下跌的機會：和個股燈號分頁同一個數字（接下來一個月，照過去走勢比對，有歷史驗證）。名單另外附的方向模型上漲機率
+// 幾乎分不出漲跌（AUC 0.51），不再顯示（一致性檢查發現同一檔兩個數字，使用者 2026-12-03 決定統一）
+const upDownCell = (lights, sid, down) => {
+  const x = lights?.get(sid);
+  return x?.prob?.up == null ? "—" : down ? downCell(x) : upCell(x);
+};
+
+function probTable(title, label, list, upLabel, flipUp, withExcess, shortLabel, lights) {
   const wrap = document.createElement("div");
   const h = document.createElement("h3");
   h.textContent = title;
   const table = document.createElement("table");
   table.className = "stocks";
   const head = document.createElement("thead");
-  const hasUp = upLabel && list.some((x) => x.p_up != null);
+  const hasUp = upLabel && list.some((x) => lights?.get(x.stock_id)?.prob?.up != null);
   const shorts = ["5", "10"].filter((h) => list.some((x) => x[`p${h}`] != null));
   head.innerHTML = `<tr><th>代號</th><th>名稱</th><th class="num">${label}</th>`
     + shorts.map((h) => `<th class="num">${h} 天${shortLabel ?? ""}</th>`).join("")
@@ -540,7 +557,7 @@ function probTable(title, label, list, upLabel, flipUp, withExcess, shortLabel) 
     const tr = document.createElement("tr");
     tr.append(cell(x.stock_id), cell(x.name), cell(pct(x.p), "num"));
     for (const h of shorts) tr.append(cell(pct(x[`p${h}`]), "num"));
-    if (hasUp) tr.append(cell(x.p_up == null ? "—" : pct(flipUp ? 1 - x.p_up : x.p_up), "num"));
+    if (hasUp) tr.append(cell(upDownCell(lights, x.stock_id, flipUp), "num"));
     if (withExcess) tr.append(cell(x.excess == null ? "—" : signedPct(x.excess), "num"));
     return tr;
   }));
@@ -571,7 +588,7 @@ function ledgerCard(l) {
   return card;
 }
 
-function directionCard(d) {
+function directionCard(d, lights) {
   const card = document.createElement("div");
   card.className = "card advice";
   const h = document.createElement("h2");
@@ -608,14 +625,11 @@ function directionCard(d) {
     if (d.stock_base_beat != null) {
       const nm = d.stock_relative_name?.includes("加權指數") ? "跑贏加權指數（含股利）" : "跑贏大盤（所有股票平均）";
       const sb = Object.entries(d.stock_short_base ?? {}).map(([h, b]) => `${h} 天 ${pct(b)}`).join("、");
-      const weak = d.stock_up_auc != null && d.stock_up_auc < 0.6 ? "；「上漲機率」幾乎沒有預測力" : "";
-      pairs.push(["平常的比例", `平常一檔股票${nm}的機會約 ${pct(d.stock_base_beat)}${sb ? `（${sb}）` : ""}；上漲的機會約 ${pct(d.stock_base_up)}。`
-        + `名單上的機率大多接近這個平常比例${weak}`]);
+      pairs.push(["平常的比例", `平常一檔股票${nm}的機會約 ${pct(d.stock_base_beat)}${sb ? `（${sb}）` : ""}。`
+        + "名單上的機率大多接近這個平常比例。"]);
     }
-    if (d.stock_up_calibration?.length) {
-      pairs.push(["上漲機率準不準", "2023 年起："
-        + d.stock_up_calibration.map(([p, a]) => `說 ${pct(p)} 的實際 ${pct(a)}`).join("、")]);
-    }
+    pairs.push(["一個月上漲／下跌", "和個股燈號分頁同一個數字：接下來 20 個交易日比現在高或低的機會，照過去走勢比對（有歷史驗證）。"
+      + "期間和名單（到下次換股）不同。做空、不看好是說可能跑輸加權指數，不一定會跌：大盤偏漲時，跑輸的股票也可能上漲。"]);
   }
   const note = document.createElement("p");
   note.className = "muted small";
@@ -626,8 +640,8 @@ function directionCard(d) {
     tables.className = "grid2";
     const win = d.stock_relative_name?.includes("加權指數") ? "跑贏加權指數" : "跑贏大盤";
     const lose = win.replace("跑贏", "跑輸");
-    tables.append(probTable("做多", `${win}的機會`, d.long, "上漲的機會", false, false, win.replace("跑贏加權指數", "跑贏")),
-      probTable("做空", `${lose}的機會`, d.short, "下跌的機會", true, false, lose.replace("跑輸加權指數", "跑輸")));
+    tables.append(probTable("做多", `${win}的機會`, d.long, "一個月上漲", false, false, win.replace("跑贏加權指數", "跑贏"), lights),
+      probTable("做空", `${lose}的機會`, d.short, "一個月下跌", true, false, lose.replace("跑輸加權指數", "跑輸"), lights));
     card.append(tables);
   }
   if (d.model_long?.length) {
@@ -636,8 +650,8 @@ function directionCard(d) {
     const tables = document.createElement("div");
     tables.className = "grid2";
     const win2 = d.stock_relative_name?.includes("加權指數") ? "跑贏加權指數" : "跑贏大盤";
-    tables.append(probTable("看好", `${win2}的機會`, d.model_long, "上漲的機會", false, true, "跑贏"),
-      probTable("不看好", `${win2.replace("跑贏", "跑輸")}的機會`, d.model_short, "下跌的機會", true, true, "跑輸"));
+    tables.append(probTable("看好", `${win2}的機會`, d.model_long, "一個月上漲", false, true, "跑贏", lights),
+      probTable("不看好", `${win2.replace("跑贏", "跑輸")}的機會`, d.model_short, "一個月下跌", true, true, "跑輸", lights));
     card.append(h3, tables, Object.assign(document.createElement("p"), {
       className: "muted small",
       textContent: "不限有股票期貨的股票。「預期比大盤」是 2023 年起同樣機率的股票，一個月平均比大盤多賺（正）或少賺（負）多少（最好的一組 +1.1%、最差的一組 −0.9%）；"
@@ -703,7 +717,8 @@ function reviewCard(r) {
 }
 
 async function loadAdvice() {
-  const [r, review] = await Promise.all([invoke("advice"), invoke("live_review").catch(() => ({}))]);
+  const [r, review, stl] = await Promise.all([invoke("advice"), invoke("live_review").catch(() => ({})),
+    invoke("stock_turning").catch(() => ({}))]);
   $("advice-asof").textContent = r.as_of ? `資料到 ${r.as_of}` : "";
   if (!r.strategies.length) {
     $("advice-list").replaceChildren(Object.assign(document.createElement("p"), {
@@ -711,7 +726,7 @@ async function loadAdvice() {
     }));
     return;
   }
-  const top = r.direction ? [directionCard(r.direction)] : [];
+  const top = r.direction ? [directionCard(r.direction, lightMap(stl))] : [];
   if (r.ledger?.kinds?.length) top.push(ledgerCard(r.ledger));
   if (review?.items?.length) top.push(reviewCard(review));
   const main = r.strategies.filter((s) => !isLow(s));
@@ -1116,6 +1131,7 @@ async function loadSummary() {
     invoke("stock_turning").catch(() => ({})), invoke("live_review").catch(() => ({}))]);
   $("summary-asof").textContent = a.as_of ? `資料到 ${a.as_of}${w.as_of ? `；權證報價 ${w.as_of}` : ""}` : "";
   const cards = [];
+  const lights = lightMap(stl);
   const mine = myHoldingsCard(stl);
   if (mine) cards.push(mine);
   if (tp?.light) cards.push(turningCard(tp, stl?.breadth));
@@ -1159,13 +1175,18 @@ async function loadSummary() {
     if (d.model_long?.length) {
       const tx = d.stock_relative_name?.includes("加權指數");
       const list = (xs, flip) => simpleTable([["代號"], ["名稱"], [flip ? (tx ? "跑輸加權指數的機會" : "跑輸大盤的機會") : (tx ? "跑贏加權指數的機會" : "跑贏大盤的機會"), "num"],
-        [flip ? "下跌的機會" : "上漲的機會", "num"]],
-        xs.slice(0, 5).map((x) => [[x.stock_id], [x.name], [pct(x.p), "num"], [x.p_up == null ? "—" : pct(flip ? 1 - x.p_up : x.p_up), "num"]]));
+        [flip ? "下跌的機會（一個月）" : "上漲的機會（一個月）", "num"]],
+        xs.slice(0, 5).map((x) => [[x.stock_id], [x.name], [pct(x.p), "num"], [upDownCell(lights, x.stock_id, flip), "num"]]));
       const grid = document.createElement("div");
       grid.className = "grid2";
       const col = (t, el) => { const box = document.createElement("div"); box.append(Object.assign(document.createElement("h3"), { textContent: t }), el); return box; };
       grid.append(col("最看好的 5 檔", list(d.model_long, false)), col("最不看好的 5 檔", list(d.model_short, true)));
-      cards.push(summaryCard(`個股方向（到下次換股；平常一檔股票${tx ? "跑贏加權指數" : "跑贏大盤"}的機會約 ${pct(d.stock_base_beat)}）`, [grid]));
+      cards.push(summaryCard(`個股方向（到下次換股；平常一檔股票${tx ? "跑贏加權指數" : "跑贏大盤"}的機會約 ${pct(d.stock_base_beat)}）`, [grid,
+        Object.assign(document.createElement("p"), {
+          className: "muted small",
+          textContent: "「最不看好」是說可能跑輸加權指數，不一定會跌：大盤偏漲時，跑輸的股票也可能上漲。"
+            + "上漲／下跌的機會和個股燈號分頁同一個數字（接下來一個月，照過去走勢比對，有歷史驗證）。",
+        })]));
     }
   }
   const strat = (a.strategies ?? []).filter((s) => !isLow(s)).slice(0, 3);
@@ -1175,7 +1196,6 @@ async function loadSummary() {
         [`${s.long.length}／${s.short.length}`, "num"]]))]));
   }
   const dir = w.directional?.top ?? [];
-  const lights = lightMap(stl);
   if (dir.length || w.top?.length) {
     const rows = [
       ...dir.filter((c) => c.side === "看多").slice(0, 3).map((c) => [[`方向型・看好${lowF(c)}`], [`${c.stock_id} ${c.stock_name}`], [lightText(lights.get(c.stock_id), c.side)], [`${c.leg.code} ${c.leg.name}`],
@@ -1210,7 +1230,8 @@ async function loadSummary() {
 
 // ---------------------------------------------------------------- 線圖比對與模擬走勢（docs/preregistration/chart_compare.md）
 // 這檔股票最近 60 個交易日的線圖、過去最像的 8 張線圖，以及用最像的 200 張線圖之後的走勢，模擬接下來 30 個交易日：
-// 灰色色帶是 200 種走法的範圍；四種走勢（前 15、後 15 個交易日各自漲或跌）各畫一條線，綠色那段是漲、紅色那段是跌
+// 灰色色帶：一般股票是風險模型的範圍（以現在價格為中心、上下對稱，有歷史驗證；2026-12-03 起，使用者選擇），
+// 自選清單的 ETF 沒有風險模型，是 200 種走法的範圍（僅供參考）。四種走勢（前 15、後 15 個交易日各自漲或跌）各畫一條線，綠色那段是漲、紅色那段是跌
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const CHART_KEY = "fincial.chart";
@@ -1349,6 +1370,9 @@ function chartBody(cc, id, stl) {
   const own = c.own ?? [];
   // 自選清單的 ETF 有自己的標示（四種走勢只在一般股票上驗證過）
   const verified = String(c.scenario_label ?? cc.scenario_label ?? "").startsWith("有歷史驗證");
+  // 灰色範圍是哪一種：風險模型（一般股票）或 200 種模擬走法（ETF）；各自的檢驗結果
+  const riskBand = c.band_source === "風險模型";
+  const bandVerified = String((riskBand ? cc.band_label : cc.range_label) ?? "").startsWith("有歷史驗證");
   const base = cc.scenario_check?.base ?? {};
   const lib = cc.library ?? {};
   const out = [];
@@ -1369,16 +1393,16 @@ function chartBody(cc, id, stl) {
     }));
   }
   out.push(compareSvg(c, id, x));
-  const rangeVerified = String(cc.range_label ?? "").startsWith("有歷史驗證");
   out.push(Object.assign(document.createElement("p"), {
     className: "small",
-    textContent: `30 個交易日後的價格（200 種模擬走法${rangeVerified ? "" : "，僅供參考"}）：`
+    textContent: `30 個交易日後的價格（${riskBand ? "風險模型的範圍" : "200 種模擬走法"}，${bandVerified ? "有歷史驗證" : "僅供參考"}）：`
       + `一半的機會在 ${priceFmt(c.band.q25[30])}–${priceFmt(c.band.q75[30])} 之間（深色），`
-      + `八成的機會在 ${priceFmt(c.band.q10[30])}–${priceFmt(c.band.q90[30])} 之間（淺色）；現在 ${priceFmt(now)}。`,
+      + `八成的機會在 ${priceFmt(c.band.q10[30])}–${priceFmt(c.band.q90[30])} 之間（淺色）；現在 ${priceFmt(now)}。`
+      + (riskBand ? "範圍以現在價格為中心、上下對稱，不猜漲跌；漲跌請看上面的上漲機會。" : ""),
   }));
   const legend = document.createElement("div");
   legend.className = "cc-legend";
-  for (const [cls, t] of [["now", "這檔股票最近 60 個交易日"], ["match", "過去最像的 8 張線圖"], ["band", "200 種模擬走法：深色是中間一半，淺色是八成"],
+  for (const [cls, t] of [["now", "這檔股票最近 60 個交易日"], ["match", "過去最像的 8 張線圖"], ["band", riskBand ? "灰色範圍（風險模型）：深色是一半的機會，淺色是八成" : "200 種模擬走法：深色是中間一半，淺色是八成"],
     ["up", "那一段漲"], ["down", "那一段跌"],
     ...(own.some((o) => o.up) ? [["own-up", "虛線：自己過去最像、之後漲的例子"]] : []),
     ...(own.some((o) => !o.up) ? [["own-down", "虛線：自己過去最像、之後跌的例子"]] : []),
@@ -1417,7 +1441,7 @@ function chartBody(cc, id, stl) {
         + "換算成現在價格的方式和其他線相同（照這檔現在平常的漲跌幅度放大或縮小），所以和當時的實際漲跌不完全一樣。",
     }));
   }
-  const rc = cc.range_check ?? {};
+  const bc = cc.band_check ?? {};
   const scc = cc.scenario_check ?? {};
   out.push(Object.assign(document.createElement("p"), {
     className: "muted small",
@@ -1434,8 +1458,11 @@ function chartBody(cc, id, stl) {
       + (scc.ranges ? `；但每檔差別不大：${Object.entries(scc.ranges).map(([k, [a, b]]) => `${k} ${pct(a)}–${pct(b)}`).join("、")}。` : "。")
       + "四種走勢是各自校正的，數字偏向平均，不要加起來看漲跌（例如一路漲＋先漲後跌）；漲跌請看一個月的上漲機會，"
       + "它對第 15 天比現在高或低也準（2021 年起驗證，差距在 3 個百分點以內）。"
-      + `灰色範圍${String(cc.range_label ?? "").startsWith("有歷史驗證") ? "有歷史驗證" : "僅供參考"}：`
-      + `過去實際有 ${pct(rc.coverage?.["中間一半"])} 落在深色範圍內（應該是 50%），大小大致是對的，但沒有比只看這檔股票平常的漲跌幅度更準。`
+      + (riskBand
+        ? `灰色範圍${bandVerified ? "有歷史驗證" : "僅供參考"}：用風險模型預測這檔接下來的漲跌幅度，以現在價格為中心上下對稱畫出，不猜方向。`
+          + `2021 年起，第 30 天實際有 ${pct(bc["30"]?.["中間一半"])} 落在深色範圍內（應該是 50%）、${pct(bc["30"]?.["八成"])} 落在淺色範圍內（應該是 80%），`
+          + "第 10、20 天也差不多；超出範圍時，往上超出的比往下多一點（這幾年股票多半上漲）。"
+        : "灰色範圍僅供參考：這檔沒有風險模型，用 200 種模擬走法的範圍（只在一般股票上檢驗過，大小大致對，但沒有通過分組的檢驗）。")
       + "價格是還原除權息後的價格。這是模型的判斷與機率，不是投資建議。",
   }));
   return out;
@@ -1648,10 +1675,13 @@ async function loadHealth() {
   if (stale.length) text += `｜資料可能過期：${stale.map((x) => `${x.name}（${x.date ?? "無"}）`).join("、")}`;
   const badModels = (h.models ?? []).filter((m) => m.warning);
   if (badModels.length) text += `｜模型需要注意：${badModels.map((m) => m.name).join("、")}`;
+  const bad = (h.consistency?.checks ?? []).filter((x) => x.status === "不一致");
+  if (bad.length) text += `｜數字不一致：${bad.map((x) => x.name).join("、")}`;
   $("health-summary").textContent = text;
   box.classList.toggle("warn", h.warning);
   const rows = h.data.map((x) => [[x.name], [x.date ?? "—"], [x.behind == null ? "—" : x.behind === 0 ? "最新" : `落後 ${x.behind} 個交易日`, x.stale ? "neg" : ""]]);
   const detail = [simpleTable([["資料"], ["日期"], [`應該更新到 ${h.expected}`]], rows)];
+  if (h.consistency?.checks?.length) detail.push(consistencyTable(h.consistency));
   if (h.models?.length) {
     detail.push(simpleTable([["模型（每月重訓）"], ["最近訓練"], ["最近驗證"]],
       h.models.map((m) => [[m.name], [m.trained ?? "—", m.warning && m.passed !== false ? "neg" : ""],
@@ -1668,6 +1698,37 @@ async function loadHealth() {
   }));
   $("health-detail").replaceChildren(...detail);
   box.hidden = false;
+}
+
+// 一致性檢查（ml/consistency_check.py 每晚）：同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳記下的數字
+function consistencyTable(c) {
+  const wrap = document.createElement("div");
+  const n = c.counts ?? {};
+  const title = document.createElement("p");
+  title.className = "cs-title";
+  title.textContent = `一致性檢查（${c.as_of ?? "—"} 的資料）：一致 ${n["一致"] ?? 0} 項、提醒 ${n["提醒"] ?? 0} 項、不一致 ${n["不一致"] ?? 0} 項`;
+  const table = simpleTable([["檢查"], ["結果"], ["說明"]], []);
+  const cls = { "一致": "pos", "提醒": "warn", "不一致": "neg" };
+  table.tBodies[0].replaceChildren(...c.checks.map((x) => {
+    const d = cell(x.detail);
+    if (x.examples?.length) {
+      const ul = document.createElement("ul");
+      ul.className = "cs-examples";
+      ul.replaceChildren(...x.examples.map((e) => Object.assign(document.createElement("li"), { textContent: e })));
+      if (x.more) ul.append(Object.assign(document.createElement("li"), { textContent: `…還有 ${x.more} 個` }));
+      d.append(ul);
+    }
+    const tr = document.createElement("tr");
+    tr.append(cell(x.name), cell(x.status, cls[x.status] ?? ""), d);
+    return tr;
+  }));
+  table.classList.add("cs");
+  wrap.append(title, table, Object.assign(document.createElement("p"), {
+    className: "muted small",
+    textContent: "每晚最後檢查：同一件事在不同分頁是不是同一個數字、連動的 ETF 是否合理、各分頁是不是同一天的資料、預測對帳記下的是不是頁面上的數字。"
+      + "只檢查、不改數字。「提醒」說得通，但要知道；「不一致」是同一件事有兩個數字或資料出錯，要處理。",
+  }));
+  return wrap;
 }
 
 // ---------------------------------------------------------------- 分頁

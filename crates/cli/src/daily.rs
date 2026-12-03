@@ -202,6 +202,10 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         // 放在最後，才有當天全部的紀錄；正式檢討日的結果存進資料庫
         let out = dir.join(format!("live_review_{today}.txt"));
         step(&mut log, "實際結果檢討", python(py, "ml/live_review.py", &opts.db), Some(&out));
+        // 一致性檢查（同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳記下的數字；data/consistency.json，
+        // 「系統健康」顯示）：放在所有產生頁面數字的步驟之後；只檢查、不改數字
+        let out = dir.join(format!("consistency_{today}.txt"));
+        step(&mut log, "一致性檢查", python(py, "ml/consistency_check.py", &opts.db), Some(&out));
         // 每天記下、事後無法重做的實際紀錄，另存一份到 WSL 以外的資料夾（data/live_backup.json 設定；沒設定時略過）
         step(&mut log, "備份實際紀錄", python(py, "ml/export_live_record.py", &opts.db), None);
     }

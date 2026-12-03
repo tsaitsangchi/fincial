@@ -35,8 +35,20 @@ CREATE TABLE IF NOT EXISTS prediction_log (
 
 
 def record(con, d: dict) -> int:
-    if not d:
+    rows = rows_for(d)
+    if not rows:
         return 0
+    con.executescript(SCHEMA)
+    con.executemany("INSERT OR IGNORE INTO prediction_log (date, kind, id, horizon, p, base) VALUES (?,?,?,?,?,?)", rows)
+    con.commit()
+    return len(rows)
+
+
+def rows_for(d: dict) -> list[tuple]:
+    """當天方向機率（data/paper_trading.json 的 direction）要記的列 (date, kind, id, horizon, p, base)；
+    ml/consistency_check.py 也用它確認對帳記的就是頁面上的數字。"""
+    if not d:
+        return []
     ds, rows = d["date"], []
     for h, m in (d.get("market") or {}).items():
         rows.append((ds, f"大盤 {h} 日上漲", "TAIEX", int(h), float(m["up"]), m.get("base")))
@@ -70,10 +82,7 @@ def record(con, d: dict) -> int:
                 rows.append((ds, f"個股{rel}", it["stock_id"], h, float(beat), st.get("base_beat")))
                 if it.get("p_up") is not None:
                     rows.append((ds, "個股上漲", it["stock_id"], h, float(it["p_up"]), st.get("base_up")))
-    con.executescript(SCHEMA)
-    con.executemany("INSERT OR IGNORE INTO prediction_log (date, kind, id, horizon, p, base) VALUES (?,?,?,?,?,?)", rows)
-    con.commit()
-    return len(rows)
+    return rows
 
 
 def record_rows(con, rows: list[tuple]) -> int:

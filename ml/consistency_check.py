@@ -1,0 +1,349 @@
+"""一致性檢查（使用者要求，2026-12-03）：每晚最後確認
+- 同一件事在不同分頁的數字一樣（不一樣時，說清楚兩個數字各自從哪裡來）
+- 連動的 ETF（0050、00631L、00632R）彼此合理
+- 各分頁用的是同一天的資料，預測對帳記下的就是頁面上的數字
+
+只檢查、不改任何數字。結果寫入 data/consistency.json，「系統健康」顯示；有「不一致」時整塊標紅。
+每一項：一致（沒問題）、提醒（說得通，但要知道）、不一致（同一件事兩個數字，或資料出錯）。
+
+用法：ml/.venv/bin/python ml/consistency_check.py
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, "ml")
+import prediction_ledger as pl  # noqa: E402
+import stock_model as s1  # noqa: E402
+import stock_turning as stt  # noqa: E402
+
+OUT = Path("data/consistency.json")
+PT_FILE, W_FILE = Path("data/paper_trading.json"), Path("data/warrants_top.json")
+# 連動的 ETF：代號 → (標的, 1 = 同方向（兩倍槓桿）、−1 = 反方向)
+LINKED = {"00631L": ("0050", 1), "00632R": ("0050", -1)}
+SAME = 0.005  # 同一個模型的同一個數字：頁面顯示到整數百分比，差半個百分點以內算相同
+DIFF = 0.05  # 不同算法回答同一個問題：差 5 個百分點以上，就是同一件事兩個數字
+OK, NOTE, BAD = "一致", "提醒", "不一致"
+RANK = {OK: 0, NOTE: 1, BAD: 2}
+SHOW = 8  # 每一項最多列幾個例子
+# 同一個模型卻不同時可能的原因：有一步用了舊資料；或是 2026-12-02 以前的資料——那時操作建議的股票期貨名單（做多／做空）
+# 只在有股票期貨的股票裡排名後算機率，和全部股票一起排名的差一點（12-03 起統一，ml/paper_trade.py）
+POOL_WHY = ("通常是有一步用了舊資料。2026-12-02 以前的資料，操作建議的做多／做空名單只在有股票期貨的股票裡排名後算，"
+            "會和其他分頁差一點（12-03 起已統一）。")
+
+
+def load(p: Path) -> dict:
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def result(name: str, status: str, detail: str, examples: list[str] | None = None) -> dict:
+    ex = examples or []
+    return {"name": name, "status": status, "detail": detail, "examples": ex[:SHOW], "more": max(0, len(ex) - SHOW)}
+
+
+def pc(x: float | None) -> str:
+    return "—" if x is None else f"{x:.0%}"
+
+
+def opposite(a: float, b: float) -> bool:
+    """一個明顯偏漲（≥ 55%）、另一個明顯偏跌（≤ 45%）。"""
+    return (a >= 0.55 and b <= 0.45) or (b >= 0.55 and a <= 0.45)
+
+
+def all_stocks(st: dict) -> list[dict]:
+    return st.get("stocks", []) + st.get("watch", [])
+
+
+def dates(st: dict, cc: dict, pt: dict, w: dict, risk_date: dict) -> dict:
+    name = "各分頁的資料日期"
+    ds = {"個股燈號": st.get("as_of"), "線圖比對": cc.get("as_of"), "今日重點與操作建議": (pt.get("direction") or {}).get("date"),
+          "權證": w.get("as_of"), "權證用的燈號": (w.get("directional") or {}).get("light_as_of"),
+          "今日風險（大盤）": risk_date.get("market"), "今日風險（個股）": risk_date.get("stock")}
+    have = {k: v for k, v in ds.items() if v}
+    if not have:
+        return result(name, NOTE, "沒有資料，沒有檢查。")
+    last = max(have.values())
+    old = [f"{k}：{v}" for k, v in have.items() if v < last]
+    none = [k for k, v in ds.items() if not v]
+    if old:
+        return result(name, BAD, f"有的分頁還是舊資料（最新是 {last}），同一件事在不同分頁會是不同的數字；通常是那一步失敗了，看下面的步驟表。", old)
+    if none:
+        return result(name, NOTE, f"都是 {last} 的資料；{'、'.join(none)}沒有資料。")
+    return result(name, OK, f"都是 {last} 的資料。")
+
+
+def market(pt: dict, mk: dict) -> dict:
+    """今日風險和今日重點、操作建議的大漲／大跌。2026-12-03 起今日風險的大跌也用大跌模型（使用者決定統一），
+    只有大跌模型沒有資料時，今日風險才退回風險模型的數字（ui/app.js loadRisk）。"""
+    name = "大盤兩週內大漲／大跌的機會"
+    d = pt.get("direction") or {}
+    bu, bd = (d.get("big_up") or {}).get("p"), (d.get("big_down") or {}).get("p")
+    up_r = mk.get("p_up3_10")
+    status, ok, ex = OK, [], []
+    if bu is not None and up_r is not None:
+        if abs(bu - up_r) > SAME:
+            status = BAD
+            ex.append(f"大漲超過 3%：今日風險 {pc(up_r)}、今日重點與操作建議 {pc(bu)}（應該是同一個數字）")
+        else:
+            ok.append(f"大漲超過 3% 都是 {pc(bu)}")
+    if bd is not None:
+        ok.append(f"大跌超過 5% 都用大跌模型（有歷史驗證），{pc(bd)}")
+    else:
+        status = max(status, NOTE, key=RANK.get)
+        ex.append("大跌模型今天沒有資料：今日風險暫時顯示風險模型的數字（僅供參考），今日重點和操作建議不顯示")
+    if not ok and not ex:
+        return result(name, NOTE, "沒有資料，沒有檢查。")
+    if status == BAD:
+        return result(name, BAD, "同一件事在今日風險和今日重點是不同的數字。" + ("；".join(ok) + "。" if ok else ""), ex)
+    if status == NOTE:
+        return result(name, NOTE, ("；".join(ok) + "。" if ok else "") + "大跌見下面。", ex)
+    return result(name, OK, "今日風險和今日重點相同：" + "；".join(ok) + "。")
+
+
+def stock_up(st: dict, pt: dict) -> dict:
+    """「上漲／下跌的機會」：2026-12-03 起今日重點、操作建議的名單也顯示個股燈號的數字（線圖比對，使用者決定統一；
+    方向模型的上漲機率只記在預測對帳，不顯示）。這裡確認名單上的股票在個股燈號都有這個數字（沒有時頁面顯示「—」）。"""
+    name = "個股上漲的機會"
+    probs = {x["stock_id"]: x.get("prob") or {} for x in all_stocks(st)}
+    s = (pt.get("direction") or {}).get("stocks") or {}
+    listed = list(dict.fromkeys(it["stock_id"] for side in ("model_long", "model_short", "long", "short") for it in s.get(side, [])))
+    if not listed:
+        return result(name, NOTE, "名單上沒有股票，沒有檢查。")
+    missing = [sid for sid in listed if probs.get(sid, {}).get("up") is None]
+    if missing:
+        return result(name, NOTE, f"今日重點、操作建議和個股燈號都用同一個上漲機會（線圖比對）；名單上 {len(missing)} 檔在個股燈號沒有這個數字，"
+                                  "頁面顯示「—」。", missing)
+    return result(name, OK, f"今日重點、操作建議和個股燈號都用同一個上漲機會（線圖比對，有歷史驗證）；名單上 {len(listed)} 檔都有數字。")
+
+
+def stock_beat(st: dict, pt: dict, w: dict) -> dict:
+    """「跑贏大盤（加權指數）的機會」：個股燈號、今日重點、操作建議、權證都來自同一個方向模型，應該完全相同。"""
+    s = (pt.get("direction") or {}).get("stocks") or {}
+    rel = (s.get("relative_name") or "跑贏大盤").split("（")[0]
+    name = f"個股{rel}的機會"
+    beat = {x["stock_id"]: (x.get("prob") or {}).get("beat") for x in all_stocks(st)}
+    names = {x["stock_id"]: x.get("name", "") for x in all_stocks(st)}
+    pairs = []  # (哪裡, 代號, 頁面上的數字, 個股燈號換算後應該是)
+    flip = lambda b, f: None if b is None else (1 - b if f else b)  # noqa: E731
+    for it in s.get("model_all", []):
+        pairs.append(("預測對帳（全部股票）", it["stock_id"], it["p"], flip(beat.get(it["stock_id"]), False)))
+    for side, label, f in (("model_long", "今日重點、操作建議（看好）", False), ("model_short", "今日重點、操作建議（不看好，跑輸的機會）", True)):
+        pairs += [(label, it["stock_id"], it["p"], flip(beat.get(it["stock_id"]), f)) for it in s.get(side, [])]
+    if s.get("method") == "model":  # 股票期貨名單的機率也改用模型時
+        for side, label, f in (("long", "操作建議（做多）", False), ("short", "操作建議（做空，跑輸的機會）", True)):
+            pairs += [(label, it["stock_id"], it["p"], flip(beat.get(it["stock_id"]), f)) for it in s.get(side, [])]
+    for c in (w.get("directional") or {}).get("top", []):
+        pairs.append((f"權證（{c['side']}）", c["stock_id"], c["p_dir"], flip(beat.get(c["stock_id"]), c["side"] != "看多")))
+    both = [x for x in pairs if x[3] is not None]
+    if not both:
+        return result(name, NOTE, "沒有可以比較的數字，沒有檢查。")
+    bad = [f"{sid} {names.get(sid, '')}：{wh} {pc(a)}、個股燈號換算 {pc(b)}" for wh, sid, a, b in both if abs(a - b) > SAME]
+    if bad:
+        return result(name, BAD, f"同一個方向模型的「{rel}的機會」在不同分頁不同（{len(bad)} 個）。" + POOL_WHY, bad)
+    return result(name, OK, f"個股燈號、今日重點、操作建議、權證都來自同一個方向模型，{len(both)} 個數字都相同。")
+
+
+def stock_extreme(st: dict, ext: dict) -> dict:
+    name = "個股暴漲暴跌的機會"
+    names = {x["stock_id"]: x.get("name", "") for x in st.get("stocks", [])}
+    pairs = [(x["stock_id"], (x.get("prob") or {}).get("extreme"), ext.get(x["stock_id"])) for x in st.get("stocks", [])]
+    both = [(s, a, b) for s, a, b in pairs if a is not None and b is not None]
+    bad = [f"{s} {names.get(s, '')}：個股燈號 {pc(a)}、今日風險 {pc(b)}" for s, a, b in both if abs(a - b) > SAME]
+    bad += [f"{s} {names.get(s, '')}：個股燈號沒有數字、今日風險 {pc(b)}" for s, a, b in pairs if a is None and b is not None]
+    if not both and not bad:
+        return result(name, NOTE, "沒有資料，沒有檢查。")
+    if bad:
+        return result(name, BAD, "個股燈號和今日風險的「暴漲暴跌的機會」不同；通常是有一步用了舊資料。", bad)
+    return result(name, OK, f"個股燈號和今日風險相同（{len(both)} 檔）。")
+
+
+def ledger(con, st: dict, cc: dict, pt: dict) -> dict:
+    """預測對帳（prediction_log）記下的，就是頁面上的數字：個股燈號每檔的轉折、上漲、四種走勢，與今日重點、操作建議的方向機率。"""
+    name = "預測對帳記下的數字"
+    exp = []
+    if st.get("as_of") and cc.get("stocks"):
+        exp += stt.chart_rows(st["as_of"], st.get("stocks", []), cc["stocks"])
+    exp += pl.rows_for(pt.get("direction") or {})
+    if not exp:
+        return result(name, NOTE, "沒有資料，沒有檢查。")
+    got = {}
+    for d in sorted({r[0] for r in exp}):
+        got.update({(d, k, i): p for k, i, p in con.execute("SELECT kind, id, p FROM prediction_log WHERE date = ?", (d,))})
+    missing = [r for r in exp if (r[0], r[1], r[2]) not in got]
+    diff = [(r, got[(r[0], r[1], r[2])]) for r in exp if (r[0], r[1], r[2]) in got and abs(got[(r[0], r[1], r[2])] - r[4]) > 1e-6]
+    if missing or diff:
+        ex = [f"少記：{r[0]} {r[1]} {r[2]}" for r in missing] + [f"{r[0]} {r[1]} {r[2]}：頁面 {pc(r[4])}、對帳 {pc(p)}" for r, p in diff]
+        parts = ([f"少記了 {len(missing)} 筆（到期後不會被檢討）"] if missing else []) + (
+            [f"{len(diff)} 筆和頁面上的不同（同一天重跑過時，對帳保留第一次記的數字）"] if diff else [])
+        return result(name, BAD, "預測對帳" + "、".join(parts) + "。", ex)
+    return result(name, OK, f"要對帳的 {len(exp)} 個機會都記下了，數字和頁面的資料相同。")
+
+
+def warrant_lights(st: dict, w: dict) -> dict:
+    name = "權證名單和燈號方向"
+    dd = w.get("directional") or {}
+    top = dd.get("top") or []
+    if not top:
+        return result(name, NOTE, "今天沒有方向型權證名單，沒有檢查。")
+    if not dd.get("light_rule"):
+        return result(name, NOTE, "權證名單這次沒有照燈號篩（當時讀不到個股燈號）。")
+    if dd.get("light_as_of") != st.get("as_of"):
+        return result(name, BAD, f"權證用的燈號是 {dd.get('light_as_of')} 的，個股燈號頁是 {st.get('as_of')} 的。")
+    lights = {x["stock_id"]: x for x in all_stocks(st)}
+    bad = []
+    for c in top:
+        x = lights.get(c["stock_id"])
+        if x is None or x.get("state") is None or (x["state"] > 0) != (c["side"] == "看多"):
+            bad.append(f"{c['stock_id']} {c.get('stock_name', '')}：權證{c['side']}、燈號{(x or {}).get('light', '沒有')}")
+    if bad:
+        return result(name, BAD, "權證名單有和燈號方向相反的股票。", bad)
+    return result(name, OK, f"權證名單 {len(top)} 檔：看多的都是上漲趨勢（綠、黃燈），看空的都是下跌趨勢（紅、藍燈）。")
+
+
+def need(x: dict) -> float | None:
+    """到確認轉向的價格還要漲（正）或跌（負）多少。"""
+    p = x.get("position") or {}
+    return p["confirm"] / p["latest"] - 1 if p.get("confirm") and p.get("latest") else None
+
+
+def linked(st: dict, cc: dict, pt: dict) -> dict:
+    name = "連動的 ETF（0050、00631L、00632R）"
+    xs = {x["stock_id"]: x for x in all_stocks(st)}
+    charts = cc.get("stocks") or {}
+    worst, ex, checked = OK, [], 0
+
+    def flag(level: str, text: str) -> None:
+        nonlocal worst
+        worst = max(worst, level, key=RANK.get)
+        ex.append(text)
+
+    for sid, (base, sign) in LINKED.items():
+        x, u = xs.get(sid), xs.get(base)
+        if not x or not u:
+            continue
+        checked += 1
+        px, pu = x.get("prob") or {}, u.get("prob") or {}
+        pair = f"{sid}／{base}"
+        ux, uu = px.get("up"), pu.get("up")
+        if ux is not None and uu is not None:
+            if sign > 0 and opposite(ux, uu):
+                flag(BAD, f"{pair} 每天同方向走，上漲的機會卻一個偏漲、一個偏跌：{pc(ux)}、{pc(uu)}")
+            elif sign > 0 and abs(ux - uu) > 0.10:
+                flag(NOTE, f"{pair} 每天同方向走，上漲的機會差 {abs(ux - uu) * 100:.0f} 個百分點：{pc(ux)}、{pc(uu)}")
+            elif sign < 0:
+                gap = (charts.get(sid, {}).get("mirror_of") or {}).get("gap") or 0.0
+                expect = min(0.99, max(0.01, 1 - uu - gap))
+                if abs(ux - expect) > 0.02 or (ux > 0.5 and uu > 0.5):
+                    flag(BAD, f"{pair} 每天反方向走，{sid} 上漲的機會應該約 {pc(expect)}（{base} {pc(uu)} 反過來），頁面是 {pc(ux)}")
+        sx, su = x.get("state"), u.get("state")
+        if sx and su and (sx > 0) != ((su > 0) if sign > 0 else (su < 0)):
+            flag(NOTE, f"{pair} 的燈號{'不同方向' if sign > 0 else '同方向'}：{x.get('light')}、{u.get('light')}"
+                       "（各自用自己的價格算多少才算轉向，可能一檔先轉）")
+        tx, tu = px.get("turn"), pu.get("turn")
+        if tx is not None and tu is not None and abs(tx - tu) > 0.15:
+            nx, nu = need(x), need(u)
+            how = (f"：{sid} 要{'漲' if nx > 0 else '跌'}約 {abs(nx):.0%}、{base} 要{'漲' if nu > 0 else '跌'}約 {abs(nu):.0%} 才確認轉向"
+                   if nx is not None and nu is not None else "")
+            flag(NOTE, f"{pair} 轉向的機會 {pc(tx)}、{pc(tu)}（ETF 的轉向機會僅供參考）。每天{'同' if sign > 0 else '反'}方向走，"
+                       f"但各自用自己的價格算多少才算轉向{how}，所以會一先一後")
+        sx4, su4 = (charts.get(sid) or {}).get("scenarios") or [], (charts.get(base) or {}).get("scenarios") or []
+        if len(sx4) == 4 and len(su4) == 4:
+            ref = su4 if sign > 0 else su4[::-1]
+            d = max(abs(a["p"] - b["p"]) for a, b in zip(sx4, ref))
+            if sign < 0 and d > SAME:
+                flag(BAD, f"{pair} 四種走勢應該是 {base} 反過來，最多差 {d * 100:.0f} 個百分點")
+            elif sign > 0 and d > 0.10:
+                flag(NOTE, f"{pair} 四種走勢的機會最多差 {d * 100:.0f} 個百分點（ETF 的四種走勢僅供參考）")
+    m = ((pt.get("direction") or {}).get("market") or {}).get("20") or {}
+    u0 = (xs.get("0050") or {}).get("prob") or {}
+    if m.get("up") is not None and u0.get("up") is not None:
+        checked += 1
+        a, b = m["up"], u0["up"]
+        if opposite(a, b) or abs(a - b) >= 0.15:
+            flag(NOTE, f"大盤一個月後會漲 {pc(a)}（大盤方向模型）、0050 {pc(b)}（線圖比對）：0050 跟著大盤走，兩個數字的算法不同")
+    if not checked:
+        return result(name, NOTE, "沒有資料，沒有檢查。")
+    if worst == OK:
+        return result(name, OK, "上漲的機會、燈號、四種走勢都合理：00631L 和 0050 同方向，00632R 和 0050 反過來。")
+    return result(name, worst, "連動的 ETF 有數字要注意，見下面。" if worst == NOTE else "連動的 ETF 有互相矛盾的數字。", ex)
+
+
+def ranges(st: dict, cc: dict, pt: dict, w: dict) -> dict:
+    name = "機率的範圍"
+    bad, n = [], 0
+
+    def chk(where: str, v) -> None:
+        nonlocal n
+        if v is None:
+            return
+        n += 1
+        if not isinstance(v, (int, float)) or math.isnan(v) or not 0 <= v <= 1:
+            bad.append(f"{where}：{v}")
+
+    for x in all_stocks(st):
+        for k in ("turn", "beat", "up", "extreme", "up_model", "turn_walk", "turn_shape"):
+            chk(f"個股燈號 {x['stock_id']} {k}", (x.get("prob") or {}).get(k))
+    for sid, c in (cc.get("stocks") or {}).items():
+        ps = [sc.get("p") for sc in c.get("scenarios") or []]
+        for sc in c.get("scenarios") or []:
+            chk(f"線圖比對 {sid} {sc.get('name')}", sc.get("p"))
+        if ps and all(isinstance(p, (int, float)) for p in ps) and abs(sum(ps) - 1) > 0.01:
+            bad.append(f"線圖比對 {sid}：四種走勢加起來 {sum(ps):.1%}")
+        q = [(c.get("band") or {}).get(k) for k in ("q10", "q25", "q50", "q75", "q90")]
+        if all(q) and any(not all(a <= b + 1e-9 for a, b in zip(col, col[1:])) for col in zip(*q) if None not in col):
+            bad.append(f"線圖比對 {sid}：灰色範圍的上下順序錯了")
+    d = pt.get("direction") or {}
+    for h, m in (d.get("market") or {}).items():
+        chk(f"大盤 {h} 日上漲", m.get("up"))
+    chk("大盤大漲", (d.get("big_up") or {}).get("p"))
+    chk("大盤大跌", (d.get("big_down") or {}).get("p"))
+    for side in ("long", "short", "model_long", "model_short", "model_all"):
+        for it in (d.get("stocks") or {}).get(side, []):
+            for k in ("p", "p_up", "p5", "p10"):
+                chk(f"操作建議 {it['stock_id']} {k}", it.get(k))
+    for c in (w.get("directional") or {}).get("top", []):
+        chk(f"權證 {c['stock_id']} 方向", c.get("p_dir"))
+        chk(f"權證 {c['stock_id']} 上漲", c.get("p_up"))
+    if not n:
+        return result(name, NOTE, "沒有資料，沒有檢查。")
+    if bad:
+        return result(name, BAD, "有不合理的機率（小於 0%、大於 100%、算不出來，或四種走勢加起來不是 100%）。", bad)
+    return result(name, OK, f"{n} 個機率都在 0–100% 之間，每檔的四種走勢加起來都是 100%，灰色範圍上下順序正確。")
+
+
+def main() -> None:
+    st, cc, pt, w = load(stt.OUT), load(stt.CHART_OUT), load(PT_FILE), load(W_FILE)
+    con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+    try:
+        risk_date = {sc: con.execute("SELECT MAX(date) FROM risk_predictions WHERE scope = ?", (sc,)).fetchone()[0]
+                     for sc in ("market", "stock")}
+        # 同一天有幾個模型版本時用最後一個（和 ml/stock_turning.py 相同）
+        mk = dict(con.execute("SELECT metric, value FROM risk_predictions WHERE scope = 'market' AND date = ? ORDER BY model_version",
+                              (risk_date["market"],)).fetchall())
+        ext = dict(con.execute("SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'p_extreme_20' AND date = ? "
+                               "ORDER BY model_version", (risk_date["stock"],)).fetchall())
+        checks = [dates(st, cc, pt, w, risk_date), market(pt, mk), stock_up(st, pt), stock_beat(st, pt, w), stock_extreme(st, ext),
+                  ledger(con, st, cc, pt), warrant_lights(st, w), linked(st, cc, pt), ranges(st, cc, pt, w)]
+    finally:
+        con.close()
+    counts = {k: sum(c["status"] == k for c in checks) for k in RANK}
+    as_of = max(filter(None, [st.get("as_of"), cc.get("as_of"), (pt.get("direction") or {}).get("date")]), default=None)
+    OUT.write_text(json.dumps({"as_of": as_of, "run_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "counts": counts,
+                               "checks": checks}, ensure_ascii=False, indent=1))
+    print(f"一致性檢查（{as_of} 的資料）：" + "、".join(f"{k} {v} 項" for k, v in counts.items()))
+    for c in checks:
+        print(f"[{c['status']}] {c['name']}：{c['detail']}")
+        for e in c["examples"]:
+            print(f"    - {e}")
+        if c["more"]:
+            print(f"    …還有 {c['more']} 個")
+
+
+if __name__ == "__main__":
+    main()

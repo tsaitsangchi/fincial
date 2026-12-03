@@ -594,8 +594,13 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
                          "short": [{"stock_id": s, "p": rates["short"][grp(r)]} for r, s in enumerate(shorts, 1)]}
         if DIRECTION_MODEL.exists():
             dm = json.loads(DIRECTION_MODEL.read_text())
-            # 每檔各自的機率（ml/stock_direction.py；事先設定 docs/preregistration/stock_direction_model.md）
+            # 每檔各自的機率（ml/stock_direction.py；事先設定 docs/preregistration/stock_direction_model.md）：
+            # 整個選股範圍一起排名後算，各分頁共用同一個數字。股票期貨名單（做多／做空）也用這個——2026-12-03 以前
+            # 只在股票期貨裡排名，同一檔和其他分頁差一點（一致性檢查發現，使用者決定統一）；範圍外的股票才用只在股票期貨裡排名的
+            z = c1_composite(sc, con, ds, C4_WEIGHTS).reset_index(drop=True)
+            probs = direction_probs(con, z, ds, dm)
             pc = direction_probs(con, x, ds, dm).set_index("stock_id")
+            pc.update(probs.set_index("stock_id"))
             p_rel, p_up = pc["p_rel"].to_dict(), pc["p_up"].to_dict()
             ph = {h: pc[f"p{h}"].to_dict() for h in dm.get("horizons", {})}
             chk = dm["檢驗"]
@@ -615,8 +620,6 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
             if dm.get("相對機率改用模型"):
                 out["stocks"]["method"] = "model"
             # 個股方向型名單：整個選股範圍（不限股票期貨名單）中跑贏大盤機率最高／最低的 10 檔，附預期超額報酬（2023 起同機率組的平均）
-            z = c1_composite(sc, con, ds, C4_WEIGHTS).reset_index(drop=True)
-            probs = direction_probs(con, z, ds, dm)
             bins = chk["相對（跑贏大盤）"].get("超額報酬依機率分組", [])
             excess = lambda p: next((b[2] for b in bins if p <= b[1]), bins[-1][2] if bins else None)  # noqa: E731
             excess_se = lambda p: next((b[3] for b in bins if p <= b[1] and len(b) > 3), None)  # noqa: E731
