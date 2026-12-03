@@ -362,6 +362,43 @@ def light_states() -> tuple[str | None, dict[str, int]]:
     return st.get("as_of"), {x["stock_id"]: int(x["state"]) for x in st.get("stocks", []) + st.get("watch", []) if x.get("state") is not None}
 
 
+def leg_eval(legs: pd.DataFrame, m: dict, rets: np.ndarray, months, rng) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """同一檔標的、同一邊的每檔權證放 H 個交易日後賣掉的結果：可行機率、平均報酬、單次賺錢的機會。
+    股價分布 = 預測波動相近的歷史報酬（平均調成 0）＋ 方向模型的一個月平均超額報酬；用買價賣、權證的貴度（隱含波動率）不變。"""
+    cost = (legs["ask"] / legs["ratio"]).to_numpy()
+    um, mi = np.unique(months, return_inverse=True)
+    G = np.zeros((len(months), len(um)))
+    G[np.arange(len(months)), mi] = 1 / np.bincount(mi)[mi]
+    # 超額報酬的估計誤差：每次 bootstrap 同時抽月份與「平均超額」（常態、標準誤 se），用 9 個格點近似
+    mu, se = (m["excess"] or 0.0), (m.get("excess_se") or 0.0)
+    Z = np.linspace(-2, 2, 9)
+    Xs, pnl0 = [], None
+    for z in Z:
+        S1 = legs["S"].iloc[0] * (1 + rets + mu + z * se)
+        val = np.vstack([bs_vec(S1, r.K, r.T1, r.iv_bid, r.call) * (1 - TAX) for r in legs.itertuples()])
+        pnl_z = val / cost[:, None] - 1
+        Xs.append(pnl_z @ G)
+        if z == 0:
+            pnl0 = pnl_z
+    Xs = np.stack(Xs)  # (格點, 權證, 月)
+    W = rng.multinomial(len(um), np.full(len(um), 1 / len(um)), size=1000) / len(um)
+    g = np.abs(rng.standard_normal(1000)[:, None] - Z[None, :]).argmin(axis=1)  # 每次抽到的格點
+    Y = np.einsum("gnm,bm->gnb", Xs, W)
+    feas = (Y[g, :, np.arange(1000)] > 0).mean(axis=0)
+    return feas, Xs[4].mean(axis=1), (pnl0 > 0).mean(axis=1)
+
+
+def top_legs(legs: pd.DataFrame, feas: np.ndarray, mean: np.ndarray, pwin: np.ndarray, n: int = 5) -> list[tuple]:
+    """可行機率最高的 n 檔（一樣時平均報酬高的在前），和方向型名單挑最好一檔的排法相同。"""
+    return [(legs.iloc[k], feas[k], mean[k], pwin[k]) for k in np.lexsort((-mean, -feas))[:n]]
+
+
+def brief(r, feas: float, mean: float, pwin: float) -> dict:
+    return {"code": r.權證代號, "name": r.權證簡稱, "strike": float(r.K), "last_day": str(r.last_day.date()),
+            "bid": float(r.bid), "ask": float(r.ask), "iv_ask": float(r.iv_ask), "moneyness": float(r.money),
+            "volume": float(r.volume), "feasibility": float(feas), "mean": float(mean), "p_win": float(pwin)}
+
+
 def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> dict:
     """方向型名單：依個股方向模型看多買認購、看空買認售；每檔標的取最好的一檔權證，看多、看空各取可行機率最高的 5 檔
     （2026-12-03 起只取和個股燈號一致的股票，見下）。
@@ -373,40 +410,32 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
     sd = json.loads(STOCK_DIR.read_text())
     base = sd["base_beat"]
     rng = np.random.default_rng(1)
-    best = []
+    # 每檔股票自己的認購、認售前 5 名（個股燈號頁線圖下方；使用者 2026-12-03 要求）：模型看的那一邊用原本的亂數先算，
+    # 方向型名單的結果和以前完全相同；另一邊用另一組亂數
+    rng2 = np.random.default_rng(2)
+    best, each = [], {}
     for sid, g in w.groupby("stock_id"):
         m = sd["stocks"].get(sid)
         if m is None or sid not in score.dist:
             continue
         up = m["p_rel"] >= base
-        legs = g[g["call"] == up]
-        if legs.empty:
-            continue
         rets, months = score.dist[sid]
-        cost = (legs["ask"] / legs["ratio"]).to_numpy()
-        um, mi = np.unique(months, return_inverse=True)
-        G = np.zeros((len(months), len(um)))
-        G[np.arange(len(months)), mi] = 1 / np.bincount(mi)[mi]
-        # 超額報酬的估計誤差：每次 bootstrap 同時抽月份與「平均超額」（常態、標準誤 se），用 9 個格點近似
-        mu, se = (m["excess"] or 0.0), (m.get("excess_se") or 0.0)
-        Z = np.linspace(-2, 2, 9)
-        Xs, pnl0 = [], None
-        for z in Z:
-            S1 = legs["S"].iloc[0] * (1 + rets + mu + z * se)
-            val = np.vstack([bs_vec(S1, r.K, r.T1, r.iv_bid, r.call) * (1 - TAX) for r in legs.itertuples()])
-            pnl_z = val / cost[:, None] - 1
-            Xs.append(pnl_z @ G)
-            if z == 0:
-                pnl0 = pnl_z
-        Xs = np.stack(Xs)  # (格點, 權證, 月)
-        W = rng.multinomial(len(um), np.full(len(um), 1 / len(um)), size=1000) / len(um)
-        g = np.abs(rng.standard_normal(1000)[:, None] - Z[None, :]).argmin(axis=1)  # 每次抽到的格點
-        Y = np.einsum("gnm,bm->gnb", Xs, W)
-        feas = (Y[g, :, np.arange(1000)] > 0).mean(axis=0)
-        pnl = pnl0
-        mean = Xs[4].mean(axis=1)
+        sides = {}
+        for call in (up, not up):
+            legs = g[g["call"] == call]
+            if not legs.empty:
+                sides[call] = (legs, *leg_eval(legs, m, rets, months, rng if call == up else rng2))
+        each[sid] = {"side": "看多" if up else "看空", "p_dir": float(m["p_rel"] if up else 1 - m["p_rel"]), "pred_vol": float(vol[sid]),
+                     **{name: [brief(r, f, a, b) for r, f, a, b in top_legs(*sides[call])] if call in sides else []
+                        for name, call in (("calls", True), ("puts", False))},
+                     "n_calls": int(len(sides[True][0])) if True in sides else 0,
+                     "n_puts": int(len(sides[False][0])) if False in sides else 0}
+        if up not in sides:
+            continue
+        legs, feas, mean, pwin = sides[up]
         k = int(np.lexsort((-mean, -feas))[0])
         r = legs.iloc[k]
+        mu = m["excess"] or 0.0  # 方向模型的一個月平均超額報酬（同 leg_eval）
         # 持有到到期：到期價值 = 行使價值（每股），標的分布取最接近到期天數的期間；預期超額只加一次（一個月的估計）
         days = r["T"] * 252  # r 是 Series：.T 會變成轉置，要用 ["T"]
         h = nearest_h(days)
@@ -425,7 +454,7 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
         best.append({"expiry": expiry, "stock_id": sid, "stock_name": stock_names.get(sid, ""), "side": "看多" if up else "看空",
                      "p_dir": float(m["p_rel"] if up else 1 - m["p_rel"]), "p_up": float(m["p_up"]), "excess": m["excess"],
                      "spot": float(spot[sid]), "pred_vol": float(vol[sid]), "feasibility": float(feas[k]), "mean": float(mean[k]),
-                     "p_win": float((pnl[k] > 0).mean()), "candidates": int(len(legs)),
+                     "p_win": float(pwin[k]), "candidates": int(len(legs)),
                      "leg": {"code": r.權證代號, "name": r.權證簡稱, "type": r.權證類型, "strike": float(r.K), "ratio": float(r.ratio),
                              "last_day": str(r.last_day.date()), "bid": float(r.bid), "ask": float(r.ask), "iv_ask": float(r.iv_ask),
                              "moneyness": float(r.money), "volume": float(r.volume), "bid_size": float(r.bid_size),
@@ -448,7 +477,7 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
               f"（方向機率 {c['p_dir']:.0%}）｜{c['leg']['code']} {c['leg']['name']}（賣價 {c['leg']['ask']}，隱波 {c['leg']['iv_ask']:.0%}，"
               f"成交 {c['leg']['volume']:.0f} 張）")
     return {"base_beat": base, "stocks": len(best), "bullish": sum(c["side"] == "看多" for c in best),
-            "bearish": sum(c["side"] == "看空" for c in best), "top": top,
+            "bearish": sum(c["side"] == "看空" for c in best), "top": top, "each": each,
             # 和燈號一致的規則：有沒有套用、燈號資料的日期、各邊一致的檔數
             "light_rule": bool(lights), "light_as_of": light_as_of,
             "bullish_agree": sum(c["side"] == "看多" and agree(c) for c in best) if lights else None,

@@ -25,6 +25,7 @@ import stock_turning as stt  # noqa: E402
 
 OUT = Path("data/consistency.json")
 PT_FILE, W_FILE = Path("data/paper_trading.json"), Path("data/warrants_top.json")
+TP_FILE = stt.TURNING  # 大盤燈號（ml/turning_points.py）
 # 連動的 ETF：代號 → (標的, 1 = 同方向（兩倍槓桿）、−1 = 反方向)
 LINKED = {"00631L": ("0050", 1), "00632R": ("0050", -1)}
 SAME = 0.005  # 同一個模型的同一個數字：頁面顯示到整數百分比，差半個百分點以內算相同
@@ -60,9 +61,9 @@ def all_stocks(st: dict) -> list[dict]:
     return st.get("stocks", []) + st.get("watch", [])
 
 
-def dates(st: dict, cc: dict, pt: dict, w: dict, risk_date: dict) -> dict:
+def dates(st: dict, cc: dict, pt: dict, w: dict, risk_date: dict, tpj: dict) -> dict:
     name = "各分頁的資料日期"
-    ds = {"個股燈號": st.get("as_of"), "線圖比對": cc.get("as_of"), "今日重點與操作建議": (pt.get("direction") or {}).get("date"),
+    ds = {"大盤燈號": tpj.get("as_of"), "個股燈號": st.get("as_of"), "線圖比對": cc.get("as_of"), "今日重點與操作建議": (pt.get("direction") or {}).get("date"),
           "權證": w.get("as_of"), "權證用的燈號": (w.get("directional") or {}).get("light_as_of"),
           "今日風險（大盤）": risk_date.get("market"), "今日風險（個股）": risk_date.get("stock")}
     have = {k: v for k, v in ds.items() if v}
@@ -212,7 +213,33 @@ def need(x: dict) -> float | None:
     return p["confirm"] / p["latest"] - 1 if p.get("confirm") and p.get("latest") else None
 
 
-def linked(st: dict, cc: dict, pt: dict) -> dict:
+def light_pair(x: dict, u: dict, sid: str, base: str, sign: int, pair: str, flag) -> bool:
+    """沒跟著大盤燈號時（備案）兩檔的燈號、轉向的機會和確認價位。反向 ETF 照標的反過來時（ml/stock_turning.py 的 mirror_light），
+    三樣都要剛好對上；各自算時只提醒。回傳這一對是不是照標的反過來。"""
+    px, pu = x.get("prob") or {}, u.get("prob") or {}
+    mirrored = sign < 0 and x.get("light_from") == base
+    sx, su = x.get("state"), u.get("state")
+    if sx and su and (sx > 0) != ((su > 0) if sign > 0 else (su < 0)):
+        flag(BAD if mirrored else NOTE, f"{pair} 的燈號{'不同方向' if sign > 0 else '同方向'}：{x.get('light')}、{u.get('light')}"
+             + (f"（{sid} 的燈號應該是 {base} 反過來）" if mirrored else "（各自用自己的價格算多少才算轉向，可能一檔先轉）"))
+    tx, tu = px.get("turn"), pu.get("turn")
+    if mirrored:
+        if tx is not None and tu is not None and abs(tx - tu) > SAME:
+            flag(BAD, f"{pair} 轉向的機會應該相同（{sid} 照 {base} 反過來），頁面是 {pc(tx)}、{pc(tu)}")
+        nx, nu = need(x), need(u)
+        if nx is not None and nu is not None and abs((1 + nx) * (1 + nu) - 1) > SAME:
+            flag(BAD, f"{pair} 確認轉向的價位對不上：{sid} 要{'漲' if nx > 0 else '跌'} {abs(nx):.1%}、"
+                      f"{base} 要{'漲' if nu > 0 else '跌'} {abs(nu):.1%}（反向應該剛好抵銷）")
+    elif tx is not None and tu is not None and abs(tx - tu) > 0.15:
+        nx, nu = need(x), need(u)
+        how = (f"：{sid} 要{'漲' if nx > 0 else '跌'}約 {abs(nx):.0%}、{base} 要{'漲' if nu > 0 else '跌'}約 {abs(nu):.0%} 才確認轉向"
+               if nx is not None and nu is not None else "")
+        flag(NOTE, f"{pair} 轉向的機會 {pc(tx)}、{pc(tu)}（ETF 的轉向機會僅供參考）。每天{'同' if sign > 0 else '反'}方向走，"
+                   f"但各自用自己的價格算多少才算轉向{how}，所以會一先一後")
+    return mirrored
+
+
+def linked(st: dict, cc: dict, pt: dict, tpj: dict) -> dict:
     name = "連動的 ETF（0050、00631L、00632R）"
     xs = {x["stock_id"]: x for x in all_stocks(st)}
     charts = cc.get("stocks") or {}
@@ -222,6 +249,30 @@ def linked(st: dict, cc: dict, pt: dict) -> dict:
         nonlocal worst
         worst = max(worst, level, key=RANK.get)
         ex.append(text)
+
+    # 跟著大盤燈號走的 ETF（ml/stock_turning.py 的 follow_market，使用者 2026-12-03 選擇）：
+    # 燈號、轉向的機會和確認價位都要剛好對上大盤燈號（00632R 反過來）
+    lp, followed = tpj.get("light_position") or {}, []
+    for sid, k in stt.MARKET_LINKED.items():
+        x = xs.get(sid)
+        if not x or x.get("light_from") != "TAIEX":
+            continue
+        checked += 1
+        followed.append(sid)
+        rev = "反過來的" if k < 0 else ""
+        want = tpj.get("light") if k > 0 else stt.FLIP.get(tpj.get("light"))
+        if x.get("light") != want or x.get("state") != (1 if k > 0 else -1) * (tpj.get("base_state") or 0):
+            flag(BAD, f"{sid} 的燈號應該是大盤燈號{rev}{want or '（大盤燈號沒有資料）'}，頁面是 {x.get('light')}")
+        t, tm = (x.get("prob") or {}).get("turn"), lp.get("turn")
+        if t is not None and tm is not None and abs(t - tm) > SAME:
+            flag(BAD, f"{sid} 轉向的機會應該和大盤燈號相同（{pc(tm)}），頁面是 {pc(t)}")
+        nx = need(x)
+        if nx is not None and lp.get("confirm") and lp.get("latest"):
+            nm = lp["confirm"] / lp["latest"] - 1
+            want_n = (1 + nm) ** k - 1
+            if abs((1 + nx) / (1 + want_n) - 1) > SAME:
+                flag(BAD, f"{sid} 確認轉向的價位對不上大盤燈號：加權指數要{'漲' if nm > 0 else '跌'} {abs(nm):.1%}，"
+                          f"{sid} 應該要{'漲' if want_n > 0 else '跌'} {abs(want_n):.1%}，頁面是{'漲' if nx > 0 else '跌'} {abs(nx):.1%}")
 
     for sid, (base, sign) in LINKED.items():
         x, u = xs.get(sid), xs.get(base)
@@ -241,27 +292,12 @@ def linked(st: dict, cc: dict, pt: dict) -> dict:
                 expect = min(0.99, max(0.01, 1 - uu - gap))
                 if abs(ux - expect) > 0.02 or (ux > 0.5 and uu > 0.5):
                     flag(BAD, f"{pair} 每天反方向走，{sid} 上漲的機會應該約 {pc(expect)}（{base} {pc(uu)} 反過來），頁面是 {pc(ux)}")
-        # 反向 ETF 的燈號、位置與轉折照標的反過來時（ml/stock_turning.py 的 mirror_light，2026-12-03 起），三樣都要剛好對上
-        mirrored = sign < 0 and x.get("light_from") == base
-        mirrored_any = mirrored_any or mirrored
-        sx, su = x.get("state"), u.get("state")
-        if sx and su and (sx > 0) != ((su > 0) if sign > 0 else (su < 0)):
-            flag(BAD if mirrored else NOTE, f"{pair} 的燈號{'不同方向' if sign > 0 else '同方向'}：{x.get('light')}、{u.get('light')}"
-                 + (f"（{sid} 的燈號應該是 {base} 反過來）" if mirrored else "（各自用自己的價格算多少才算轉向，可能一檔先轉）"))
-        tx, tu = px.get("turn"), pu.get("turn")
-        if mirrored:
-            if tx is not None and tu is not None and abs(tx - tu) > SAME:
-                flag(BAD, f"{pair} 轉向的機會應該相同（{sid} 照 {base} 反過來），頁面是 {pc(tx)}、{pc(tu)}")
-            nx, nu = need(x), need(u)
-            if nx is not None and nu is not None and abs((1 + nx) * (1 + nu) - 1) > SAME:
-                flag(BAD, f"{pair} 確認轉向的價位對不上：{sid} 要{'漲' if nx > 0 else '跌'} {abs(nx):.1%}、"
-                          f"{base} 要{'漲' if nu > 0 else '跌'} {abs(nu):.1%}（反向應該剛好抵銷）")
-        elif tx is not None and tu is not None and abs(tx - tu) > 0.15:
-            nx, nu = need(x), need(u)
-            how = (f"：{sid} 要{'漲' if nx > 0 else '跌'}約 {abs(nx):.0%}、{base} 要{'漲' if nu > 0 else '跌'}約 {abs(nu):.0%} 才確認轉向"
-                   if nx is not None and nu is not None else "")
-            flag(NOTE, f"{pair} 轉向的機會 {pc(tx)}、{pc(tu)}（ETF 的轉向機會僅供參考）。每天{'同' if sign > 0 else '反'}方向走，"
-                       f"但各自用自己的價格算多少才算轉向{how}，所以會一先一後")
+        # 兩檔都跟著大盤燈號時，燈號、轉向的機會和確認價位上面已經各自對過大盤燈號
+        fx, fu = sid in followed, base in followed
+        if fx != fu:
+            flag(NOTE, f"{pair} 只有 {sid if fx else base} 跟著大盤燈號，{base if fx else sid} 沒有（通常是那天沒有價格），兩檔的燈號可能對不上")
+        elif not fx:
+            mirrored_any = light_pair(x, u, sid, base, sign, pair, flag) or mirrored_any
         sx4, su4 = (charts.get(sid) or {}).get("scenarios") or [], (charts.get(base) or {}).get("scenarios") or []
         if len(sx4) == 4 and len(su4) == 4:
             ref = su4 if sign > 0 else su4[::-1]
@@ -280,8 +316,9 @@ def linked(st: dict, cc: dict, pt: dict) -> dict:
     if not checked:
         return result(name, NOTE, "沒有資料，沒有檢查。")
     if worst == OK:
-        return result(name, OK, "上漲的機會、燈號、四種走勢都合理：00631L 和 0050 同方向，00632R 和 0050 反過來"
-                      + ("（00632R 的燈號、確認價位和轉向的機會都照 0050 反過來算）。" if mirrored_any else "。"))
+        how = ("（燈號、確認價位和轉向的機會都跟著大盤燈號，00632R 反過來）" if len(followed) == len(stt.MARKET_LINKED)
+               else "（00632R 的燈號、確認價位和轉向的機會都照 0050 反過來算）" if mirrored_any else "")
+        return result(name, OK, f"上漲的機會、燈號、四種走勢都合理：00631L 和 0050 同方向，00632R 和 0050 反過來{how}。")
     return result(name, worst, "連動的 ETF 有數字要注意，見下面。" if worst == NOTE else "連動的 ETF 有互相矛盾的數字。", ex)
 
 
@@ -329,7 +366,7 @@ def ranges(st: dict, cc: dict, pt: dict, w: dict) -> dict:
 
 
 def main() -> None:
-    st, cc, pt, w = load(stt.OUT), load(stt.CHART_OUT), load(PT_FILE), load(W_FILE)
+    st, cc, pt, w, tpj = load(stt.OUT), load(stt.CHART_OUT), load(PT_FILE), load(W_FILE), load(TP_FILE)
     con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
     try:
         risk_date = {sc: con.execute("SELECT MAX(date) FROM risk_predictions WHERE scope = ?", (sc,)).fetchone()[0]
@@ -339,8 +376,8 @@ def main() -> None:
                               (risk_date["market"],)).fetchall())
         ext = dict(con.execute("SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'p_extreme_20' AND date = ? "
                                "ORDER BY model_version", (risk_date["stock"],)).fetchall())
-        checks = [dates(st, cc, pt, w, risk_date), market(pt, mk), stock_up(st, pt), stock_beat(st, pt, w), stock_extreme(st, ext),
-                  ledger(con, st, cc, pt), warrant_lights(st, w), linked(st, cc, pt), ranges(st, cc, pt, w)]
+        checks = [dates(st, cc, pt, w, risk_date, tpj), market(pt, mk), stock_up(st, pt), stock_beat(st, pt, w), stock_extreme(st, ext),
+                  ledger(con, st, cc, pt), warrant_lights(st, w), linked(st, cc, pt, tpj), ranges(st, cc, pt, w)]
     finally:
         con.close()
     counts = {k: sum(c["status"] == k for c in checks) for k in RANK}

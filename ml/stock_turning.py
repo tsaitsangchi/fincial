@@ -37,9 +37,13 @@ CHART_CHECK = Path("data/chart_compare_check.json")
 # 灰色範圍改用風險模型的檢驗結果（ml/chart_band_check.py；docs/preregistration/chart_compare.md 2026-12-03 補充）
 BAND_CHECK = Path("data/chart_band_check.json")
 UD_CHECK = Path("data/chart_up_down_check.json")
-# 反向 ETF → 標的：燈號、現在的位置與轉折機會（見 mirror_light），以及上漲機會、四種走勢與比較圖的未來走勢（見 mirror），
-# 都用標的的結果反過來算
+# 反向 ETF → 標的：上漲機會、四種走勢與比較圖的未來走勢用標的的結果反過來算（見 mirror）；
+# 大盤燈號沒有算出轉向價位時，燈號、現在的位置與轉折機會也照標的反過來（見 mirror_light，備案）
 INVERSE = {"00632R": "0050"}
+# 跟著大盤燈號走的自選清單 ETF → 每天大約是加權指數的幾倍（使用者 2026-12-03 選擇，見 follow_market）
+TURNING = Path("data/turning_points.json")  # 大盤燈號（ml/turning_points.py；每晚在這個程式之前跑）
+MARKET_LINKED = {"0050": 1, "00631L": 2, "00632R": -1}
+FLIP = {"綠燈": "紅燈", "紅燈": "綠燈", "黃燈": "藍燈", "藍燈": "黃燈"}  # 反向 ETF 的燈號：上漲↔下跌、要小心大跌↔可能大漲
 # 預測對帳：頁面上每檔股票的三種機會（docs/preregistration/live_review.md 2026-12-03 補充），由這個程式自己對帳（resolve_chart）
 KIND_TURN = "個股 20 日內確認轉向（全部股票）"
 KIND_UP = "個股 20 日後上漲（線圖比對，全部股票）"
@@ -94,6 +98,7 @@ def mirror(x: dict, u: dict, charts: dict, gap: float) -> None:
 
 def mirror_light(con, sid: str, x: dict, base: str, u: dict) -> None:
     """反向 ETF 的趨勢（燈號）、現在的位置與確認價位，改用標的的反過來（使用者 2026-12-03 選擇）。
+    備案：同一天起自選清單的 ETF 改跟著大盤燈號（follow_market），大盤燈號算不出轉向價位時才用這個。
     兩檔每天反方向走，但各自用自己的價格算門檻時會一先一後確認轉向（00632R 要跌約 13%、0050 只要漲約 8%），
     有一段時間兩檔的燈號會互相矛盾。改成：這檔的趨勢 = 標的的相反；轉折點的日期照標的，價格是這檔那天的價格；
     確認價位 = 標的漲（跌）到它的確認價位時，這檔對應的價格（每天 −1 倍，忽略每天重新平衡的小損耗）。
@@ -127,6 +132,45 @@ def mirror_light(con, sid: str, x: dict, base: str, u: dict) -> None:
         s = u["since"]
         x["since"] = {"type": "高點" if s["type"] == "低點" else "低點", "date": s["date"], "confirmed": s["confirmed"],
                       "change": float(c.iloc[-1] / c.loc[:pd.Timestamp(s["date"])].iloc[-1] - 1)}
+
+
+def follow_market(con, sid: str, x: dict, k: int, mk: dict) -> bool:
+    """自選清單的 ETF 跟著大盤燈號走（使用者 2026-12-03 選擇）。以前各自用自己的價格和門檻（至少 10%，依漲跌幅度放大）算，
+    會和大盤燈號互相矛盾（12-02：大盤黃燈上漲趨勢，0050、00631L 卻是紅燈）。改成：
+    - 趨勢 = 大盤燈號的趨勢，燈號顏色照大盤；k < 0（00632R）反過來：綠↔紅、黃（要小心大跌）↔藍（可能大漲）。
+    - 轉折點的日期照大盤，價格是這檔那天的價格；確認價位 = 加權指數漲（跌）到燈號轉向的價位時，這檔對應的價格
+      （這檔每天約是加權指數的 k 倍：0050 追蹤台灣 50 指數，和加權指數很接近；忽略追蹤差異和每天重新平衡的小損耗）。
+    - 轉折機會在 future_probs 改用大盤的。
+    - 線圖比對（上漲／下跌機會、四種走勢、過去最像的 8 張線圖、兩條虛線）維持用這檔自己的趨勢與確認價位找例子：
+      圖庫裡每個過去的例子都是用各自的門檻算的，換成大盤的趨勢去找會不一致（試跑時 0050 上漲的機會從 65% 變 52%）。
+    算不出來（大盤燈號沒有轉向價位、這檔沒有價格）時回傳 False，維持原本的算法。"""
+    lp, b = mk.get("light_position"), stc.stock_frame(con, sid)
+    if not lp or b is None or mk.get("light") not in FLIP:
+        return False
+    c = b["close"]
+    raw = con.execute("SELECT close FROM daily_bars WHERE stock_id = ? AND date = ?", (sid, str(c.index[-1].date()))).fetchone()
+    if not raw or not raw[0]:
+        return False
+    latest = float(raw[0])
+    scale = latest / float(c.iloc[-1])  # 還原股價換算成現在的價格（和 frames 相同）
+
+    def at(day: str) -> float:
+        """這檔在那天（或之前最後一個交易日）的價格。"""
+        return float(c.loc[:pd.Timestamp(day)].iloc[-1] * scale)
+
+    from_high = lp["from_high"] if k > 0 else not lp["from_high"]
+    pos = {"from_high": from_high, "pivot_date": lp["pivot_date"], "pivot_price": at(lp["pivot_date"]),
+           "confirmed_date": lp["confirmed_date"], "confirmed_price": at(lp["confirmed_date"]),
+           "ext_date": lp["ext_date"], "ext_price": at(lp["ext_date"]), "latest": latest,
+           # 以大盤資料那天這檔的價格為準（兩邊資料日期相同時就是現在的價格）
+           "confirm": at(mk["as_of"]) * (lp["confirm"] / lp["latest"]) ** k}
+    x.update({"state": int(np.sign(k)) * int(mk["base_state"]), "light": mk["light"] if k > 0 else FLIP[mk["light"]],
+              "position": pos, "light_from": "TAIEX", "light_k": k, "turn_market": lp.get("turn"),
+              # 要漲跌多少才算轉向（這檔的價格）：加權指數從低點漲 10% 或從高點跌 10%，換算成這檔的漲跌
+              "threshold": float(abs((1 + lp["threshold"] * (1 if lp["from_high"] else -1)) ** k - 1)),
+              "since": {"type": "高點" if from_high else "低點", "date": lp["pivot_date"], "confirmed": lp["confirmed_date"],
+                        "change": float(c.iloc[-1] / c.loc[:pd.Timestamp(lp["pivot_date"])].iloc[-1] - 1)}})
+    return True
 
 
 def risk_band(latest: float, vol: float) -> dict:
@@ -203,10 +247,16 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
         if use:
             charts[sid]["band"] = risk_band(x["position"]["latest"], vol[sid])
         charts[sid]["band_source"] = "風險模型" if use else "模擬走法"
+    # 跟著大盤燈號走的 ETF（follow_market）：轉向就是大盤燈號轉向，機會用大盤的（加權指數一個月內碰到燈號轉向價位的機會，
+    # 沒有驗證過，僅供參考）。形狀比對的那一半是用每檔自己的門檻驗證的，不適用，所以不平均（使用者 2026-12-03 選擇）
+    for x in items:
+        if x.get("light_from") == "TAIEX":
+            mt = x.get("turn_market")
+            x["prob"].update({"turn": mt, "turn_walk": mt, "turn_shape": None, "turn_label": "僅供參考", "turn_from": "TAIEX"})
     # 反向 ETF（例如 00632R）：每天和標的反方向走，一個月後幾乎不可能和標的一起漲（2016 年起 20 個交易日約 1%）。
     # 上面的機率來自一般股票的線圖經驗（長期多半上漲），不適用，所以改用標的的結果反過來算；沒有標的可以對照的就不顯示。
     # 2026-12-03，使用者發現 0050 與 00632R 漲的機會都超過 50%。
-    # 燈號照標的反過來時（mirror_light），轉折也是同一件事（標的確認轉向 = 這檔確認反方向的轉向），機會用標的的。
+    # 燈號照標的反過來時（mirror_light，備案），轉折也是同一件事（標的確認轉向 = 這檔確認反方向的轉向），機會用標的的。
     # 使用者 2026-12-03 選擇：以前各自算門檻，0050 轉向的機會 49%、00632R 24%，頁面像在說兩件事。
     byid = {x["stock_id"]: x for x in items}
     for x in items:
@@ -221,8 +271,18 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
             charts.pop(sid, None)
             continue
         mirror(x, u, charts, pair_gap(sid, u["stock_id"]))
+    # 接下來 15 個交易日的中間漲跌幅（比較圖股票清單的「15 天上漲／下跌幅度」排序；使用者 2026-12-03 選擇）：
+    # 上漲機會（照過去走勢比對；對第 15 天比現在高或低也準）和漲跌幅度（風險模型；自選清單的 ETF 用最近三個月）換算。
+    # 常態分布下「有 p 的機會比現在高」的中間值 = 幅度 × Φ⁻¹(p)，所以一定和上漲機會同方向（超過 50% 就是正的）。
+    # 兩個數字各自有驗證，換算出來的漲跌幅沒有驗證過，僅供參考
     for x in items:
-        for k in ("shape", "own", "chart_close", "chart_start"):  # 只在計算時用，不放進頁面的資料（比較圖另外存）
+        p, v = x["prob"].get("up"), vol.get(x["stock_id"])
+        if v is None and x.get("move20"):
+            v = x["move20"] * np.sqrt(252 / 20)
+        x["prob"]["mid15"] = (float(np.expm1(norm.ppf(np.clip(p, 0.01, 0.99)) * v * np.sqrt(15 / 252)))
+                              if p is not None and v else None)
+    for x in items:
+        for k in ("shape", "own", "chart_close", "chart_start", "turn_market"):  # 只在計算時用，不放進頁面的資料（比較圖另外存）
             x.pop(k, None)
     return charts
 
@@ -446,9 +506,12 @@ def main() -> None:
     has_watch = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'watchlist'").fetchone()
     extra = [r[0] for r in con.execute("SELECT stock_id FROM watchlist ORDER BY stock_id")] if has_watch else []
     _, latest_watch = frames(con, [x for x in extra if x not in latest])
-    for sid, base in INVERSE.items():  # 反向 ETF 的燈號、位置與確認價位照標的反過來（使用者 2026-12-03 選擇）
+    # 0050、00631L、00632R 的燈號、位置與確認價位跟著大盤燈號（00632R 反過來；使用者 2026-12-03 選擇）
+    mk = json.loads(TURNING.read_text()) if TURNING.exists() else {}
+    followed = {sid for sid, k in MARKET_LINKED.items() if sid in latest_watch and follow_market(con, sid, latest_watch[sid], k, mk)}
+    for sid, base in INVERSE.items():  # 備案：沒跟著大盤燈號時，反向 ETF 照標的反過來
         u = latest_watch.get(base) or latest.get(base)
-        if sid in latest_watch and u:
+        if sid in latest_watch and sid not in followed and u:
             mirror_light(con, sid, latest_watch[sid], base, u)
     tro = taiex_open_tr(con)
     con.close()
@@ -545,8 +608,8 @@ def main() -> None:
     counts = {k: sum(x["light"] == k for x in stocks) for k in order}
     dm_file = Path("data/stock_direction_model.json")
     dm_check = json.loads(dm_file.read_text()).get("檢驗", {}) if dm_file.exists() else {}
-    watch = [{"stock_id": s_, "name": names.get(s_, ""), "light": "綠燈" if info["state"] > 0 else "紅燈",
-              **{k: v for k, v in info.items() if k != "short"}} for s_, info in latest_watch.items()]
+    watch = [{"stock_id": s_, "name": names.get(s_, ""), "light": info.get("light") or ("綠燈" if info["state"] > 0 else "紅燈"),
+              **{k: v for k, v in info.items() if k not in ("short", "light")}} for s_, info in latest_watch.items()]
     charts = future_probs(stocks + watch, names)
     for x in watch:  # 自選清單的 ETF：四種走勢只在一般股票上驗證過
         if x["stock_id"] in charts:

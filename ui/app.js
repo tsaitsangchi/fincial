@@ -175,8 +175,8 @@ function myHoldingsCard(stl) {
     Object.assign(document.createElement("p"), {
       className: "muted small",
       textContent: "持股是你在「我的持股」分頁輸入的（只存在這個瀏覽器）。" + PROB_NOTE + mirrorNote(held.map((id) => all.get(id)))
-        + "每檔股票要漲跌多少才算轉向，依它最近的漲跌幅度而定（至少 10%）；"
-        + "大盤燈號則是漲跌 10% 就算轉向，所以 0050 的燈號可能和大盤燈號不一樣。價格是還原除權息後的價格。這是模型的判斷，不是投資建議。",
+        + "每檔股票要漲跌多少才算轉向，依它最近的漲跌幅度而定（至少 10%）；大盤燈號是加權指數漲跌 10% 就算轉向。"
+        + "價格是還原除權息後的價格。這是模型的判斷，不是投資建議。",
     }),
   ]);
 }
@@ -216,12 +216,21 @@ function lightText(x, side) {
 
 // 三個未來機率的白話說明（docs/preregistration/turn_probability.md）
 // 表頭只有兩種前綴：「接下來一個月」是預測；「現在」是目前的狀態。已經發生的落後資訊不放（使用者要求）
-// 反向 ETF（例如 00632R）：上漲／下跌機會是用標的（0050）的反過來算的（ml/stock_turning.py 的 mirror）；
-// 2026-12-03 起燈號、確認轉向的價位與轉折機會也是（mirror_light，使用者選擇：各自算時兩檔會一先一後轉向）
-const mirrorNote = (xs) => xs.filter((x) => x?.prob?.up_from || x?.light_from)
+// 反向 ETF（例如 00632R）：上漲／下跌機會是用標的（0050）的反過來算的（ml/stock_turning.py 的 mirror）。
+// 2026-12-03 起自選清單的 ETF 的燈號、確認轉向的價位與轉折機會跟著大盤燈號（light_from = "TAIEX"，follow_market，使用者選擇：
+// 各自算時會和大盤燈號互相矛盾）；大盤燈號算不出轉向價位時，反向 ETF 的燈號照標的反過來（light_from = 標的，mirror_light）
+const followNote = (xs) => {
+  const f = xs.filter((x) => x?.light_from === "TAIEX");
+  if (!f.length) return "";
+  const inv = f.filter((x) => x.light_k < 0).map((x) => x.stock_id);
+  return `${f.map((x) => x.stock_id).join("、")} 的燈號、確認轉向的價位和轉折的機會跟著大盤燈號${inv.length ? `（${inv.join("、")} 反過來）` : ""}：`
+    + "加權指數漲（跌）到大盤燈號轉向的價位時，換算成各自的價格；轉折的機會用大盤的（僅供參考）。";
+};
+const mirrorNote = (xs) => followNote(xs) + xs.filter((x) => x?.prob?.up_from || (x?.light_from && x.light_from !== "TAIEX"))
   .map((x) => {
-    const base = x.light_from ?? x.prob.up_from;
-    return `${x.stock_id} 每天和 ${base} 反方向走，它的${x.light_from ? "燈號、確認轉向的價位、轉折和" : ""}上漲／下跌機會`
+    const lit = x.light_from && x.light_from !== "TAIEX";
+    const base = lit ? x.light_from : x.prob.up_from;
+    return `${x.stock_id} 每天和 ${base} 反方向走，它的${lit ? "燈號、確認轉向的價位、轉折和" : ""}上漲／下跌機會`
       + `都是用 ${base} 的反過來算的（僅供參考）。`;
   }).join("");
 const HEAD_NOTE = "表頭標「接下來一個月」的是預測的機率；標「現在」的是目前的趨勢、價格，以及要漲（跌）到多少才算確認轉向，不是預測。";
@@ -1060,6 +1069,7 @@ function turningCard(t, breadth) {
     + (level ? `（約 ${pct(rm["20 日"] / level)}）` : "") + "。在這個範圍內的漲跌都算正常，不代表轉向。";
   // 現在的位置
   const sw = t.swing ?? {};
+  const lp = t.light_position;
   const prev = sw["上一個 20% 轉折"], ext = sw["之後極值"];
   const where = prev && ext ? swingSentence({
     fromHigh: prev["型別"] === "高點", pivotDate: prev["日期"], pivotPrice: prev["指數"],
@@ -1096,6 +1106,13 @@ function turningCard(t, breadth) {
       ? `一個月內確認${prev["型別"] === "高點" ? "轉成上漲" : "轉成下跌"}的機會約 ${pct(sw["一個月內確認反轉的機率"])}`
         + (String(sw["機率的驗證"] ?? "").startsWith("有歷史驗證") ? "（有歷史驗證）。" : "（僅供參考：這個算法用在大盤，過去沒有通過驗證）。")
       : "")],
+    // 燈號（漲跌 10%）轉向的價位：0050、00631L、00632R 的燈號跟著它（2026-12-03 起，使用者選擇）
+    ...(lp?.confirm ? [["燈號什麼時候會轉向", `加權指數要${lp.from_high ? "漲" : "跌"}到 ${money(lp.confirm)}`
+      + `（還差 ${pct(Math.abs(lp.confirm / lp.latest - 1), Math.abs(lp.confirm / lp.latest - 1) < 0.01 ? 1 : 0)}；`
+      + `${lp.from_high ? `從 ${dateShort(lp.ext_date, t.as_of)} 的最低 ${money(lp.ext)} 反彈` : `從 ${dateShort(lp.ext_date, t.as_of)} 的最高 ${money(lp.ext)} 拉回`} ${pct(lp.threshold)}），`
+      + `燈號才會轉成${lp.from_high ? "上漲趨勢（綠燈或黃燈）" : "下跌趨勢（紅燈或藍燈）"}`
+      + (lp.turn != null ? `；一個月內碰到的機會約 ${pct(lp.turn)}（僅供參考：沒有驗證過）` : "")
+      + "。0050、00631L 的燈號跟著它，00632R 反過來。"]] : []),
     ["漲太多或跌太多了嗎", stretched],
     ...(flags.length ? [["今天的價量型態", flags.join("、")]] : []),
     ["短線（10 天內）", shortTerm],
@@ -1241,8 +1258,14 @@ async function loadSummary() {
 const SVG_NS = "http://www.w3.org/2000/svg";
 const CHART_KEY = "fincial.chart";
 const CHART_SORT_KEY = "fincial.chart.sort";
-// 比較圖股票清單的排序（使用者要求）；上漲／下跌機會和其他分頁相同（接下來一個月，照過去走勢比對）
-const CHART_SORTS = { code: "依股票代號", up: "依上漲機會（高到低）", down: "依下跌機會（高到低）" };
+// 比較圖股票清單的排序（使用者要求）；上漲／下跌機會和其他分頁相同（接下來一個月，照過去走勢比對）。
+// 15 天上漲／下跌幅度：接下來 15 個交易日的中間漲跌幅（prob.mid15，ml/stock_turning.py；使用者 2026-12-03 選擇，僅供參考）
+const CHART_SORTS = {
+  code: "依股票代號", up: "依上漲機會（高到低）", down: "依下跌機會（高到低）",
+  up15: "依 15 天上漲幅度（高到低）", down15: "依 15 天下跌幅度（高到低）",
+};
+// 漲跌幅：小數一位，帶正負號（例如 +3.3%、−0.4%）
+const chg1 = (v) => (v == null ? "—" : `${v >= 0 ? "+" : "−"}${(Math.abs(v) * 100).toFixed(1)}%`);
 const SCEN_PLAIN = {
   一路漲: "前 15 個交易日漲，後 15 個交易日也漲",
   先漲後跌: "前 15 個交易日漲，後 15 個交易日跌",
@@ -1386,6 +1409,7 @@ function chartBody(cc, id, stl) {
     className: "small",
     textContent: (x?.prob ? `接下來一個月（20 個交易日）：上漲 ${upCell(x)}、下跌 ${downCell(x)}；`
         + `轉折 ${x.position ? `${comingDir(x.position)} ` : ""}${probCell(x.prob.turn, x.prob.turn_label)}（和其他分頁相同）。` : "")
+      + (x?.prob?.mid15 != null ? `接下來 15 個交易日的中間漲跌幅 ${chg1(x.prob.mid15)}（用上漲機會和平常的漲跌幅度換算，僅供參考）。` : "")
       + `接下來 30 個交易日的四種走勢：${sc.map((s) => `${s.name} ${pct(s.p)}`).join("、")}`
       + `（${verified ? "有歷史驗證，但每檔差別不大" : "僅供參考"}）。`,
   }));
@@ -1395,7 +1419,17 @@ function chartBody(cc, id, stl) {
       className: "small",
       textContent: `${id} 每天和 ${m.stock_id} ${m.name} 反方向走，一個月後兩檔幾乎不會一起漲（2016 年起約 1%）。`
         + `所以未來走勢的範圍、彩色線、四種走勢和漲跌的機會，都是用 ${m.stock_id} 的模擬反過來算的；灰色細線（過去最像的 8 張線圖）和兩條虛線仍是 ${id} 自己的例子。`
-        + (x?.light_from ? `燈號、確認轉向的價位和轉折的機會也照 ${x.light_from} 反過來：${x.light_from} 確認轉向時，${id} 就確認反方向的轉向。` : ""),
+        + (x?.light_from && x.light_from !== "TAIEX"
+          ? `燈號、確認轉向的價位和轉折的機會也照 ${x.light_from} 反過來：${x.light_from} 確認轉向時，${id} 就確認反方向的轉向。` : ""),
+    }));
+  }
+  // 跟著大盤燈號走的 ETF（2026-12-03 起）：確認價位的虛線和轉折的機會是大盤燈號換算的，線圖比對仍是這檔自己的
+  if (x?.light_from === "TAIEX") {
+    out.push(Object.assign(document.createElement("p"), {
+      className: "small",
+      textContent: `${id} 的燈號、確認轉向的價位和轉折的機會跟著大盤燈號${x.light_k < 0 ? "反過來" : ""}：`
+        + `加權指數漲（跌）到大盤燈號轉向的價位時，${id} 大約會在這個價格，燈號就跟著轉向；轉折的機會用大盤的（僅供參考）。`
+        + (c.mirror_of ? "" : `過去最像的線圖、四種走勢和漲跌的機會仍是用 ${id} 自己的走勢找的例子。`),
     }));
   }
   out.push(compareSvg(c, id, x));
@@ -1476,7 +1510,45 @@ function chartBody(cc, id, stl) {
   return out;
 }
 
-function chartCard(cc, stl) {
+// 線圖下方：這檔股票自己的認購、認售權證各前 5 名（ml/warrants.py 的 directional.each；使用者 2026-12-03 要求）。
+// 算法和「權證組合」分頁的方向型名單相同：今天用賣價買、放 20 個交易日後用買價賣，股價漲跌照方向模型推算，權證的貴度不變
+const moneyText = (m) => (Math.abs(m) < 0.005 ? "價平" : `${m > 0 ? "價內" : "價外"} ${pct(Math.abs(m))}`);
+function stockWarrants(wt, id, x) {
+  const para = (t, cls = "muted small") => Object.assign(document.createElement("p"), { className: cls, textContent: t });
+  const horizon = wt?.horizon ?? 20;
+  const out = [Object.assign(document.createElement("h2"), {
+    textContent: `${id}${x?.name ? ` ${x.name}` : ""} 的權證：認購、認售各前 5 名（依可行機率；放 ${horizon} 個交易日${wt?.as_of ? `，報價日期 ${wt.as_of}` : ""}）`,
+  })];
+  const e = wt?.directional?.each?.[id];
+  if (!e) {
+    out.push(para(wt?.directional?.each
+      ? "這檔沒有權證的評估：只評估選股範圍內、有方向模型的股票（ETF 沒有），而且權證要當天成交至少 10 張、買賣各掛至少 10 張、買賣價差不超過 5%。"
+      : "還沒有每檔股票的權證資料：等今晚的每日更新跑完就會出現。"));
+    return out;
+  }
+  const table = (legs) => simpleTable([["#", "num"], ["權證"], ["履約價", "num"], ["價內外", "num"], ["到期"], ["買進價", "num"],
+    ["價格裡的漲跌幅度", "num"], ["成交（張）", "num"], ["可行機率", "num"], ["單次賺錢的機會", "num"], ["平均報酬", "num"]],
+  legs.map((l, k) => [[String(k + 1), "num"], [`${l.code} ${l.name}`], [priceFmt(l.strike), "num"], [moneyText(l.moneyness), "num"],
+    [l.last_day], [l.ask.toFixed(2), "num"], [pct(l.iv_ask), "num"], [Math.round(l.volume).toLocaleString("zh-TW"), "num"],
+    [`${pct(l.feasibility)}${l.feasibility < 0.5 ? "（不建議）" : ""}`, "num"], [pct(l.p_win), "num"], [signedPct(l.mean), "num"]]));
+  for (const [name, legs, n] of [["認購（股價漲才會賺）", e.calls, e.n_calls], ["認售（股價跌才會賺）", e.puts, e.n_puts]]) {
+    out.push(Object.assign(document.createElement("h3"), { textContent: `${name}：符合條件的 ${n} 檔中前 ${legs.length} 名` }));
+    out.push(legs.length ? table(legs) : para("沒有符合條件的權證（當天成交至少 10 張、買賣各掛至少 10 張、買賣價差不超過 5%）。", "small"));
+  }
+  const trend = x?.state == null ? "" : x.state > 0 ? "上漲趨勢" : "下跌趨勢";
+  const base = wt.directional.base_beat;
+  out.push(para(`方向模型現在${e.side === "看多" ? "看好" : "不看好"}這檔（一個月跑贏大盤的機會 ${pct(e.side === "看多" ? e.p_dir : 1 - e.p_dir)}`
+    + `${base == null ? "" : `，平常 ${pct(base)}`}；模型猜方向的能力很弱），權證的漲跌是照這個推算的`
+    + (trend ? `；燈號是${x.light}（${trend}），和燈號同方向的是${x.state > 0 ? "認購" : "認售"}` : "") + "。"
+    + `模型預估這檔一年的漲跌幅度約 ${pct(e.pred_vol)}：權證價格裡的漲跌幅度比它大，代表偏貴；認售通常比認購貴，可行機率通常比較低。`));
+  out.push(para("可行機率 = 一直這樣買、放 20 個交易日後賣掉，長期會賺錢的機率；低於 50% 的標「不建議」。單次賺錢的機會和平均報酬是做一次的結果。"
+    + "價格裡的漲跌幅度 = 照權證現在的賣價反推，市場算進去的一年漲跌幅度；買進價是一單位權證的賣價（元；一張是 1,000 單位），成交是報價當天的張數。"
+    + "算法和「權證組合」分頁的方向型名單相同（這檔如果在那份名單上，名單上的權證就是這裡模型看的那一邊的第一名）：假設今天用賣價買、20 個交易日後用買價賣，"
+    + "權證的貴度不變，沒算手續費。這些是模型推算的數字，沒有驗證過，僅供參考；不是投資建議。"));
+  return out;
+}
+
+function chartCard(cc, stl, wt = null) {
   const ids = Object.keys(cc?.stocks ?? {}).sort();
   if (!ids.length) return null;
   const lights = lightMap(stl);
@@ -1507,17 +1579,28 @@ function chartCard(cc, stl) {
   const fill = () => {
     const by = sortSel.value;
     // 校正後的機會只有幾個等級（很多檔一樣），一樣的照代號排；不用校正前的比例細分，因為驗證時那些差別不成立
+    const by15 = by === "up15" || by === "down15";
+    const falling = ids.filter((id) => (lights.get(id)?.prob?.mid15 ?? 0) < 0).length;
     hint.hidden = by === "code";
     hint.textContent = by === "code" ? ""
+      : by15 ? "15 天上漲／下跌幅度：接下來 15 個交易日的中間漲跌幅（一半的機會比它高、一半比它低），"
+        + "用上漲機會（照過去走勢比對）和這檔平常的漲跌幅度（風險模型；ETF 用最近三個月）換算，僅供參考：兩個數字各自有驗證，換算出來的沒有。"
+        + "上漲機會超過 50% 的就是漲，所以和上漲機會同方向；平常會大漲大跌的股票，幅度也比較大。"
+        + (by === "down15" ? `今天只有 ${falling} 檔預估是跌的，後面的都是預估漲最少的。` : "")
       : `${by === "up" ? "上漲" : "下跌"}機會和其他分頁相同（接下來一個月，照過去走勢比對）；只分幾個等級，很多檔一樣，一樣的照股票代號排。`;
     const p = (id) => {
-      const u = lights.get(id)?.prob?.up;
-      return u == null ? null : by === "down" ? 1 - u : u;
+      const pr = lights.get(id)?.prob;
+      const v = by15 ? pr?.mid15 : pr?.up;
+      return v == null ? null : by === "down" ? 1 - v : by === "down15" ? -v : v;
     };
-    const sorted = (list) => (by === "code" ? [...list] : [...list].sort((a, b) => (p(b) ?? -1) - (p(a) ?? -1) || a.localeCompare(b)));
+    // 沒有數字的排最後；一樣的照股票代號排
+    const sorted = (list) => (by === "code" ? [...list]
+      : [...list].sort((a, b) => (p(b) ?? -Infinity) - (p(a) ?? -Infinity) || a.localeCompare(b)));
     const opt = (id) => {
       const x = lights.get(id);
-      const extra = by === "code" || !x ? "" : `　${by === "up" ? `上漲 ${upCell(x)}` : `下跌 ${downCell(x)}`}`;
+      const extra = by === "code" || !x ? ""
+        : by15 ? `　15 天 ${chg1(x.prob?.mid15)}`
+        : `　${by === "up" ? `上漲 ${upCell(x)}` : `下跌 ${downCell(x)}`}`;
       return Object.assign(document.createElement("option"), { value: id, textContent: `${id} ${cc.stocks[id].name}${extra}` });
     };
     const group = (label, list) => {
@@ -1552,16 +1635,24 @@ function chartCard(cc, stl) {
       /* 記不住選擇也沒關係 */
     }
   };
-  sel.addEventListener("change", render);
-  render();
+  // 線圖下方另一個區塊：這檔的認購、認售權證各前 5 名，跟著選的股票換
+  const wcard = document.createElement("div");
+  wcard.className = "card";
+  const renderAll = () => {
+    render();
+    wcard.replaceChildren(...stockWarrants(wt, sel.value, lights.get(sel.value) ?? { name: cc.stocks[sel.value]?.name }));
+  };
+  sel.addEventListener("change", renderAll);
+  renderAll();
   card.append(head, hint, body);
-  return card;
+  return [card, wcard];
 }
 
 // ---------------------------------------------------------------- 個股拐點燈號
 
 async function loadStockLights() {
-  const [r, cc] = await Promise.all([invoke("stock_turning"), invoke("chart_compare").catch(() => ({}))]);
+  const [r, cc, wt] = await Promise.all([invoke("stock_turning"), invoke("chart_compare").catch(() => ({})),
+    invoke("warrants").catch(() => null)]);
   if (!r?.stocks?.length) {
     $("stocklights-list").replaceChildren(Object.assign(document.createElement("p"), {
       className: "muted", textContent: "還沒有個股燈號：等今晚的每日更新跑完就會出現。",
@@ -1572,8 +1663,8 @@ async function loadStockLights() {
   const lv = r.light_validation ?? {};
   const cards = [];
   // 線圖比對與接下來 30 個交易日的模擬走勢（選一檔股票看）
-  const chart = chartCard(cc, r);
-  if (chart) cards.push(chart);
+  const chart = chartCard(cc, r, wt);
+  if (chart) cards.push(...chart);
   // 今天各燈號股數與過去的表現
   const sum = document.createElement("div");
   sum.className = "card";

@@ -415,20 +415,41 @@ def main() -> None:
              "之後極值": {"日期": str((cur_ext.idxmin() if last20[0] == "H" else cur_ext.idxmax()).date()),
                         "指數": float(cur_ext.min() if last20[0] == "H" else cur_ext.max())} if len(cur_ext) else None,
              "最新": float(c.iloc[-1])}
+    # 未來 20 個交易日內碰到確認價位的機率（docs/preregistration/turn_probability.md；隨機漫步，用風險模型的大盤漲跌幅度預測）
+    from scipy.stats import norm
+    rc = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+    mv = rc.execute("SELECT value FROM risk_predictions WHERE scope = 'market' AND metric = 'pred_vol_20' ORDER BY date DESC, model_version LIMIT 1").fetchone()
+    rc.close()
+
+    def hit(confirm: float) -> float | None:
+        if not (mv and mv[0]):
+            return None
+        g = abs(np.log(confirm / float(c.iloc[-1])))
+        return float(np.clip(2 * (1 - norm.cdf(g / (mv[0] * np.sqrt(20 / 252)))), 0, 1))
+
     if swing["之後極值"]:
         e = swing["之後極值"]["指數"]
         swing["確認反轉的價位（20%）"] = float(e * 1.2) if last20[0] == "H" else float(e * 0.8)
-        # 未來 20 個交易日內確認反轉的機率（docs/preregistration/turn_probability.md；隨機漫步碰到確認價位，用風險模型的大盤漲跌幅度預測）
-        from scipy.stats import norm
-        rc = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
-        mv = rc.execute("SELECT value FROM risk_predictions WHERE scope = 'market' AND metric = 'pred_vol_20' ORDER BY date DESC, model_version LIMIT 1").fetchone()
-        rc.close()
         chk = Path("data/turn_probability_check.json")
         judged = json.loads(chk.read_text()).get("market", {}).get("turn", {}) if chk.exists() else {}
-        if mv and mv[0]:
-            g = abs(np.log(swing["確認反轉的價位（20%）"] / swing["最新"]))
-            swing["一個月內確認反轉的機率"] = float(np.clip(2 * (1 - norm.cdf(g / (mv[0] * np.sqrt(20 / 252)))), 0, 1))
+        if hit(swing["確認反轉的價位（20%）"]) is not None:
+            swing["一個月內確認反轉的機率"] = hit(swing["確認反轉的價位（20%）"])
             swing["機率的驗證"] = judged.get("判定", "僅供參考")
+    # 燈號（漲跌 10% 轉折）現在的位置、轉向的價位與一個月內轉向的機會（沒有驗證過，僅供參考）。
+    # 個股燈號頁的 0050、00631L、00632R 跟著它換算成各自的價格（ml/stock_turning.py；使用者 2026-12-03 選擇）
+    light_pos = None
+    if chosen == "R3 漲跌 10% 轉折" and pts10:
+        lp = pts10[-1]
+        after = c[c.index > lp[1]]
+        if len(after):
+            ext_d = after.idxmin() if lp[0] == "H" else after.idxmax()
+            ext_v = float(after[ext_d])
+            light_pos = {"from_high": lp[0] == "H", "threshold": 0.10,
+                         "pivot_date": str(lp[1].date()), "pivot": float(lp[2]),
+                         "confirmed_date": str(lp[3].date()), "confirmed": float(c[lp[3]]),
+                         "ext_date": str(ext_d.date()), "ext": ext_v, "latest": float(c.iloc[-1]),
+                         "confirm": ext_v * (1.1 if lp[0] == "H" else 0.9)}
+            light_pos.update({"turn": hit(light_pos["confirm"]), "turn_label": "僅供參考"})
     flags_today = {FLAG_NAMES[k]: bool(d[k].iloc[-1] > 0) for k in FLAG_NAMES}
     out = {
         "as_of": str(last.date()),
@@ -438,7 +459,7 @@ def main() -> None:
         "flags": flags_today, "z20": float(d["z20"].iloc[-1]), "sig_daily": float(d["sig"].iloc[-1]),
         "reasonable_move": {"1 日": float(d["sig"].iloc[-1] * c.iloc[-1]), "5 日": float(d["sig"].iloc[-1] * np.sqrt(5) * c.iloc[-1]),
                             "20 日": float(d["sig"].iloc[-1] * np.sqrt(20) * c.iloc[-1])},
-        "swing": swing, "switches": switches,
+        "swing": swing, "switches": switches, "light_position": light_pos,
         "warnings": {k: {kk: v[kk] for kk in ("可行機率", "期數", "實際比例", "通過")} for k, v in warn.items()},
         "evaluation": {"一直持有 0050": res["一直持有 0050"], **{k: ev[k] for k in rules}, f"{chosen}＋乖離模組": ev_bias},
         "show_history": show,

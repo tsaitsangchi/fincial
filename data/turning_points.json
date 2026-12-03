@@ -112,6 +112,20 @@
    "close": 40122.35
   }
  ],
+ "light_position": {
+  "from_high": false,
+  "threshold": 0.1,
+  "pivot_date": "2026-11-20",
+  "pivot": 36033.29,
+  "confirmed_date": "2026-11-24",
+  "confirmed": 40122.35,
+  "ext_date": "2026-12-01",
+  "ext": 41540.04,
+  "latest": 41252.01,
+  "confirm": 37386.036,
+  "turn": 0.5802303571586644,
+  "turn_label": "僅供參考"
+ },
  "warnings": {
   "轉空預警（20 日內跌 ≥ 8%）": {
    "可行機率": 0.9915,
