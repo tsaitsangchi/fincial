@@ -9,6 +9,9 @@ pub const TURNING_FILE: &str = "turning_points.json";
 pub const STOCK_TURNING_FILE: &str = "stock_turning.json";
 /// 實際結果檢討（由 `ml/live_review.py` 產生；docs/preregistration/live_review.md）
 pub const LIVE_REVIEW_FILE: &str = "live_review.json";
+/// 比較圖：每檔股票現在的線圖、過去最像的線圖與未來 30 個交易日的模擬走勢
+/// （由 `ml/stock_turning.py` 產生；docs/preregistration/chart_compare.md）
+pub const CHART_COMPARE_FILE: &str = "chart_compare.json";
 
 /// 檔案不存在時回傳 `{}`。
 pub fn turning(path: &Path) -> Result<serde_json::Value> {

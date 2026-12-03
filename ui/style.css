@@ -164,3 +164,37 @@ footer { text-align: center; padding: 8px 20px 20px; }
 .advice dd { margin: 0; }
 td.neg { color: var(--bad); }
 td.pos { color: var(--ok); }
+
+/* 線圖比對與模擬走勢（個股燈號分頁） */
+.cc select {
+  font: inherit; color: var(--text); background: var(--bg);
+  border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; max-width: 100%;
+}
+.cc svg { display: block; width: 100%; min-width: 520px; height: auto; margin: 8px 0 4px; }
+.cc .future { fill: var(--bg); }
+.cc .grid { stroke: var(--border); stroke-width: 1; }
+.cc .axis { fill: var(--muted); font-size: 11px; }
+.cc .mark { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+.cc .band80 { fill: var(--muted); fill-opacity: .14; }
+.cc .band50 { fill: var(--muted); fill-opacity: .24; }
+.cc .match { fill: none; stroke: var(--muted); stroke-width: 1; stroke-opacity: .55; }
+.cc .now { fill: none; stroke: var(--text); stroke-width: 2.4; stroke-linejoin: round; }
+.cc .up, .cc .down { fill: none; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+.cc .up { stroke: var(--ok); }
+.cc .down { stroke: var(--bad); }
+.cc .confirm { stroke: var(--warn); stroke-width: 1.2; stroke-dasharray: 6 4; }
+.cc .confirm-label { fill: var(--warn); font-size: 11px; }
+.cc .branch-label { font-size: 11.5px; font-weight: 600; }
+.cc .branch-label.up-text { fill: var(--ok); }
+.cc .branch-label.down-text { fill: var(--bad); }
+.cc .confirm-label, .cc .scen-label, .cc .branch-label { paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
+.cc .scen-label { fill: var(--text); font-size: 12px; font-weight: 600; }
+.cc .leader { stroke: var(--muted); stroke-width: 1; }
+.cc-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12.5px; color: var(--muted); margin: 0 0 10px; }
+.cc-legend .sw { display: inline-block; width: 18px; height: 0; vertical-align: middle; margin-right: 6px; border-top: 3px solid; }
+.cc-legend .sw.now { border-color: var(--text); }
+.cc-legend .sw.match { border-top-width: 1px; border-color: var(--muted); }
+.cc-legend .sw.band { height: 10px; border: none; background: var(--muted); opacity: .35; }
+.cc-legend .sw.up { border-color: var(--ok); }
+.cc-legend .sw.down { border-color: var(--bad); }
+.cc-legend .sw.confirm { border-top: 2px dashed var(--warn); }

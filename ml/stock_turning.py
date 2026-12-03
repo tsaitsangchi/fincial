@@ -32,12 +32,15 @@ KIND_REBOUND = "個股 5 日跑贏加權指數（短期反彈名單）"
 FREE = Path("data/free_turning.json")
 TURN_CHECK = Path("data/turn_probability_check.json")
 STOCK_DIR_TODAY = Path("data/stock_direction_today.json")
+CHART_OUT = Path("data/chart_compare.json")  # 比較圖：現在的線圖和過去最像的線圖（docs/preregistration/chart_compare.md）
+CHART_CHECK = Path("data/chart_compare_check.json")
 
 
-def future_probs(items: list[dict]) -> None:
+def future_probs(items: list[dict], names: dict | None = None) -> dict:
     """未來一個月的機率（docs/preregistration/turn_probability.md），每檔加上 prob：
     turn = 20 個交易日內確認轉向（隨機漫步碰到確認價位；用風險模型的漲跌幅度預測）、beat = 跑贏加權指數（個股方向模型）、
-    extreme = 暴漲暴跌機會（風險模型）。自選清單的 ETF 沒有風險模型預測，用最近三個月的漲跌幅度估計（僅供參考）。"""
+    extreme = 暴漲暴跌機會（風險模型）。自選清單的 ETF 沒有風險模型預測，用最近三個月的漲跌幅度估計（僅供參考）。
+    回傳每檔的比較圖資料（現在的線圖和過去最像的線圖；docs/preregistration/chart_compare.md）。"""
     from scipy.stats import norm
     check = json.loads(TURN_CHECK.read_text()).get("stock", {}).get("turn", {}) if TURN_CHECK.exists() else {}
     label, curve = check.get("判定", "僅供參考"), check.get("curve")
@@ -70,9 +73,17 @@ def future_probs(items: list[dict]) -> None:
     ud = json.loads(ud_file.read_text()) if ud_file.exists() else {}
     curve = ud.get("curve")
     shaped = [x for x in items if x.get("shape") and x["prob"]["turn"] is not None]
+    charts = {}
+    cc = json.loads(CHART_CHECK.read_text()) if CHART_CHECK.exists() else {}
+    scen_curves = cc.get("四種走勢", {}).get("curves")  # 四種走勢的校正曲線（ml/chart_compare_check.py）
     if shaped:
-        ps, ups = sa.predict([x["shape"] for x in shaped])
-        for x, q, u in zip(shaped, ps, ups):
+        ps, ups, nearest = sa.predict([x["shape"] for x in shaped])
+        for x, q, u, near in zip(shaped, ps, ups, nearest):
+            pos = x["position"]
+            if x.get("chart_close") and x.get("move20"):
+                charts[x["stock_id"]] = {"name": x.get("name", ""), "confirm": pos["confirm"], "from_high": pos["from_high"],
+                                         **sa.chart(pos["latest"], x["move20"], x["chart_close"], x["chart_start"], near, names or {},
+                                                    scen_curves)}
             x["prob"]["turn_walk"], x["prob"]["turn_shape"] = x["prob"]["turn"], float(q)
             x["prob"]["turn"] = float((x["prob"]["turn"] + q) / 2)
             x["prob"]["up_model"] = x["prob"]["up"]  # 個股方向模型的上漲機率（參考）
@@ -81,7 +92,9 @@ def future_probs(items: list[dict]) -> None:
                 x["prob"]["up_label"] = ud.get("判定", "僅供參考") if x["prob"]["turn_label"] != "僅供參考" else "僅供參考"
                 x["prob"]["up_raw"] = float(u)
     for x in items:
-        x.pop("shape", None)  # 形狀只在計算時用，不放進頁面的資料
+        for k in ("shape", "chart_close", "chart_start"):  # 只在計算時用，不放進頁面的資料（比較圖另外存）
+            x.pop(k, None)
+    return charts
 KIND_LOW, KIND_HIGH = "個股 20 日跑贏加權指數（拐點低檔名單）", "個股 20 日跑贏加權指數（拐點高檔名單）"
 
 
@@ -140,9 +153,11 @@ def frames(con, ids: list[str]) -> tuple[pd.DataFrame, dict]:
                         "confirm": float(confirm * scale)}
         # 今天的走勢形狀（形狀比對用；ml/shape_analog.py，docs/preregistration/shape_analog.md）
         shape = None
-        if lastp is not None:
+        if position is not None:  # confirm 只在算出現在的位置時才有
             import shape_analog as sa
             shape = sa.shape_of(c.to_numpy(float), float(d["sig"].iloc[-1]), float(state[-1]), float(confirm))
+        # 比較圖用：最近 61 個收盤（60 個交易日前到今天），換算成還原股價（docs/preregistration/chart_compare.md）
+        chart_close = [float(v * scale) for v in c.iloc[-61:]] if position is not None and len(c) > 61 else None
         latest[sid] = {"short": {k: float(last_row[k]) for k in ("z5", "volreg", "vr5_20", "f_hold", "f_shrinkbreak", "dd60s", "gap20", "newlow")}
                        | {"z1": float(c.pct_change().iloc[-1] / last_row["sig"]) if last_row["sig"] > 0 else 0.0},
                        "state": int(state[-1]), "threshold": float(th.iloc[-1]), "z20": float(d["z20"].iloc[-1]),
@@ -150,7 +165,8 @@ def frames(con, ids: list[str]) -> tuple[pd.DataFrame, dict]:
                        "flags": [tp.FLAG_NAMES[k] for k in tp.FLAG_NAMES if d[k].iloc[-1] > 0],
                        "since": None if lastp is None else {"type": "低點" if lastp[0] == "L" else "高點", "date": str(lastp[1].date()),
                                                              "confirmed": str(lastp[3].date()), "change": float(c.iloc[-1] / lastp[2] - 1)},
-                       "position": position, "shape": shape}
+                       "position": position, "shape": shape,
+                       "chart_close": chart_close, "chart_start": str(c.index[-61].date()) if chart_close else None}
     return (pd.concat(rows) if rows else pd.DataFrame()), latest
 
 
@@ -335,7 +351,7 @@ def main() -> None:
     dm_check = json.loads(dm_file.read_text()).get("檢驗", {}) if dm_file.exists() else {}
     watch = [{"stock_id": s_, "name": names.get(s_, ""), "light": "綠燈" if info["state"] > 0 else "紅燈",
               **{k: v for k, v in info.items() if k != "short"}} for s_, info in latest_watch.items()]
-    future_probs(stocks + watch)
+    charts = future_probs(stocks + watch, names)
     # 所有個股的加權上漲比例（大盤燈號卡片的參考；docs/preregistration/breadth_turn_light.md：檢驗過，沒有比大盤燈號可靠）
     ids_today = [x["stock_id"] for x in stocks]
     rc = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
@@ -356,10 +372,23 @@ def main() -> None:
            "breadth": breadth,
            # 平常的比例（個股方向模型的訓練期）：跑贏加權指數、一個月後比現在高
            "base": {"beat": dm_check.get("相對（跑贏大盤）", {}).get("訓練期比例"), "up": dm_check.get("絕對（會漲）", {}).get("訓練期比例")},
-           "watch": watch,
-           # 「最近確認轉向」的範圍：最近 5 個交易日（含今天）
-           "recent_since": str(pd.Timestamp([d for d in dates if pd.Timestamp(d) <= last][-5]).date())}
+           "watch": watch}
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1))
+    import shape_analog as sa
+    cc = json.loads(CHART_CHECK.read_text()) if CHART_CHECK.exists() else {}
+    r30, sc = cc.get("30 日範圍", {}), cc.get("四種走勢", {})
+    CHART_OUT.write_text(json.dumps({
+        "as_of": str(last.date()), "library": sa.library_info(),
+        # 範圍（第 30 個交易日）與四種走勢機率的檢驗結果（docs/preregistration/chart_compare.md）
+        "range_label": r30.get("判定", "僅供參考"),
+        "range_check": {"coverage": r30.get("1 涵蓋率（2021 起）"), "calibrated": r30.get("通過 1"), "better": r30.get("通過 2"),
+                        "p_better": r30.get("2 區間分數（2021 起，兩邊都有的日子）", {}).get("P(形狀比對較好)")},
+        "scenario_label": sc.get("判定", "僅供參考"),
+        "scenario_check": {"calibrated": sc.get("校準 ±5 點"), "p_better": sc.get("P(比平常準)"), "base": sc.get("平常比例（2016–2020）"),
+                           # 校正後預測和實際的最大差距（2021 起）、上線曲線可能給出的機率範圍
+                           "max_gap": max((abs(a - b) for v in sc.get("校準（校正後，2021 起）", {}).values() for a, b, _ in v), default=None),
+                           "ranges": {k: [min(v["y"]), max(v["y"])] for k, v in sc.get("curves", {}).items()}},
+        "stocks": charts}, ensure_ascii=False, separators=(",", ":")))
 
     # 預測對帳：成立的名單，機率 = 2021 起的命中率
     rows = []

@@ -26,6 +26,7 @@ import turning_points as tp  # noqa: E402
 
 OUT = Path("data/shape_analog_check.json")
 LOOK, STEP, EVERY, K, H = 60, 3, 5, 200, 20
+FWD = 30  # 比較圖與模擬走勢畫到第 30 個交易日（docs/preregistration/chart_compare.md 的補充）
 GAP_W = 10.0  # 第二版：「離確認價位還差多少」的權重（第一版為 1，見事先設定）
 YEARS = range(2016, 2027)
 
@@ -58,9 +59,12 @@ def build() -> pd.DataFrame:
             path = (lc[k - LOOK:k:STEP] - lc[k]) / m  # 20 點
             gap = np.log(confirm[k] / c[k]) / m
             fwd = c[k + 1:k + 1 + H]
+            # 之後最多 30 個交易日每天的走勢（對數報酬 ÷ 平常的漲跌幅度；比較圖與模擬走勢用，docs/preregistration/chart_compare.md）
+            after = {f"f{j + 1}": float(np.log(v_ / c[k]) / m) for j, v_ in enumerate(c[k + 1:k + 1 + FWD])}
             rows.append({"date": dt, "sid": sid, **{f"x{i}": path[i] for i in range(len(path))}, "trend": 3.0 * state[k], "gap": gap,
                          "y": y["turn"][k], "up20": float(fwd[-1] / c[k] > 1) if len(fwd) == H else np.nan,
-                         "p_base": tpc.hit_prob(np.array([np.log(confirm[k] / c[k])]), np.array([v[k]]))[0]})
+                         "p_base": tpc.hit_prob(np.array([np.log(confirm[k] / c[k])]), np.array([v[k]]))[0],
+                         "m": m, "v20": float(v[k] * np.sqrt(20 / 252) / m) if np.isfinite(v[k]) else np.nan, **after})
     con.close()
     return pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
 

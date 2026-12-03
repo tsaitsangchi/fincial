@@ -149,6 +149,10 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
             let file = cfg.db.parent().unwrap_or(Path::new(".")).join(fincial_app::LIVE_REVIEW_FILE);
             fincial_app::turning(&file).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}"))
         }
+        "chart_compare" => {
+            let file = cfg.db.parent().unwrap_or(Path::new(".")).join(fincial_app::CHART_COMPARE_FILE);
+            fincial_app::turning(&file).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}"))
+        }
         "warrants" => {
             let file = cfg.db.parent().unwrap_or(Path::new(".")).join(fincial_app::WARRANTS_FILE);
             fincial_app::warrants(&file).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}"))
@@ -245,6 +249,21 @@ mod tests {
         assert_eq!(route(&locked, "GET", "/", None, b"").status, 401);
         assert_eq!(route(&locked, "POST", "/api/risk", Some("Basic dXNlcjp4"), b"").status, 401);
         assert_eq!(route(&locked, "GET", "/", Some("Basic dXNlcjrnp5jlr4Y="), b"").status, 200);
+    }
+
+    #[test]
+    fn chart_compare_reads_file_next_to_db() {
+        // 檔案不存在：回空物件（頁面顯示「還沒有資料」），不是錯誤
+        let missing = route(&cfg(None), "POST", "/api/chart_compare", None, b"");
+        assert_eq!((missing.status, missing.body.as_slice()), (200, b"{}".as_slice()));
+        let dir = std::env::temp_dir().join(format!("fincial-chart-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(fincial_app::CHART_COMPARE_FILE), r#"{"as_of":"2026-12-02","stocks":{}}"#).unwrap();
+        let open = Config { db: dir.join("fincial.db"), password: None };
+        let r = route(&open, "POST", "/api/chart_compare", None, b"");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(r.status, 200);
+        assert!(String::from_utf8_lossy(&r.body).contains("2026-12-02"));
     }
 
     #[test]
