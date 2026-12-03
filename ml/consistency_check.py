@@ -207,6 +207,30 @@ def warrant_lights(st: dict, w: dict) -> dict:
     return result(name, OK, f"權證名單 {len(top)} 檔：看多的都是上漲趨勢（綠、黃燈），看空的都是下跌趨勢（紅、藍燈）。")
 
 
+def warrant_coverage(st: dict, w: dict) -> dict:
+    """每檔比較圖上的股票都查得到權證（使用者 2026-12-03 發現奇鋐的權證沒出現）：都要在 by_stock 裡；
+    選股範圍內、有符合條件權證的，都要有自己的認購、認售前 5 名（directional.each）。"""
+    name = "每檔股票的權證"
+    by = w.get("by_stock")
+    if not by:
+        return result(name, NOTE, "權證資料還沒有每檔股票的清單（要等完整的每日更新跑過一次），沒有檢查。")
+    each = (w.get("directional") or {}).get("each") or {}
+    bad = []
+    for x in all_stocks(st):
+        sid = x["stock_id"]
+        b = by.get(sid)
+        if b is None:
+            bad.append(f"{sid} {x.get('name', '')}：權證資料裡沒有這檔")
+        elif b.get("model") and (b.get("counts") or {}).get("ok") and sid not in each:
+            bad.append(f"{sid} {x.get('name', '')}：有 {b['counts']['ok']} 檔符合條件，卻沒有前 5 名")
+    if bad:
+        return result(name, BAD, "有股票的權證沒有列出來。", bad)
+    n = len(all_stocks(st))
+    has = [s for s in (x["stock_id"] for x in all_stocks(st)) if by[s].get("total")]
+    return result(name, OK, f"比較圖上的 {n} 檔都查得到權證：{len(has)} 檔有還在交易的權證（共 {sum(by[s]['total'] for s in has):,} 檔），"
+                            f"{n - len(has)} 檔目前沒有。")
+
+
 def need(x: dict) -> float | None:
     """到確認轉向的價格還要漲（正）或跌（負）多少。"""
     p = x.get("position") or {}
@@ -226,6 +250,9 @@ def light_pair(x: dict, u: dict, sid: str, base: str, sign: int, pair: str, flag
     if mirrored:
         if tx is not None and tu is not None and abs(tx - tu) > SAME:
             flag(BAD, f"{pair} 轉向的機會應該相同（{sid} 照 {base} 反過來），頁面是 {pc(tx)}、{pc(tu)}")
+        t5x, t5u = px.get("turn5"), pu.get("turn5")
+        if (t5x is None) != (t5u is None) or (t5x is not None and abs(t5x - t5u) > SAME):
+            flag(BAD, f"{pair} 一週內轉向的機會應該相同（{sid} 照 {base} 反過來），頁面是 {pc(t5x)}、{pc(t5u)}")
         nx, nu = need(x), need(u)
         if nx is not None and nu is not None and abs((1 + nx) * (1 + nu) - 1) > SAME:
             flag(BAD, f"{pair} 確認轉向的價位對不上：{sid} 要{'漲' if nx > 0 else '跌'} {abs(nx):.1%}、"
@@ -266,6 +293,9 @@ def linked(st: dict, cc: dict, pt: dict, tpj: dict) -> dict:
         t, tm = (x.get("prob") or {}).get("turn"), lp.get("turn")
         if t is not None and tm is not None and abs(t - tm) > SAME:
             flag(BAD, f"{sid} 轉向的機會應該和大盤燈號相同（{pc(tm)}），頁面是 {pc(t)}")
+        t5, tm5 = (x.get("prob") or {}).get("turn5"), lp.get("turn5")
+        if t5 is not None and tm5 is not None and abs(t5 - tm5) > SAME:
+            flag(BAD, f"{sid} 一週內轉向的機會應該和大盤燈號相同（{pc(tm5)}），頁面是 {pc(t5)}")
         nx = need(x)
         if nx is not None and lp.get("confirm") and lp.get("latest"):
             nm = lp["confirm"] / lp["latest"] - 1
@@ -341,7 +371,7 @@ def ranges(st: dict, cc: dict, pt: dict, w: dict) -> dict:
             bad.append(f"{where}：{v}")
 
     for x in all_stocks(st):
-        for k in ("turn", "beat", "up", "extreme", "up_model", "turn_walk", "turn_shape"):
+        for k in ("turn", "beat", "up", "extreme", "up_model", "turn_walk", "turn_shape", "turn5", "turn5_walk", "turn5_shape"):
             chk(f"個股燈號 {x['stock_id']} {k}", (x.get("prob") or {}).get(k))
     for sid, c in (cc.get("stocks") or {}).items():
         ps = [sc.get("p") for sc in c.get("scenarios") or []]
@@ -383,7 +413,7 @@ def main() -> None:
         ext = dict(con.execute("SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'p_extreme_20' AND date = ? "
                                "ORDER BY model_version", (risk_date["stock"],)).fetchall())
         checks = [dates(st, cc, pt, w, risk_date, tpj), market(pt, mk), stock_up(st, pt), stock_beat(st, pt, w), stock_extreme(st, ext),
-                  ledger(con, st, cc, pt), warrant_lights(st, w), linked(st, cc, pt, tpj), ranges(st, cc, pt, w)]
+                  ledger(con, st, cc, pt), warrant_lights(st, w), warrant_coverage(st, w), linked(st, cc, pt, tpj), ranges(st, cc, pt, w)]
     finally:
         con.close()
     counts = {k: sum(c["status"] == k for c in checks) for k in RANK}

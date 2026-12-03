@@ -125,7 +125,7 @@ def test_rows(vol: pd.DataFrame) -> pd.DataFrame:
             segs = sa.own_segments(c[:k + 1], sig[:k + 1], th[:k + 1], b.index[:k + 1], shape)
             for t in DAYS:
                 row[f"ret{t}"] = c[k + t] / c[k] - 1 if k + t < len(c) else np.nan
-                for s in segs:
+                for s in segs:  # green／red＝之後漲／之後跌的虛線（寫的時候的顏色；頁面 2026-12-03 起上漲紅、下跌綠）
                     row[f"{'green' if s['up'] else 'red'}{t}"] = float(np.expm1(s["fwd"][t - 1] * m_now))
             rows.append(row)
         if (i + 1) % 25 == 0:

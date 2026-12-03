@@ -421,11 +421,12 @@ def main() -> None:
     mv = rc.execute("SELECT value FROM risk_predictions WHERE scope = 'market' AND metric = 'pred_vol_20' ORDER BY date DESC, model_version LIMIT 1").fetchone()
     rc.close()
 
-    def hit(confirm: float) -> float | None:
+    def hit(confirm: float, h: int = 20) -> float | None:
+        """h 個交易日內碰到 confirm 的機會（隨機漫步）。"""
         if not (mv and mv[0]):
             return None
         g = abs(np.log(confirm / float(c.iloc[-1])))
-        return float(np.clip(2 * (1 - norm.cdf(g / (mv[0] * np.sqrt(20 / 252)))), 0, 1))
+        return float(np.clip(2 * (1 - norm.cdf(g / (mv[0] * np.sqrt(h / 252)))), 0, 1))
 
     if swing["之後極值"]:
         e = swing["之後極值"]["指數"]
@@ -449,7 +450,8 @@ def main() -> None:
                          "confirmed_date": str(lp[3].date()), "confirmed": float(c[lp[3]]),
                          "ext_date": str(ext_d.date()), "ext": ext_v, "latest": float(c.iloc[-1]),
                          "confirm": ext_v * (1.1 if lp[0] == "H" else 0.9)}
-            light_pos.update({"turn": hit(light_pos["confirm"]), "turn_label": "僅供參考"})
+            # turn5：5 個交易日內（一週；個股燈號頁跟著大盤燈號走的 ETF 用，docs/preregistration/turn_week.md）
+            light_pos.update({"turn": hit(light_pos["confirm"]), "turn5": hit(light_pos["confirm"], 5), "turn_label": "僅供參考"})
     flags_today = {FLAG_NAMES[k]: bool(d[k].iloc[-1] > 0) for k in FLAG_NAMES}
     out = {
         "as_of": str(last.date()),

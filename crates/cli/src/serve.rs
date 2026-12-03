@@ -54,6 +54,12 @@ impl Reply {
     }
 }
 
+/// 一檔股票的代號（權證清單）。
+#[derive(Deserialize)]
+struct IdArgs {
+    id: String,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DecisionArgs {
@@ -156,6 +162,11 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
         "warrants" => {
             let file = cfg.db.parent().unwrap_or(Path::new(".")).join(fincial_app::WARRANTS_FILE);
             fincial_app::warrants(&file).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}"))
+        }
+        "warrant_list" => {
+            let args: IdArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            let file = cfg.db.parent().unwrap_or(Path::new(".")).join(fincial_app::WARRANT_LIST_FILE);
+            fincial_app::warrant_list(&file, args.id.trim()).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}"))
         }
         "ui_log" => Ok(Reply { status: 204, content_type: "text/plain", body: Vec::new(), cache: false }),
         _ => Ok(Reply::text(404, "找不到這個功能")),

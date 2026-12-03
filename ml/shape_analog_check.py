@@ -29,6 +29,15 @@ LOOK, STEP, EVERY, K, H = 60, 3, 5, 200, 20
 FWD = 30  # 比較圖與模擬走勢畫到第 30 個交易日（docs/preregistration/chart_compare.md 的補充）
 GAP_W = 10.0  # 第二版：「離確認價位還差多少」的權重（第一版為 1，見事先設定）
 YEARS = range(2016, 2027)
+H5 = 5  # 一週內確認轉向（docs/preregistration/turn_week.md）：圖庫另外記每個例子 5 個交易日內有沒有確認轉向
+
+
+def turned(state: np.ndarray, h: int) -> np.ndarray:
+    """之後 h 個交易日內趨勢有沒有改變（不足 h 天的為 NaN；和 ml/turn_week_check.py 相同）。"""
+    out = np.full(len(state), np.nan)
+    for k in range(len(state) - h):
+        out[k] = float((state[k + 1:k + 1 + h] != state[k]).any())
+    return out
 
 
 def build() -> pd.DataFrame:
@@ -48,6 +57,7 @@ def build() -> pd.DataFrame:
         th = (2 * d["sig"] * np.sqrt(20)).clip(lower=0.10).fillna(0.10).to_numpy()
         state, confirm = tpc.track(c, th)
         y = tpc.outcomes(c, state)
+        y5 = turned(state, H5)
         v = vol[sid].reindex(b.index).to_numpy() if sid in vol.columns else np.full(len(c), np.nan)
         lc = np.log(c)
         idx = np.arange(LOOK, len(c), EVERY)
@@ -62,7 +72,7 @@ def build() -> pd.DataFrame:
             # 之後最多 30 個交易日每天的走勢（對數報酬 ÷ 平常的漲跌幅度；比較圖與模擬走勢用，docs/preregistration/chart_compare.md）
             after = {f"f{j + 1}": float(np.log(v_ / c[k]) / m) for j, v_ in enumerate(c[k + 1:k + 1 + FWD])}
             rows.append({"date": dt, "sid": sid, **{f"x{i}": path[i] for i in range(len(path))}, "trend": 3.0 * state[k], "gap": gap,
-                         "y": y["turn"][k], "up20": float(fwd[-1] / c[k] > 1) if len(fwd) == H else np.nan,
+                         "y": y["turn"][k], "y5": y5[k], "up20": float(fwd[-1] / c[k] > 1) if len(fwd) == H else np.nan,
                          "p_base": tpc.hit_prob(np.array([np.log(confirm[k] / c[k])]), np.array([v[k]]))[0],
                          "m": m, "v20": float(v[k] * np.sqrt(20 / 252) / m) if np.isfinite(v[k]) else np.nan, **after})
     con.close()

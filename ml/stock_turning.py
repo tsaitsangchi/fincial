@@ -31,14 +31,19 @@ H, TOP, COST = 20, 10, 0.003
 KIND_REBOUND = "個股 5 日跑贏加權指數（短期反彈名單）"
 FREE = Path("data/free_turning.json")
 TURN_CHECK = Path("data/turn_probability_check.json")
+# 一週內確認轉向的機會（docs/preregistration/turn_week.md）：檢驗通過、採用 B（5 天的隨機漫步和形狀比對的平均）時才算
+WEEK_CHECK = Path("data/turn_week_check.json")
 STOCK_DIR_TODAY = Path("data/stock_direction_today.json")
 CHART_OUT = Path("data/chart_compare.json")  # 比較圖：現在的線圖和過去最像的線圖（docs/preregistration/chart_compare.md）
 CHART_CHECK = Path("data/chart_compare_check.json")
 # 灰色範圍改用風險模型的檢驗結果（ml/chart_band_check.py；docs/preregistration/chart_compare.md 2026-12-03 補充）
 BAND_CHECK = Path("data/chart_band_check.json")
 UD_CHECK = Path("data/chart_up_down_check.json")
-# 30 個交易日後上漲的機會（30 天上漲／下跌幅度排序用；docs/preregistration/chart_up_down.md 2026-12-03 補充）
+# 30 個交易日後上漲的機會（比較圖說明裡顯示、記進預測對帳；docs/preregistration/chart_up_down.md 2026-12-03 補充）
 UD30_CHECK = Path("data/chart_up_down_check_30.json")
+# 比較圖清單「15、30 天上漲／下跌幅度」排序（綠／紅虛線）的歷史檢驗（docs/preregistration/chart_sort_compare.md）：
+# 使用者 2026-12-03 決定維持虛線排序，排序說明加上檢驗結果
+SORT_CHECK = Path("data/chart_sort_compare.json")
 # 反向 ETF → 標的：上漲機會、四種走勢與比較圖的未來走勢用標的的結果反過來算（見 mirror）；
 # 大盤燈號沒有算出轉向價位時，燈號、現在的位置與轉折機會也照標的反過來（見 mirror_light，備案）
 INVERSE = {"00632R": "0050"}
@@ -50,6 +55,8 @@ FLIP = {"綠燈": "紅燈", "紅燈": "綠燈", "黃燈": "藍燈", "藍燈": "�
 KIND_TURN = "個股 20 日內確認轉向（全部股票）"
 KIND_UP = "個股 20 日後上漲（線圖比對，全部股票）"
 KIND_UP30, H30 = "個股 30 日後上漲（線圖比對，全部股票）", 30
+# 一週內確認轉向：12-02 的機會是 12-03 收盤後才算出來的，不記；從 12-03 的資料開始記（docs/preregistration/turn_week.md）
+KIND_TURN5, H5, TURN5_FROM = "個股 5 日內確認轉向（全部股票）", 5, "2026-12-03"
 SCEN_NAMES = ("一路漲", "先漲後跌", "先跌後漲", "一路跌")  # 同 ml/shape_analog.SCEN
 SCEN_H, HALF = 30, 15
 
@@ -172,6 +179,7 @@ def follow_market(con, sid: str, x: dict, k: int, mk: dict) -> bool:
            "confirm": at(mk["as_of"]) * (lp["confirm"] / lp["latest"]) ** k}
     x.update({"state": int(np.sign(k)) * int(mk["base_state"]), "light": mk["light"] if k > 0 else FLIP[mk["light"]],
               "position": pos, "light_from": "TAIEX", "light_k": k, "turn_market": lp.get("turn"),
+              "turn5_market": lp.get("turn5"),
               # 要漲跌多少才算轉向（這檔的價格）：加權指數從低點漲 10% 或從高點跌 10%，換算成這檔的漲跌
               "threshold": float(abs((1 + lp["threshold"] * (1 if lp["from_high"] else -1)) ** k - 1)),
               "since": {"type": "高點" if from_high else "低點", "date": lp["pivot_date"], "confirmed": lp["confirmed_date"],
@@ -190,7 +198,8 @@ def risk_band(latest: float, vol: float) -> dict:
 
 def future_probs(items: list[dict], names: dict | None = None) -> dict:
     """未來一個月的機率（docs/preregistration/turn_probability.md），每檔加上 prob：
-    turn = 20 個交易日內確認轉向（隨機漫步碰到確認價位；用風險模型的漲跌幅度預測）、beat = 跑贏加權指數（個股方向模型）、
+    turn = 20 個交易日內確認轉向（隨機漫步碰到確認價位；用風險模型的漲跌幅度預測）、
+    turn5 = 5 個交易日內確認轉向（docs/preregistration/turn_week.md）、beat = 跑贏加權指數（個股方向模型）、
     extreme = 暴漲暴跌機會（風險模型）。自選清單的 ETF 沒有風險模型預測，用最近三個月的漲跌幅度估計（僅供參考）。
     回傳每檔的比較圖資料（現在的線圖和過去最像的線圖；docs/preregistration/chart_compare.md）。"""
     from scipy.stats import norm
@@ -209,13 +218,14 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
         v, own = vol.get(sid), False
         if v is None and x.get("move20"):
             v, own = x["move20"] * np.sqrt(252 / 20), True
-        turn = None
+        turn = walk5 = None
         if p and v:
             g = abs(np.log(p["confirm"] / p["latest"]))
             turn = float(np.clip(2 * (1 - norm.cdf(g / (v * np.sqrt(20 / 252)))), 0, 1))
+            walk5 = float(np.clip(2 * (1 - norm.cdf(g / (v * np.sqrt(H5 / 252)))), 0, 1))
             if curve and not own:
                 turn = float(np.interp(turn, curve["x"], curve["y"]))
-        x["prob"] = {"turn": turn, "turn_label": "僅供參考" if own else label, "beat": dirs.get(sid, {}).get("p_rel"),
+        x["prob"] = {"turn": turn, "turn_label": "僅供參考" if own else label, "turn5_walk": walk5, "beat": dirs.get(sid, {}).get("p_rel"),
                      "up": dirs.get(sid, {}).get("p_up"),
                      "extreme": ext.get(sid), "vol_source": "最近三個月的漲跌" if own else "風險模型"}
     # 形狀比對（docs/preregistration/shape_analog.md 通過的版本 B）：和上面的機率平均
@@ -229,8 +239,11 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
     charts = {}
     cc = json.loads(CHART_CHECK.read_text()) if CHART_CHECK.exists() else {}
     scen_curves = cc.get("四種走勢", {}).get("curves")  # 四種走勢的校正曲線（ml/chart_compare_check.py）
+    week = json.loads(WEEK_CHECK.read_text()) if WEEK_CHECK.exists() else {}
+    wb = week.get("候選", {}).get("B", {}) if week.get("採用") == "B" else {}
     if shaped:
         ps, ups, nearest = sa.predict([x["shape"] for x in shaped])
+        y5 = sa.library()[3]["y5"]  # 每個例子 5 個交易日內有沒有確認轉向
         fwd30 = sa.library()[3]["fwd"][:, H30 - 1]  # 每個例子第 30 個交易日的走勢（最近的例子還沒發生，是 NaN）
         for x, q, u, near in zip(shaped, ps, ups, nearest):
             pos = x["position"]
@@ -240,6 +253,15 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
                                                     scen_curves, sid=x["stock_id"], own=x.get("own"), shape=x["shape"])}
             x["prob"]["turn_walk"], x["prob"]["turn_shape"] = x["prob"]["turn"], float(q)
             x["prob"]["turn"] = float((x["prob"]["turn"] + q) / 2)
+            # 一週內確認轉向（turn_week.md 通過的 B）：5 天的隨機漫步和同樣 200 個例子 5 天內確認轉向的比例平均。
+            # 沒有形狀的股票不算（只用隨機漫步的 W 會說太高，檢驗沒有直接通過）
+            if wb and x["prob"]["turn5_walk"] is not None:
+                q5 = float(np.mean(y5[near]))
+                t5 = (x["prob"]["turn5_walk"] + q5) / 2
+                if wb.get("curve") and x["prob"]["vol_source"] == "風險模型":
+                    t5 = float(np.interp(t5, wb["curve"]["x"], wb["curve"]["y"]))
+                x["prob"].update({"turn5": float(t5), "turn5_shape": q5,
+                                  "turn5_label": wb.get("判定", "僅供參考") if x["prob"]["turn_label"] != "僅供參考" else "僅供參考"})
             x["prob"]["up_model"] = x["prob"]["up"]  # 個股方向模型的上漲機率（參考）
             if curve:
                 x["prob"]["up"] = float(np.interp(u, curve["x"], curve["y"]))
@@ -267,8 +289,9 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
     # 沒有驗證過，僅供參考）。形狀比對的那一半是用每檔自己的門檻驗證的，不適用，所以不平均（使用者 2026-12-03 選擇）
     for x in items:
         if x.get("light_from") == "TAIEX":
-            mt = x.get("turn_market")
-            x["prob"].update({"turn": mt, "turn_walk": mt, "turn_shape": None, "turn_label": "僅供參考", "turn_from": "TAIEX"})
+            mt, m5 = x.get("turn_market"), x.get("turn5_market") if wb else None
+            x["prob"].update({"turn": mt, "turn_walk": mt, "turn_shape": None, "turn_label": "僅供參考", "turn_from": "TAIEX",
+                              "turn5": m5, "turn5_walk": m5, "turn5_shape": None, "turn5_label": "僅供參考"})
     # 反向 ETF（例如 00632R）：每天和標的反方向走，一個月後幾乎不可能和標的一起漲（2016 年起 20 個交易日約 1%）。
     # 上面的機率來自一般股票的線圖經驗（長期多半上漲），不適用，所以改用標的的結果反過來算；沒有標的可以對照的就不顯示。
     # 2026-12-03，使用者發現 0050 與 00632R 漲的機會都超過 50%。
@@ -281,16 +304,17 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
             continue
         u = byid.get(INVERSE.get(sid, ""))
         if u is not None and x.get("light_from") == u["stock_id"]:
-            x["prob"].update({k: u["prob"].get(k) for k in ("turn", "turn_walk", "turn_shape", "turn_label")}, turn_from=u["stock_id"])
+            x["prob"].update({k: u["prob"].get(k) for k in ("turn", "turn_walk", "turn_shape", "turn_label",
+                                                             "turn5", "turn5_walk", "turn5_shape", "turn5_label")}, turn_from=u["stock_id"])
         if u is None or u["prob"].get("up_raw") is None or u["stock_id"] not in charts or sid not in charts:
             x["prob"].update({"up": None, "up_raw": None, "up30": None, "up30_raw": None})
             charts.pop(sid, None)
             continue
         mirror(x, u, charts, pair_gap(sid, u["stock_id"]), pair_gap(sid, u["stock_id"], H30))
-    # 15、30 天上漲／下跌幅度的排序看比較圖的綠色、紅色虛線（ui/app.js ownChg，使用者 2026-12-03 說明），
+    # 15、30 天上漲／下跌幅度的排序看比較圖的虛線（ui/app.js ownChg，使用者 2026-12-03 說明；同一天顏色改成台股習慣：上漲紅色、下跌綠色），
     # 原本用上漲機會換算的中間漲跌幅，使用者決定拿掉、不檢驗（docs/preregistration/chart_up_down.md）
     for x in items:
-        for k in ("shape", "own", "chart_close", "chart_start", "turn_market"):  # 只在計算時用，不放進頁面的資料（比較圖另外存）
+        for k in ("shape", "own", "chart_close", "chart_start", "turn_market", "turn5_market"):  # 只在計算時用，不放進頁面的資料（比較圖另外存）
             x.pop(k, None)
     return charts
 
@@ -300,6 +324,7 @@ def chart_rows(day: str, stocks: list[dict], charts: dict) -> list[tuple]:
     （docs/preregistration/live_review.md 2026-12-03 補充）。只記選股範圍裡、用風險模型預測漲跌幅度的股票（和檢驗的範圍相同）；
     自選清單的 ETF 只供參考，不記。平常的比例取各自檢驗的基準。"""
     tc = json.loads(TURN_CHECK.read_text()).get("stock", {}).get("turn", {}) if TURN_CHECK.exists() else {}
+    wc = (json.loads(WEEK_CHECK.read_text()).get("候選", {}).get("B", {})) if WEEK_CHECK.exists() else {}
     ud = json.loads(UD_CHECK.read_text()) if UD_CHECK.exists() else {}
     ud30 = json.loads(UD30_CHECK.read_text()) if UD30_CHECK.exists() else {}
     cc = json.loads(CHART_CHECK.read_text()) if CHART_CHECK.exists() else {}
@@ -311,6 +336,8 @@ def chart_rows(day: str, stocks: list[dict], charts: dict) -> list[tuple]:
             continue
         sid = x["stock_id"]
         rows.append((day, KIND_TURN, sid, H, float(p["turn"]), tc.get("平常比例（2012–2015）")))
+        if p.get("turn5") is not None and str(p.get("turn5_label", "")).startswith("有歷史驗證") and day >= TURN5_FROM:
+            rows.append((day, KIND_TURN5, sid, H5, float(p["turn5"]), wc.get("平常比例（2012–2015）")))
         if p.get("up_raw") is not None:
             rows.append((day, KIND_UP, sid, H, float(p["up"]), ud.get("平常上漲比例（2016–2020）")))
         if p.get("up30_raw") is not None:  # 30 天上漲（2026-12-03 起）
@@ -324,10 +351,11 @@ def resolve_chart(con) -> int:
     """chart_rows 記下的機會到期後對答案（其他種類由 ml/prediction_ledger.resolve 處理）。和各自檢驗的標籤相同：
     每檔股票自己的交易日（有成交的日子）與還原收盤價；預測日沒有成交時，用之前最後一個有成交的日子（和當天頁面相同）。
     - 轉折：之後 20 個交易日內，燈號的多空曾經改變（門檻 = max(10%, 2 × 20 日合理波動)；ml/turn_probability_check.py）。
+      一週內的轉折一樣，只看之後 5 個交易日（ml/turn_week_check.py）。
     - 上漲：第 20（30 天上漲是第 30）個交易日的收盤 > 當天（ml/chart_up_down_check.py）。
     - 四種走勢：第 15 個交易日的收盤比當天高或低、第 30 個比第 15 個高或低（ml/chart_compare_check.py）。"""
     import turn_probability_check as tpc
-    kinds = [KIND_TURN, KIND_UP, KIND_UP30, *(kind_scen(n) for n in SCEN_NAMES)]
+    kinds = [KIND_TURN, KIND_TURN5, KIND_UP, KIND_UP30, *(kind_scen(n) for n in SCEN_NAMES)]
     q = pd.read_sql(f"SELECT date, kind, id, horizon FROM prediction_log WHERE outcome IS NULL AND kind IN ({','.join('?' * len(kinds))})",
                     con, params=kinds)
     done = 0
@@ -342,7 +370,7 @@ def resolve_chart(con) -> int:
             k = int(b.index.searchsorted(pd.Timestamp(r.date), side="right")) - 1
             if k < 0 or k + r.horizon >= len(c):
                 continue  # 還沒到期
-            if r.kind == KIND_TURN:
+            if r.kind in (KIND_TURN, KIND_TURN5):
                 y = bool((state[k + 1:k + 1 + r.horizon] != state[k]).any())
             elif r.kind in (KIND_UP, KIND_UP30):
                 y = bool(c[k + r.horizon] > c[k])
@@ -665,6 +693,11 @@ def main() -> None:
                            # 校正後預測和實際的最大差距（2021 起）、上線曲線可能給出的機率範圍
                            "max_gap": max((abs(a - b) for v in sc.get("校準（校正後，2021 起）", {}).values() for a, b, _ in v), default=None),
                            "ranges": {k: [min(v["y"]), max(v["y"])] for k, v in sc.get("curves", {}).items()}},
+        # 虛線排序的檢驗（2021 起，前 10 名）：比全部股票平均多漲多少、真的漲（下跌排序：真的跌）的比例、全部股票的比例、
+        # 比隨便挑好的機會（下跌排序是比平均少漲的機會）
+        "sort_check": {k: {"ex": v.get("A 前 10 名平均超額"), "hit": v.get("描述：命中率 A"), "hit_all": v.get("描述：命中率 全部股票"),
+                           "p_rand": v.get("描述：P(A 比隨便挑好)")}
+                       for k, v in (json.loads(SORT_CHECK.read_text()).get("結果", {}) if SORT_CHECK.exists() else {}).items()},
         "stocks": charts}, ensure_ascii=False, separators=(",", ":")))
 
     # 預測對帳：成立的名單，機率 = 2021 起的命中率

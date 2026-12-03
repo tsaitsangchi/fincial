@@ -13,6 +13,9 @@
   --bad: #b3261e;
   --bad-soft: #fbe5e3;
   --bar: #4f97a3;
+  /* 線圖的漲跌：台股習慣，上漲紅色、下跌綠色，實線、虛線都一樣（使用者 2026-12-03 要求）；深色模式跟著 --bad、--ok 變 */
+  --rise: var(--bad);
+  --fall: var(--ok);
   --radius: 10px;
   color-scheme: light;
 }
@@ -192,19 +195,19 @@ td.warn { color: var(--warn); }
 .cc .match { fill: none; stroke: var(--muted); stroke-width: 1; stroke-opacity: .55; }
 .cc .now { fill: none; stroke: var(--text); stroke-width: 2.4; stroke-linejoin: round; }
 .cc .up, .cc .down { fill: none; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
-.cc .up { stroke: var(--ok); }
-.cc .down { stroke: var(--bad); }
+.cc .up { stroke: var(--rise); }
+.cc .down { stroke: var(--fall); }
 .cc .confirm { stroke: var(--warn); stroke-width: 1.2; stroke-dasharray: 6 4; }
 .cc .confirm-label { fill: var(--warn); font-size: 11px; }
 .cc .branch-label { font-size: 11.5px; font-weight: 600; }
-.cc .branch-label.up-text { fill: var(--ok); }
-.cc .branch-label.down-text { fill: var(--bad); }
+.cc .branch-label.up-text { fill: var(--rise); }
+.cc .branch-label.down-text { fill: var(--fall); }
 .cc .confirm-label, .cc .scen-label, .cc .branch-label { paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
 .cc .scen-label { fill: var(--text); font-size: 12px; font-weight: 600; }
 .cc .leader { stroke: var(--muted); stroke-width: 1; }
 .cc .own-line { fill: none; stroke-width: 2; stroke-dasharray: 8 4; stroke-linejoin: round; }
-.cc .own-up .own-line { stroke: var(--ok); }
-.cc .own-down .own-line { stroke: var(--bad); }
+.cc .own-up .own-line { stroke: var(--rise); }
+.cc .own-down .own-line { stroke: var(--fall); }
 .cc .hit { fill: none; stroke: transparent; stroke-width: 12; pointer-events: stroke; }
 .cc .scen-label.own-label { font-size: 11.5px; font-weight: 400; }
 .cc-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12.5px; color: var(--muted); margin: 0 0 10px; }
@@ -212,8 +215,12 @@ td.warn { color: var(--warn); }
 .cc-legend .sw.now { border-color: var(--text); }
 .cc-legend .sw.match { border-top-width: 1px; border-color: var(--muted); }
 .cc-legend .sw.band { height: 10px; border: none; background: var(--muted); opacity: .35; }
-.cc-legend .sw.up { border-color: var(--ok); }
-.cc-legend .sw.down { border-color: var(--bad); }
+.cc-legend .sw.up { border-color: var(--rise); }
+.cc-legend .sw.down { border-color: var(--fall); }
 .cc-legend .sw.confirm { border-top: 2px dashed var(--warn); }
-.cc-legend .sw.own-up { border-top: 2px dashed var(--ok); }
-.cc-legend .sw.own-down { border-top: 2px dashed var(--bad); }
+.cc-legend .sw.own-up { border-top: 2px dashed var(--rise); }
+.cc-legend .sw.own-down { border-top: 2px dashed var(--fall); }
+/* 個股燈號頁的權證清單（照原因分組，打開才讀） */
+.wlist > summary, .wlist details > summary { cursor: pointer; padding: 6px 0; }
+.wlist details { margin: 2px 0 2px 14px; }
+.wlist input[type="search"] { margin: 4px 0 8px; }

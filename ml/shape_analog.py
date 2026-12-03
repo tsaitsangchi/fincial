@@ -1,6 +1,7 @@
 """形狀比對（docs/preregistration/shape_analog.md 第二版通過的候選 B）：把最近 60 個交易日的走勢變成形狀，
 在過去的例子裡找「離確認價位差不多遠、形狀最像」的 200 個（離確認價位的權重 ×10），看它們 20 個交易日內確認轉向的比例；
 頁面上的「一個月內確認轉向的機會」= 這個比例和「隨機漫步碰到確認價位」的平均。
+同樣 200 個例子 5 個交易日內確認轉向的比例，和 5 天的隨機漫步平均，就是「一週內確認轉向的機會」（docs/preregistration/turn_week.md）。
 
 圖庫（每 5 個交易日一天、結果已知的例子）存在 data/shape_library.pkl，超過 30 天重建一次（約 1 分鐘）。
 由 ml/stock_turning.py 每天呼叫；同一組最像的例子也用來畫比較圖與未來 30 個交易日的模擬走勢
@@ -45,15 +46,16 @@ def library() -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
     today = pd.Timestamp.today().normalize()
     if LIB.exists():
         saved = pd.read_pickle(LIB)
-        if len(saved) == 5 and saved[4]["fwd"].shape[1] == sac.FWD and (today - saved[0]).days <= 30:
+        if len(saved) == 5 and saved[4]["fwd"].shape[1] == sac.FWD and "y5" in saved[4] and (today - saved[0]).days <= 30:
             _CACHE = saved[1:]
             return _CACHE
     df = sac.build()
     known = df[df["y"].notna() & df["up20"].notna()]
     X, y, up = known[FEATS].to_numpy(float), known["y"].to_numpy(float), known["up20"].to_numpy(float)
-    # 之後第 1–30 個交易日的走勢；最近的例子第 21–30 天還沒發生，是 NaN
+    # 之後第 1–30 個交易日的走勢；最近的例子第 21–30 天還沒發生，是 NaN。
+    # y5：5 個交易日內有沒有確認轉向（一週內確認轉向的機會，docs/preregistration/turn_week.md）
     meta = {"sid": known["sid"].to_numpy(str), "date": known["date"].dt.strftime("%Y-%m-%d").to_numpy(str),
-            "fwd": known[[f"f{j}" for j in range(1, sac.FWD + 1)]].to_numpy(np.float32)}
+            "fwd": known[[f"f{j}" for j in range(1, sac.FWD + 1)]].to_numpy(np.float32), "y5": known["y5"].to_numpy(float)}
     pd.to_pickle((today, X, y, up, meta), LIB)
     _CACHE = (X, y, up, meta)
     return _CACHE
