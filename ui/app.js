@@ -1259,15 +1259,22 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const CHART_KEY = "fincial.chart";
 const CHART_SORT_KEY = "fincial.chart.sort";
 // 比較圖股票清單的排序（使用者要求）；上漲／下跌機會和其他分頁相同（接下來一個月，照過去走勢比對）。
-// 15 天上漲／下跌幅度：接下來 15 個交易日的中間漲跌幅（prob.mid15，ml/stock_turning.py；使用者 2026-12-03 選擇，僅供參考）。
-// 30 天：用 30 個交易日後上漲的機會（prob.up30，先檢驗過：docs/preregistration/chart_up_down.md 2026-12-03 補充）換算（prob.mid30）
+// 15 天、30 天上漲／下跌幅度：看圖上的虛線（使用者 2026-12-03 說明「是綠色虛線與紅色虛線」）。
+// 上漲看綠色虛線、下跌看紅色虛線（這檔自己過去最像、之後漲／之後跌的那一段），第 15、30 天換算成現在價格的漲跌幅。
+// 是過去的例子，不是預測
 const CHART_SORTS = {
   code: "依股票代號", up: "依上漲機會（高到低）", down: "依下跌機會（高到低）",
-  up15: "依 15 天上漲幅度（高到低）", down15: "依 15 天下跌幅度（高到低）",
-  up30: "依 30 天上漲幅度（高到低）", down30: "依 30 天下跌幅度（高到低）",
+  up15: "依 15 天上漲幅度（綠色虛線）", down15: "依 15 天下跌幅度（紅色虛線）",
+  up30: "依 30 天上漲幅度（綠色虛線）", down30: "依 30 天下跌幅度（紅色虛線）",
 };
 // 漲跌幅：小數一位，帶正負號（例如 +3.3%、−0.4%）
 const chg1 = (v) => (v == null ? "—" : `${v >= 0 ? "+" : "−"}${(Math.abs(v) * 100).toFixed(1)}%`);
+// 綠色（up = true）或紅色虛線第 t 天，換算成現在價格的漲跌幅；和圖上畫的、表格「換算成現在」的算法相同
+const ownChg = (c, up, t) => {
+  const o = (c?.own ?? []).find((x) => x.up === up);
+  const now = c?.close?.[c.close.length - 1];
+  return o?.fwd?.[t - 1] != null && now ? o.fwd[t - 1] / now - 1 : null;
+};
 const SCEN_PLAIN = {
   一路漲: "前 15 個交易日漲，後 15 個交易日也漲",
   先漲後跌: "前 15 個交易日漲，後 15 個交易日跌",
@@ -1411,9 +1418,7 @@ function chartBody(cc, id, stl) {
     className: "small",
     textContent: (x?.prob ? `接下來一個月（20 個交易日）：上漲 ${upCell(x)}、下跌 ${downCell(x)}；`
         + `轉折 ${x.position ? `${comingDir(x.position)} ` : ""}${probCell(x.prob.turn, x.prob.turn_label)}（和其他分頁相同）。` : "")
-      + (x?.prob?.mid15 != null ? `接下來 15 個交易日的中間漲跌幅 ${chg1(x.prob.mid15)}（用上漲機會和平常的漲跌幅度換算，僅供參考）。` : "")
-      + (x?.prob?.up30 != null ? `30 個交易日後比現在高的機會 ${probCell(x.prob.up30, x.prob.up30_label)}`
-        + (x.prob.mid30 != null ? `，中間漲跌幅 ${chg1(x.prob.mid30)}（換算的，僅供參考）` : "") + "。" : "")
+      + (x?.prob?.up30 != null ? `30 個交易日後比現在高的機會 ${probCell(x.prob.up30, x.prob.up30_label)}。` : "")
       + `接下來 30 個交易日的四種走勢：${sc.map((s) => `${s.name} ${pct(s.p)}`).join("、")}`
       + `（${verified ? "有歷史驗證，但每檔差別不大" : "僅供參考"}）。`,
   }));
@@ -1583,34 +1588,33 @@ function chartCard(cc, stl, wt = null) {
   const fill = () => {
     const by = sortSel.value;
     // 校正後的機會只有幾個等級（很多檔一樣），一樣的照代號排；不用校正前的比例細分，因為驗證時那些差別不成立
-    // 15 天、30 天的中間漲跌幅：days 是天數，key 是資料欄位；down 是不是跌幅排序
-    const span = { up15: [15, "mid15", false], down15: [15, "mid15", true], up30: [30, "mid30", false], down30: [30, "mid30", true] }[by];
-    const falling = span ? ids.filter((id) => (lights.get(id)?.prob?.[span[1]] ?? 0) < 0).length : 0;
-    // 30 天上漲機會的檢驗結果（一般股票；自選清單的 ETF 另外標僅供參考）
-    const ok30 = [...lights.values()].some((x) => String(x.prob?.up30_label ?? "").startsWith("有歷史驗證"));
+    // 15 天、30 天上漲／下跌幅度：[天數, 上漲（綠色虛線）還是下跌（紅色虛線）]
+    const span = { up15: [15, true], down15: [15, false], up30: [30, true], down30: [30, false] }[by];
+    const own = (id) => (span ? ownChg(cc.stocks[id], span[1], span[0]) : null);
     hint.hidden = by === "code";
     hint.textContent = by === "code" ? ""
-      : span ? `${span[0]} 天上漲／下跌幅度：接下來 ${span[0]} 個交易日的中間漲跌幅（一半的機會比它高、一半比它低），`
-        + (span[0] === 15
-          ? "用上漲機會（照過去走勢比對，有歷史驗證，對第 15 天也準）"
-          : `用「30 個交易日後比現在高的機會」（照過去走勢比對，${ok30 ? "2021 年起檢驗過，有歷史驗證" : "僅供參考"}）`)
-        + "和這檔平常的漲跌幅度（風險模型；ETF 用最近三個月）換算；換算出來的漲跌幅沒有驗證過，僅供參考。"
-        + "機會超過 50% 的就是漲，所以方向和機會一致；平常會大漲大跌的股票，幅度也比較大。"
-        + (span[2] ? `今天只有 ${falling} 檔預估是跌的，後面的都是預估漲最少的。` : "")
+      : span ? `排在前面的：${span[1] ? "綠" : "紅"}色虛線第 ${span[0]} 天${span[1] ? "漲" : "跌"}最多的股票。`
+        + `${span[1] ? "綠" : "紅"}色虛線是這檔自己過去最像、之後${span[1] ? "漲" : "跌"}的那一段；是過去真的發生過的例子，不是預測。`
+        + "它照這檔現在平常的漲跌幅度放大或縮小（和圖上相同），所以可能比當時實際的漲跌大很多。"
+        + (span[0] === 15 ? `這一段是照 30 天後的結果挑的，第 15 天有可能還比現在${span[1] ? "低" : "高"}。` : "")
+        + `接下來${span[1] ? "漲" : "跌"}的機會請看「依${span[1] ? "上漲" : "下跌"}機會」排序。`
       : `${by === "up" ? "上漲" : "下跌"}機會和其他分頁相同（接下來一個月，照過去走勢比對）；只分幾個等級，很多檔一樣，一樣的照股票代號排。`;
     const p = (id) => {
-      const pr = lights.get(id)?.prob;
-      const v = span ? pr?.[span[1]] : pr?.up;
-      return v == null ? null : by === "down" ? 1 - v : span?.[2] ? -v : v;
+      if (span) {
+        const v = own(id);
+        return v == null ? null : span[1] ? v : -v;
+      }
+      const v = lights.get(id)?.prob?.up;
+      return v == null ? null : by === "down" ? 1 - v : v;
     };
     // 沒有數字的排最後；一樣的照股票代號排
     const sorted = (list) => (by === "code" ? [...list]
       : [...list].sort((a, b) => (p(b) ?? -Infinity) - (p(a) ?? -Infinity) || a.localeCompare(b)));
     const opt = (id) => {
       const x = lights.get(id);
-      const extra = by === "code" || !x ? ""
-        : span ? `　${span[0]} 天 ${chg1(x.prob?.[span[1]])}`
-        : `　${by === "up" ? `上漲 ${upCell(x)}` : `下跌 ${downCell(x)}`}`;
+      const extra = by === "code" ? ""
+        : span ? `　${span[0]} 天 ${chg1(own(id))}`
+        : !x ? "" : `　${by === "up" ? `上漲 ${upCell(x)}` : `下跌 ${downCell(x)}`}`;
       return Object.assign(document.createElement("option"), { value: id, textContent: `${id} ${cc.stocks[id].name}${extra}` });
     };
     const group = (label, list) => {

@@ -287,19 +287,8 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
             charts.pop(sid, None)
             continue
         mirror(x, u, charts, pair_gap(sid, u["stock_id"]), pair_gap(sid, u["stock_id"], H30))
-    # 接下來 15 個交易日的中間漲跌幅（比較圖股票清單的「15 天上漲／下跌幅度」排序；使用者 2026-12-03 選擇）：
-    # 上漲機會（照過去走勢比對；對第 15 天比現在高或低也準）和漲跌幅度（風險模型；自選清單的 ETF 用最近三個月）換算。
-    # 常態分布下「有 p 的機會比現在高」的中間值 = 幅度 × Φ⁻¹(p)，所以一定和上漲機會同方向（超過 50% 就是正的）。
-    # 兩個數字各自有驗證，換算出來的漲跌幅沒有驗證過，僅供參考
-    # 30 天：用 30 個交易日後上漲的機會換算（docs/preregistration/chart_up_down.md 2026-12-03 補充；換算這一步僅供參考）
-    for x in items:
-        p, p30, v = x["prob"].get("up"), x["prob"].get("up30"), vol.get(x["stock_id"])
-        if v is None and x.get("move20"):
-            v = x["move20"] * np.sqrt(252 / 20)
-        x["prob"]["mid15"] = (float(np.expm1(norm.ppf(np.clip(p, 0.01, 0.99)) * v * np.sqrt(15 / 252)))
-                              if p is not None and v else None)
-        x["prob"]["mid30"] = (float(np.expm1(norm.ppf(np.clip(p30, 0.01, 0.99)) * v * np.sqrt(H30 / 252)))
-                              if p30 is not None and v else None)
+    # 15、30 天上漲／下跌幅度的排序看比較圖的綠色、紅色虛線（ui/app.js ownChg，使用者 2026-12-03 說明），
+    # 原本用上漲機會換算的中間漲跌幅，使用者決定拿掉、不檢驗（docs/preregistration/chart_up_down.md）
     for x in items:
         for k in ("shape", "own", "chart_close", "chart_start", "turn_market"):  # 只在計算時用，不放進頁面的資料（比較圖另外存）
             x.pop(k, None)
