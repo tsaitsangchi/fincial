@@ -5580,20 +5580,22 @@
     "ext_date": "2026-11-20",
     "ext_price": 12.52,
     "latest": 10.71,
-    "confirm": 9.312369380126745
+    "confirm": 9.946501048116676
    },
+   "light_from": "0050",
    "prob": {
-    "turn": 0.24000434323490277,
+    "turn": 0.4868540347495204,
     "turn_label": "僅供參考",
     "beat": null,
     "up": 0.30808821126461483,
     "extreme": null,
     "vol_source": "最近三個月的漲跌",
-    "turn_walk": 0.2750086864698056,
-    "turn_shape": 0.205,
+    "turn_walk": 0.5387080694990407,
+    "turn_shape": 0.435,
     "up_model": null,
     "up_label": "僅供參考",
     "up_raw": null,
+    "turn_from": "0050",
     "up_from": "0050"
    }
   }

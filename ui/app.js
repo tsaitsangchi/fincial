@@ -216,9 +216,14 @@ function lightText(x, side) {
 
 // 三個未來機率的白話說明（docs/preregistration/turn_probability.md）
 // 表頭只有兩種前綴：「接下來一個月」是預測；「現在」是目前的狀態。已經發生的落後資訊不放（使用者要求）
-// 反向 ETF（例如 00632R）：上漲／下跌機會是用標的（0050）的反過來算的（ml/stock_turning.py 的 mirror）
-const mirrorNote = (xs) => xs.filter((x) => x?.prob?.up_from)
-  .map((x) => `${x.stock_id} 每天和 ${x.prob.up_from} 反方向走，它的上漲／下跌機會是用 ${x.prob.up_from} 的反過來算的（僅供參考）。`).join("");
+// 反向 ETF（例如 00632R）：上漲／下跌機會是用標的（0050）的反過來算的（ml/stock_turning.py 的 mirror）；
+// 2026-12-03 起燈號、確認轉向的價位與轉折機會也是（mirror_light，使用者選擇：各自算時兩檔會一先一後轉向）
+const mirrorNote = (xs) => xs.filter((x) => x?.prob?.up_from || x?.light_from)
+  .map((x) => {
+    const base = x.light_from ?? x.prob.up_from;
+    return `${x.stock_id} 每天和 ${base} 反方向走，它的${x.light_from ? "燈號、確認轉向的價位、轉折和" : ""}上漲／下跌機會`
+      + `都是用 ${base} 的反過來算的（僅供參考）。`;
+  }).join("");
 const HEAD_NOTE = "表頭標「接下來一個月」的是預測的機率；標「現在」的是目前的趨勢、價格，以及要漲（跌）到多少才算確認轉向，不是預測。";
 const PROB_NOTE = HEAD_NOTE + "「轉折」（一個月內確認轉向的機會）是兩個方法的平均：用預估的漲跌幅度算股價一個月內碰到確認價位的機會，"
   + "以及找過去離確認價位差不多遠、走勢形狀最像的 200 個例子，看它們一個月內有幾成確認轉向；2016 年起驗證過（說 50% 的，實際 49%）。"
@@ -1389,7 +1394,8 @@ function chartBody(cc, id, stl) {
     out.push(Object.assign(document.createElement("p"), {
       className: "small",
       textContent: `${id} 每天和 ${m.stock_id} ${m.name} 反方向走，一個月後兩檔幾乎不會一起漲（2016 年起約 1%）。`
-        + `所以未來走勢的範圍、彩色線、四種走勢和漲跌的機會，都是用 ${m.stock_id} 的模擬反過來算的；灰色細線（過去最像的 8 張線圖）和兩條虛線仍是 ${id} 自己的例子。`,
+        + `所以未來走勢的範圍、彩色線、四種走勢和漲跌的機會，都是用 ${m.stock_id} 的模擬反過來算的；灰色細線（過去最像的 8 張線圖）和兩條虛線仍是 ${id} 自己的例子。`
+        + (x?.light_from ? `燈號、確認轉向的價位和轉折的機會也照 ${x.light_from} 反過來：${x.light_from} 確認轉向時，${id} 就確認反方向的轉向。` : ""),
     }));
   }
   out.push(compareSvg(c, id, x));
@@ -1462,7 +1468,9 @@ function chartBody(cc, id, stl) {
         ? `灰色範圍${bandVerified ? "有歷史驗證" : "僅供參考"}：用風險模型預測這檔接下來的漲跌幅度，以現在價格為中心上下對稱畫出，不猜方向。`
           + `2021 年起，第 30 天實際有 ${pct(bc["30"]?.["中間一半"])} 落在深色範圍內（應該是 50%）、${pct(bc["30"]?.["八成"])} 落在淺色範圍內（應該是 80%），`
           + "第 10、20 天也差不多；超出範圍時，往上超出的比往下多一點（這幾年股票多半上漲）。"
-        : "灰色範圍僅供參考：這檔沒有風險模型，用 200 種模擬走法的範圍（只在一般股票上檢驗過，大小大致對，但沒有通過分組的檢驗）。")
+        : "灰色範圍僅供參考：這檔沒有風險模型，用 200 種模擬走法的範圍（只在一般股票上檢驗過，大小大致對，但沒有通過分組的檢驗）。"
+          // ml/etf_band_check.py（docs/preregistration/chart_compare.md 2026-12-03 補充）：3 檔都沒通過
+          + "也試過用大盤的風險模型換算 ETF 的範圍，但範圍太窄：該涵蓋八成的，2021 年起只涵蓋約七成，沒有通過檢驗。")
       + "價格是還原除權息後的價格。這是模型的判斷與機率，不是投資建議。",
   }));
   return out;

@@ -37,7 +37,8 @@ CHART_CHECK = Path("data/chart_compare_check.json")
 # 灰色範圍改用風險模型的檢驗結果（ml/chart_band_check.py；docs/preregistration/chart_compare.md 2026-12-03 補充）
 BAND_CHECK = Path("data/chart_band_check.json")
 UD_CHECK = Path("data/chart_up_down_check.json")
-# 反向 ETF → 標的：上漲機會、四種走勢與比較圖的未來走勢用標的的結果反過來算（見 future_probs）
+# 反向 ETF → 標的：燈號、現在的位置與轉折機會（見 mirror_light），以及上漲機會、四種走勢與比較圖的未來走勢（見 mirror），
+# 都用標的的結果反過來算
 INVERSE = {"00632R": "0050"}
 # 預測對帳：頁面上每檔股票的三種機會（docs/preregistration/live_review.md 2026-12-03 補充），由這個程式自己對帳（resolve_chart）
 KIND_TURN = "個股 20 日內確認轉向（全部股票）"
@@ -89,6 +90,43 @@ def mirror(x: dict, u: dict, charts: dict, gap: float) -> None:
                        for j, s in enumerate(reversed(cu["scenarios"]))]
     cx["mirror_of"] = {"stock_id": base, "name": u.get("name", ""), "gap": gap}
     cx["own_in_examples"] = None  # 頁面上的機率改用標的的 200 個例子，這檔自己的例子數不適用（兩條虛線仍是這檔自己的）
+
+
+def mirror_light(con, sid: str, x: dict, base: str, u: dict) -> None:
+    """反向 ETF 的趨勢（燈號）、現在的位置與確認價位，改用標的的反過來（使用者 2026-12-03 選擇）。
+    兩檔每天反方向走，但各自用自己的價格算門檻時會一先一後確認轉向（00632R 要跌約 13%、0050 只要漲約 8%），
+    有一段時間兩檔的燈號會互相矛盾。改成：這檔的趨勢 = 標的的相反；轉折點的日期照標的，價格是這檔那天的價格；
+    確認價位 = 標的漲（跌）到它的確認價位時，這檔對應的價格（每天 −1 倍，忽略每天重新平衡的小損耗）。
+    比較圖的形狀（過去最像的 8 張線圖、兩條虛線）用反過來的趨勢與確認價位重算；轉折機會在 future_probs 改用標的的。"""
+    import shape_analog as sa
+    pu, b = u.get("position"), stc.stock_frame(con, sid)
+    if not pu or b is None:
+        return
+    c = b["close"]
+    raw = con.execute("SELECT close FROM daily_bars WHERE stock_id = ? AND date = ?", (sid, str(c.index[-1].date()))).fetchone()
+    if not raw or not raw[0]:
+        return
+    latest = float(raw[0])
+    scale = latest / float(c.iloc[-1])  # 還原股價換算成現在的價格（和 frames 相同）
+
+    def at(day: str) -> float:
+        """這檔在那天（或之前最後一個交易日）的價格。"""
+        return float(c.loc[:pd.Timestamp(day)].iloc[-1] * scale)
+
+    pos = {"from_high": not pu["from_high"], "pivot_date": pu["pivot_date"], "pivot_price": at(pu["pivot_date"]),
+           "confirmed_date": pu["confirmed_date"], "confirmed_price": at(pu["confirmed_date"]),
+           "ext_date": pu["ext_date"], "ext_price": at(pu["ext_date"]), "latest": latest,
+           "confirm": latest * pu["latest"] / pu["confirm"]}
+    state = -u["state"]
+    d = tp.indicators(b)
+    th = (2 * d["sig"] * np.sqrt(20)).clip(lower=0.10).fillna(0.10)
+    shape = sa.shape_of(c.to_numpy(float), float(d["sig"].iloc[-1]), float(state), pos["confirm"] / scale)
+    x.update({"state": state, "position": pos, "light_from": base, "shape": shape,
+              "own": sa.own_segments(c.to_numpy(float), d["sig"].to_numpy(float), th.to_numpy(float), c.index, shape)})
+    if u.get("since"):
+        s = u["since"]
+        x["since"] = {"type": "高點" if s["type"] == "低點" else "低點", "date": s["date"], "confirmed": s["confirmed"],
+                      "change": float(c.iloc[-1] / c.loc[:pd.Timestamp(s["date"])].iloc[-1] - 1)}
 
 
 def risk_band(latest: float, vol: float) -> dict:
@@ -167,13 +205,17 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
         charts[sid]["band_source"] = "風險模型" if use else "模擬走法"
     # 反向 ETF（例如 00632R）：每天和標的反方向走，一個月後幾乎不可能和標的一起漲（2016 年起 20 個交易日約 1%）。
     # 上面的機率來自一般股票的線圖經驗（長期多半上漲），不適用，所以改用標的的結果反過來算；沒有標的可以對照的就不顯示。
-    # 轉折機會保留自己的：它說的是這檔自己的燈號（門檻和標的不同）。2026-12-03，使用者發現 0050 與 00632R 漲的機會都超過 50%。
+    # 2026-12-03，使用者發現 0050 與 00632R 漲的機會都超過 50%。
+    # 燈號照標的反過來時（mirror_light），轉折也是同一件事（標的確認轉向 = 這檔確認反方向的轉向），機會用標的的。
+    # 使用者 2026-12-03 選擇：以前各自算門檻，0050 轉向的機會 49%、00632R 24%，頁面像在說兩件事。
     byid = {x["stock_id"]: x for x in items}
     for x in items:
         sid = x["stock_id"]
         if sid not in INVERSE and not (sid.endswith("R") and "反" in x.get("name", "")):
             continue
         u = byid.get(INVERSE.get(sid, ""))
+        if u is not None and x.get("light_from") == u["stock_id"]:
+            x["prob"].update({k: u["prob"].get(k) for k in ("turn", "turn_walk", "turn_shape", "turn_label")}, turn_from=u["stock_id"])
         if u is None or u["prob"].get("up_raw") is None or u["stock_id"] not in charts or sid not in charts:
             x["prob"].update({"up": None, "up_raw": None})
             charts.pop(sid, None)
@@ -404,6 +446,10 @@ def main() -> None:
     has_watch = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'watchlist'").fetchone()
     extra = [r[0] for r in con.execute("SELECT stock_id FROM watchlist ORDER BY stock_id")] if has_watch else []
     _, latest_watch = frames(con, [x for x in extra if x not in latest])
+    for sid, base in INVERSE.items():  # 反向 ETF 的燈號、位置與確認價位照標的反過來（使用者 2026-12-03 選擇）
+        u = latest_watch.get(base) or latest.get(base)
+        if sid in latest_watch and u:
+            mirror_light(con, sid, latest_watch[sid], base, u)
     tro = taiex_open_tr(con)
     con.close()
     allx = allx.dropna(subset=tp.PATTERN)

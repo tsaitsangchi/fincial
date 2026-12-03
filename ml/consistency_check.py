@@ -216,7 +216,7 @@ def linked(st: dict, cc: dict, pt: dict) -> dict:
     name = "連動的 ETF（0050、00631L、00632R）"
     xs = {x["stock_id"]: x for x in all_stocks(st)}
     charts = cc.get("stocks") or {}
-    worst, ex, checked = OK, [], 0
+    worst, ex, checked, mirrored_any = OK, [], 0, False
 
     def flag(level: str, text: str) -> None:
         nonlocal worst
@@ -241,12 +241,22 @@ def linked(st: dict, cc: dict, pt: dict) -> dict:
                 expect = min(0.99, max(0.01, 1 - uu - gap))
                 if abs(ux - expect) > 0.02 or (ux > 0.5 and uu > 0.5):
                     flag(BAD, f"{pair} 每天反方向走，{sid} 上漲的機會應該約 {pc(expect)}（{base} {pc(uu)} 反過來），頁面是 {pc(ux)}")
+        # 反向 ETF 的燈號、位置與轉折照標的反過來時（ml/stock_turning.py 的 mirror_light，2026-12-03 起），三樣都要剛好對上
+        mirrored = sign < 0 and x.get("light_from") == base
+        mirrored_any = mirrored_any or mirrored
         sx, su = x.get("state"), u.get("state")
         if sx and su and (sx > 0) != ((su > 0) if sign > 0 else (su < 0)):
-            flag(NOTE, f"{pair} 的燈號{'不同方向' if sign > 0 else '同方向'}：{x.get('light')}、{u.get('light')}"
-                       "（各自用自己的價格算多少才算轉向，可能一檔先轉）")
+            flag(BAD if mirrored else NOTE, f"{pair} 的燈號{'不同方向' if sign > 0 else '同方向'}：{x.get('light')}、{u.get('light')}"
+                 + (f"（{sid} 的燈號應該是 {base} 反過來）" if mirrored else "（各自用自己的價格算多少才算轉向，可能一檔先轉）"))
         tx, tu = px.get("turn"), pu.get("turn")
-        if tx is not None and tu is not None and abs(tx - tu) > 0.15:
+        if mirrored:
+            if tx is not None and tu is not None and abs(tx - tu) > SAME:
+                flag(BAD, f"{pair} 轉向的機會應該相同（{sid} 照 {base} 反過來），頁面是 {pc(tx)}、{pc(tu)}")
+            nx, nu = need(x), need(u)
+            if nx is not None and nu is not None and abs((1 + nx) * (1 + nu) - 1) > SAME:
+                flag(BAD, f"{pair} 確認轉向的價位對不上：{sid} 要{'漲' if nx > 0 else '跌'} {abs(nx):.1%}、"
+                          f"{base} 要{'漲' if nu > 0 else '跌'} {abs(nu):.1%}（反向應該剛好抵銷）")
+        elif tx is not None and tu is not None and abs(tx - tu) > 0.15:
             nx, nu = need(x), need(u)
             how = (f"：{sid} 要{'漲' if nx > 0 else '跌'}約 {abs(nx):.0%}、{base} 要{'漲' if nu > 0 else '跌'}約 {abs(nu):.0%} 才確認轉向"
                    if nx is not None and nu is not None else "")
@@ -270,7 +280,8 @@ def linked(st: dict, cc: dict, pt: dict) -> dict:
     if not checked:
         return result(name, NOTE, "沒有資料，沒有檢查。")
     if worst == OK:
-        return result(name, OK, "上漲的機會、燈號、四種走勢都合理：00631L 和 0050 同方向，00632R 和 0050 反過來。")
+        return result(name, OK, "上漲的機會、燈號、四種走勢都合理：00631L 和 0050 同方向，00632R 和 0050 反過來"
+                      + ("（00632R 的燈號、確認價位和轉向的機會都照 0050 反過來算）。" if mirrored_any else "。"))
     return result(name, worst, "連動的 ETF 有數字要注意，見下面。" if worst == NOTE else "連動的 ETF 有互相矛盾的數字。", ex)
 
 
