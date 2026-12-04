@@ -16,6 +16,11 @@
   /* 線圖的漲跌：台股習慣，上漲紅色、下跌綠色，實線、虛線都一樣（使用者 2026-12-03 要求）；深色模式跟著 --bad、--ok 變 */
   --rise: var(--bad);
   --fall: var(--ok);
+  /* 燈號歷程的色塊（四個燈號；淺色、深色各自檢查過色盲與對比） */
+  --light-g: #1d7a46;
+  --light-y: #d9a400;
+  --light-r: #b3261e;
+  --light-b: #2563c9;
   --radius: 10px;
   color-scheme: light;
 }
@@ -35,6 +40,10 @@
     --bad: #ff8a80;
     --bad-soft: #3d1c1a;
     --bar: #4f97a3;
+    --light-g: #2b9459;
+    --light-y: #c49420;
+    --light-r: #e5544b;
+    --light-b: #4f8fe8;
     color-scheme: dark;
   }
 }
@@ -220,7 +229,75 @@ td.warn { color: var(--warn); }
 .cc-legend .sw.confirm { border-top: 2px dashed var(--warn); }
 .cc-legend .sw.own-up { border-top: 2px dashed var(--rise); }
 .cc-legend .sw.own-down { border-top: 2px dashed var(--fall); }
+/* 燈號歷程（已經發生的事）：每格一個交易日，上漲趨勢畫在上半、下跌趨勢畫在下半，重算的日子淡色 */
+svg.lh-strip, .cc svg.lh-strip { display: block; width: 100%; min-width: 0; max-width: 300px; height: auto; margin: 0; }
+svg.lh-strip.big, .cc svg.lh-strip.big { max-width: 480px; margin: 4px 0 2px; }
+.lh-strip .lh-mid { stroke: var(--border); stroke-width: 1; }
+.lh-strip .lh-div { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 2; }
+.lh-strip .lh-hit { fill: transparent; }
+.lh-strip g:hover .lh-hit { fill: var(--border); }
+.lh-c.lh-G { fill: var(--light-g); }
+.lh-c.lh-Y { fill: var(--light-y); }
+.lh-c.lh-R { fill: var(--light-r); }
+.lh-c.lh-B { fill: var(--light-b); }
+.lh-c.recon { fill-opacity: .55; }
+.lh-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12.5px; color: var(--muted); margin: 6px 0 8px; }
+.lh-legend > span { display: inline-flex; align-items: center; gap: 6px; }
+svg.lh-sw, .cc svg.lh-sw { display: block; width: 10px; height: 20px; min-width: 0; margin: 0; flex: none; }
+.lh-sw .lh-frame { fill: none; stroke: var(--border); stroke-width: 1; }
+.lh-axis { display: flex; justify-content: space-between; max-width: 480px; font-size: 11.5px; color: var(--muted); }
+.lh-table td.lh-cell { width: 100%; min-width: 180px; }
+.lh-table svg.lh-strip { max-width: 420px; }
+/* 手機：每檔兩行（代號、名稱、換燈、現在一行，色塊一行），不用左右捲 */
+@media (max-width: 560px) {
+  .lh-table thead { display: none; }
+  .lh-table tr { display: grid; grid-template-columns: auto 1fr auto auto; column-gap: 10px; align-items: baseline;
+    border-bottom: 1px solid var(--border); padding: 6px 0; }
+  .lh-table td { padding: 0; border: none; }
+  .lh-table td.lh-cell { grid-column: 1 / -1; grid-row: 2; min-width: 0; padding-top: 4px; }
+  .lh-table td.lh-n::before { content: "換燈 "; color: var(--muted); }
+  .lh-table td.lh-n::after { content: " 次"; color: var(--muted); }
+  .lh-table td.lh-p30 { grid-column: 1 / 3; grid-row: 3; text-align: left; padding-top: 2px; }
+  .lh-table td.lh-act { grid-column: 3 / -1; grid-row: 3; text-align: right; padding-top: 2px; }
+  .lh-table td.lh-p30::before { content: "當時說 30 天內換邊 "; color: var(--muted); }
+  .lh-table td.lh-act::before { content: "實際 "; color: var(--muted); }
+}
+.lh-block { margin: 4px 0 14px; }
+.lh-card > summary { cursor: pointer; font-size: 15px; font-weight: 600; }
+/* 過去的實際燈號與當時的預測、接下來 30 天（虛線的例子、換邊的機會）：左邊名稱、右邊色塊，每列同樣寬，日子對齊 */
+.lh-rows { display: grid; grid-template-columns: max-content minmax(0, 480px); gap: 3px 10px; align-items: center; margin: 2px 0 6px; }
+.lh-rows svg.lh-strip.big, .cc .lh-rows svg.lh-strip.big { max-width: none; margin: 0; }
+.lh-lab { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.lh-lab .sw { display: inline-block; width: 16px; height: 0; border-top: 2px dashed; }
+.lh-lab .sw.own-up { border-color: var(--rise); }
+.lh-lab .sw.own-down { border-color: var(--fall); }
+.lh-sub { font-weight: 600; margin: 10px 0 2px; }
+.lh-p { fill: var(--accent); }
+.lh-chk { fill: none; stroke: var(--text); stroke-width: 1; stroke-opacity: .5; }
+.lh-ex { fill-opacity: .5; stroke-width: 1; stroke-dasharray: 2 1.5; }
+.lh-ex.lh-G { fill: var(--light-g); stroke: var(--light-g); }
+.lh-ex.lh-R { fill: var(--light-r); stroke: var(--light-r); }
+svg.lh-grad, .cc svg.lh-grad { display: block; width: 50px; height: 20px; min-width: 0; margin: 0; flex: none; }
+@media (max-width: 560px) {
+  .lh-rows { grid-template-columns: minmax(0, 1fr); gap: 1px; }
+  .lh-rows > span:empty { display: none; }
+  .lh-rows .lh-lab { margin-top: 4px; }
+}
+.lh-card[open] > summary { margin-bottom: 10px; }
+.lh-block .lh-title { font-weight: 600; margin: 0; }
 /* 個股燈號頁的權證清單（照原因分組，打開才讀） */
 .wlist > summary, .wlist details > summary { cursor: pointer; padding: 6px 0; }
 .wlist details { margin: 2px 0 2px 14px; }
 .wlist input[type="search"] { margin: 4px 0 8px; }
+/* 虛線走勢（操作建議的做多、看好、做空、不看好；只是例子）：和線圖比對的兩條虛線相同，紅＝之後漲、綠＝之後跌 */
+.grid2.one-col { grid-template-columns: minmax(0, 1fr); }
+td.spark-cell { white-space: nowrap; padding-top: 3px; padding-bottom: 3px; }
+svg.spark { display: inline-block; vertical-align: middle; overflow: visible; }
+.spark .spark-base { stroke: var(--border); stroke-width: 1; }
+.spark .spark-line { fill: none; stroke-width: 1.8; stroke-dasharray: 4 2.5; stroke-linejoin: round; }
+.spark .spark-line.own-up { stroke: var(--rise); }
+.spark .spark-line.own-down { stroke: var(--fall); }
+.spark .spark-dot { fill: var(--text); }
+.spark-val { display: inline-flex; flex-direction: column; vertical-align: middle; margin-left: 6px; min-width: 52px;
+  font-size: 11.5px; line-height: 1.3; color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+.spark .spark-mark { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 1 2; }

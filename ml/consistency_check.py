@@ -231,6 +231,69 @@ def warrant_coverage(st: dict, w: dict) -> dict:
                             f"{n - len(has)} 檔目前沒有。")
 
 
+def light_history(con, st: dict) -> dict:
+    """燈號歷程（使用者 2026-12-04 要求）：最後一天就是今天的燈號；有每天記錄（light_log）的日子和記錄相同；
+    標「重算」的日子真的沒有每天的記錄（重算的只存在 data/light_backfill.json，不寫進 light_log）。"""
+    name = "燈號歷程"
+    lh = st.get("light_history") or {}
+    days, recon = lh.get("days") or [], lh.get("recon") or []
+    if not days:
+        return result(name, NOTE, "還沒有燈號歷程（要等每日更新跑過一次），沒有檢查。")
+    if days[-1] != st.get("as_of"):
+        return result(name, BAD, f"燈號歷程到 {days[-1]}，個股燈號是 {st.get('as_of')} 的。")
+    code, back = stt.LIGHT_CODE, {v: k for k, v in stt.LIGHT_CODE.items()}
+    seqs = {**(lh.get("stocks") or {}), **(lh.get("watch") or {})}
+    universe = {x["stock_id"] for x in st.get("stocks", [])}
+    bad = []
+    for x in all_stocks(st):
+        s = seqs.get(x["stock_id"])
+        if s is None and x["stock_id"] in universe:
+            bad.append(f"{x['stock_id']} {x.get('name', '')}：沒有燈號歷程")
+        elif s is not None and s[-1] != code.get(x["light"]):
+            bad.append(f"{x['stock_id']} {x.get('name', '')}：歷程最後一天是{back.get(s[-1], '沒有')}，今天是{x['light']}")
+    q = ",".join("?" * len(days))
+    log = {(d, i): v for d, i, v in con.execute(f"SELECT date, id, light FROM light_log WHERE id != 'TAIEX' AND date IN ({q})", days)}
+    same = 0
+    for sid, s in (lh.get("stocks") or {}).items():
+        for k, d in enumerate(days):
+            if recon[k] or (d, sid) not in log:
+                continue
+            if s[k] != code.get(log[(d, sid)]):
+                bad.append(f"{sid}：{d} 歷程是{back.get(s[k], '沒有')}，每天的記錄是{log[(d, sid)]}")
+            else:
+                same += 1
+    recon_days = {d for d, r in zip(days, recon) if r}
+    fake = sorted({d for d, _ in log if d in recon_days})
+    if fake:
+        bad.append(f"標「重算」的 {'、'.join(fake)} 其實有每天的記錄")
+    if bad:
+        return result(name, BAD, "燈號歷程和今天的燈號或每天的記錄不同。", bad)
+    return result(name, OK, f"過去 {len(days)} 個交易日（{days[0]}～{days[-1]}）：最後一天和今天的燈號相同；"
+                            f"有每天記錄的 {same:,} 個燈號和記錄相同；{len(recon_days)} 天是重算的（只存在 data/light_backfill.json，不寫進每天的記錄）。")
+
+
+def turn_curve(st: dict) -> dict:
+    """接下來 30 天每一天換邊的機會（docs/preregistration/turn_30.md）：第 5、20、30 天和頁面上一週、一個月、30 天的機會相同，
+    越後面不會越小（線圖下方的色塊和其他地方說的是同一件事）。"""
+    name = "接下來 30 天的換邊機會"
+    have = [x for x in st.get("stocks", []) if (x.get("prob") or {}).get("turn_curve")]
+    if not have:
+        return result(name, NOTE, "今天沒有接下來 30 天的換邊機會（要等每日更新跑過一次），沒有檢查。")
+    bad = []
+    for x in have:
+        p, tag = x["prob"], f"{x['stock_id']} {x.get('name', '')}"
+        cv = p["turn_curve"]
+        if len(cv) != 30 or any(b < a - 1e-9 for a, b in zip(cv, cv[1:])):
+            bad.append(f"{tag}：有 {len(cv)} 天，或後面的機會比前面小")
+            continue
+        for k, key, nm in ((5, "turn5", "一週"), (20, "turn", "一個月"), (30, "turn30", "30 天")):
+            if p.get(key) is not None and abs(cv[k - 1] - p[key]) > SAME:
+                bad.append(f"{tag}：色塊第 {k} 天 {pc(cv[k - 1])}，{nm}的機會 {pc(p[key])}")
+    if bad:
+        return result(name, BAD, "接下來 30 天的色塊和一週、一個月、30 天的機會不同。", bad)
+    return result(name, OK, f"{len(have)} 檔：色塊的第 5、20、30 天和一週、一個月、30 天的機會相同，越後面不會越小。")
+
+
 def need(x: dict) -> float | None:
     """到確認轉向的價格還要漲（正）或跌（負）多少。"""
     p = x.get("position") or {}
@@ -413,7 +476,8 @@ def main() -> None:
         ext = dict(con.execute("SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'p_extreme_20' AND date = ? "
                                "ORDER BY model_version", (risk_date["stock"],)).fetchall())
         checks = [dates(st, cc, pt, w, risk_date, tpj), market(pt, mk), stock_up(st, pt), stock_beat(st, pt, w), stock_extreme(st, ext),
-                  ledger(con, st, cc, pt), warrant_lights(st, w), warrant_coverage(st, w), linked(st, cc, pt, tpj), ranges(st, cc, pt, w)]
+                  ledger(con, st, cc, pt), warrant_lights(st, w), warrant_coverage(st, w), light_history(con, st), turn_curve(st),
+                  linked(st, cc, pt, tpj), ranges(st, cc, pt, w)]
     finally:
         con.close()
     counts = {k: sum(c["status"] == k for c in checks) for k in RANK}

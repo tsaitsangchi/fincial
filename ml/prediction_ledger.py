@@ -114,6 +114,25 @@ def record_lights(con, rows: list[tuple]) -> int:
     return len(rows)
 
 
+CURVE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS turn_curve_log (
+    date    TEXT    NOT NULL,   -- 資料日期（依這天收盤後的資料）
+    id      TEXT    NOT NULL,   -- 個股代號
+    curve   TEXT    NOT NULL,   -- JSON：接下來第 1–30 個交易日以前確認轉向的機會（docs/preregistration/turn_30.md）
+    PRIMARY KEY (date, id)
+) WITHOUT ROWID;
+"""
+
+
+def record_curves(con, rows: list[tuple]) -> int:
+    """記錄當天頁面上每檔「接下來 30 天每一天的機會」(date, id, curve)；同一天只留第一次。
+    30 個交易日後，個股燈號頁的「預測與實際對照」用這份記錄（之前沒有記錄的日子用同樣方法重算，標「重算」）。"""
+    con.executescript(CURVE_SCHEMA)
+    con.executemany("INSERT OR IGNORE INTO turn_curve_log (date, id, curve) VALUES (?,?,?)", rows)
+    con.commit()
+    return len(rows)
+
+
 # 由 ml/stock_turning.py 的 resolve_chart 自己對帳的種類：轉折、線圖比對的上漲與四種走勢
 # （各股票自己的交易日、收盤對收盤，和各自檢驗的標籤相同；docs/preregistration/live_review.md 2026-12-03 補充）
 SELF_RESOLVED = ("確認轉向", "線圖比對")

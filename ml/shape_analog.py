@@ -2,6 +2,8 @@
 在過去的例子裡找「離確認價位差不多遠、形狀最像」的 200 個（離確認價位的權重 ×10），看它們 20 個交易日內確認轉向的比例；
 頁面上的「一個月內確認轉向的機會」= 這個比例和「隨機漫步碰到確認價位」的平均。
 同樣 200 個例子 5 個交易日內確認轉向的比例，和 5 天的隨機漫步平均，就是「一週內確認轉向的機會」（docs/preregistration/turn_week.md）。
+接下來 30 個交易日每一天以前確認轉向的機會也一樣（第 k 天：k 天的隨機漫步和這 200 個例子 k 天內確認轉向的比例平均；
+docs/preregistration/turn_30.md），圖庫的 t30 記每個例子第幾天第一次確認轉向。
 
 圖庫（每 5 個交易日一天、結果已知的例子）存在 data/shape_library.pkl，超過 30 天重建一次（約 1 分鐘）。
 由 ml/stock_turning.py 每天呼叫；同一組最像的例子也用來畫比較圖與未來 30 個交易日的模擬走勢
@@ -47,6 +49,9 @@ def library() -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
     if LIB.exists():
         saved = pd.read_pickle(LIB)
         if len(saved) == 5 and saved[4]["fwd"].shape[1] == sac.FWD and "y5" in saved[4] and (today - saved[0]).days <= 30:
+            if "t30" not in saved[4]:  # 舊的圖庫補上「第幾天第一次確認轉向」，其他欄位不變（重建要等 30 天到期）
+                saved[4]["t30"] = sac.turn_days(saved[4]["sid"], saved[4]["date"])
+                pd.to_pickle(saved, LIB)
             _CACHE = saved[1:]
             return _CACHE
     df = sac.build()
@@ -54,8 +59,10 @@ def library() -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
     X, y, up = known[FEATS].to_numpy(float), known["y"].to_numpy(float), known["up20"].to_numpy(float)
     # 之後第 1–30 個交易日的走勢；最近的例子第 21–30 天還沒發生，是 NaN。
     # y5：5 個交易日內有沒有確認轉向（一週內確認轉向的機會，docs/preregistration/turn_week.md）
+    # t30：第幾個交易日第一次確認轉向（1–30，31 = 30 天內沒有，NaN = 還不知道；docs/preregistration/turn_30.md）
     meta = {"sid": known["sid"].to_numpy(str), "date": known["date"].dt.strftime("%Y-%m-%d").to_numpy(str),
-            "fwd": known[[f"f{j}" for j in range(1, sac.FWD + 1)]].to_numpy(np.float32), "y5": known["y5"].to_numpy(float)}
+            "fwd": known[[f"f{j}" for j in range(1, sac.FWD + 1)]].to_numpy(np.float32), "y5": known["y5"].to_numpy(float),
+            "t30": known["t30"].to_numpy(float)}
     pd.to_pickle((today, X, y, up, meta), LIB)
     _CACHE = (X, y, up, meta)
     return _CACHE
@@ -70,6 +77,18 @@ def predict(shapes: list[list[float]]) -> tuple[np.ndarray, np.ndarray, np.ndarr
     w[FEATS.index("gap")] = sac.GAP_W  # 和檢驗相同的比對方式（第二版）
     _, ind = NearestNeighbors(n_neighbors=sac.K).fit(X * w).kneighbors(np.asarray(shapes, float) * w)
     return y[ind].mean(axis=1), up[ind].mean(axis=1), ind
+
+
+def turn_curve(nearest: np.ndarray, walk: np.ndarray) -> np.ndarray:
+    """接下來第 1–30 個交易日以前確認轉向的機會（docs/preregistration/turn_30.md 通過的 B）：
+    第 k 天 =（k 天的隨機漫步 walk[k−1]，這 200 個例子 k 天內確認轉向的比例）的平均。
+    第 5、20 天和頁面上一週、一個月的機會相同。最近的例子還不知道 20 天以後的結果，只在知道的天數內算；不會比前一天小。"""
+    t = library()[3]["t30"][nearest]
+    ks = np.arange(1, sac.T30 + 1)
+    hit = t[:, None] <= ks[None, :]
+    known = ~np.isnan(t)[:, None] | (ks[None, :] <= 20)  # 圖庫的例子 20 天的結果都已經知道
+    share = np.where(known, hit, False).sum(axis=0) / np.maximum(known.sum(axis=0), 1)
+    return np.maximum.accumulate((np.asarray(walk, float) + share) / 2)
 
 
 def _sig5(v: float) -> float:

@@ -29,14 +29,14 @@ CONFIG = Path("data/live_backup.json")
 PREFIX = "fincial_live_record_"
 # (表格, 篩選條件)：只存無法重做的部分
 TABLES = [
-    ("prediction_log", ""), ("light_log", ""), ("live_review_snapshots", ""),
+    ("prediction_log", ""), ("light_log", ""), ("turn_curve_log", ""), ("live_review_snapshots", ""),
     ("paper_strategies", ""), ("paper_signals", ""), ("paper_lots", ""), ("paper_status", ""),
     ("warrant_quotes", ""), ("warrant_paper", ""), ("warrant_dir_paper", ""),
     ("risk_predictions", "WHERE model_version != 'risk-v1-walkforward'"), ("risk_models", ""),
 ]
 README = """這個資料夾是 fincial 每晚自動存的「實際紀錄」備份（{today} 更新）。
 
-裡面是每天記下、事後無法重做的資料：預測對帳、大盤與個股燈號、紙上交易、權證報價與權證紙上交易、
+裡面是每天記下、事後無法重做的資料：預測對帳、大盤與個股燈號、每檔接下來 30 天每一天的轉向機會、紙上交易、權證報價與權證紙上交易、
 實際結果檢討的存檔、風險模型每天的預測。市場資料不在這裡（可以重新從 FinMind 下載）。
 
 每個檔案是一天的完整快照（SQLite 資料庫，用 gzip 壓縮），只保留最近 {keep} 份；用最新的一份就好。

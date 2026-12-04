@@ -33,6 +33,7 @@ FREE = Path("data/free_turning.json")
 TURN_CHECK = Path("data/turn_probability_check.json")
 # 一週內確認轉向的機會（docs/preregistration/turn_week.md）：檢驗通過、採用 B（5 天的隨機漫步和形狀比對的平均）時才算
 WEEK_CHECK = Path("data/turn_week_check.json")
+TURN30_CHECK = Path("data/turn_30_check.json")  # 10 與 30 個交易日內確認轉向（docs/preregistration/turn_30.md）
 STOCK_DIR_TODAY = Path("data/stock_direction_today.json")
 CHART_OUT = Path("data/chart_compare.json")  # 比較圖：現在的線圖和過去最像的線圖（docs/preregistration/chart_compare.md）
 CHART_CHECK = Path("data/chart_compare_check.json")
@@ -57,7 +58,21 @@ KIND_UP = "個股 20 日後上漲（線圖比對，全部股票）"
 KIND_UP30, H30 = "個股 30 日後上漲（線圖比對，全部股票）", 30
 # 一週內確認轉向：12-02 的機會是 12-03 收盤後才算出來的，不記；從 12-03 的資料開始記（docs/preregistration/turn_week.md）
 KIND_TURN5, H5, TURN5_FROM = "個股 5 日內確認轉向（全部股票）", 5, "2026-12-03"
+# 接下來 30 個交易日每一天以前確認轉向的機會（docs/preregistration/turn_30.md，第 5、10、20、30 天有歷史驗證）：
+# 30 天的機會記進預測對帳，整條（第 1–30 天）記進 turn_curve_log；都從 12-04 的資料開始記。
+# 過去 30 天的「預測與實際對照」用 30 個交易日前那天的整條：有記錄用記錄，沒有的用同樣方法重算（存在 CURVE_BACKFILL）
+KIND_TURN30, TURN30_FROM = "個股 30 日內確認轉向（全部股票）", "2026-12-04"
+CURVE_DAYS = 30
+CURVE_BACKFILL = Path("data/turn_curve_backfill.json")
+CURVE_RULE = "turn_30.md 的 B：第 k 天 =（k 天的隨機漫步，最像的 200 個例子 k 天內確認轉向的比例）的平均；圖庫只用那天以前 60 天的例子"
 SCEN_NAMES = ("一路漲", "先漲後跌", "先跌後漲", "一路跌")  # 同 ml/shape_analog.SCEN
+# 燈號歷程（使用者 2026-12-04 要求；已經發生的事，不是預測）：過去 30 個交易日每檔的燈號。
+# 每天的燈號記錄（light_log）從 2026-12-01 開始；之前的日子用同樣規則重算，存在 LIGHT_BACKFILL，算過就不再算。
+# 規則改了要改 LIGHT_RULE，重算的會全部重來
+LIGHT_DAYS = 30
+LIGHT_BACKFILL = Path("data/light_backfill.json")
+LIGHT_RULE = "趨勢（門檻 max(10%, 2 × 20 日合理波動)）＋高低檔模型（當天已確認的資料訓練，第 90 百分位）"
+LIGHT_CODE = {"綠燈": "G", "黃燈": "Y", "紅燈": "R", "藍燈": "B"}
 SCEN_H, HALF = 30, 15
 
 
@@ -241,6 +256,11 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
     scen_curves = cc.get("四種走勢", {}).get("curves")  # 四種走勢的校正曲線（ml/chart_compare_check.py）
     week = json.loads(WEEK_CHECK.read_text()) if WEEK_CHECK.exists() else {}
     wb = week.get("候選", {}).get("B", {}) if week.get("採用") == "B" else {}
+    # 接下來 30 天每一天的機會：5 天（一週）、10 天、30 天都採用 B 才算（20 天就是上面一個月的機會）
+    t30c = json.loads(TURN30_CHECK.read_text()).get("天數", {}) if TURN30_CHECK.exists() else {}
+    curve_label = (t30c.get("30", {}).get("候選", {}).get("B", {}).get("判定")
+                   if wb and all(t30c.get(h, {}).get("採用") == "B" for h in ("10", "30")) else None)
+    ks = np.arange(1, CURVE_DAYS + 1)
     if shaped:
         ps, ups, nearest = sa.predict([x["shape"] for x in shaped])
         y5 = sa.library()[3]["y5"]  # 每個例子 5 個交易日內有沒有確認轉向
@@ -251,6 +271,11 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
                 charts[x["stock_id"]] = {"name": x.get("name", ""), "confirm": pos["confirm"], "from_high": pos["from_high"],
                                          **sa.chart(pos["latest"], x["move20"], x["chart_close"], x["chart_start"], near, names or {},
                                                     scen_curves, sid=x["stock_id"], own=x.get("own"), shape=x["shape"])}
+                # 股價照兩條虛線走的話，接下來 30 天每天的上漲／下跌趨勢（使用者 2026-12-04 要求「未來的燈號以虛線的走勢來顯示」；
+                # 只是例子，不是預測）。燈號跟著別的股票或大盤的 ETF 不算
+                if not x.get("light_from") and x.get("threshold") and pos.get("ext_price"):
+                    for o in charts[x["stock_id"]]["own"]:
+                        o["lights"] = path_trend(x.get("state", 1) > 0, pos["ext_price"], x["threshold"], o["fwd"])
             x["prob"]["turn_walk"], x["prob"]["turn_shape"] = x["prob"]["turn"], float(q)
             x["prob"]["turn"] = float((x["prob"]["turn"] + q) / 2)
             # 一週內確認轉向（turn_week.md 通過的 B）：5 天的隨機漫步和同樣 200 個例子 5 天內確認轉向的比例平均。
@@ -262,6 +287,13 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
                     t5 = float(np.interp(t5, wb["curve"]["x"], wb["curve"]["y"]))
                 x["prob"].update({"turn5": float(t5), "turn5_shape": q5,
                                   "turn5_label": wb.get("判定", "僅供參考") if x["prob"]["turn_label"] != "僅供參考" else "僅供參考"})
+            # 接下來第 1–30 個交易日以前確認轉向的機會（turn_30.md）：只算用風險模型預測漲跌幅度的股票（和檢驗相同）
+            if curve_label and x["prob"]["vol_source"] == "風險模型" and x["prob"]["turn_label"] != "僅供參考":
+                g = abs(np.log(pos["confirm"] / pos["latest"]))
+                wk = np.clip(2 * (1 - norm.cdf(g / (vol[x["stock_id"]] * np.sqrt(ks / 252)))), 0, 1)
+                cur = sa.turn_curve(near, wk)
+                x["prob"].update({"turn_curve": [round(float(v), 4) for v in cur], "turn10": float(cur[9]), "turn30": float(cur[29]),
+                                  "turn30_label": curve_label})
             x["prob"]["up_model"] = x["prob"]["up"]  # 個股方向模型的上漲機率（參考）
             if curve:
                 x["prob"]["up"] = float(np.interp(u, curve["x"], curve["y"]))
@@ -319,12 +351,180 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
     return charts
 
 
+def path_trend(up: bool, ext: float, th: float, path: list[float]) -> str:
+    """股價照 path 走的話，之後每天是上漲（U）還是下跌（D）趨勢：規則和燈號相同（zigzag_var），
+    從現在這一段的最高（上漲趨勢）或最低（下跌趨勢）點起算，回落或漲回門檻就確認轉向；門檻固定用今天的。"""
+    out = []
+    for v in path:
+        if up:
+            if v > ext:
+                ext = v
+            elif v <= ext * (1 - th):
+                up, ext = False, v
+        elif v < ext:
+            ext = v
+        elif v >= ext * (1 + th):
+            up, ext = True, v
+        out.append("U" if up else "D")
+    return "".join(out)
+
+
+def forecast_at(day: pd.Timestamp, ids: list[str]) -> dict:
+    """那一天收盤後、只用當天已經知道的資料重算的「接下來第 1–30 個交易日以前確認轉向的機會」（turn_30.md 的 B），
+    和當天的上漲／下跌趨勢（1／−1）。算法和每天的相同：確認價位同 frames()，隨機漫步用那天的風險模型漲跌幅度預測，
+    形狀比對的圖庫只用那天以前 60 天的例子（30 個交易日的結果那天都已經知道，連假也夠）。"""
+    import shape_analog as sa
+    from scipy.stats import norm
+    from sklearn.neighbors import NearestNeighbors
+    X, _, _, meta = sa.library()
+    con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+    vd, = con.execute("SELECT MAX(date) FROM risk_predictions WHERE scope = 'stock' AND metric = 'pred_vol_20' AND date <= ?",
+                      (str(day.date()),)).fetchone()
+    vol = dict(con.execute("SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'pred_vol_20' AND date = ? "
+                           "ORDER BY model_version", (vd,)).fetchall())
+    rows = {}
+    for sid in ids:
+        b = stc.stock_frame(con, sid)
+        if b is None or not vol.get(sid):
+            continue
+        b = b[b.index <= day]
+        if len(b) <= sa.sac.LOOK:
+            continue
+        c, d = b["close"], tp.indicators(b)
+        th = (2 * d["sig"] * np.sqrt(20)).clip(lower=0.10).fillna(0.10)
+        state, pts = zigzag_var(c, th)
+        if not pts:
+            continue
+        after = c[c.index > pts[-1][1]]
+        confirm = after.min() * (1 + th.iloc[-1]) if pts[-1][0] == "H" else after.max() * (1 - th.iloc[-1])
+        shape = sa.shape_of(c.to_numpy(float), float(d["sig"].iloc[-1]), float(state[-1]), float(confirm))
+        if shape is not None:
+            rows[sid] = (int(state[-1]), abs(np.log(confirm / c.iloc[-1])), vol[sid], shape)
+    con.close()
+    if not rows:
+        return {}
+    ok = np.flatnonzero((pd.to_datetime(pd.Series(meta["date"])) < day - pd.Timedelta(days=60)).to_numpy() & ~np.isnan(meta["t30"]))
+    w = np.ones(X.shape[1])
+    w[sa.FEATS.index("gap")] = sa.sac.GAP_W
+    sids = list(rows)
+    _, ind = NearestNeighbors(n_neighbors=sa.sac.K).fit(X[ok] * w).kneighbors(np.asarray([rows[s_][3] for s_ in sids], float) * w)
+    ks = np.arange(1, CURVE_DAYS + 1)
+    out = {}
+    for s_, near in zip(sids, ind):
+        st, g, v, _ = rows[s_]
+        wk = np.clip(2 * (1 - norm.cdf(g / (v * np.sqrt(ks / 252)))), 0, 1)
+        out[s_] = {"trend": st, "curve": [round(float(x), 4) for x in sa.turn_curve(ok[near], wk)]}
+    return out
+
+
+def origin_forecast(origin: pd.Timestamp, ids: list[str]) -> dict:
+    """過去 30 天的「預測與實際對照」（使用者 2026-12-04 要求）：30 個交易日前那天（origin）算的接下來 30 天每一天的機會，
+    和那天的上漲／下跌趨勢。那天有記錄（turn_curve_log，2026-12-04 的資料起）用記錄、趨勢用 light_log；
+    沒有的用 forecast_at 重算（標「重算」），存在 CURVE_BACKFILL（只留最近幾天）。"""
+    ostr = str(origin.date())
+    con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+    has = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('turn_curve_log', 'light_log')")}
+    logged = {}
+    if {"turn_curve_log", "light_log"} <= has:
+        st = dict(con.execute("SELECT id, state FROM light_log WHERE date = ?", (ostr,)).fetchall())
+        logged = {i: {"trend": int(st[i]), "curve": json.loads(cv)}
+                  for i, cv in con.execute("SELECT id, curve FROM turn_curve_log WHERE date = ?", (ostr,)) if i in st}
+    con.close()
+    if logged:
+        return {"origin": ostr, "recon": False, "stocks": {s_: logged[s_] for s_ in ids if s_ in logged}}
+    cache = json.loads(CURVE_BACKFILL.read_text()) if CURVE_BACKFILL.exists() else {}
+    if cache.get("rule") != CURVE_RULE:
+        cache = {"rule": CURVE_RULE, "days": {}}
+    got = cache["days"].get(ostr, {})
+    need = [s_ for s_ in ids if s_ not in got]
+    if need:
+        got.update(forecast_at(origin, need))
+        got.update({s_: None for s_ in need if s_ not in got})  # 那天資料不夠，算不出來
+        cache["days"][ostr] = dict(sorted(got.items()))
+        keep = dict(sorted(cache["days"].items())[-3:])  # 只留最近 3 天（重算很快；之後的日子會有記錄）
+        CURVE_BACKFILL.write_text(json.dumps({"rule": CURVE_RULE, "days": keep}, ensure_ascii=False, separators=(",", ":")))
+        print(f"  預測與實際對照：重算 {ostr}（{len(need)} 檔）", flush=True)
+    return {"origin": ostr, "recon": True, "stocks": {s_: got[s_] for s_ in ids if got.get(s_)}}
+
+
+def light_history(allx: pd.DataFrame, labeled: pd.DataFrame, stocks: list[dict], watch: list[dict], last: pd.Timestamp) -> dict:
+    """過去 30 個交易日每檔的燈號（使用者 2026-12-04 要求，個股燈號頁的歷程卡與每檔線圖下方；已經發生的事，不是預測）。
+    - 有每天記錄（light_log，2026-12-01 起）的日子用記錄；今天用剛算好的燈號。
+    - 沒有記錄的日子用同樣規則重算：當天的趨勢 ＋ 只用當天已確認的資料訓練的高低檔模型（和每天的算法相同；
+      2026-12-04 核對，12-01～12-03 重算的 297 筆和記錄完全相同）。重算的存在 LIGHT_BACKFILL，之後不用再算。
+    - 跟著大盤燈號走的 ETF（12-03 起）用大盤燈號的記錄（00632R 反過來）；大盤燈號 12-01 以前沒有記錄，不重算，那幾天不畫。
+    每檔是一串代號（G 綠燈、Y 黃燈、R 紅燈、B 藍燈、- 沒有），由舊到新；recon 是每一天是不是重算的。
+    forecast：這 30 天開始前一天（origin）算的接下來 30 天每一天確認轉向的機會（origin_forecast；預測與實際對照）。"""
+    window = sorted(d for d in allx.index.unique() if d <= last)[-(LIGHT_DAYS + 1):]
+    origin, days = window[0], window[1:]
+    dstr = [str(d.date()) for d in days]
+    today = str(last.date())
+    con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+    has = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'light_log'").fetchone()
+    log = {} if not has else {(d, i): v for d, i, v in con.execute(
+        f"SELECT date, id, light FROM light_log WHERE date IN ({','.join('?' * len(dstr))})", dstr)}
+    con.close()
+    logged = {d for d, i in log if i != "TAIEX"}
+    ids = [x["stock_id"] for x in stocks]
+    cache = json.loads(LIGHT_BACKFILL.read_text()) if LIGHT_BACKFILL.exists() else {}
+    dirty = cache.get("rule") != LIGHT_RULE
+    if dirty:
+        cache = {"rule": LIGHT_RULE, "days": {}}
+    recon = {}
+    for d, ds in zip(days, dstr):
+        if ds == today or ds in logged:
+            continue
+        got = cache["days"].get(ds, {})
+        need = [s_ for s_ in ids if s_ not in got]
+        if need:
+            m = fit(labeled[labeled["conf"] <= d])
+            day = allx[allx.index == d].set_index("stock_id")
+            day = day[day.index.isin(need)]
+            pt = predict(m, day)
+            got.update({s_: LIGHT_CODE[color(day.loc[s_, "state"], pt.loc[s_, "p_low"] >= m["q90_low"], pt.loc[s_, "p_high"] >= m["q90_high"])]
+                        for s_ in pt.index})
+            got.update({s_: "-" for s_ in need if s_ not in got})  # 那天沒有資料
+            cache["days"][ds] = dict(sorted(got.items()))
+            dirty = True
+            print(f"  燈號歷程：重算 {ds}（{len(need)} 檔）", flush=True)
+        recon[ds] = got
+    if dirty and recon:
+        LIGHT_BACKFILL.write_text(json.dumps({"rule": cache["rule"], "days": dict(sorted(cache["days"].items()))}, ensure_ascii=False, indent=0))
+    now = {x["stock_id"]: LIGHT_CODE[x["light"]] for x in stocks + watch}
+
+    def code(ds: str, sid: str) -> str:
+        if ds == today:
+            return now.get(sid, "-")
+        if ds in logged:
+            return LIGHT_CODE.get(log.get((ds, sid)), "-")
+        return recon.get(ds, {}).get(sid, "-")
+
+    out = {"days": dstr, "recon": [ds != today and ds not in logged for ds in dstr], "logged_from": min(logged | {today}),
+           "stocks": {sid: "".join(code(ds, sid) for ds in dstr) for sid in ids}, "watch": {}}
+    for x in watch:  # 跟著大盤燈號走的 ETF：大盤燈號的記錄（00632R 反過來）
+        if x.get("light_from") != "TAIEX":
+            continue
+        flip = x.get("light_k", 1) < 0
+        seq = []
+        for ds in dstr:
+            v = x["light"] if ds == today else log.get((ds, "TAIEX"))
+            v = FLIP.get(v, v) if flip and ds != today else v
+            seq.append(LIGHT_CODE.get(v, "-"))
+        out["watch"][x["stock_id"]] = "".join(seq)
+    out["forecast"] = origin_forecast(origin, ids)
+    if TURN30_CHECK.exists():  # 每週全部股票一起看的描述（turn_30.md）：頁面在預測和實際差很多的時候引用
+        out["forecast"]["weekly"] = json.loads(TURN30_CHECK.read_text()).get("每週全部股票一起看 30 天（描述）")
+    return out
+
+
 def chart_rows(day: str, stocks: list[dict], charts: dict) -> list[tuple]:
     """預測對帳的列 (date, kind, id, horizon, p, base)：頁面上每檔股票的轉折、上漲與四種走勢的機會
     （docs/preregistration/live_review.md 2026-12-03 補充）。只記選股範圍裡、用風險模型預測漲跌幅度的股票（和檢驗的範圍相同）；
     自選清單的 ETF 只供參考，不記。平常的比例取各自檢驗的基準。"""
     tc = json.loads(TURN_CHECK.read_text()).get("stock", {}).get("turn", {}) if TURN_CHECK.exists() else {}
     wc = (json.loads(WEEK_CHECK.read_text()).get("候選", {}).get("B", {})) if WEEK_CHECK.exists() else {}
+    base30 = ((json.loads(TURN30_CHECK.read_text()).get("天數", {}).get("30", {}).get("候選", {}).get("B", {}).get("平常比例（2012–2015）"))
+              if TURN30_CHECK.exists() else None)
     ud = json.loads(UD_CHECK.read_text()) if UD_CHECK.exists() else {}
     ud30 = json.loads(UD30_CHECK.read_text()) if UD30_CHECK.exists() else {}
     cc = json.loads(CHART_CHECK.read_text()) if CHART_CHECK.exists() else {}
@@ -338,6 +538,8 @@ def chart_rows(day: str, stocks: list[dict], charts: dict) -> list[tuple]:
         rows.append((day, KIND_TURN, sid, H, float(p["turn"]), tc.get("平常比例（2012–2015）")))
         if p.get("turn5") is not None and str(p.get("turn5_label", "")).startswith("有歷史驗證") and day >= TURN5_FROM:
             rows.append((day, KIND_TURN5, sid, H5, float(p["turn5"]), wc.get("平常比例（2012–2015）")))
+        if p.get("turn30") is not None and str(p.get("turn30_label", "")).startswith("有歷史驗證") and day >= TURN30_FROM:
+            rows.append((day, KIND_TURN30, sid, CURVE_DAYS, float(p["turn30"]), base30))
         if p.get("up_raw") is not None:
             rows.append((day, KIND_UP, sid, H, float(p["up"]), ud.get("平常上漲比例（2016–2020）")))
         if p.get("up30_raw") is not None:  # 30 天上漲（2026-12-03 起）
@@ -351,11 +553,11 @@ def resolve_chart(con) -> int:
     """chart_rows 記下的機會到期後對答案（其他種類由 ml/prediction_ledger.resolve 處理）。和各自檢驗的標籤相同：
     每檔股票自己的交易日（有成交的日子）與還原收盤價；預測日沒有成交時，用之前最後一個有成交的日子（和當天頁面相同）。
     - 轉折：之後 20 個交易日內，燈號的多空曾經改變（門檻 = max(10%, 2 × 20 日合理波動)；ml/turn_probability_check.py）。
-      一週內的轉折一樣，只看之後 5 個交易日（ml/turn_week_check.py）。
+      一週內的轉折一樣，只看之後 5 個交易日（ml/turn_week_check.py）；30 天的看之後 30 個交易日（ml/turn_30_check.py）。
     - 上漲：第 20（30 天上漲是第 30）個交易日的收盤 > 當天（ml/chart_up_down_check.py）。
     - 四種走勢：第 15 個交易日的收盤比當天高或低、第 30 個比第 15 個高或低（ml/chart_compare_check.py）。"""
     import turn_probability_check as tpc
-    kinds = [KIND_TURN, KIND_TURN5, KIND_UP, KIND_UP30, *(kind_scen(n) for n in SCEN_NAMES)]
+    kinds = [KIND_TURN, KIND_TURN5, KIND_TURN30, KIND_UP, KIND_UP30, *(kind_scen(n) for n in SCEN_NAMES)]
     q = pd.read_sql(f"SELECT date, kind, id, horizon FROM prediction_log WHERE outcome IS NULL AND kind IN ({','.join('?' * len(kinds))})",
                     con, params=kinds)
     done = 0
@@ -370,7 +572,7 @@ def resolve_chart(con) -> int:
             k = int(b.index.searchsorted(pd.Timestamp(r.date), side="right")) - 1
             if k < 0 or k + r.horizon >= len(c):
                 continue  # 還沒到期
-            if r.kind in (KIND_TURN, KIND_TURN5):
+            if r.kind in (KIND_TURN, KIND_TURN5, KIND_TURN30):
                 y = bool((state[k + 1:k + 1 + r.horizon] != state[k]).any())
             elif r.kind in (KIND_UP, KIND_UP30):
                 y = bool(c[k + r.horizon] > c[k])
@@ -670,6 +872,8 @@ def main() -> None:
            "threshold": {"低檔": live["q90_low"], "高檔": live["q90_high"]},
            "low": [item(s, "p_low") for s in low], "high": [item(s, "p_high") for s in high], "validation": val,
            "stocks": stocks, "counts": counts, "light_validation": lv, "rebound": rebound,
+           # 過去 30 個交易日的燈號（已經發生的事；歷程卡與每檔線圖下方）
+           "light_history": light_history(allx, labeled, stocks, watch, last),
            "breadth": breadth,
            # 平常的比例（個股方向模型的訓練期）：跑贏加權指數、一個月後比現在高
            "base": {"beat": dm_check.get("相對（跑贏大盤）", {}).get("訓練期比例"), "up": dm_check.get("絕對（會漲）", {}).get("訓練期比例")},
@@ -715,6 +919,10 @@ def main() -> None:
     resolved = resolve_chart(w)
     # 實際結果檢討：記下每檔今天的燈號（綠、黃燈 = 多頭；紅、藍燈 = 空頭；docs/preregistration/live_review.md）
     pl.record_lights(w, [(str(last.date()), x["stock_id"], x["light"], 1 if x["light"] in ("綠燈", "黃燈") else -1, None) for x in stocks])
+    # 接下來 30 天每一天的機會（整條；之後「預測與實際對照」用，docs/preregistration/turn_30.md），從 12-04 的資料開始記
+    if str(last.date()) >= TURN30_FROM:
+        pl.record_curves(w, [(str(last.date()), x["stock_id"], json.dumps(x["prob"]["turn_curve"]))
+                             for x in stocks if (x.get("prob") or {}).get("turn_curve")])
     w.close()
 
     print(f"檢驗 {val['期間'][0]}～{val['期間'][1]}，{val['月數']} 個月；選股範圍跑贏加權指數的平均比例 {base_beat:.0%}")
