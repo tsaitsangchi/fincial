@@ -336,7 +336,9 @@ async function loadRisk() {
   state.className = `badge ${m.state}`;
   $("m-vol").textContent = monthly(m.pred_vol);
   $("m-past").textContent = `最近一個月實際約上下 ${monthly(m.past_vol)}；平常約上下 4–6%`;
-  $("m-up").textContent = pct(m.p_up);
+  // 大漲超過 3%：和今日重點、操作建議同一個數字（照上線結果自動校正過的話是調整後的）；日期不同或讀不到時用風險模型的紀錄
+  const bu = adv?.direction?.big_up;
+  $("m-up").textContent = pct(bu?.p != null && bu.date === r.market_date ? bu.p : m.p_up);
   // 大跌超過 5%：和今日重點、操作建議同一個數字（大跌模型，有歷史驗證）；風險模型自己的大跌機率沒有通過驗證，
   // 只留在紀錄裡（風險預測對帳）。大跌模型沒有資料時才退回風險模型的數字（一致性檢查發現兩個數字，使用者 2026-12-03 決定統一）
   const bd = adv?.direction?.big_down;
@@ -830,19 +832,48 @@ function ledgerCard(l) {
   const h = document.createElement("h2");
   h.textContent = `預測對帳（${l.since} 起）`;
   const better = (k) => (k.brier == null || k.brier_base == null ? "—" : k.brier < k.brier_base ? "比較準" : "沒有比較準");
+  const cal = l.calibration;
   const rows = l.kinds.map((k) => [
     [k.kind], [String(k.resolved), "num"], [String(k.pending), "num"],
     [k.mean_p == null ? "—" : pct(k.mean_p), "num"], [k.actual == null ? "—" : pct(k.actual), "num"],
     [better(k)],
     [k.bins ? k.bins.map(([p, a]) => `說 ${pct(p)}→實際 ${pct(a)}`).join("、") : "滿 50 筆後顯示"],
+    ...(cal ? [[calShort(k.calibration)]] : []),
   ]);
   card.append(h, simpleTable([["預測"], ["已對答案", "num"], ["還沒到期", "num"], ["平均說", "num"], ["實際發生", "num"],
-    ["比只看平常的比例準嗎"], ["說幾成、實際幾成（分 5 組）"]], rows));
+    ["比只看平常的比例準嗎"], ["說幾成、實際幾成（分 5 組）"], ...(cal ? [["自動校正"]] : [])], rows));
   card.append(Object.assign(document.createElement("p"), {
     className: "muted small",
     textContent: "每天收盤後把頁面上的機率記下來，到期後對答案。「說幾成、實際幾成」越接近，代表機率越可信。",
   }));
+  if (cal) {
+    const done = l.kinds.filter((k) => k.calibration?.applied);
+    card.append(Object.assign(document.createElement("p"), {
+      className: "muted small",
+      textContent: `自動校正（你要求的，2026-12-04 起；規則在看到結果前寫好）：某一種上線以來整體偏高或偏低時，`
+        + `資料夠多（至少 ${cal.min_blocks ?? 10} 段不重疊的期間）、偏差明確、而且用前面的資料調整後面的真的比較準，`
+        + `才把之後的數字整體往實際拉，50% 附近最多調 ${cal.cap_points ?? 10} 個百分點；每天收盤後重算，偏差消失就調回來。`
+        + "名單類不另外調，名單上的數字跟著對應的那一種。燈號、預警的規則照原本的數字判斷。"
+        + (done.length ? `目前調整過的：${done.map((k) => `${k.kind}（${k.calibration.text.replace(/^已調整：/, "")}）`).join("；")}。`
+          : "目前還沒有任何一種調整，頁面用模型原本的數字。"),
+    }));
+  }
   return card;
+}
+
+// 今日重點：照上線結果調整過的機率（沒有調整時只說還在累積）
+const calNote = (cal) => (!cal ? "" : cal.applied?.length
+  ? `；有 ${cal.applied.length} 種機率照上線結果調整過（${cal.applied.join("、")}；細節在預測對帳）`
+  : "；自動校正：資料還在累積，頁面用模型原本的數字");
+
+// 自動校正的狀態（ml/live_calibration.py）：表格裡的短句；名單類沒有這一項
+function calShort(c) {
+  if (!c) return "名單，不另外調";
+  if (c.status === "applied") return `已調${c.shift_points > 0 ? "高" : "低"} ${Math.abs(c.shift_points).toFixed(0)} 點${c.capped ? "（到上限）" : ""}`;
+  if (c.status === "accumulating") return `累積中（${c.blocks ?? 0}/${c.need_blocks ?? 10} 段${c.ready_by ? `，約 ${c.ready_by.slice(0, 7)}` : ""}）`;
+  if (c.status === "no_bias") return "沒有明顯偏差，不調";
+  if (c.status === "not_better") return "有偏差，但調了沒有變準，不調";
+  return "還沒有紀錄";
 }
 
 function directionCard(d, lights, cc = null, uni = null, w = null) {
@@ -1588,7 +1619,7 @@ async function loadSummary() {
       className: "small",
       textContent: `${rv.since} 起累積：${Object.entries(counts).map(([k, v]) => `${k} ${v} 項`).join("、")}`
         + (next ? `；下次正式檢討 ${next.date}（${next.name}）` : "") + (flagged.length ? `；需注意：${flagged.join("、")}` : "")
-        + "。詳細在「操作建議」分頁。",
+        + calNote(a?.ledger?.calibration) + "。詳細在「操作建議」分頁。",
     })]));
   }
   if (!mine && stl?.stocks) {

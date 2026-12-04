@@ -182,6 +182,10 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         cmd.arg("--if-stale");
         step(&mut log, "大盤大跌模型（每月重訓）", cmd, None);
         step(&mut log, "大盤方向機率", python(py, "ml/direction_today.py", &opts.db), None);
+        // 照上線結果自動校正（docs/preregistration/live_calibration.md）：用到期的預測對帳算每一種機率要不要整體調高或調低，
+        // 結果寫入 data/live_calibration.json。放在產生頁面機率的步驟（拐點燈號、紙上交易、個股拐點燈號）之前；
+        // 失敗時這些步驟沿用前一次的結果（一致性檢查會提醒）
+        step(&mut log, "自動校正（照上線結果）", python(py, "ml/live_calibration.py", &opts.db), None);
         // 拐點燈號（價量、乖離、波動三模組與預警；結果寫入 data/turning_points.json，預警機率納入預測對帳）
         let out = dir.join(format!("turning_points_{today}.txt"));
         step(&mut log, "拐點燈號", python(py, "ml/turning_points.py", &opts.db), Some(&out));

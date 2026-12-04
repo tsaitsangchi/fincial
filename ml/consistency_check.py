@@ -26,6 +26,7 @@ import stock_turning as stt  # noqa: E402
 OUT = Path("data/consistency.json")
 PT_FILE, W_FILE = Path("data/paper_trading.json"), Path("data/warrants_top.json")
 TP_FILE = stt.TURNING  # 大盤燈號（ml/turning_points.py）
+CAL_FILE = Path("data/live_calibration.json")  # 照上線結果自動校正（ml/live_calibration.py）
 # 連動的 ETF：代號 → (標的, 1 = 同方向（兩倍槓桿）、−1 = 反方向)
 LINKED = {"00631L": ("0050", 1), "00632R": ("0050", -1)}
 SAME = 0.005  # 同一個模型的同一個數字：頁面顯示到整數百分比，差半個百分點以內算相同
@@ -81,14 +82,16 @@ def dates(st: dict, cc: dict, pt: dict, w: dict, risk_date: dict, tpj: dict) -> 
 
 def market(pt: dict, mk: dict) -> dict:
     """今日風險和今日重點、操作建議的大漲／大跌。2026-12-03 起今日風險的大跌也用大跌模型（使用者決定統一），
-    只有大跌模型沒有資料時，今日風險才退回風險模型的數字（ui/app.js loadRisk）。"""
+    只有大跌模型沒有資料時，今日風險才退回風險模型的數字（ui/app.js loadRisk）。
+    大漲：今日風險也顯示今日重點的數字（照上線結果自動校正過的話是調整後的）；這裡比的是調整前的數字和風險模型的紀錄。"""
     name = "大盤兩週內大漲／大跌的機會"
     d = pt.get("direction") or {}
     bu, bd = (d.get("big_up") or {}).get("p"), (d.get("big_down") or {}).get("p")
+    bu_raw = (d.get("big_up") or {}).get("p_raw", bu)
     up_r = mk.get("p_up3_10")
     status, ok, ex = OK, [], []
     if bu is not None and up_r is not None:
-        if abs(bu - up_r) > SAME:
+        if abs(bu_raw - up_r) > SAME:
             status = BAD
             ex.append(f"大漲超過 3%：今日風險 {pc(up_r)}、今日重點與操作建議 {pc(bu)}（應該是同一個數字）")
         else:
@@ -185,6 +188,47 @@ def ledger(con, st: dict, cc: dict, pt: dict) -> dict:
             [f"{len(diff)} 筆和頁面上的不同（同一天重跑過時，對帳保留第一次記的數字）"] if diff else [])
         return result(name, BAD, "預測對帳" + "、".join(parts) + "。", ex)
     return result(name, OK, f"要對帳的 {len(exp)} 個機會都記下了，數字和頁面的資料相同。")
+
+
+def calibration(con, st: dict) -> dict:
+    """照上線結果自動校正（docs/preregistration/live_calibration.md）：產生頁面機率時用的是當天的結果；
+    預測對帳記下的調整前（p_raw）、調整後（p）差距在規則允許的範圍內（沒有調兩次、沒有調錯種類）。"""
+    name = "照上線結果自動校正"
+    cal = load(CAL_FILE)
+    if not cal:
+        return result(name, NOTE, "還沒有自動校正的結果（等今晚的每日更新），頁面用模型原本的數字。")
+    kinds, applied = cal.get("kinds") or {}, cal.get("applied") or []
+    day, status, ex = st.get("as_of"), OK, []
+    if day and cal.get("as_of") != day:
+        status = NOTE
+        ex.append(f"自動校正是 {cal.get('as_of')} 的結果，頁面是 {day} 的資料（自動校正的步驟可能沒跑成，頁面用的是之前的結果）")
+    cap = (cal.get("cap_points") or 10) / 100
+    # 同一組會互相影響：轉向的線（第 5、20、30 天內插）、四種走勢（重新加總成 100%）
+    family = lambda k: "轉向" if "確認轉向" in k else "走勢" if "日走勢" in k else k  # noqa: E731
+    moved = {family(k) for k in applied}
+    cols = {r[1] for r in con.execute("PRAGMA table_info(prediction_log)")}
+    rows = con.execute("SELECT kind, id, p, p_raw FROM prediction_log WHERE date = ? AND p_raw IS NOT NULL", (day,)).fetchall() \
+        if day and "p_raw" in cols else []
+    bad = [f"{k} {i}：調整前 {pc(r)}、頁面 {pc(p)}" for k, i, p, r in rows
+           if abs(p - r) > (cap + SAME if family(k) in moved else 2 * SAME)]
+    if bad:
+        return result(name, BAD, f"預測對帳有 {len(bad)} 個數字調整得比規則允許的多（可能調了兩次，或調到不該調的種類）。", bad)
+    capped = [k for k in applied if kinds.get(k, {}).get("capped")]
+    if capped:
+        status = NOTE
+        ex += [f"{k}：偏差超過上限，只調到上限（50% 附近 {cal.get('cap_points')} 個百分點）；這麼大的偏差比較可能是資料或程式有問題，請看預測對帳"
+               for k in capped]
+    if applied:
+        msg = f"已調整 {len(applied)} 種：" + "；".join(f"{k}（{kinds[k]['text']}）" for k in applied) + "。"
+    else:
+        acc = [v for v in kinds.values() if v.get("status") == "accumulating"]
+        first = min((v["ready_by"] for v in acc if v.get("ready_by")), default=None)
+        calm = sum(v.get("status") in ("no_bias", "not_better") for v in kinds.values())
+        msg = (f"還沒有任何一種需要調整：{len(acc)} 種還在累積資料" + (f"（最快約 {first[:7]} 可以判斷）" if first else "")
+               + (f"、{calm} 種沒有明顯偏差" if calm else "") + "，頁面用模型原本的數字。")
+    if rows:
+        msg += f"今天記下 {len(rows)} 個調整前的數字，都在規則允許的範圍內。"
+    return result(name, status, msg, ex)
 
 
 def warrant_lights(st: dict, w: dict) -> dict:
@@ -518,7 +562,7 @@ def main() -> None:
         ext = dict(con.execute("SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'p_extreme_20' AND date = ? "
                                "ORDER BY model_version", (risk_date["stock"],)).fetchall())
         checks = [dates(st, cc, pt, w, risk_date, tpj), market(pt, mk), stock_up(st, pt), stock_beat(st, pt, w), stock_extreme(st, ext),
-                  ledger(con, st, cc, pt), warrant_lights(st, w), warrant_dashed(st, cc, w), warrant_coverage(st, w), light_history(con, st), turn_curve(st),
+                  ledger(con, st, cc, pt), calibration(con, st), warrant_lights(st, w), warrant_dashed(st, cc, w), warrant_coverage(st, w), light_history(con, st), turn_curve(st),
                   linked(st, cc, pt, tpj), ranges(st, cc, pt, w)]
     finally:
         con.close()

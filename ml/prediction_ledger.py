@@ -10,6 +10,8 @@
   （原本用不含息的收盤價比含息的加權指數，除息的股票會被算成跑輸，除息旺季會低估命中率。）
 由 ml/paper_trade.py 呼叫。
 頁面上每檔股票的轉折、上漲（線圖比對）與四種走勢的機會，由 ml/stock_turning.py 記錄並自己對帳（SELF_RESOLVED）。
+p 是頁面上的數字；照上線結果自動校正過的種類（ml/live_calibration.py，2026-12-04 的資料起），模型原本的數字另外記在 p_raw
+（NULL = 和 p 相同）。自動校正用 p_raw 和結果算。
 """
 
 from __future__ import annotations
@@ -29,33 +31,48 @@ CREATE TABLE IF NOT EXISTS prediction_log (
     base     REAL,               -- 平常的比例（比較用）
     outcome  REAL,               -- 1 = 發生、0 = 沒發生；未到期為 NULL
     resolved TEXT,               -- 對帳日
+    p_raw    REAL,               -- 模型原本的數字（自動校正之前；NULL = 和 p 相同）
     PRIMARY KEY (date, kind, id)
 ) WITHOUT ROWID;
 """
+INSERT = "INSERT OR IGNORE INTO prediction_log (date, kind, id, horizon, p, base, p_raw) VALUES (?,?,?,?,?,?,?)"
+
+
+def ensure(con) -> None:
+    """建表；2026-12-04 以前建的表補上 p_raw 欄。"""
+    con.executescript(SCHEMA)
+    if "p_raw" not in {r[1] for r in con.execute("PRAGMA table_info(prediction_log)")}:
+        con.execute("ALTER TABLE prediction_log ADD COLUMN p_raw REAL")
+
+
+def _pad(rows: list[tuple]) -> list[tuple]:
+    """(date, kind, id, horizon, p, base[, p_raw])：沒有 p_raw 的補 NULL。"""
+    return [tuple(r) + (None,) * (7 - len(r)) for r in rows]
 
 
 def record(con, d: dict) -> int:
     rows = rows_for(d)
     if not rows:
         return 0
-    con.executescript(SCHEMA)
-    con.executemany("INSERT OR IGNORE INTO prediction_log (date, kind, id, horizon, p, base) VALUES (?,?,?,?,?,?)", rows)
+    ensure(con)
+    con.executemany(INSERT, _pad(rows))
     con.commit()
     return len(rows)
 
 
 def rows_for(d: dict) -> list[tuple]:
-    """當天方向機率（data/paper_trading.json 的 direction）要記的列 (date, kind, id, horizon, p, base)；
-    ml/consistency_check.py 也用它確認對帳記的就是頁面上的數字。"""
+    """當天方向機率（data/paper_trading.json 的 direction）要記的列 (date, kind, id, horizon, p, base, p_raw)；
+    p_raw 是自動校正之前的數字（沒有校正時 None）。ml/consistency_check.py 也用它確認對帳記的就是頁面上的數字。"""
     if not d:
         return []
     ds, rows = d["date"], []
     for h, m in (d.get("market") or {}).items():
-        rows.append((ds, f"大盤 {h} 日上漲", "TAIEX", int(h), float(m["up"]), m.get("base")))
+        rows.append((ds, f"大盤 {h} 日上漲", "TAIEX", int(h), float(m["up"]), m.get("base"), m.get("up_raw")))
     if d.get("big_up"):
-        rows.append((ds, "大盤 10 日大漲 > 3%", "TAIEX", 10, float(d["big_up"]["p"]), d["big_up"].get("base")))
+        rows.append((ds, "大盤 10 日大漲 > 3%", "TAIEX", 10, float(d["big_up"]["p"]), d["big_up"].get("base"), d["big_up"].get("p_raw")))
     if d.get("big_down"):
-        rows.append((ds, "大盤 10 日大跌 < −5%", "TAIEX", 10, float(d["big_down"]["p"]), d["big_down"].get("base")))
+        rows.append((ds, "大盤 10 日大跌 < −5%", "TAIEX", 10, float(d["big_down"]["p"]), d["big_down"].get("base"),
+                     d["big_down"].get("p_raw")))
     st = d.get("stocks") or {}
     h = int(st.get("horizon") or 0)
     rel = st.get("relative_name") or "跑贏大盤"
@@ -71,10 +88,11 @@ def rows_for(d: dict) -> list[tuple]:
                         rows.append((ds, f"個股 {hh} 日跑贏加權指數（方向型名單）", it["stock_id"], int(hh), float(b), base))
     if h > 0:  # 全部股票（約 72 檔）的機率：檢查模型在整個選股範圍是否準，不只名單上的前後 10 檔
         for it in st.get("model_all", []):
-            rows.append((ds, f"個股{rel}（全部股票）", it["stock_id"], h, float(it["p"]), st.get("base_beat")))
+            rows.append((ds, f"個股{rel}（全部股票）", it["stock_id"], h, float(it["p"]), st.get("base_beat"), it.get("p_raw")))
             for hh, base in (st.get("short_base") or {}).items():
                 if it.get(f"p{hh}") is not None:
-                    rows.append((ds, f"個股 {hh} 日跑贏加權指數（全部股票）", it["stock_id"], int(hh), float(it[f"p{hh}"]), base))
+                    rows.append((ds, f"個股 {hh} 日跑贏加權指數（全部股票）", it["stock_id"], int(hh), float(it[f"p{hh}"]), base,
+                                 it.get(f"p{hh}_raw")))
     if h > 0:
         for side in ("long", "short"):
             for it in st.get(side, []):
@@ -86,9 +104,9 @@ def rows_for(d: dict) -> list[tuple]:
 
 
 def record_rows(con, rows: list[tuple]) -> int:
-    """直接記錄 (date, kind, id, horizon, p, base)；例如拐點燈號的預警機率。"""
-    con.executescript(SCHEMA)
-    con.executemany("INSERT OR IGNORE INTO prediction_log (date, kind, id, horizon, p, base) VALUES (?,?,?,?,?,?)", rows)
+    """直接記錄 (date, kind, id, horizon, p, base[, p_raw])；例如拐點燈號的預警機率。"""
+    ensure(con)
+    con.executemany(INSERT, _pad(rows))
     con.commit()
     return len(rows)
 
@@ -145,7 +163,7 @@ def due_index(kind_id: str, i: int, horizon: int) -> int:
 
 def resolve(con, raw: pd.DataFrame) -> int:
     """到期的預測補上結果（定義見檔案開頭）。交易日曆用加權指數的日 K。"""
-    con.executescript(SCHEMA)
+    ensure(con)
     open_ = pd.read_sql("SELECT date, kind, id, horizon FROM prediction_log WHERE outcome IS NULL", con)
     open_ = open_[~open_["kind"].str.contains("|".join(SELF_RESOLVED))]
     if open_.empty:
@@ -210,15 +228,25 @@ def resolve(con, raw: pd.DataFrame) -> int:
 
 
 def summary(con) -> dict:
-    """每種預測：已對帳筆數、平均預測、實際比例、Brier（模型 vs 平常比例）、5 組校準（滿 50 筆）。"""
-    con.executescript(SCHEMA)
+    """每種預測：已對帳筆數、平均預測、實際比例、Brier（模型 vs 平常比例）、5 組校準（滿 50 筆），
+    和自動校正的狀態（ml/live_calibration.py 當天的結果；名單類不另外校正，沒有這一項）。"""
+    import live_calibration as lc
+
+    ensure(con)
     t = pd.read_sql("SELECT * FROM prediction_log", con)
     if t.empty:
         return {}
-    out = {"since": t["date"].min(), "kinds": []}
+    cal = lc.status()
+    ck = cal.get("kinds") or {}
+    out = {"since": t["date"].min(), "kinds": [],
+           "calibration": {"as_of": cal.get("as_of"), "rule": cal.get("rule"), "min_blocks": cal.get("min_blocks"),
+                           "cap_points": cal.get("cap_points"), "applied": cal.get("applied") or []} if cal else None}
+    keep = ("status", "text", "applied", "shift_points", "capped", "blocks", "need_blocks", "ready_by")
     for kind, g in t.groupby("kind", sort=False):
         d = g.dropna(subset=["outcome"])
         item = {"kind": kind, "pending": int(g["outcome"].isna().sum()), "resolved": int(len(d))}
+        if kind in ck:
+            item["calibration"] = {k: ck[kind][k] for k in keep if k in ck[kind]}
         if len(d):
             p, y = d["p"].to_numpy(), d["outcome"].to_numpy()
             item.update({"mean_p": float(p.mean()), "actual": float(y.mean()), "brier": float(np.mean((p - y) ** 2))})

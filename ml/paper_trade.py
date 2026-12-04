@@ -540,7 +540,10 @@ SAME_BASIS_FILE = Path("data/same_basis.json")
 
 
 def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
-    """操作建議頁的方向機率：大盤（最佳模型的上漲機率、風險模型的大漲機率）與個股（C4 前 10／後 10，附歷史命中率）。"""
+    """操作建議頁的方向機率：大盤（最佳模型的上漲機率、風險模型的大漲機率）與個股（C4 前 10／後 10，附歷史命中率）。
+    照上線結果自動校正（ml/live_calibration.py）：有調整的日子，調整前的數字存在 up_raw／p_raw（預測對帳記成 p_raw）。"""
+    import live_calibration as lc
+    cal = lc.load()
     out = {"date": ds}
     if DIRECTION_FILE.exists():
         d = json.loads(DIRECTION_FILE.read_text())
@@ -553,8 +556,10 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
             # 依預測進出場（台指期）的歷史可行機率：全期與 2023 起的最小、最大
             fv = [x["可行機率"] for per in ("合計", "2023 起") for k, x in feas.get(h, {}).get(BEST_MARKET_MODEL, {}).get(per, {}).get("交易", {}).items()
                   if "台指期" in k]
-            market[h] = {"date": v.get("資料日期"), "model": BEST_MARKET_MODEL, "up": float(m["上漲機率"]), "base": v.get("歷史上漲比例"),
-                         "feasibility": [float(min(fv)), float(max(fv))] if fv else [float(m["依預測進出場的可行機率"])] * 2}
+            up = float(m["上漲機率"])
+            market[h] = {"date": v.get("資料日期"), "model": BEST_MARKET_MODEL, "up": cal.adjust(f"大盤 {h} 日上漲", up), "base": v.get("歷史上漲比例"),
+                         "feasibility": [float(min(fv)), float(max(fv))] if fv else [float(m["依預測進出場的可行機率"])] * 2,
+                         **({"up_raw": up} if cal.active else {})}
         out["market"] = market
     # 已驗證的大盤 10 日大漲（> +3%）機率：風險模型（每日 risk_predictions）
     row = con.execute("SELECT date, value FROM risk_predictions WHERE scope = 'market' AND metric = 'p_up3_10' "
@@ -563,7 +568,8 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
     if row:
         rf = json.loads(RISK_FEASIBILITY_FILE.read_text()) if RISK_FEASIBILITY_FILE.exists() else {}
         f = next((v["可行機率"] for k, v in rf.items() if k.startswith("大盤 10 日大漲")), None)
-        out["big_up"] = {"date": row[0], "p": float(row[1]), "base": BIG_UP_BASE, "feasibility": f}
+        out["big_up"] = {"date": row[0], "p": cal.adjust("大盤 10 日大漲 > 3%", float(row[1])), "base": BIG_UP_BASE, "feasibility": f,
+                         **({"p_raw": float(row[1])} if cal.active else {})}
     # 大跌 < −5%：ml/big_down.py 的模型（事先設定 docs/preregistration/big_down_model.md；檢驗通過才顯示）
     if BIG_DOWN_MODEL.exists():
         bd = json.loads(BIG_DOWN_MODEL.read_text())
@@ -573,7 +579,8 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
             X = mkt[mdl["features"]].ffill().iloc[-1]
             z = (X.fillna(pd.Series(mdl["mean"], index=mdl["features"])) - np.array(mdl["mean"])) / np.array(mdl["std"])
             p = 1 / (1 + np.exp(-(float(z @ np.array(mdl["coef"])) + mdl["intercept"])))
-            out["big_down"] = {"date": str(mkt.index[-1].date()), "p": float(p), "base": bd["大跌比例"],
+            out["big_down"] = {"date": str(mkt.index[-1].date()), "p": cal.adjust("大盤 10 日大跌 < −5%", float(p)), "base": bd["大跌比例"],
+                               **({"p_raw": float(p)} if cal.active else {}),
                                "feasibility": bd["vs 歷史頻率"]["可行機率"], "feasibility_alt": bd["vs 固定 5%"]["可行機率"],
                                "calib_max": max(b[0] for b in bd["校準"]), "calib_max_actual": max(bd["校準"])[1]}
     # 個股：C4 的選股（營收年增＋外資持股變化），機率 = 2015–2022 同名次的歷史命中率（ml/c4_check.py）
@@ -621,22 +628,27 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
                 out["stocks"]["method"] = "model"
             # 個股方向型名單：整個選股範圍（不限股票期貨名單）中跑贏大盤機率最高／最低的 10 檔，附預期超額報酬（2023 起同機率組的平均）
             bins = chk["相對（跑贏大盤）"].get("超額報酬依機率分組", [])
+            # 分組是照模型原本的機率分的：自動校正過的用調整前的數字查
             excess = lambda p: next((b[2] for b in bins if p <= b[1]), bins[-1][2] if bins else None)  # noqa: E731
             excess_se = lambda p: next((b[3] for b in bins if p <= b[1] and len(b) > 3), None)  # noqa: E731
+            praw = lambda r: r.p_rel_raw if cal.active else r.p_rel  # noqa: E731
             probs = probs.sort_values("p_rel")
             mk_item = lambda r, flip: {"stock_id": r.stock_id, "p": float(1 - r.p_rel if flip else r.p_rel), "p_up": float(r.p_up),  # noqa: E731
-                                       "excess": excess(r.p_rel),
+                                       "excess": excess(praw(r)),
                                        **{f"p{h}": float(1 - getattr(r, f"p{h}") if flip else getattr(r, f"p{h}")) for h in dm.get("horizons", {})}}
             out["stocks"]["model_long"] = [mk_item(r, False) for r in probs.tail(fs.N_SIDE)[::-1].itertuples()]
             out["stocks"]["model_short"] = [mk_item(r, True) for r in probs.head(fs.N_SIDE).itertuples()]
             out["stocks"]["model_pool"] = int(len(probs))
             # 預測對帳用：全部股票的跑贏加權指數機率（不只名單上的前後 10 檔；docs/preregistration/live_review.md 的補充）
             out["stocks"]["model_all"] = [{"stock_id": r.stock_id, "p": float(r.p_rel),
-                                           **{f"p{h}": float(getattr(r, f"p{h}")) for h in dm.get("horizons", {})}}
+                                           **{f"p{h}": float(getattr(r, f"p{h}")) for h in dm.get("horizons", {})},
+                                           **({"p_raw": float(r.p_rel_raw),
+                                               **{f"p{h}_raw": float(getattr(r, f"p{h}_raw")) for h in dm.get("horizons", {})}}
+                                              if cal.active else {})}
                                           for r in probs.itertuples()]
             # 給 ml/warrants.py 的方向型權證名單用：整個範圍每檔的機率
             STOCK_DIR_TODAY.write_text(json.dumps({"date": ds, "base_beat": out["stocks"]["base_beat"], "stocks": {
-                r.stock_id: {"p_rel": float(r.p_rel), "p_up": float(r.p_up), "excess": excess(r.p_rel), "excess_se": excess_se(r.p_rel)}
+                r.stock_id: {"p_rel": float(r.p_rel), "p_up": float(r.p_up), "excess": excess(praw(r)), "excess_se": excess_se(praw(r))}
                 for r in probs.itertuples()}},
                 ensure_ascii=False, indent=1))
     return out
@@ -653,6 +665,16 @@ def direction_probs(con, frame: pd.DataFrame, ds: str, dm: dict) -> pd.DataFrame
                         "p_up": dmod.predict(spec(dm["上線模型"]["absolute"]), x=y)})
     for h, m in dm.get("horizons", {}).items():
         out[f"p{h}"] = dmod.predict(m, x=y)
+    # 照上線結果自動校正（ml/live_calibration.py）：跑贏的機會（一個月、5／10 日）；調整前的存在 *_raw（有調整的日子才有）。
+    # 上漲機率（p_up）頁面不顯示，不調整
+    import live_calibration as lc
+    cal = lc.load()
+    if cal.active:
+        out["p_rel_raw"] = out["p_rel"]
+        out["p_rel"] = [cal.adjust(lc.beat_kind(dm.get("relative_name")), v) for v in out["p_rel_raw"]]
+        for h in dm.get("horizons", {}):
+            out[f"p{h}_raw"] = out[f"p{h}"]
+            out[f"p{h}"] = [cal.adjust(lc.beat_kind(None, h), v) for v in out[f"p{h}_raw"]]
     return out
 
 

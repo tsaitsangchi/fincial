@@ -406,6 +406,13 @@ def main() -> None:
     upw = warn_ok[up_name] and today["轉多預警"] >= 2 * live["轉多預警"]["base"]
     base_state = int(rules[chosen].iloc[-1])
     light = ("綠燈" if not dn else "黃燈") if base_state == 1 else ("紅燈" if not upw else "藍燈")
+    # 上線後自動校正（docs/preregistration/live_calibration.md）：燈號的預警門檻照原本的數字判斷（上面的 dn、upw，
+    # 規則是用原本的數字驗證的）；頁面和預測對帳的兩個機會用調整後的，調整前的存在 today_raw（有調整的日子才有）
+    import live_calibration as lc
+    cal = lc.load()
+    warn_raw = {k: today[k] for k in ("轉空預警", "轉多預警")}
+    today["轉空預警"] = cal.adjust("大盤 20 日內跌 ≥ 8%", today["轉空預警"])
+    today["轉多預警"] = cal.adjust("大盤 20 日內漲 ≥ 8%", today["轉多預警"])
     sw = final.diff().fillna(0)
     switches = [{"date": str(dt.date()), "to": int(final[dt]), "close": float(c[dt])} for dt in final.index[sw != 0][-8:]]
     last20 = pts20[-1]
@@ -457,7 +464,8 @@ def main() -> None:
         "as_of": str(last.date()),
         "light": light, "state": state_today, "base_state": base_state, "rule": chosen, "bias_module": bool(use_bias),
         "holding": {1: "0050", -1: "00632R", 0: "空手（乖離模組等待中）"}[state_today],
-        "today": today, "bases": {k: live[k]["base"] for k in live}, "warn_ok": warn_ok, "rule_states": rule_states,
+        "today": today, **({"today_raw": warn_raw} if cal.active else {}),
+        "bases": {k: live[k]["base"] for k in live}, "warn_ok": warn_ok, "rule_states": rule_states,
         "flags": flags_today, "z20": float(d["z20"].iloc[-1]), "sig_daily": float(d["sig"].iloc[-1]),
         "reasonable_move": {"1 日": float(d["sig"].iloc[-1] * c.iloc[-1]), "5 日": float(d["sig"].iloc[-1] * np.sqrt(5) * c.iloc[-1]),
                             "20 日": float(d["sig"].iloc[-1] * np.sqrt(20) * c.iloc[-1])},
@@ -471,8 +479,9 @@ def main() -> None:
     # 預測對帳：記錄今天的兩個預警機率（20 個交易日後對答案）
     import prediction_ledger as pl
     wcon = sqlite3.connect(s1.DB, timeout=120)
-    pl.record_rows(wcon, [(str(last.date()), "大盤 20 日內跌 ≥ 8%", "TAIEX", 20, today["轉空預警"], live["轉空預警"]["base"]),
-                          (str(last.date()), "大盤 20 日內漲 ≥ 8%", "TAIEX", 20, today["轉多預警"], live["轉多預警"]["base"])])
+    raw_of = lambda k: warn_raw[k] if cal.active else None  # noqa: E731  自動校正之前的數字
+    pl.record_rows(wcon, [(str(last.date()), "大盤 20 日內跌 ≥ 8%", "TAIEX", 20, today["轉空預警"], live["轉空預警"]["base"], raw_of("轉空預警")),
+                          (str(last.date()), "大盤 20 日內漲 ≥ 8%", "TAIEX", 20, today["轉多預警"], live["轉多預警"]["base"], raw_of("轉多預警"))])
     # 實際結果檢討：記下今天的燈號與持有（docs/preregistration/live_review.md）
     pl.record_lights(wcon, [(str(last.date()), "TAIEX", light, state_today, out["holding"])])
     wcon.close()

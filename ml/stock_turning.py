@@ -20,6 +20,7 @@ from sklearn.linear_model import LogisticRegression
 
 sys.path.insert(0, "ml")
 import futures_strategies as fs  # noqa: E402
+import live_calibration as lc  # noqa: E402
 import prediction_ledger as pl  # noqa: E402
 import stock_model as s1  # noqa: E402
 import stock_turning_check as stc  # noqa: E402
@@ -78,6 +79,32 @@ SCEN_H, HALF = 30, 15
 
 def kind_scen(name: str) -> str:
     return f"個股 30 日走勢：{name}（線圖比對，全部股票）"
+
+
+def live_calibrate(cal, x: dict, chart: dict | None) -> None:
+    """照上線結果自動校正（docs/preregistration/live_calibration.md）：範圍和預測對帳記的相同（chart_rows：有形狀比對、
+    不是「僅供參考」的股票）。調整前的數字存在 prob["live_raw"]，四種走勢存在每一種的 p_raw；有調整的日子才有。
+    有「接下來 30 天每一天」那條線的股票，一週、一個月、30 天的機會取調整後那條線的那一天（色塊和數字一致）。"""
+    p = x["prob"]
+    if not cal.active or p.get("turn_shape") is None or p.get("turn_label") == "僅供參考":
+        return
+    p["live_raw"] = {k: p.get(k) for k in ("turn", "turn5", "turn10", "turn30", "up", "up30")}
+    new = cal.curve(p["turn_curve"], {5: lc.TURN5, 20: lc.TURN20, 30: lc.TURN30}) if p.get("turn_curve") else None
+    if new:
+        p["turn_curve"] = [round(v, 4) for v in new]
+        p.update({"turn": new[19], "turn10": new[9], "turn30": new[29]})
+        if p.get("turn5") is not None:
+            p["turn5"] = new[4]
+    else:
+        p["turn"] = cal.adjust(lc.TURN20, p["turn"])
+        p["turn5"] = cal.adjust(lc.TURN5, p.get("turn5"))
+    p["up"] = cal.adjust(lc.UP20, p.get("up"))
+    p["up30"] = cal.adjust(lc.UP30, p.get("up30"))
+    sc = (chart or {}).get("scenarios") or []
+    if sc:
+        new = cal.renorm([s["p"] for s in sc], [kind_scen(s["name"]) for s in sc])
+        for s, v in zip(sc, new or []):
+            s["p_raw"], s["p"] = s["p"], v
 
 
 def pair_gap(sid: str, base: str, h: int = H) -> float:
@@ -261,6 +288,7 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
     curve_label = (t30c.get("30", {}).get("候選", {}).get("B", {}).get("判定")
                    if wb and all(t30c.get(h, {}).get("採用") == "B" for h in ("10", "30")) else None)
     ks = np.arange(1, CURVE_DAYS + 1)
+    cal = lc.load()  # 上線後自動校正（docs/preregistration/live_calibration.md）
     if shaped:
         ps, ups, nearest = sa.predict([x["shape"] for x in shaped])
         y5 = sa.library()[3]["y5"]  # 每個例子 5 個交易日內有沒有確認轉向
@@ -306,6 +334,7 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
                 raw30 = float((f30 > 0).mean())
                 x["prob"].update({"up30": float(np.interp(raw30, curve30["x"], curve30["y"])), "up30_raw": raw30,
                                   "up30_label": ud30.get("判定", "僅供參考") if x["prob"]["turn_label"] != "僅供參考" else "僅供參考"})
+            live_calibrate(cal, x, charts.get(x["stock_id"]))
     # 灰色範圍：檢驗通過時（ml/chart_band_check.py），用風險模型預測波動的股票改用風險模型的範圍（有歷史驗證）；
     # 自選清單的 ETF 沒有風險模型，維持 200 種模擬走法（僅供參考）。使用者 2026-12-03 選擇，代價是範圍上下對稱、不猜方向
     band_ok = (json.loads(BAND_CHECK.read_text()).get("判定") if BAND_CHECK.exists() else None) == "有歷史驗證"
@@ -518,7 +547,7 @@ def light_history(allx: pd.DataFrame, labeled: pd.DataFrame, stocks: list[dict],
 
 
 def chart_rows(day: str, stocks: list[dict], charts: dict) -> list[tuple]:
-    """預測對帳的列 (date, kind, id, horizon, p, base)：頁面上每檔股票的轉折、上漲與四種走勢的機會
+    """預測對帳的列 (date, kind, id, horizon, p, base, p_raw)：頁面上每檔股票的轉折、上漲與四種走勢的機會
     （docs/preregistration/live_review.md 2026-12-03 補充）。只記選股範圍裡、用風險模型預測漲跌幅度的股票（和檢驗的範圍相同）；
     自選清單的 ETF 只供參考，不記。平常的比例取各自檢驗的基準。"""
     tc = json.loads(TURN_CHECK.read_text()).get("stock", {}).get("turn", {}) if TURN_CHECK.exists() else {}
@@ -535,17 +564,18 @@ def chart_rows(day: str, stocks: list[dict], charts: dict) -> list[tuple]:
         if p.get("turn_shape") is None or p.get("turn_label") == "僅供參考":
             continue
         sid = x["stock_id"]
-        rows.append((day, KIND_TURN, sid, H, float(p["turn"]), tc.get("平常比例（2012–2015）")))
+        lr = p.get("live_raw") or {}  # 自動校正之前的數字（有調整的日子才有；預測對帳記成 p_raw）
+        rows.append((day, KIND_TURN, sid, H, float(p["turn"]), tc.get("平常比例（2012–2015）"), lr.get("turn")))
         if p.get("turn5") is not None and str(p.get("turn5_label", "")).startswith("有歷史驗證") and day >= TURN5_FROM:
-            rows.append((day, KIND_TURN5, sid, H5, float(p["turn5"]), wc.get("平常比例（2012–2015）")))
+            rows.append((day, KIND_TURN5, sid, H5, float(p["turn5"]), wc.get("平常比例（2012–2015）"), lr.get("turn5")))
         if p.get("turn30") is not None and str(p.get("turn30_label", "")).startswith("有歷史驗證") and day >= TURN30_FROM:
-            rows.append((day, KIND_TURN30, sid, CURVE_DAYS, float(p["turn30"]), base30))
+            rows.append((day, KIND_TURN30, sid, CURVE_DAYS, float(p["turn30"]), base30, lr.get("turn30")))
         if p.get("up_raw") is not None:
-            rows.append((day, KIND_UP, sid, H, float(p["up"]), ud.get("平常上漲比例（2016–2020）")))
+            rows.append((day, KIND_UP, sid, H, float(p["up"]), ud.get("平常上漲比例（2016–2020）"), lr.get("up")))
         if p.get("up30_raw") is not None:  # 30 天上漲（2026-12-03 起）
-            rows.append((day, KIND_UP30, sid, H30, float(p["up30"]), ud30.get("平常上漲比例（2016–2020）")))
+            rows.append((day, KIND_UP30, sid, H30, float(p["up30"]), ud30.get("平常上漲比例（2016–2020）"), lr.get("up30")))
         for s in (charts.get(sid) or {}).get("scenarios", []):
-            rows.append((day, kind_scen(s["name"]), sid, SCEN_H, float(s["p"]), sb.get(s["name"])))
+            rows.append((day, kind_scen(s["name"]), sid, SCEN_H, float(s["p"]), sb.get(s["name"]), s.get("p_raw")))
     return rows
 
 
