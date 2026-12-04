@@ -139,8 +139,9 @@ def stock_beat(st: dict, pt: dict, w: dict) -> dict:
     if s.get("method") == "model":  # 股票期貨名單的機率也改用模型時
         for side, label, f in (("long", "操作建議（做多）", False), ("short", "操作建議（做空，跑輸的機會）", True)):
             pairs += [(label, it["stock_id"], it["p"], flip(beat.get(it["stock_id"]), f)) for it in s.get(side, [])]
-    for c in (w.get("directional") or {}).get("top", []):
-        pairs.append((f"權證（{c['side']}）", c["stock_id"], c["p_dir"], flip(beat.get(c["stock_id"]), c["side"] != "看多")))
+    for c in (w.get("directional") or {}).get("top", []):  # 2026-12-04 起方向型權證照虛線挑，沒有方向模型的機會
+        if c.get("p_dir") is not None:
+            pairs.append((f"權證（{c['side']}）", c["stock_id"], c["p_dir"], flip(beat.get(c["stock_id"]), c["side"] != "看多")))
     both = [x for x in pairs if x[3] is not None]
     if not both:
         return result(name, NOTE, "沒有可以比較的數字，沒有檢查。")
@@ -205,6 +206,45 @@ def warrant_lights(st: dict, w: dict) -> dict:
     if bad:
         return result(name, BAD, "權證名單有和燈號方向相反的股票。", bad)
     return result(name, OK, f"權證名單 {len(top)} 檔：看多的都是上漲趨勢（綠、黃燈），看空的都是下跌趨勢（紅、藍燈）。")
+
+
+def warrant_dashed(st: dict, cc: dict, w: dict) -> dict:
+    """方向型權證的挑法（使用者 2026-12-04 要求）：上漲趨勢的股票裡紅色虛線第 15 天漲最多、
+    下跌趨勢的股票裡綠色虛線第 15 天跌最多，各前 10 檔；沒有符合條件權證、或最好的一檔可行機率不到 50%（不建議）的跳過。
+    操作建議的做多、做空名單直接用這份（同一天使用者要求兩邊個股一致），所以頁面上兩邊一定相同。
+    這裡照比較圖的虛線和個股燈號另外排一次，應該完全相同。"""
+    name = "方向型權證和做多、做空名單的挑法"
+    dd = w.get("directional") or {}
+    if dd.get("rule") != "虛線":
+        return result(name, NOTE, "權證資料還是舊的挑法（等今晚的每日更新），沒有檢查。")
+    if dd.get("chart_as_of") != cc.get("as_of"):
+        return result(name, BAD, f"權證用的虛線是 {dd.get('chart_as_of')} 的，線圖比對是 {cc.get('as_of')} 的。")
+    days = dd.get("dash_days") or 15
+    state = {x["stock_id"]: x.get("state") for x in all_stocks(st)}
+    stocks = cc.get("stocks") or {}
+
+    def move(sid: str, up: bool) -> float | None:  # 和頁面的 ownChg 相同
+        c = stocks.get(sid) or {}
+        close = c.get("close") or []
+        o = next((x for x in c.get("own") or [] if x.get("up") is up), None)
+        f = (o or {}).get("fwd") or []
+        return f[days - 1] / close[-1] - 1 if close and close[-1] and len(f) >= days and f[days - 1] is not None else None
+
+    each = dd.get("each") or {}
+    floor = dd.get("min_feasibility") or 0.0  # 每檔那一邊最好的一檔（each 依可行機率排）不到這個就跳過
+    bad = []
+    for up, side, key in ((True, "看多", "calls"), (False, "看空", "puts")):
+        ok = [sid for sid, e in each.items() if e.get(key) and e[key][0]["feasibility"] >= floor and move(sid, up) is not None
+              and (not dd.get("light_rule") or (state.get(sid) is not None and (state[sid] > 0) == up))]
+        want = sorted(ok, key=lambda sid: ((-1 if up else 1) * move(sid, up), sid))[:10]
+        got = [c["stock_id"] for c in dd.get("top") or [] if c["side"] == side]
+        if got != want:
+            bad.append(f"{side}：權證名單 {'、'.join(got) or '沒有'}；照虛線和燈號應該是 {'、'.join(want) or '沒有'}")
+    if bad:
+        return result(name, BAD, "方向型權證的股票和照虛線、燈號重排的不同。", bad)
+    n = len(dd.get("top") or [])
+    return result(name, OK, f"方向型權證 {n} 檔和照虛線第 {days} 天、燈號重排的完全相同（沒有符合條件權證、或不建議的股票跳過；"
+                            "操作建議的做多、做空直接用這份名單）。")
 
 
 def warrant_coverage(st: dict, w: dict) -> dict:
@@ -457,6 +497,8 @@ def ranges(st: dict, cc: dict, pt: dict, w: dict) -> dict:
     for c in (w.get("directional") or {}).get("top", []):
         chk(f"權證 {c['stock_id']} 方向", c.get("p_dir"))
         chk(f"權證 {c['stock_id']} 上漲", c.get("p_up"))
+        chk(f"權證 {c['stock_id']} 可行機率", c.get("feasibility"))
+        chk(f"權證 {c['stock_id']} 賺錢的機會", c.get("p_win"))
     if not n:
         return result(name, NOTE, "沒有資料，沒有檢查。")
     if bad:
@@ -476,7 +518,7 @@ def main() -> None:
         ext = dict(con.execute("SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'p_extreme_20' AND date = ? "
                                "ORDER BY model_version", (risk_date["stock"],)).fetchall())
         checks = [dates(st, cc, pt, w, risk_date, tpj), market(pt, mk), stock_up(st, pt), stock_beat(st, pt, w), stock_extreme(st, ext),
-                  ledger(con, st, cc, pt), warrant_lights(st, w), warrant_coverage(st, w), light_history(con, st), turn_curve(st),
+                  ledger(con, st, cc, pt), warrant_lights(st, w), warrant_dashed(st, cc, w), warrant_coverage(st, w), light_history(con, st), turn_curve(st),
                   linked(st, cc, pt, tpj), ranges(st, cc, pt, w)]
     finally:
         con.close()

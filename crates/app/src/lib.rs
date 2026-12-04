@@ -35,7 +35,7 @@ pub fn last_close(store: &fincial_storage::SqliteStorage, stock_id: &str, on_or_
 pub use advice::{ADVICE_FILE, AdviceReport, advice};
 pub use health::{Health, STATUS_FILE, health, missed_daily};
 pub use turning::{CHART_COMPARE_FILE, LIVE_REVIEW_FILE, STOCK_TURNING_FILE, TURNING_FILE, turning};
-pub use warrants::{WARRANT_LIST_FILE, WARRANTS_FILE, warrant_list, warrants};
+pub use warrants::{WARRANT_LIST_FILE, WARRANTS_FILE, warrant_list, warrant_list_in, warrants};
 pub use decision::{DecisionReport, decision_report};
-pub use evaluate::{VersionEvaluation, evaluate};
+pub use evaluate::{VersionEvaluation, evaluate, evaluate_db};
 pub use risk::{RiskReport, latest_risk, risk_report};

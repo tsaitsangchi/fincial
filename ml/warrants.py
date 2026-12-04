@@ -5,9 +5,10 @@
 - 報價：mis.twse.com.tw（最佳一檔買價／賣價；每次最多 50 檔，每次間隔 2 秒）
 
 機率怎麼算（權證沒有免費的歷史報價，無法直接回測，所以是模型推算）
-- 標的未來 20 個交易日的漲跌：歷史上風險模型預測波動與標的目前預測波動相近（±5 個百分點）的所有個股日（2015 起，walk-forward），
-  之後 20 個交易日的含息報酬；平均報酬調成 0（不押方向，只看波動）。風險模型的波動預測可行機率 100%（docs/FEASIBILITY.md）。
-- 權證價值：Black-Scholes；買在目前賣價，20 個交易日後賣在「依目前買價反推的隱含波動率」算出的價格（發行商隱含波動率不變的假設）。
+- 標的未來 H（15）個交易日的漲跌：歷史上風險模型預測波動與標的目前預測波動相近（±5 個百分點）的所有個股日（2015 起，walk-forward），
+  之後 H 個交易日的含息報酬；平均報酬調成 0（不押方向，只看波動）。風險模型的波動預測可行機率 100%（docs/FEASIBILITY.md）。
+- 權證價值：Black-Scholes；買在目前賣價，H 個交易日後賣在「依目前買價反推的隱含波動率」算出的價格（發行商隱含波動率不變的假設）。
+- 持有天數：2026-12-04 起 15 個交易日（使用者要求，原本 20）；之前記下的紙上交易照各自記下的天數結算。
 - 成本：不計手續費；扣賣出交易稅 0.1%，並以賣價買進、買價賣出。
 - 獲利機率 = 單次交易賺錢的比例；平均報酬 = 每次的平均；可行機率 = 依月份分組 bootstrap 的 P(平均報酬 > 0)。
 
@@ -16,6 +17,8 @@
 標的：照官方給的股票代號對（上市看證交所每日收盤行情，上櫃看櫃買中心的權證發行資料），沒有代號的才用名稱。
 每檔股票（選股範圍內和比較圖上的）還在交易的全部權證、第一個不符合的條件，寫入 data/warrants_by_stock.json（使用者 2026-12-03 要求）。
 組合：同一標的的認購＋認售（跨式／勒式，張數比讓 Delta 中性：股價小幅變動時兩邊盈虧互抵）；每檔標的取最好的一組，依可行機率、再依平均報酬排序，取前 10。
+方向型（2026-12-04 起，使用者要求）：和操作建議的做多、做空名單同樣的挑法——上漲趨勢的股票裡紅色虛線第 15 天漲最多的買認購、
+下跌趨勢的股票裡綠色虛線第 15 天跌最多的買認售，各前 10 檔；見 directional()。
 
 用法：ml/.venv/bin/python ml/warrants.py
 """
@@ -28,6 +31,7 @@ import sqlite3
 import sys
 import time
 import urllib.request
+import zlib
 from datetime import date
 from pathlib import Path
 
@@ -46,7 +50,9 @@ OUT = Path("data/warrants_top.json")
 BASIC = {"tse": "https://openapi.twse.com.tw/v1/opendata/t187ap37_L", "otc": "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap37_O"}
 MIS = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?json=1&delay=0&ex_ch="
 UA = {"User-Agent": "fincial/0.1"}
-H = 20  # 持有交易日數（與風險模型的預測期間相同）
+# 持有交易日數：使用者 2026-12-04 要求從 20 改成 15（和方向型名單看的虛線第 15 天相同）。
+# 紙上交易每筆記下自己的天數（hold_days），之前用 20 天進場的照 20 天結算
+H = 15
 R = 0.015
 # 不計手續費（使用者決定：方向對比較重要，手續費依券商折扣而定）；仍扣賣出交易稅，並以賣價買進、買價賣出（買賣價差）
 FEE, TAX = 0.0, 0.001
@@ -348,6 +354,17 @@ CREATE TABLE IF NOT EXISTS warrant_paper (
 SETTLE_GRACE = 5  # 到期時沒有買價：最多延後 5 個交易日，之後沒有買價的一邊以 0 計
 
 
+def add_columns(db) -> None:
+    """2026-12-04 起每筆紙上交易記下持有天數（hold_days），方向型另外記挑法（rule）；之前的那些是 20 天、方向模型挑的。"""
+    want = {"warrant_paper": [("hold_days", "INTEGER NOT NULL DEFAULT 20")],
+            "warrant_dir_paper": [("hold_days", "INTEGER NOT NULL DEFAULT 20"), ("rule", "TEXT NOT NULL DEFAULT '方向模型'")]}
+    for table, cols in want.items():
+        have = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+        for col, decl in cols:
+            if have and col not in have:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
+
 def save_quotes(db, qd: str, rows: pd.DataFrame) -> int:
     db.executemany("INSERT OR REPLACE INTO warrant_quotes (date, code, stock_id, type, strike, ratio, last_day, spot, bid, ask, last, "
                    "iv_bid, iv_ask, volume, bid_size, ask_size) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -374,14 +391,14 @@ def paper_update(db, qd: str, q: dict, top: list[dict]) -> list[str]:
         else:
             db.execute("UPDATE warrant_paper SET status = '無法進場' WHERE signal_date = ? AND rank = ?", (sd, rank))
     settled = 0
-    for sd, rank, cc, pc, cl, pl, ed, ce, pe in db.execute(
-            "SELECT signal_date, rank, call_code, put_code, call_lots, put_lots, entry_date, call_entry, put_entry FROM warrant_paper "
+    for sd, rank, cc, pc, cl, pl, ed, ce, pe, hd in db.execute(
+            "SELECT signal_date, rank, call_code, put_code, call_lots, put_lots, entry_date, call_entry, put_entry, hold_days FROM warrant_paper "
             "WHERE status = '持有中'").fetchall():
         held = pos.get(qd, len(cal)) - pos.get(ed, len(cal))
-        if held < H:
+        if held < hd:
             continue
         cb, pb = q.get(cc, {}).get("bid"), q.get(pc, {}).get("bid")
-        if (cb is None or pb is None) and held < H + SETTLE_GRACE:
+        if (cb is None or pb is None) and held < hd + SETTLE_GRACE:
             continue
         cb, pb = cb or 0.0, pb or 0.0
         cost = (cl * ce + pl * pe) * 1000 * (1 + FEE)
@@ -390,9 +407,9 @@ def paper_update(db, qd: str, q: dict, top: list[dict]) -> list[str]:
                    (qd, cb, pb, value / cost - 1, sd, rank))
         settled += 1
     db.executemany("INSERT OR IGNORE INTO warrant_paper (signal_date, rank, stock_id, call_code, put_code, call_lots, put_lots, "
-                   "pred_feasibility, pred_mean, pred_p_win, status) VALUES (?,?,?,?,?,?,?,?,?,?, '待進場')",
+                   "pred_feasibility, pred_mean, pred_p_win, hold_days, status) VALUES (?,?,?,?,?,?,?,?,?,?,?, '待進場')",
                    [(qd, k + 1, c["stock_id"], c["legs"][0]["code"], c["legs"][1]["code"], c["lots"][0], c["lots"][1],
-                     c["feasibility"], c["mean"], c["p_win"]) for k, c in enumerate(top)])
+                     c["feasibility"], c["mean"], c["p_win"], H) for k, c in enumerate(top)])
     db.commit()
     msgs.append(f"紙上交易：今天結算 {settled} 筆，新增名單 {len(top)} 組（{qd} 收盤後）")
     return msgs
@@ -409,7 +426,9 @@ def paper_summary(con) -> dict:
     done = t[t["status"] == "已結算"]
     out = {"first_signal": t["signal_date"].min(), "pending": int((t["status"] == "待進場").sum()),
            "holding": int((t["status"] == "持有中").sum()), "failed": int((t["status"] == "無法進場").sum()),
-           "settled": int(len(done)), "signal_days": int(done["signal_date"].nunique())}
+           "settled": int(len(done)), "signal_days": int(done["signal_date"].nunique()),
+           # 各筆的持有天數（2026-12-04 起 15 天，之前 20 天）
+           "hold_days": sorted({int(x) for x in t.get("hold_days", pd.Series([20])).dropna()})}
     if len(done):
         months = pd.to_datetime(done["signal_date"]).dt.to_period("M")
         by_month = done.groupby(months)["net"].mean().to_numpy()
@@ -422,8 +441,12 @@ def paper_summary(con) -> dict:
     return out
 
 
-STOCK_DIR = Path("data/stock_direction_today.json")
 STOCK_TURNING = Path("data/stock_turning.json")
+CHART_COMPARE = Path("data/chart_compare.json")
+DASH_DAYS = 15  # 方向型名單看虛線第幾天（和操作建議的做多、做空名單相同）
+DIR_RULE = "虛線"  # 方向型名單的挑法（2026-12-04 起）；之前是「方向模型」
+# 可行機率低於這個，頁面標「不建議」（ui/app.js lowF）；方向型名單不列，往下遞補（使用者 2026-12-04 要求「排除不建議的個股」）
+MIN_FEAS = 0.5
 DIR_SCHEMA = """
 CREATE TABLE IF NOT EXISTS warrant_dir_paper (
     signal_date TEXT    NOT NULL,
@@ -464,9 +487,36 @@ def chart_stocks() -> set[str]:
     return {x["stock_id"] for x in st.get("stocks", []) + st.get("watch", [])}
 
 
+def dash_moves() -> tuple[str | None, dict[str, tuple[float | None, float | None]]]:
+    """比較圖的兩條虛線第 DASH_DAYS 天，換算成現在價格的漲跌幅：代號 →（紅色虛線＝之後漲的那段, 綠色虛線＝之後跌的那段）。
+    和頁面的 ownChg 算法相同（data/chart_compare.json，同一晚線圖比對步驟產生）。"""
+    if not CHART_COMPARE.exists():
+        return None, {}
+    cc = json.loads(CHART_COMPARE.read_text())
+    out = {}
+    for sid, c in (cc.get("stocks") or {}).items():
+        close = c.get("close") or []
+        now = close[-1] if close else None
+
+        def move(up: bool, c=c, now=now) -> float | None:
+            o = next((x for x in c.get("own") or [] if x.get("up") is up), None)
+            f = (o or {}).get("fwd") or []
+            v = f[DASH_DAYS - 1] if len(f) >= DASH_DAYS else None
+            return v / now - 1 if v is not None and now else None
+
+        out[sid] = (move(True), move(False))
+    return cc.get("as_of"), out
+
+
+def side_rng(sid: str, what: str) -> np.random.Generator:
+    """每檔股票、每一邊固定的亂數：結果不受其他股票影響，同樣的資料每次重算都一樣。"""
+    return np.random.default_rng(zlib.crc32(f"{sid}:{what}".encode()))
+
+
 def leg_eval(legs: pd.DataFrame, m: dict, rets: np.ndarray, months, rng) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """同一檔標的、同一邊的每檔權證放 H 個交易日後賣掉的結果：可行機率、平均報酬、單次賺錢的機會。
-    股價分布 = 預測波動相近的歷史報酬（平均調成 0）＋ 方向模型的一個月平均超額報酬；用買價賣、權證的貴度（隱含波動率）不變。"""
+    股價分布 = 預測波動相近的歷史報酬（平均調成 0）＋ m 的平均超額報酬（方向型和每檔的權證 2026-12-04 起都用 0，不押方向）；
+    用買價賣、權證的貴度（隱含波動率）不變。"""
     cost = (legs["ask"] / legs["ratio"]).to_numpy()
     um, mi = np.unique(months, return_inverse=True)
     G = np.zeros((len(months), len(um)))
@@ -502,23 +552,21 @@ def brief(r, feas: float, mean: float, pwin: float) -> dict:
 
 
 def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> dict:
-    """方向型名單：依個股方向模型看多買認購、看空買認售；每檔標的取最好的一檔權證，看多、看空各取可行機率最高的 5 檔
-    （2026-12-03 起只取和個股燈號一致的股票，見下）。
-    另外每檔股票（選股範圍內、有符合條件的權證）都算自己的認購、認售前 5 名（each）；不在方向模型裡的不猜方向。
+    """方向型名單（2026-12-04 起，使用者要求「資料來源為虛線，方向型各top 10」，同一天要求做多、做空「與燈號一致top 10」）：
+    上漲趨勢（綠、黃燈）的股票裡，紅色虛線第 15 天漲最多的買認購；
+    下跌趨勢（紅、藍燈）的股票裡，綠色虛線第 15 天跌最多的買認售；各取前 10 檔，沒有符合條件權證的股票跳過、往下遞補。
+    每檔取可行機率最高的一檔權證（一樣時平均報酬高的在前）；那一檔的可行機率不到 MIN_FEAS（頁面標「不建議」）的股票也跳過、往下遞補
+    （使用者同一天要求「排除不建議的個股」），所以一邊可能不到 10 檔。沒有燈號資料（個股燈號步驟沒跑）時不篩燈號。
+    操作建議的做多、做空名單直接用這份的看好、不看好（使用者同一天要求「操作建議的做多與做空應與權證的個股一致」；ui/app.js directionCard）。
 
-    股價分布 = 預測波動相近的歷史報酬（平均調成 0）＋ 模型機率對應的一個月平均超額報酬（2023 起樣本外）。
+    虛線只用來挑股票：檢驗過，照虛線排猜不出之後的漲跌（docs/preregistration/chart_sort_compare.md），
+    所以股價分布不押方向（預測波動相近的歷史報酬，平均調成 0），可行機率只反映權證本身貴不貴。
+    另外每檔股票（選股範圍內、有符合條件的權證）都算自己的認購、認售前 5 名（each），算法相同；
+    名單上的權證就是那檔股票那一邊的第一名。
     """
-    if not STOCK_DIR.exists():
-        return {}
-    sd = json.loads(STOCK_DIR.read_text())
-    base = sd["base_beat"]
-    rng = np.random.default_rng(1)
-    # 每檔股票自己的認購、認售前 5 名（個股燈號頁線圖下方；使用者 2026-12-03 要求）：模型看的那一邊用原本的亂數先算，
-    # 方向型名單的結果和以前完全相同；另一邊用另一組亂數
-    rng2 = np.random.default_rng(2)
-    # 不在方向模型裡的股票（使用者 2026-12-03 要求每檔股票的權證都要查得到）：不猜方向，股價漲跌只照平常的漲跌幅度（平均調成 0）。
-    # 用第三組亂數，方向模型那些股票的結果不受影響
-    rng3, flat = np.random.default_rng(3), {"excess": 0.0, "excess_se": 0.0}
+    flat = {"excess": 0.0, "excess_se": 0.0}
+    chart_as_of, dash = dash_moves()
+    light_as_of, lights = light_states()
 
     def lists(sides: dict) -> dict:
         return {**{name: [brief(r, f, a, b) for r, f, a, b in top_legs(*sides[call])] if call in sides else []
@@ -526,39 +574,33 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
                 "n_calls": int(len(sides[True][0])) if True in sides else 0,
                 "n_puts": int(len(sides[False][0])) if False in sides else 0}
 
-    best, each = [], {}
+    sides_of, each = {}, {}
     for sid, g in w.groupby("stock_id"):
         if sid not in score.dist:
             continue
-        m = sd["stocks"].get(sid)
         rets, months = score.dist[sid]
-        if m is None:
-            sides = {}
-            for call in (True, False):
-                legs = g[g["call"] == call]
-                if not legs.empty:
-                    sides[call] = (legs, *leg_eval(legs, flat, rets, months, rng3))
-            each[sid] = {"side": None, "p_dir": None, "pred_vol": float(vol[sid]), **lists(sides)}
-            continue
-        up = m["p_rel"] >= base
         sides = {}
-        for call in (up, not up):
+        for call in (True, False):
             legs = g[g["call"] == call]
             if not legs.empty:
-                sides[call] = (legs, *leg_eval(legs, m, rets, months, rng if call == up else rng2))
-        each[sid] = {"side": "看多" if up else "看空", "p_dir": float(m["p_rel"] if up else 1 - m["p_rel"]), "pred_vol": float(vol[sid]),
-                     **lists(sides)}
-        if up not in sides:
-            continue
-        legs, feas, mean, pwin = sides[up]
+                sides[call] = (legs, *leg_eval(legs, flat, rets, months, side_rng(sid, "call" if call else "put")))
+        sides_of[sid] = sides
+        up, down = dash.get(sid, (None, None))
+        each[sid] = {"pred_vol": float(vol[sid]), "dash_up": up, "dash_down": down, **lists(sides)}
+
+    def agree(sid: str, call: bool) -> bool:
+        s = lights.get(sid)
+        return not lights or (s is not None and (s > 0) == call)
+
+    def pick(sid: str, call: bool) -> dict:
+        legs, feas, mean, pwin = sides_of[sid][call]
         k = int(np.lexsort((-mean, -feas))[0])
         r = legs.iloc[k]
-        mu = m["excess"] or 0.0  # 方向模型的一個月平均超額報酬（同 leg_eval）
-        # 持有到到期：到期價值 = 行使價值（每股），標的分布取最接近到期天數的期間；預期超額只加一次（一個月的估計）
+        # 持有到到期：到期價值 = 行使價值（每股），標的分布取最接近到期天數的期間（不押方向）
         days = r["T"] * 252  # r 是 Series：.T 會變成轉置，要用 ["T"]
         h = nearest_h(days)
         rl, ml = score.dist_long[sid][h]
-        ST = r.S * (1 + rl + mu)
+        ST = r.S * (1 + rl)
         payoff = (np.maximum(ST - r.K, 0) if r.call else np.maximum(r.K - ST, 0)) * (1 - TAX)
         pe = payoff / (r.ask / r.ratio) - 1
         # 持有 h 天的樣本在相鄰月份高度重疊：以約 h 天（h/21 個月）為一個區塊抽樣，避免高估可行機率
@@ -566,47 +608,58 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
         block = (mint - mint.min()) // max(1, round(h / 21))
         ub, bi = np.unique(block, return_inverse=True)
         pm = pd.Series(pe).groupby(bi).mean().to_numpy()
+        rng = side_rng(sid, "expiry-call" if call else "expiry-put")
         Wl = rng.multinomial(len(ub), np.full(len(ub), 1 / len(ub)), size=1000) / len(ub)
-        expiry = {"days": int(round(days)), "h": h, "blocks": int(len(ub)), "vol": vol_to_expiry(score.dist_long[sid], days), "feasibility": float(((Wl @ pm) > 0).mean()),
-                  "mean": float(pm.mean()), "median": float(np.median(pe)), "p_win": float((pe > 0).mean())}
-        best.append({"expiry": expiry, "stock_id": sid, "stock_name": stock_names.get(sid, ""), "side": "看多" if up else "看空",
-                     "p_dir": float(m["p_rel"] if up else 1 - m["p_rel"]), "p_up": float(m["p_up"]), "excess": m["excess"],
-                     "spot": float(spot[sid]), "pred_vol": float(vol[sid]), "feasibility": float(feas[k]), "mean": float(mean[k]),
-                     "p_win": float(pwin[k]), "candidates": int(len(legs)),
-                     "leg": {"code": r.權證代號, "name": r.權證簡稱, "type": r.權證類型, "strike": float(r.K), "ratio": float(r.ratio),
-                             "last_day": str(r.last_day.date()), "bid": float(r.bid), "ask": float(r.ask), "iv_ask": float(r.iv_ask),
-                             "moneyness": float(r.money), "volume": float(r.volume), "bid_size": float(r.bid_size),
-                             "ask_size": float(r.ask_size)}})
-    best.sort(key=lambda x: (-x["feasibility"], -x["mean"]))
-    # 只取和個股燈號一致的股票（使用者要求，2026-12-03 起；紙上交易也照這個名單）：看多只取上漲趨勢（綠、黃燈），
-    # 看空只取下跌趨勢（紅、藍燈），沒有燈號的不取。檢驗過，把燈號加進方向模型，準確度沒有變（燈號的資訊已經在模型裡），
-    # 所以一致不代表比較準；這是讓名單和燈號的方向不互相矛盾。沒有燈號資料（個股燈號步驟沒跑）時不篩。
-    light_as_of, lights = light_states()
+        expiry = {"days": int(round(days)), "h": h, "blocks": int(len(ub)), "vol": vol_to_expiry(score.dist_long[sid], days),
+                  "feasibility": float(((Wl @ pm) > 0).mean()), "mean": float(pm.mean()), "median": float(np.median(pe)),
+                  "p_win": float((pe > 0).mean())}
+        return {"expiry": expiry, "stock_id": sid, "stock_name": stock_names.get(sid, ""), "side": "看多" if call else "看空",
+                "dash": dash[sid][0 if call else 1], "spot": float(spot[sid]), "pred_vol": float(vol[sid]),
+                "feasibility": float(feas[k]), "mean": float(mean[k]), "p_win": float(pwin[k]), "candidates": int(len(legs)),
+                "leg": {"code": r.權證代號, "name": r.權證簡稱, "type": r.權證類型, "strike": float(r.K), "ratio": float(r.ratio),
+                        "last_day": str(r.last_day.date()), "bid": float(r.bid), "ask": float(r.ask), "iv_ask": float(r.iv_ask),
+                        "moneyness": float(r.money), "volume": float(r.volume), "bid_size": float(r.bid_size),
+                        "ask_size": float(r.ask_size)}}
 
-    def agree(c: dict) -> bool:
-        s = lights.get(c["stock_id"])
-        return not lights or (s is not None and (s > 0) == (c["side"] == "看多"))
-
-    # 看多、看空各取前 5 名：認售權證的隱含波動率普遍較高，混在一起排會全部是認購，看不到看空的選擇
-    top = ([c for c in best if c["side"] == "看多" and agree(c)][:TOP // 2]
-           + [c for c in best if c["side"] == "看空" and agree(c)][:TOP // 2])
+    top, pools, low = [], {}, {}
+    for call, side in ((True, "看多"), (False, "看空")):
+        i = 0 if call else 1
+        # 和頁面的 dashedTop 相同：照虛線第 15 天排（看多由高到低、看空由低到高），一樣的照代號
+        ranked = sorted((sid for sid, sides in sides_of.items()
+                         if call in sides and agree(sid, call) and dash.get(sid, (None, None))[i] is not None),
+                        key=lambda sid: ((-1 if call else 1) * dash[sid][i], sid))
+        pools[side] = len(ranked)
+        picks, low[side] = [], 0
+        for sid in ranked:  # 不建議的跳過、往下遞補；low 是因為不建議被跳過的檔數
+            c = pick(sid, call)
+            if c["feasibility"] >= MIN_FEAS:
+                picks.append(c)
+            else:
+                low[side] += 1
+            if len(picks) == TOP:
+                break
+        top += picks
     for c in top:
-        print(f"  方向型｜可行 {c['feasibility']:.0%}｜獲利 {c['p_win']:.0%}｜平均 {c['mean']:+.1%}｜{c['stock_id']} {c['stock_name']} {c['side']}"
-              f"（方向機率 {c['p_dir']:.0%}）｜{c['leg']['code']} {c['leg']['name']}（賣價 {c['leg']['ask']}，隱波 {c['leg']['iv_ask']:.0%}，"
-              f"成交 {c['leg']['volume']:.0f} 張）")
-    return {"base_beat": base, "stocks": len(best), "bullish": sum(c["side"] == "看多" for c in best),
-            "bearish": sum(c["side"] == "看空" for c in best), "top": top, "each": each,
-            # 和燈號一致的規則：有沒有套用、燈號資料的日期、各邊一致的檔數
-            "light_rule": bool(lights), "light_as_of": light_as_of,
-            "bullish_agree": sum(c["side"] == "看多" and agree(c) for c in best) if lights else None,
-            "bearish_agree": sum(c["side"] == "看空" and agree(c) for c in best) if lights else None,
-            "note": "做法：模型看好的股票買認購、不看好的買認售；股價的漲跌用過去同樣機率的股票一個月的平均表現推算（已考慮這個平均本身的誤差）。"
-                    "不猜大盤方向；假設權證的貴度不變；機率沒算手續費。"}
+        print(f"  方向型｜{c['side']}｜虛線第 {DASH_DAYS} 天 {c['dash']:+.1%}｜可行 {c['feasibility']:.0%}｜獲利 {c['p_win']:.0%}｜"
+              f"平均 {c['mean']:+.1%}｜{c['stock_id']} {c['stock_name']}｜{c['leg']['code']} {c['leg']['name']}"
+              f"（賣價 {c['leg']['ask']}，隱波 {c['leg']['iv_ask']:.0%}，成交 {c['leg']['volume']:.0f} 張）")
+    return {"rule": DIR_RULE, "dash_days": DASH_DAYS, "stocks": len(sides_of), "top": top, "each": each,
+            # 照虛線排的候選：上漲趨勢、有符合條件的認購（看多）／下跌趨勢、有符合條件的認售（看空）的股票數
+            "calls_pool": pools["看多"], "puts_pool": pools["看空"],
+            # 可行機率不到這個的不列（不建議）；各邊因此跳過的檔數
+            "min_feasibility": MIN_FEAS, "skipped_low": low,
+            "chart_as_of": chart_as_of, "light_rule": bool(lights), "light_as_of": light_as_of,
+            "note": "做法：和操作建議的做多、做空名單同樣的挑法（上漲趨勢的股票裡紅色虛線第 15 天漲最多的買認購，"
+                    "下跌趨勢的股票裡綠色虛線第 15 天跌最多的買認售，各前 10 檔；沒有符合條件權證、或可行機率不到 50%（不建議）的跳過）。"
+                    "虛線只用來挑股票：檢驗過照虛線排猜不出之後的漲跌，所以可行機率不押方向，只看權證本身貴不貴；"
+                    "假設權證的貴度不變；機率沒算手續費。"}
 
 
 def dir_paper_update(db, qd: str, q: dict, spot: dict, top: list[dict]) -> str:
-    """方向型名單的紙上交易：下一個交易日收盤以賣價進場，持有 H 個交易日後收盤以買價賣出；同時記錄標的價格，檢查方向是否猜對。"""
+    """方向型名單的紙上交易：下一個交易日收盤以賣價進場，持有 H 個交易日後收盤以買價賣出；同時記錄標的價格，檢查方向是否猜對。
+    每筆記下持有天數與挑法（2026-12-04 起 15 天、照虛線挑；之前 20 天、照方向模型挑），各自照記下的天數結算。"""
     db.executescript(DIR_SCHEMA)
+    add_columns(db)
     cal = [r[0] for r in db.execute("SELECT DISTINCT date FROM warrant_quotes ORDER BY date")]
     pos = {d: i for i, d in enumerate(cal)}
     for sd, rank, code, sid in db.execute("SELECT signal_date, rank, code, stock_id FROM warrant_dir_paper WHERE status = '待進場' AND signal_date < ?",
@@ -618,43 +671,59 @@ def dir_paper_update(db, qd: str, q: dict, spot: dict, top: list[dict]) -> str:
         else:
             db.execute("UPDATE warrant_dir_paper SET status = '無法進場' WHERE signal_date = ? AND rank = ?", (sd, rank))
     settled = 0
-    for sd, rank, code, sid, ed, e in db.execute("SELECT signal_date, rank, code, stock_id, entry_date, entry FROM warrant_dir_paper "
-                                                 "WHERE status = '持有中'").fetchall():
+    for sd, rank, code, sid, ed, e, hd in db.execute("SELECT signal_date, rank, code, stock_id, entry_date, entry, hold_days "
+                                                     "FROM warrant_dir_paper WHERE status = '持有中'").fetchall():
         held = pos.get(qd, len(cal)) - pos.get(ed, len(cal))
         b = q.get(code, {}).get("bid")
-        if held < H or (b is None and held < H + SETTLE_GRACE):
+        if held < hd or (b is None and held < hd + SETTLE_GRACE):
             continue
         db.execute("UPDATE warrant_dir_paper SET status = '已結算', exit_date = ?, exit = ?, exit_spot = ?, net = ? WHERE signal_date = ? AND rank = ?",
                    (qd, b or 0.0, spot.get(sid), (b or 0.0) * (1 - TAX) / e - 1, sd, rank))
         settled += 1
     db.executemany("INSERT OR IGNORE INTO warrant_dir_paper (signal_date, rank, stock_id, code, side, pred_feasibility, pred_mean, pred_p_win, "
-                   "pred_p_dir, status) VALUES (?,?,?,?,?,?,?,?,?, '待進場')",
-                   [(qd, k + 1, c["stock_id"], c["leg"]["code"], c["side"], c["feasibility"], c["mean"], c["p_win"], c["p_dir"])
+                   "pred_p_dir, hold_days, rule, status) VALUES (?,?,?,?,?,?,?,?,?,?,?, '待進場')",
+                   [(qd, k + 1, c["stock_id"], c["leg"]["code"], c["side"], c["feasibility"], c["mean"], c["p_win"], c.get("p_dir"), H, DIR_RULE)
                     for k, c in enumerate(top)])
     db.commit()
     return f"方向型紙上交易：今天結算 {settled} 筆，新增名單 {len(top)} 檔"
 
 
+def _f(x) -> float | None:
+    return None if x is None or pd.isna(x) else float(x)
+
+
+def _dir_stats(t: pd.DataFrame) -> dict:
+    done = t[t["status"] == "已結算"].copy()
+    out = {"first_signal": t["signal_date"].min(), "pending": int((t["status"] == "待進場").sum()),
+           "holding": int((t["status"] == "持有中").sum()), "failed": int((t["status"] == "無法進場").sum()), "settled": int(len(done)),
+           "hold_days": int(t["hold_days"].max())}
+    if len(done):
+        move = done["exit_spot"] / done["entry_spot"] - 1
+        done["dir_ok"] = np.where(done["side"] == "看多", move > 0, move < 0)
+        months = pd.to_datetime(done["signal_date"]).dt.to_period("M")
+        by_month = done.groupby(months)["net"].mean().to_numpy()
+        out.update({"mean": _f(done["net"].mean()), "win": _f((done["net"] > 0).mean()), "dir_ok": _f(done["dir_ok"].mean()),
+                    "pred_mean": _f(done["pred_mean"].mean()), "pred_p_win": _f(done["pred_p_win"].mean()),
+                    "pred_p_dir": _f(done["pred_p_dir"].mean()), "months": int(len(by_month)),
+                    "feasibility": fs.boot_p(by_month) if len(by_month) >= 6 else None})
+    return out
+
+
 def dir_paper_summary(con) -> dict:
-    """方向型名單紙上交易的結果：實際 vs 模型預估，以及方向猜對的比例。"""
+    """方向型名單紙上交易的結果：實際 vs 模型預估，以及方向猜對的比例。
+    只算現在的挑法（照虛線、放 15 天）；之前照方向模型挑、放 20 天的另外放在 old（照舊結算，不混在一起）。"""
     try:
         t = pd.read_sql("SELECT * FROM warrant_dir_paper", con)
     except Exception:  # noqa: BLE001
         return {}
     if t.empty:
         return {}
-    done = t[t["status"] == "已結算"].copy()
-    out = {"first_signal": t["signal_date"].min(), "pending": int((t["status"] == "待進場").sum()),
-           "holding": int((t["status"] == "持有中").sum()), "failed": int((t["status"] == "無法進場").sum()), "settled": int(len(done))}
-    if len(done):
-        move = done["exit_spot"] / done["entry_spot"] - 1
-        done["dir_ok"] = np.where(done["side"] == "看多", move > 0, move < 0)
-        months = pd.to_datetime(done["signal_date"]).dt.to_period("M")
-        by_month = done.groupby(months)["net"].mean().to_numpy()
-        out.update({"mean": float(done["net"].mean()), "win": float((done["net"] > 0).mean()), "dir_ok": float(done["dir_ok"].mean()),
-                    "pred_mean": float(done["pred_mean"].mean()), "pred_p_win": float(done["pred_p_win"].mean()),
-                    "pred_p_dir": float(done["pred_p_dir"].mean()), "months": int(len(by_month)),
-                    "feasibility": fs.boot_p(by_month) if len(by_month) >= 6 else None})
+    if "rule" not in t.columns:  # 還沒跑過 2026-12-04 以後的每日更新
+        t = t.assign(rule="方向模型", hold_days=20)
+    cur, old = t[t["rule"] == DIR_RULE], t[t["rule"] != DIR_RULE]
+    out = _dir_stats(cur) if len(cur) else {}
+    if len(old):
+        out["old"] = {"rule": "照方向模型挑", **_dir_stats(old)}
     return out
 
 
@@ -689,6 +758,7 @@ def finish(con, allw: pd.DataFrame, spot: dict, vol: dict, quote_date, stock_nam
     if not full:
         allw = allw.assign(reason=OK, in_model=True)
     w = allw[(allw["reason"] == OK) & allw["in_model"].eq(True)].copy()
+    w["T1"] = w["T"] - H / 252  # 賣出時離到期還剩的時間（年）
     out = score(con, w, spot, vol, quote_date, stock_names)
     out["directional"] = directional(w, spot, vol, stock_names)
     out["reasons"] = REASONS
@@ -720,6 +790,7 @@ def main() -> None:
     basic["stock_id"] = map_underlying(basic, con, underlying_codes(data_date))
     db = sqlite3.connect(s1.DB, timeout=120)
     db.executescript(SCHEMA)
+    add_columns(db)
     cols = {r[1] for r in db.execute("PRAGMA table_info(warrant_quotes)")}
     for c in ("volume", "bid_size", "ask_size"):
         if c not in cols:
@@ -786,7 +857,6 @@ def main() -> None:
     print(f"已保存 {qd} 權證報價 {n:,} 筆（warrant_quotes）", flush=True)
     lw = allq[allq["權證代號"].isin(w["權證代號"])].copy()
     lw["reason"] = liquidity_reason(lw)
-    lw["T1"] = lw["T"] - H * 365 / 252 / 365
     allw = pd.concat([allw[allw["reason"].notna()], lw], ignore_index=True)
     pd.to_pickle((allw, spot, vol, quote_date), CACHE)
     print(f"有買賣報價、價差 ≤ {MAX_SPREAD:.0%}、當天成交 ≥ {MIN_VOLUME} 張、買賣各掛 ≥ {MIN_DEPTH} 張："

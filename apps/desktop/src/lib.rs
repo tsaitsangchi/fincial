@@ -77,7 +77,7 @@ async fn decision(holdings: Vec<String>, target_vol: f64) -> Result<DecisionRepo
 
 #[tauri::command]
 async fn evaluation() -> Result<Vec<VersionEvaluation>, String> {
-    blocking(|| fincial_app::evaluate(&open()?).map_err(|e| format!("{e:#}"))).await
+    blocking(|| fincial_app::evaluate_db(&find_db()?).map_err(|e| format!("{e:#}"))).await
 }
 
 /// 操作建議：讀取資料庫旁的 `paper_trading.json`（由 `fincial daily` 的紙上交易步驟產生）。

@@ -7,8 +7,11 @@
 //! - 個股極端漲跌機率：BSS（基準 10%）
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{Datelike, NaiveDate};
 use fincial_features::train;
 use fincial_storage::{RiskStorage, SqliteStorage};
@@ -124,6 +127,35 @@ struct StockPred {
 }
 
 /// 評估所有模型版本（依版本名稱排序）。
+/// 資料庫檔案的版本：主檔和 WAL 檔的大小、修改時間（WAL 模式下新寫入的資料先進 WAL 檔）。
+fn db_stamp(db: &Path) -> [Option<(SystemTime, u64)>; 2] {
+    let stamp = |p: &Path| std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    [stamp(db), stamp(Path::new(&wal))]
+}
+
+/// 開啟資料庫檔案做評估（網頁版、桌面版用）。評估要讀 2012 年起的整個個股面板，一次約 2～4 秒
+/// （資料庫不在記憶體裡時十幾秒），資料卻一天才更新一次：資料庫檔案沒變就沿用上次的結果。
+pub fn evaluate_db(db: &Path) -> Result<Vec<VersionEvaluation>> {
+    type Last = Option<(PathBuf, [Option<(SystemTime, u64)>; 2], Vec<VersionEvaluation>)>;
+    static LAST: Mutex<Last> = Mutex::new(None);
+    let before = db_stamp(db);
+    if before[0].is_some()
+        && let Some((path, stamp, result)) = &*LAST.lock().unwrap_or_else(PoisonError::into_inner)
+        && path == db
+        && *stamp == before
+    {
+        return Ok(result.clone());
+    }
+    let result = evaluate(&SqliteStorage::open(db).with_context(|| format!("無法開啟資料庫 {}", db.display()))?)?;
+    // 算的時候資料庫被改了（例如每晚更新正在寫入）就不記，下次重算
+    if before[0].is_some() && db_stamp(db) == before {
+        *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some((db.to_path_buf(), before, result.clone()));
+    }
+    Ok(result)
+}
+
 pub fn evaluate(store: &SqliteStorage) -> Result<Vec<VersionEvaluation>> {
     let versions = store.risk_prediction_versions()?;
     anyhow::ensure!(!versions.is_empty(), "risk_predictions 沒有資料：先執行 fincial risk");
@@ -172,7 +204,8 @@ pub fn evaluate(store: &SqliteStorage) -> Result<Vec<VersionEvaluation>> {
             MarketEvaluation { days: m.len(), vol_realized_days: vol_done.len(), tail_realized_days: tail_done.len(), vol_rmse, tail_bss }
         });
 
-        let mut s: HashMap<(NaiveDate, String), StockPred> = HashMap::new();
+        // 依日期、代號排序：加總的順序固定，每次算出完全相同的數字（網頁才能用「沒變」省下重傳）
+        let mut s: BTreeMap<(NaiveDate, String), StockPred> = BTreeMap::new();
         let mut has_vol_60 = false;
         store.for_each_risk_prediction(&version, "stock", &mut |date, id, metric, value| {
             let e = s.entry((date, id.to_string())).or_default();
@@ -229,6 +262,24 @@ pub fn evaluate(store: &SqliteStorage) -> Result<Vec<VersionEvaluation>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn db_stamp_sees_wal_changes() {
+        let dir = std::env::temp_dir().join(format!("fincial_eval_stamp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("x.db");
+        assert_eq!(db_stamp(&db), [None, None]);
+        assert!(evaluate_db(&dir.join("沒有這個資料夾").join("x.db")).is_err());
+        std::fs::write(&db, b"main").unwrap();
+        let only_main = db_stamp(&db);
+        assert!(only_main[0].is_some() && only_main[1].is_none());
+        std::fs::write(dir.join("x.db-wal"), b"new rows").unwrap();
+        let with_wal = db_stamp(&db);
+        assert_ne!(with_wal, only_main);
+        std::fs::write(dir.join("x.db-wal"), b"more new rows").unwrap();
+        assert_ne!(db_stamp(&db), with_wal);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn spearman_with_ties_and_missing() {

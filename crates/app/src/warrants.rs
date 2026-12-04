@@ -24,9 +24,14 @@ pub fn warrant_list(path: &Path, id: &str) -> Result<serde_json::Value> {
         return Ok(serde_json::json!({ "rows": null }));
     }
     let text = std::fs::read_to_string(path).with_context(|| format!("無法讀取 {}", path.display()))?;
-    let mut v: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} 格式錯誤", path.display()))?;
-    let rows = v.get_mut("stocks").and_then(|s| s.get_mut(id)).map(serde_json::Value::take).unwrap_or_else(|| serde_json::json!([]));
-    Ok(serde_json::json!({ "as_of": v.get("as_of").cloned(), "reasons": v.get("reasons").cloned(), "rows": rows }))
+    let v: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} 格式錯誤", path.display()))?;
+    Ok(warrant_list_in(&v, id))
+}
+
+/// 從已經讀好的整份權證清單取出一檔（網頁版伺服器把整份留在記憶體裡，不用每次重讀 2MB 的檔案）。
+pub fn warrant_list_in(v: &serde_json::Value, id: &str) -> serde_json::Value {
+    let rows = v.get("stocks").and_then(|s| s.get(id)).cloned().unwrap_or_else(|| serde_json::json!([]));
+    serde_json::json!({ "as_of": v.get("as_of").cloned(), "reasons": v.get("reasons").cloned(), "rows": rows })
 }
 
 #[cfg(test)]

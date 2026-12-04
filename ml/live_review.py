@@ -245,8 +245,10 @@ def warrant_items(con) -> list[dict]:
     """權證組合與方向型權證：沿用原規則（滿 6 個月才算可行機率），顯示實際 vs 預估。"""
     import warrants as wr
     out = []
-    for name, fn in (("權證組合（跨式）", wr.paper_summary), ("方向型權證", wr.dir_paper_summary)):
-        s = fn(con)
+    d = wr.dir_paper_summary(con)
+    # 方向型 2026-12-04 起照虛線挑、放 15 天；之前照方向模型挑、放 20 天的另外列（照舊結算，不混在一起）
+    for name, s in (("權證組合（跨式）", wr.paper_summary(con)), ("方向型權證（照虛線挑、放 15 天）", {k: v for k, v in d.items() if k != "old"}),
+                    ("方向型權證（12-03 以前照方向模型挑、放 20 天）", d.get("old") or {})):
         if not s:
             continue
         item = {"name": name, "settled": s.get("settled", 0), "holding": s.get("holding", 0), "pending": s.get("pending", 0),
