@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike, Weekday};
-use fincial_storage::{RiskStorage, SqliteStorage, Storage};
+use fincial_storage::{RiskStorage, SqliteStorage};
 use serde::Serialize;
 
 pub const STATUS_FILE: &str = "daily_status.json";
@@ -143,7 +143,7 @@ pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
     let expected = expected_date(Local::now().naive_local(), &holidays);
     let daily = std::fs::read_to_string(dir.join(STATUS_FILE)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     let items = [
-        ("加權指數", store.daily_bars("TAIEX", None, None)?.last().map(|b| b.date)),
+        ("加權指數", crate::last_market_date(store)?),
         ("個股面板", store.latest_panel_date()?),
         ("紙上交易與方向機率", json_date(dir, crate::ADVICE_FILE, "as_of")),
         ("個股燈號", json_date(dir, crate::STOCK_TURNING_FILE, "as_of")),

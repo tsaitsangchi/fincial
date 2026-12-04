@@ -21,6 +21,12 @@ pub struct LastClose {
     pub price: f64,
 }
 
+/// 加權指數最後一個交易日。只查一列（讀進全部歷史再取最後一天要多花約 8 毫秒）。
+pub(crate) fn last_market_date(store: &fincial_storage::SqliteStorage) -> anyhow::Result<Option<NaiveDate>> {
+    let far = NaiveDate::from_ymd_opt(9999, 12, 31).expect("固定的日期");
+    Ok(store.last_close("TAIEX", far)?.map(|(date, _)| date))
+}
+
 /// `on_or_before`（含）以前的最後收盤價。
 pub fn last_close(store: &fincial_storage::SqliteStorage, stock_id: &str, on_or_before: NaiveDate) -> anyhow::Result<Option<LastClose>> {
     Ok(store.last_close(stock_id, on_or_before)?.map(|(date, price)| LastClose { date, price }))

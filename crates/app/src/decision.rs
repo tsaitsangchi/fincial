@@ -232,7 +232,7 @@ pub fn decision_report(store: &SqliteStorage, target_vol: f64, holdings: &[Strin
         bail!("目標波動要介於 1%–100%（例如 0.15 代表 15%）");
     }
     let models = RiskModels::from_rows(&store.risk_models(None)?).map_err(anyhow::Error::msg)?;
-    let market_date = store.daily_bars("TAIEX", None, None)?.last().map(|b| b.date).context("沒有加權指數資料")?;
+    let market_date = crate::last_market_date(store)?.context("沒有加權指數資料")?;
     let features: HashMap<String, f64> = store
         .feature_values(fincial_features::FEATURE_SET, Some(market_date), Some(market_date))?
         .into_iter()

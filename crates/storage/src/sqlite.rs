@@ -598,7 +598,7 @@ impl Storage for SqliteStorage {
                 "SELECT stock_id, date, open, high, low, close, volume, turnover, trades
                  FROM daily_bars
                  WHERE stock_id = ?1
-                   AND (?2 IS NULL OR date >= ?2)
+                   AND date >= COALESCE(?2, '')
                    AND (?3 IS NULL OR date <= ?3)
                  ORDER BY date",
             )
@@ -684,7 +684,7 @@ impl Storage for SqliteStorage {
             .prepare_cached(
                 "SELECT date, value FROM market_series
                  WHERE series_id = ?1
-                   AND (?2 IS NULL OR date >= ?2)
+                   AND date >= COALESCE(?2, '')
                    AND (?3 IS NULL OR date <= ?3)
                  ORDER BY date",
             )
@@ -788,12 +788,13 @@ impl Storage for SqliteStorage {
         from: Option<NaiveDate>,
         to: Option<NaiveDate>,
     ) -> Result<Vec<FeatureValue>> {
+        // 起日用 COALESCE 才能直接跳到那天（說明見 sqlite/stock.rs 的 RANGE）；只查最新一天時從約 30 毫秒變成不到 1 毫秒
         let mut stmt = self
             .conn
             .prepare_cached(
                 "SELECT date, name, value FROM feature_values
                  WHERE feature_set = ?1
-                   AND (?2 IS NULL OR date >= ?2)
+                   AND date >= COALESCE(?2, '')
                    AND (?3 IS NULL OR date <= ?3)
                  ORDER BY date, name",
             )

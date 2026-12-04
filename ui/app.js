@@ -19,6 +19,61 @@ const invoke = window.__TAURI__
       if (!res.ok) throw text || `HTTP ${res.status}`;
       return JSON.parse(text);
     };
+// 每晚更新一次的大份資料：同一次開頁時各分頁共用，切換分頁不再重新下載（10 分鐘後或重新整理頁面就重抓）。
+// 同時要同一份資料只抓一次；抓失敗的不留，下次再試。畫面只讀這些資料、不改動它們。
+const SHARED = new Set(["risk", "advice", "live_review", "stock_turning", "chart_compare", "warrants", "turning"]);
+const SHARED_TTL = 10 * 60 * 1000;
+const shared = new Map();
+function load(cmd) {
+  if (!SHARED.has(cmd)) return invoke(cmd);
+  const hit = shared.get(cmd);
+  if (hit && Date.now() - hit.at < SHARED_TTL) return hit.promise;
+  const promise = invoke(cmd);
+  shared.set(cmd, { at: Date.now(), promise });
+  promise.catch(() => {
+    if (shared.get(cmd)?.promise === promise) shared.delete(cmd);
+  });
+  return promise;
+}
+
+// 資料和持股都沒變時，切回分頁不重畫：馬上出現，也保留原本捲動的位置、展開的段落和選的股票。
+// changed() 回傳這次的鍵（畫完再 drawn.set 記下）；和上次畫的一樣就回傳 null。
+const drawn = new Map();
+const holdingsText = () => {
+  try {
+    return localStorage.getItem(HOLDINGS_KEY) ?? "";
+  } catch (_) {
+    return "";
+  }
+};
+function changed(tab, inputs) {
+  const key = [...inputs, holdingsText()];
+  const prev = drawn.get(tab);
+  return prev && prev.length === key.length && prev.every((v, i) => v === key[i]) ? null : key;
+}
+
+// 很長的清單分批畫：先畫最前面的，其他的等畫面出來後再一批批補上，切換分頁不會卡住。
+// 同一個名字重新開始畫（例如資料更新）時，舊的那一輪就停下來。
+const drawing = new Map();
+function drawInBatches(name, items, put, size = 3) {
+  const token = {};
+  drawing.set(name, token);
+  let i = 0;
+  const next = () => {
+    if (drawing.get(name) !== token || i >= items.length) return;
+    put(items.slice(i, (i += size)));
+    setTimeout(next, 0);
+  };
+  requestAnimationFrame(() => setTimeout(next, 0));
+}
+// 數字格式化：重複使用同一個格式化器（toLocaleString 每次都重建一個，表格一多就很慢）
+const NUM_FORMATS = new Map();
+function fmtNum(x, opts) {
+  const key = opts ? JSON.stringify(opts) : "";
+  let f = NUM_FORMATS.get(key);
+  if (!f) NUM_FORMATS.set(key, (f = new Intl.NumberFormat("zh-TW", opts)));
+  return f.format(x);
+}
 const $ = (id) => document.getElementById(id);
 const pct = (x, digits = 0) => (x == null || Number.isNaN(x) ? "—" : `${(x * 100).toFixed(digits)}%`);
 const signedPct = (x) => (x == null || Number.isNaN(x) ? "—" : `${x >= 0 ? "+" : ""}${(x * 100).toFixed(2)}%`);
@@ -55,7 +110,7 @@ function closeCell(close, asOf) {
     td.textContent = "—";
     return td;
   }
-  td.textContent = close.price.toLocaleString("zh-TW", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  td.textContent = fmtNum(close.price, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   if (asOf && close.date < asOf) {
     const d = document.createElement("span");
     d.className = "hint";
@@ -82,8 +137,8 @@ const monthly = (v) => (v == null || Number.isNaN(v) ? "—" : `${(v * Math.sqrt
 // 比較的白話：正數寫「多 x%」、負數寫「少 x%」
 const moreLess = (x, digits = 2) => (x == null || Number.isNaN(x) ? "—" : `${x >= 0 ? "多" : "少"} ${pct(Math.abs(x), digits)}`);
 // 價格：1,000 以上取整數，其餘最多兩位小數
-const priceFmt = (x) => (x == null ? "—" : x >= 1000 ? Math.round(x).toLocaleString("zh-TW")
-  : x.toLocaleString("zh-TW", { maximumFractionDigits: x >= 100 ? 1 : 2 }));
+const priceFmt = (x) => (x == null ? "—" : x >= 1000 ? fmtNum(Math.round(x))
+  : fmtNum(x, { maximumFractionDigits: x >= 100 ? 1 : 2 }));
 // 日期：和資料同一年只寫「月/日」，否則加上年份
 const dateShort = (d, asOf) => (asOf && d.slice(0, 4) === asOf.slice(0, 4)
   ? `${+d.slice(5, 7)}/${+d.slice(8, 10)}` : `${d.slice(0, 4)}/${+d.slice(5, 7)}/${+d.slice(8, 10)}`);
@@ -248,7 +303,7 @@ const nearNote = () => PROB_NOTE + "就算轉向了，也不代表會繼續往�
 // ---------------------------------------------------------------- 今日風險
 
 async function loadRisk() {
-  const [r, adv] = await Promise.all([invoke("risk"), invoke("advice").catch(() => null)]);
+  const [r, adv] = await Promise.all([load("risk"), load("advice").catch(() => null)]);
   riskReport = r;
   $("meta").textContent = `大盤資料到 ${r.market_date}・個股資料到 ${r.panel_date}`;
   const m = r.market;
@@ -471,7 +526,7 @@ async function loadEvaluation() {
 
 // ---------------------------------------------------------------- 操作建議
 
-const money = (x) => (x == null ? "—" : `${Math.round(x).toLocaleString("zh-TW")}`);
+const money = (x) => (x == null ? "—" : `${fmtNum(Math.round(x))}`);
 
 function pickTable(title, picks, asOf, cc = null) {
   const wrap = document.createElement("div");
@@ -515,6 +570,13 @@ const LOW_FEASIBILITY = 0.6;
 const feasibilityOf = (s) => s.same_basis_feasibility ?? s.history_feasibility;
 const isLow = (s) => s.retired || (feasibilityOf(s) != null && feasibilityOf(s) < LOW_FEASIBILITY);
 
+// 畫面外的卡片先不排版（style.css 的 content-visibility）；跳過去前先把同一頁的卡片排好，才會停在對的位置
+function jumpTo(el) {
+  if (!el) return;
+  for (const c of el.closest(".tab")?.querySelectorAll(".card") ?? []) c.style.contentVisibility = "visible";
+  el.scrollIntoView({ behavior: "smooth" });
+}
+
 function adviceOverview(list, title) {
   const card = document.createElement("div");
   card.className = "card";
@@ -535,7 +597,7 @@ function adviceOverview(list, title) {
     a.textContent = s.strategy;
     a.addEventListener("click", (e) => {
       e.preventDefault();
-      document.getElementById(`advice-${s.strategy}`)?.scrollIntoView({ behavior: "smooth" });
+      jumpTo(document.getElementById(`advice-${s.strategy}`));
     });
     name.append(a);
     const p = s.paper;
@@ -584,7 +646,18 @@ function ownPaths(cc, id) {
 }
 
 // mark：在第幾天畫一條直線（做多、做空名單照第 15 天排，畫出來對照）
+// 同一份線圖資料裡，同一檔股票的小圖只畫一次，之後直接複製（操作建議約 300 格，只有約 80 檔不同的股票）
+const sparkMemo = new WeakMap();
 function sparkCell(cc, id, mark = null) {
+  let memo = sparkMemo.get(cc);
+  if (!memo) sparkMemo.set(cc, (memo = new Map()));
+  const key = `${id}|${mark ?? ""}`;
+  let td = memo.get(key);
+  if (!td) memo.set(key, (td = drawSparkCell(cc, id, mark)));
+  return td.cloneNode(true);
+}
+
+function drawSparkCell(cc, id, mark) {
   const td = document.createElement("td");
   td.className = "spark-cell";
   const own = ownPaths(cc, id);
@@ -876,8 +949,10 @@ function reviewCard(r) {
 }
 
 async function loadAdvice() {
-  const [r, review, stl, chartData] = await Promise.all([invoke("advice"), invoke("live_review").catch(() => ({})),
-    invoke("stock_turning").catch(() => ({})), invoke("chart_compare").catch(() => ({}))]);
+  const [r, review, stl, chartData] = await Promise.all([load("advice"), load("live_review").catch(() => ({})),
+    load("stock_turning").catch(() => ({})), load("chart_compare").catch(() => ({}))]);
+  const key = changed("advice", [r, review, stl, chartData]);
+  if (!key) return;
   const cc = chartData?.stocks ? chartData : null;  // 虛線走勢用；讀不到就不畫那一欄
   $("advice-asof").textContent = r.as_of ? `資料到 ${r.as_of}` : "";
   if (!r.strategies.length) {
@@ -905,10 +980,23 @@ async function loadAdvice() {
       textContent: retired.length ? `已淘汰：${retired.map((s) => `${s.strategy}（${s.retired_reason ?? ""}）`).join("、")}`
         : "淘汰規則：紙上交易滿 12 次、可行機率低於 30% 就自動淘汰，回到 50% 以上才恢復。目前沒有策略被淘汰。",
     });
-    box.append(sum, note, adviceOverview(low, `收起來的策略（${low.length} 個）`), ...low.map(card));
+    box.append(sum, note, adviceOverview(low, `收起來的策略（${low.length} 個）`));
+    // 收起來的策略打開時才畫（平常不看，省下時間）
+    box.addEventListener("toggle", () => {
+      if (box.open && !box.dataset.drawn) {
+        box.dataset.drawn = "1";
+        box.append(...low.map(card));
+      }
+    });
     rest.push(box);
   }
-  $("advice-list").replaceChildren(...top, adviceOverview(main), ...main.map(card), ...rest);
+  // 策略卡片很多：先畫前兩張，其他的在畫面出來後補上
+  const cards = document.createElement("div");
+  cards.className = "contents";
+  cards.append(...main.slice(0, 2).map(card));
+  $("advice-list").replaceChildren(...top, adviceOverview(main), cards, ...rest);
+  drawInBatches("advice", main.slice(2), (batch) => cards.append(...batch.map(card)));
+  drawn.set("advice", key);
 }
 
 function strategyCard(s, asOf, cc = null) {
@@ -975,10 +1063,10 @@ function warrantLegs(legs) {
   const body = document.createElement("tbody");
   body.replaceChildren(...legs.map((x) => {
     const tr = document.createElement("tr");
-    tr.append(cell(x.code), cell(x.name), cell(x.type), cell(x.strike.toLocaleString("zh-TW"), "num"), cell(String(x.ratio), "num"),
+    tr.append(cell(x.code), cell(x.name), cell(x.type), cell(fmtNum(x.strike), "num"), cell(String(x.ratio), "num"),
       cell(x.last_day), cell(x.bid.toFixed(2), "num"), cell(x.ask.toFixed(2), "num"), cell(pct(x.iv_ask), "num"),
       cell(`${x.moneyness >= 0 ? "價內" : "價外"} ${pct(Math.abs(x.moneyness), 1)}`, "num"),
-      cell(x.volume == null ? "—" : Math.round(x.volume).toLocaleString("zh-TW"), "num"),
+      cell(x.volume == null ? "—" : fmtNum(Math.round(x.volume)), "num"),
       cell(x.bid_size == null ? "—" : `${Math.round(x.bid_size)}／${Math.round(x.ask_size)}`, "num"),
       cell(x.vol_to_expiry == null ? "—" : pct(x.vol_to_expiry), "num"));
     return tr;
@@ -1052,7 +1140,7 @@ function directionalCard(d, paper, horizon, lights = new Map()) {
     [lightText(lights.get(c.stock_id), c.side)],
     [pct(c.p_dir), "num"], [c.excess == null ? "—" : signedPct(c.excess), "num"],
     [`${c.leg.code} ${c.leg.name}`], [c.leg.ask.toFixed(2), "num"], [pct(c.leg.iv_ask), "num"], [pct(c.pred_vol), "num"],
-    [Math.round(c.leg.volume).toLocaleString("zh-TW"), "num"],
+    [fmtNum(Math.round(c.leg.volume)), "num"],
     [c.leg.bid_size == null ? "—" : `${Math.round(c.leg.bid_size)}／${Math.round(c.leg.ask_size)}`, "num"],
     [pct(c.feasibility), "num"], [pct(c.p_win), "num"], [signedPct(c.mean), "num"],
     [c.expiry ? String(c.expiry.days) : "—", "num"], [c.expiry ? pct(c.expiry.vol) : "—", "num"],
@@ -1083,10 +1171,12 @@ function directionalCard(d, paper, horizon, lights = new Map()) {
 }
 
 async function loadWarrants() {
-  const [r, stl] = await Promise.all([invoke("warrants"), invoke("stock_turning").catch(() => ({}))]);
+  const [r, stl] = await Promise.all([load("warrants"), load("stock_turning").catch(() => ({}))]);
+  const key = changed("warrants", [r, stl]);
+  if (!key) return;
   const lights = lightMap(stl);
   $("warrants-asof").textContent = r.as_of
-    ? `報價日期 ${r.as_of}；比較了 ${r.stocks} 檔股票的 ${r.pairs.toLocaleString("zh-TW")} 種組合（權證 ${r.candidates.toLocaleString("zh-TW")} 檔）；假設買進後放 ${r.horizon} 個交易日`
+    ? `報價日期 ${r.as_of}；比較了 ${r.stocks} 檔股票的 ${fmtNum(r.pairs)} 種組合（權證 ${fmtNum(r.candidates)} 檔）；假設買進後放 ${r.horizon} 個交易日`
     : "";
   if (!r.top || !r.top.length) {
     $("warrants-list").replaceChildren(Object.assign(document.createElement("p"), {
@@ -1131,7 +1221,7 @@ async function loadWarrants() {
       ["可行機率", pct(c.feasibility)],
       ["單次賺錢的機會", pct(c.p_win)],
       [`平均報酬（${r.horizon} 個交易日）`, signedPct(c.mean)],
-      ["股票", `收盤 ${c.spot.toLocaleString("zh-TW")}；模型預估一年的漲跌幅度 ${pct(c.pred_vol)}（${c.tier}）；比較了 ${c.pairs} 種組合`],
+      ["股票", `收盤 ${fmtNum(c.spot)}；模型預估一年的漲跌幅度 ${pct(c.pred_vol)}（${c.tier}）；比較了 ${c.pairs} 種組合`],
       ["張數", `認購 ${c.lot_ratio[0]} 張配認售 ${c.lot_ratio[1]} 張：股價小漲小跌時兩邊盈虧互抵，不押方向`],
       ["還剩多少方向性", c.net_delta_shares == null ? "—"
         : `照建議張數，相當於 ${c.net_delta_shares >= 0 ? "+" : ""}${c.net_delta_shares.toFixed(1)} 股的股票（單邊約 ${c.side_delta_shares.toFixed(1)} 股）`],
@@ -1158,6 +1248,7 @@ async function loadWarrants() {
   }
   cards.push(Object.assign(document.createElement("p"), { className: "muted small", textContent: r.note ?? "" }));
   $("warrants-list").replaceChildren(...cards);
+  drawn.set("warrants", key);
 }
 
 // ---------------------------------------------------------------- 今日重點
@@ -1296,8 +1387,10 @@ function turningCard(t, breadth) {
 }
 
 async function loadSummary() {
-  const [a, w, tp, stl, rv] = await Promise.all([invoke("advice"), invoke("warrants").catch(() => ({})), invoke("turning").catch(() => ({})),
-    invoke("stock_turning").catch(() => ({})), invoke("live_review").catch(() => ({}))]);
+  const [a, w, tp, stl, rv] = await Promise.all([load("advice"), load("warrants").catch(() => ({})), load("turning").catch(() => ({})),
+    load("stock_turning").catch(() => ({})), load("live_review").catch(() => ({}))]);
+  const key = changed("summary", [a, w, tp, stl, rv]);
+  if (!key) return;
   $("summary-asof").textContent = a.as_of ? `資料到 ${a.as_of}${w.as_of ? `；權證報價 ${w.as_of}` : ""}` : "";
   const cards = [];
   const lights = lightMap(stl);
@@ -1396,6 +1489,7 @@ async function loadSummary() {
     }));
   }
   $("summary-list").replaceChildren(...cards);
+  drawn.set("summary", key);
 }
 
 // ---------------------------------------------------------------- 線圖比對與模擬走勢（docs/preregistration/chart_compare.md）
@@ -1998,8 +2092,8 @@ function chartBody(cc, id, stl) {
   }));
   out.push(Object.assign(document.createElement("p"), {
     className: "muted small",
-    textContent: `怎麼模擬：把這檔股票最近 60 個交易日的走勢，和 ${lib.from ? lib.from.slice(0, 4) : "2012"} 年以來 ${(lib.stocks ?? 0).toLocaleString("zh-TW")} 檔股票、`
-      + `${(lib.count ?? 0).toLocaleString("zh-TW")} 張過去的線圖比，找最像的 200 張（離確認轉向的價位也要差不多遠）。`
+    textContent: `怎麼模擬：把這檔股票最近 60 個交易日的走勢，和 ${lib.from ? lib.from.slice(0, 4) : "2012"} 年以來 ${fmtNum(lib.stocks ?? 0)} 檔股票、`
+      + `${fmtNum(lib.count ?? 0)} 張過去的線圖比，找最像的 200 張（離確認轉向的價位也要差不多遠）。`
       + "它們之後 30 個交易日的走勢，照這檔股票平常的漲跌幅度換算成它的價格，就是 200 種可能的走法。"
       + `四種走勢的機率${verified ? `有歷史驗證：2021 年起，預測和實際的差距都在 ${Math.ceil((scc.max_gap ?? 0.05) * 100)} 個百分點以內，比只用平常的比例準一點`
         : c.scenario_label ? "只在一般股票上驗證過，這檔僅供參考" : "沒有通過歷史驗證，僅供參考"}`
@@ -2023,7 +2117,7 @@ function chartBody(cc, id, stl) {
 // 方向型名單相同：今天用賣價買、放 20 個交易日後用買價賣，權證的貴度不變；不在方向模型裡的股票不猜方向）；
 // 3. 全部權證的清單（warrant_list，打開才讀，一次一檔）
 const moneyText = (m) => (Math.abs(m) < 0.005 ? "價平" : `${m > 0 ? "價內" : "價外"} ${pct(Math.abs(m))}`);
-const nf = (n) => Number(n).toLocaleString("zh-TW");
+const nf = (n) => fmtNum(Number(n));
 const WARRANT_LIQ = ["quote", "spread", "volume", "depth", "iv"]; // 成交、掛單或報價不夠（清單裡分開列）
 function warrantCountText(b, reasons) {
   const n = (k) => b.counts?.[k] ?? 0;
@@ -2114,7 +2208,7 @@ function stockWarrants(wt, id, x) {
     const table = (legs) => simpleTable([["#", "num"], ["權證"], ["履約價", "num"], ["價內外", "num"], ["到期"], ["買進價", "num"],
       ["價格裡的漲跌幅度", "num"], ["成交（張）", "num"], ["可行機率", "num"], ["單次賺錢的機會", "num"], ["平均報酬", "num"]],
     legs.map((l, k) => [[String(k + 1), "num"], [`${l.code} ${l.name}`], [priceFmt(l.strike), "num"], [moneyText(l.moneyness), "num"],
-      [l.last_day], [l.ask.toFixed(2), "num"], [pct(l.iv_ask), "num"], [Math.round(l.volume).toLocaleString("zh-TW"), "num"],
+      [l.last_day], [l.ask.toFixed(2), "num"], [pct(l.iv_ask), "num"], [fmtNum(Math.round(l.volume)), "num"],
       [`${pct(l.feasibility)}${l.feasibility < 0.5 ? "（不建議）" : ""}`, "num"], [pct(l.p_win), "num"], [signedPct(l.mean), "num"]]));
     for (const [nm, legs, n] of [["認購（股價漲才會賺）", e.calls, e.n_calls], ["認售（股價跌才會賺）", e.puts, e.n_puts]]) {
       out.push(Object.assign(document.createElement("h3"), {
@@ -2252,8 +2346,10 @@ function chartCard(cc, stl, wt = null) {
 // ---------------------------------------------------------------- 個股拐點燈號
 
 async function loadStockLights() {
-  const [r, cc, wt] = await Promise.all([invoke("stock_turning"), invoke("chart_compare").catch(() => ({})),
-    invoke("warrants").catch(() => null)]);
+  const [r, cc, wt] = await Promise.all([load("stock_turning"), load("chart_compare").catch(() => ({})),
+    load("warrants").catch(() => null)]);
+  const key = changed("stocklights", [r, cc, wt]);
+  if (!key) return;
   if (!r?.stocks?.length) {
     $("stocklights-list").replaceChildren(Object.assign(document.createElement("p"), {
       className: "muted", textContent: "還沒有個股燈號：等今晚的每日更新跑完就會出現。",
@@ -2366,6 +2462,7 @@ async function loadStockLights() {
         [stretch(x.z20)], [pct(x.threshold), "num"]])));
   cards.push(more);
   $("stocklights-list").replaceChildren(...cards);
+  drawn.set("stocklights", key);
 }
 
 // ---------------------------------------------------------------- 每日更新的健康狀態
@@ -2479,5 +2576,6 @@ window.addEventListener("DOMContentLoaded", () => {
   if (q) $("search").value = q;
   loadRisk().catch(showError);
   loadHealth().catch(() => {});
-  loadSummary().catch(showError);
+  // 開頁畫完後，背景先抓線圖資料（操作建議、個股燈號分頁要用），切過去時就不用等
+  loadSummary().catch(showError).finally(() => setTimeout(() => load("chart_compare").catch(() => {}), 300));
 });

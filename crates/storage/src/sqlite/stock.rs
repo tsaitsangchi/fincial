@@ -38,7 +38,9 @@ impl SqliteStorage {
 }
 
 /// 日期範圍條件：`?2`、`?3` 為可選的起訖日。
-const RANGE: &str = "stock_id = ?1 AND (?2 IS NULL OR date >= ?2) AND (?3 IS NULL OR date <= ?3)";
+/// 起日寫成 `date >= COALESCE(?2, '')`（日期都不是空值，`''` 比任何日期小，結果和「?2 是空值就不限」相同），
+/// 資料庫才能直接跳到起日；寫成 `?2 IS NULL OR …` 會從頭掃。
+const RANGE: &str = "stock_id = ?1 AND date >= COALESCE(?2, '') AND (?3 IS NULL OR date <= ?3)";
 
 impl StockStorage for SqliteStorage {
     fn upsert_corporate_actions(&mut self, items: &[CorporateAction]) -> Result<usize> {

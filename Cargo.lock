@@ -412,6 +412,7 @@ dependencies = [
  "fincial-data",
  "fincial-features",
  "fincial-storage",
+ "flate2",
  "libc",
  "serde",
  "serde_json",

@@ -107,7 +107,7 @@ pub fn risk_report(store: &mut SqliteStorage, version: Option<&str>, date: Optio
 /// 最新一天的風險報告，**不寫入**資料庫（給介面檢視用；紙上交易紀錄由 `fincial daily` 寫入）。
 pub fn latest_risk(store: &SqliteStorage) -> Result<RiskReport> {
     let models = RiskModels::from_rows(&store.risk_models(None)?).map_err(anyhow::Error::msg)?;
-    let market_date = store.daily_bars("TAIEX", None, None)?.last().map(|b| b.date).context("沒有加權指數資料")?;
+    let market_date = crate::last_market_date(store)?.context("沒有加權指數資料")?;
     let latest_panel = store.latest_panel_date()?.context("沒有個股面板，請先執行：fincial stock-features")?;
     let panel_date = market_date.min(latest_panel);
     let (market, stocks, rsi) = assess(store, &models, market_date, panel_date)?;

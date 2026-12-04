@@ -178,6 +178,92 @@ fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("固定的標頭")
 }
 
+/// 至少這麼大才壓縮（太小的回應壓了反而浪費時間）。
+const GZIP_MIN: usize = 1024;
+
+/// 真正送出的回應：狀態、標頭、內容（與 HTTP 函式庫無關，方便測試）。
+#[derive(Debug)]
+struct Wire {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+/// 瀏覽器是否接受 gzip（`Accept-Encoding`；`q=0` 代表不要）。
+fn accepts_gzip(accept: Option<&str>) -> bool {
+    let mut star = false;
+    for item in accept.unwrap_or("").split(',') {
+        let mut parts = item.split(';').map(str::trim);
+        let coding = parts.next().unwrap_or("");
+        let q = parts.find_map(|p| p.strip_prefix("q=")).map_or(1.0, |q| q.trim().parse::<f32>().unwrap_or(0.0));
+        if coding.eq_ignore_ascii_case("gzip") {
+            return q > 0.0;
+        }
+        if coding == "*" {
+            star = q > 0.0;
+        }
+    }
+    star
+}
+
+/// 文字類（網頁、程式、樣式、JSON）才壓縮；圖片本身已經壓過。
+fn compressible(content_type: &str) -> bool {
+    content_type.starts_with("text/") || content_type.contains("json") || content_type.contains("javascript")
+}
+
+fn gzip(body: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 3), flate2::Compression::default());
+    enc.write_all(body).ok()?;
+    enc.finish().ok()
+}
+
+/// 靜態檔的版本標記（內容的雜湊）：瀏覽器下次帶來比對，沒變就回 304、不重傳。
+fn etag(body: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut h);
+    format!("W/\"{:016x}\"", h.finish())
+}
+
+fn etag_matches(if_none_match: Option<&str>, tag: &str) -> bool {
+    let bare = |t: &str| t.trim().trim_start_matches("W/").to_string();
+    if_none_match.is_some_and(|v| v.split(',').any(|t| t.trim() == "*" || bare(t) == bare(tag)))
+}
+
+/// 送出前的最後一步：加安全標頭；靜態檔加版本標記（沒變回 304）；文字類用 gzip 壓縮。
+fn encode(reply: Reply, accept_encoding: Option<&str>, if_none_match: Option<&str>) -> Wire {
+    let mut headers = vec![
+        ("Content-Type", reply.content_type.to_string()),
+        ("X-Content-Type-Options", "nosniff".to_string()),
+        ("Referrer-Policy", "no-referrer".to_string()),
+        ("Content-Security-Policy", CSP.to_string()),
+        ("Cache-Control", if reply.cache { "no-cache" } else { "no-store" }.to_string()),
+    ];
+    if reply.status == 401 {
+        headers.push(("WWW-Authenticate", "Basic realm=\"fincial\", charset=\"UTF-8\"".to_string()));
+    }
+    let (mut status, mut body) = (reply.status, reply.body);
+    if reply.cache && status == 200 {
+        let tag = etag(&body);
+        if etag_matches(if_none_match, &tag) {
+            (status, body) = (304, Vec::new());
+        }
+        headers.push(("ETag", tag));
+    }
+    if compressible(reply.content_type) {
+        headers.push(("Vary", "Accept-Encoding".to_string()));
+        if body.len() >= GZIP_MIN
+            && accepts_gzip(accept_encoding)
+            && let Some(z) = gzip(&body)
+        {
+            body = z;
+            headers.push(("Content-Encoding", "gzip".to_string()));
+        }
+    }
+    Wire { status, headers, body }
+}
+
 fn respond(mut req: Request, cfg: &Config) {
     let method = match req.method() {
         Method::Get => "GET",
@@ -186,21 +272,17 @@ fn respond(mut req: Request, cfg: &Config) {
     }
     .to_string();
     let path = req.url().to_string();
-    let auth = req.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.to_string());
+    let find = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.to_string());
+    let (auth, accept, if_none_match) = (find("Authorization"), find("Accept-Encoding"), find("If-None-Match"));
     let mut body = Vec::new();
     let too_large = req.body_length().is_some_and(|n| n as u64 > MAX_BODY)
         || req.as_reader().take(MAX_BODY + 1).read_to_end(&mut body).map_or(true, |n| n as u64 > MAX_BODY);
     let reply = if too_large { Reply::text(413, "請求太大") } else { route(cfg, &method, &path, auth.as_deref(), &body) };
 
-    let mut res = Response::from_data(reply.body)
-        .with_status_code(reply.status)
-        .with_header(header("Content-Type", reply.content_type))
-        .with_header(header("X-Content-Type-Options", "nosniff"))
-        .with_header(header("Referrer-Policy", "no-referrer"))
-        .with_header(header("Content-Security-Policy", CSP))
-        .with_header(header("Cache-Control", if reply.cache { "no-cache" } else { "no-store" }));
-    if reply.status == 401 {
-        res = res.with_header(header("WWW-Authenticate", "Basic realm=\"fincial\", charset=\"UTF-8\""));
+    let wire = encode(reply, accept.as_deref(), if_none_match.as_deref());
+    let mut res = Response::from_data(wire.body).with_status_code(wire.status);
+    for (name, value) in &wire.headers {
+        res = res.with_header(header(name, value));
     }
     let _ = req.respond(res);
 }
@@ -275,6 +357,47 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(r.status, 200);
         assert!(String::from_utf8_lossy(&r.body).contains("2026-12-02"));
+    }
+
+    #[test]
+    fn gzip_and_etag() {
+        let get = |w: &Wire, name: &str| w.headers.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone());
+        let js = || route(&cfg(None), "GET", "/app.js", None, b"");
+        let size = js().body.len();
+
+        let w = encode(js(), Some("gzip, deflate, br, zstd"), None);
+        assert_eq!((w.status, get(&w, "Content-Encoding").as_deref()), (200, Some("gzip")));
+        assert_eq!(get(&w, "Vary").as_deref(), Some("Accept-Encoding"));
+        assert!(w.body.len() < size / 2, "{} → {}", size, w.body.len());
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(&w.body[..]).read_to_end(&mut plain).unwrap();
+        assert_eq!(plain, js().body);
+
+        // 版本標記沒變：304、沒有內容；變了就照常送
+        let tag = get(&w, "ETag").unwrap();
+        let same = encode(js(), Some("gzip"), Some(&tag));
+        assert_eq!((same.status, same.body.len(), get(&same, "Content-Encoding")), (304, 0, None));
+        assert_eq!(encode(js(), Some("gzip"), Some("W/\"0\"")).status, 200);
+        assert_eq!(encode(js(), None, Some(tag.trim_start_matches("W/"))).status, 304);
+
+        // 不接受 gzip、圖片、太小：原樣送出
+        assert_eq!(encode(js(), None, None).body.len(), size);
+        assert_eq!(encode(js(), Some("gzip;q=0, br"), None).body.len(), size);
+        let png = encode(route(&cfg(None), "GET", "/icon.png", None, b""), Some("gzip"), None);
+        assert_eq!((get(&png, "Content-Encoding"), get(&png, "Vary")), (None, None));
+        assert_eq!(get(&encode(Reply::text(404, "找不到"), Some("gzip"), None), "Content-Encoding"), None);
+
+        // 資料（API）：壓縮、不加版本標記、不留快取；要密碼時附上驗證標頭
+        let big = Reply::json(&vec!["一段重複的資料"; 500]);
+        let api = encode(big, Some("gzip"), None);
+        assert_eq!((get(&api, "Content-Encoding").as_deref(), get(&api, "ETag")), (Some("gzip"), None));
+        assert_eq!(get(&api, "Cache-Control").as_deref(), Some("no-store"));
+        let locked = encode(route(&cfg(Some("秘密")), "GET", "/", None, b""), Some("gzip"), None);
+        assert_eq!((locked.status, get(&locked, "ETag")), (401, None));
+        assert!(get(&locked, "WWW-Authenticate").is_some());
+
+        assert!(accepts_gzip(Some("*")) && accepts_gzip(Some("GZIP")) && accepts_gzip(Some("br, gzip;q=0.5")));
+        assert!(!accepts_gzip(None) && !accepts_gzip(Some("br")) && !accepts_gzip(Some("gzip;q=0, *")) && !accepts_gzip(Some("*;q=0")));
     }
 
     #[test]
