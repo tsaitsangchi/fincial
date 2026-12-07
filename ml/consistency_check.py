@@ -33,6 +33,8 @@ SAME = 0.005  # 同一個模型的同一個數字：頁面顯示到整數百分�
 DIFF = 0.05  # 不同算法回答同一個問題：差 5 個百分點以上，就是同一件事兩個數字
 OK, NOTE, BAD = "一致", "提醒", "不一致"
 RANK = {OK: 0, NOTE: 1, BAD: 2}
+# 燈號畫面上的名稱（2026-12-07 起和虛線同色，和 ui/app.js 的 LIGHT_SHOW 相同）；資料裡的名稱不變
+LIGHT_SHOW = {"綠燈": "深紅", "黃燈": "淺紅", "紅燈": "深綠", "藍燈": "淺綠"}
 SHOW = 8  # 每一項最多列幾個例子
 # 同一個模型卻不同時可能的原因：有一步用了舊資料；或是 2026-12-02 以前的資料——那時操作建議的股票期貨名單（做多／做空）
 # 只在有股票期貨的股票裡排名後算機率，和全部股票一起排名的差一點（12-03 起統一，ml/paper_trade.py）
@@ -246,10 +248,10 @@ def warrant_lights(st: dict, w: dict) -> dict:
     for c in top:
         x = lights.get(c["stock_id"])
         if x is None or x.get("state") is None or (x["state"] > 0) != (c["side"] == "看多"):
-            bad.append(f"{c['stock_id']} {c.get('stock_name', '')}：權證{c['side']}、燈號{(x or {}).get('light', '沒有')}")
+            bad.append(f"{c['stock_id']} {c.get('stock_name', '')}：權證{c['side']}、燈號{LIGHT_SHOW.get((x or {}).get('light'), '沒有')}")
     if bad:
         return result(name, BAD, "權證名單有和燈號方向相反的股票。", bad)
-    return result(name, OK, f"權證名單 {len(top)} 檔：看多的都是上漲趨勢（綠、黃燈），看空的都是下跌趨勢（紅、藍燈）。")
+    return result(name, OK, f"權證名單 {len(top)} 檔：看多的都是上漲趨勢（深紅、淺紅），看空的都是下跌趨勢（深綠、淺綠）。")
 
 
 def warrant_dashed(st: dict, cc: dict, w: dict) -> dict:
@@ -336,7 +338,7 @@ def light_history(con, st: dict) -> dict:
         if s is None and x["stock_id"] in universe:
             bad.append(f"{x['stock_id']} {x.get('name', '')}：沒有燈號歷程")
         elif s is not None and s[-1] != code.get(x["light"]):
-            bad.append(f"{x['stock_id']} {x.get('name', '')}：歷程最後一天是{back.get(s[-1], '沒有')}，今天是{x['light']}")
+            bad.append(f"{x['stock_id']} {x.get('name', '')}：歷程最後一天是{LIGHT_SHOW.get(back.get(s[-1]), '沒有')}，今天是{LIGHT_SHOW.get(x['light'], x['light'])}")
     q = ",".join("?" * len(days))
     log = {(d, i): v for d, i, v in con.execute(f"SELECT date, id, light FROM light_log WHERE id != 'TAIEX' AND date IN ({q})", days)}
     same = 0
@@ -393,7 +395,7 @@ def light_pair(x: dict, u: dict, sid: str, base: str, sign: int, pair: str, flag
     mirrored = sign < 0 and x.get("light_from") == base
     sx, su = x.get("state"), u.get("state")
     if sx and su and (sx > 0) != ((su > 0) if sign > 0 else (su < 0)):
-        flag(BAD if mirrored else NOTE, f"{pair} 的燈號{'不同方向' if sign > 0 else '同方向'}：{x.get('light')}、{u.get('light')}"
+        flag(BAD if mirrored else NOTE, f"{pair} 的燈號{'不同方向' if sign > 0 else '同方向'}：{LIGHT_SHOW.get(x.get('light'))}、{LIGHT_SHOW.get(u.get('light'))}"
              + (f"（{sid} 的燈號應該是 {base} 反過來）" if mirrored else "（各自用自己的價格算多少才算轉向，可能一檔先轉）"))
     tx, tu = px.get("turn"), pu.get("turn")
     if mirrored:
@@ -438,7 +440,7 @@ def linked(st: dict, cc: dict, pt: dict, tpj: dict) -> dict:
         rev = "反過來的" if k < 0 else ""
         want = tpj.get("light") if k > 0 else stt.FLIP.get(tpj.get("light"))
         if x.get("light") != want or x.get("state") != (1 if k > 0 else -1) * (tpj.get("base_state") or 0):
-            flag(BAD, f"{sid} 的燈號應該是大盤燈號{rev}{want or '（大盤燈號沒有資料）'}，頁面是 {x.get('light')}")
+            flag(BAD, f"{sid} 的燈號應該是大盤燈號{rev}{LIGHT_SHOW.get(want) or '（大盤燈號沒有資料）'}，頁面是 {LIGHT_SHOW.get(x.get('light'))}")
         t, tm = (x.get("prob") or {}).get("turn"), lp.get("turn")
         if t is not None and tm is not None and abs(t - tm) > SAME:
             flag(BAD, f"{sid} 轉向的機會應該和大盤燈號相同（{pc(tm)}），頁面是 {pc(t)}")

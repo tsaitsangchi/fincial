@@ -16,11 +16,12 @@
   /* 線圖的漲跌：台股習慣，上漲紅色、下跌綠色，實線、虛線都一樣（使用者 2026-12-03 要求）；深色模式跟著 --bad、--ok 變 */
   --rise: var(--bad);
   --fall: var(--ok);
-  /* 燈號歷程的色塊（四個燈號；淺色、深色各自檢查過色盲與對比） */
-  --light-g: #1d7a46;
-  --light-y: #d9a400;
-  --light-r: #b3261e;
-  --light-b: #2563c9;
+  /* 燈號的顏色（2026-12-07 起和虛線同色：紅色系＝上漲、綠色系＝下跌，深＝力量強、淺＝轉弱）；
+     代號照舊：g＝原綠燈（深紅）、y＝原黃燈（淺紅）、r＝原紅燈（深綠）、b＝原藍燈（淺綠） */
+  --light-g: #a32d2d;
+  --light-y: #f09595;
+  --light-r: #1d7a46;
+  --light-b: #97c459;
   --radius: 10px;
   color-scheme: light;
 }
@@ -40,10 +41,10 @@
     --bad: #ff8a80;
     --bad-soft: #3d1c1a;
     --bar: #4f97a3;
-    --light-g: #2b9459;
-    --light-y: #c49420;
-    --light-r: #e5544b;
-    --light-b: #4f8fe8;
+    --light-g: #e5544b;
+    --light-y: #f4b4ae;
+    --light-r: #2b9459;
+    --light-b: #a8d98a;
     color-scheme: dark;
   }
 }
@@ -241,6 +242,9 @@ svg.lh-strip.big, .cc svg.lh-strip.big { max-width: 480px; margin: 4px 0 2px; }
 .lh-c.lh-Y { fill: var(--light-y); }
 .lh-c.lh-R { fill: var(--light-r); }
 .lh-c.lh-B { fill: var(--light-b); }
+.lh-c.lh-N { fill: var(--border); }
+.lt { white-space: nowrap; }
+svg.lt-dot, .cc svg.lt-dot { display: inline-block; width: .8em; height: .8em; min-width: 0; margin: 0 .3em 0 0; vertical-align: -.05em; }
 .lh-c.recon { fill-opacity: .55; }
 .lh-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12.5px; color: var(--muted); margin: 6px 0 8px; }
 .lh-legend > span { display: inline-flex; align-items: center; gap: 6px; }
