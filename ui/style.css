@@ -219,6 +219,15 @@ td.warn { color: var(--warn); }
 .cc .own-line { fill: none; stroke-width: 2; stroke-dasharray: 8 4; stroke-linejoin: round; }
 .cc .own-up .own-line { stroke: var(--rise); }
 .cc .own-down .own-line { stroke: var(--fall); }
+/* 2026-12-07 起虛線照燈號上色（使用者要求）：股價照這條線走的話，紅＝上漲趨勢、綠＝下跌趨勢；今天以前是例子自己的過去，灰色。
+   燈號跟著大盤的 ETF 沒有每天的燈號，照上面兩行整條紅或綠 */
+.cc g .own-line.t-U { stroke: var(--rise); }
+.cc g .own-line.t-D { stroke: var(--fall); }
+.cc g .own-line.own-past { stroke: var(--muted); stroke-width: 1.5; }
+/* 轉折燈（照虛線走、燈號換邊的那天）：外面一圈底色，壓在線上也看得清楚；比較圖的未來那一段是 --bg 底 */
+.turn-mark .turn-ring { fill: var(--surface); }
+.cc .turn-mark .turn-ring { fill: var(--bg); }
+.cc .flip-label { fill: var(--text); font-size: 11.5px; font-weight: 600; paint-order: stroke; stroke: var(--bg); stroke-width: 3px; stroke-linejoin: round; }
 .cc .hit { fill: none; stroke: transparent; stroke-width: 12; pointer-events: stroke; }
 .cc .scen-label.own-label { font-size: 11.5px; font-weight: 400; }
 .cc-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12.5px; color: var(--muted); margin: 0 0 10px; }
@@ -231,6 +240,7 @@ td.warn { color: var(--warn); }
 .cc-legend .sw.confirm { border-top: 2px dashed var(--warn); }
 .cc-legend .sw.own-up { border-top: 2px dashed var(--rise); }
 .cc-legend .sw.own-down { border-top: 2px dashed var(--fall); }
+.cc-legend .sw.own-past { border-top: 2px dashed var(--muted); }
 /* 燈號歷程（已經發生的事）：每格一個交易日，上漲趨勢畫在上半、下跌趨勢畫在下半，重算的日子淡色 */
 svg.lh-strip, .cc svg.lh-strip { display: block; width: 100%; min-width: 0; max-width: 300px; height: auto; margin: 0; }
 svg.lh-strip.big, .cc svg.lh-strip.big { max-width: 480px; margin: 4px 0 2px; }
@@ -276,6 +286,7 @@ svg.lh-sw, .cc svg.lh-sw { display: block; width: 10px; height: 20px; min-width:
 .lh-lab .sw { display: inline-block; width: 16px; height: 0; border-top: 2px dashed; }
 .lh-lab .sw.own-up { border-color: var(--rise); }
 .lh-lab .sw.own-down { border-color: var(--fall); }
+.lh-lab .sw.own-any { border-color: var(--muted); }
 .lh-sub { font-weight: 600; margin: 10px 0 2px; }
 .lh-p { fill: var(--accent); }
 .lh-chk { fill: none; stroke: var(--text); stroke-width: 1; stroke-opacity: .5; }
@@ -294,7 +305,7 @@ svg.lh-grad, .cc svg.lh-grad { display: block; width: 50px; height: 20px; min-wi
 .wlist > summary, .wlist details > summary { cursor: pointer; padding: 6px 0; }
 .wlist details { margin: 2px 0 2px 14px; }
 .wlist input[type="search"] { margin: 4px 0 8px; }
-/* 虛線走勢（操作建議的做多、看好、做空、不看好；只是例子）：和線圖比對的兩條虛線相同，紅＝之後漲、綠＝之後跌 */
+/* 虛線走勢（操作建議的做多、看好、做空、不看好；只是例子）：和線圖比對的兩條虛線相同，上面是上漲虛線、下面是下跌虛線，照燈號上色 */
 .grid2.one-col { grid-template-columns: minmax(0, 1fr); }
 td.spark-cell { white-space: nowrap; padding-top: 3px; padding-bottom: 3px; }
 svg.spark { display: inline-block; vertical-align: middle; overflow: visible; }
@@ -302,6 +313,8 @@ svg.spark { display: inline-block; vertical-align: middle; overflow: visible; }
 .spark .spark-line { fill: none; stroke-width: 1.8; stroke-dasharray: 4 2.5; stroke-linejoin: round; }
 .spark .spark-line.own-up { stroke: var(--rise); }
 .spark .spark-line.own-down { stroke: var(--fall); }
+.spark .spark-line.t-U { stroke: var(--rise); }
+.spark .spark-line.t-D { stroke: var(--fall); }
 .spark .spark-dot { fill: var(--text); }
 .spark-val { display: inline-flex; flex-direction: column; vertical-align: middle; margin-left: 6px; min-width: 52px;
   font-size: 11.5px; line-height: 1.3; color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }

@@ -261,7 +261,7 @@ function lightAgree(top, lights, d = null) {
     const skipped = floor == null ? "" : [["看多", "看好"], ["看空", "不看好"]].filter(([s]) => d.skipped_low?.[s])
       .map(([s, t]) => `${t}跳過 ${d.skipped_low[s]} 檔不建議的`).join("、");
     return `操作建議的做多、做空就是這份名單的看好、不看好（你要求的，2026-12-04 起）。挑法：${d.light_rule ? "上漲趨勢（深紅、淺紅）的股票裡，" : ""}`
-      + `紅色虛線第 ${days} 天漲最多的買認購；${d.light_rule ? "下跌趨勢（深綠、淺綠）的股票裡，" : ""}綠色虛線第 ${days} 天跌最多的買認售；`
+      + `上漲虛線第 ${days} 天漲最多的買認購；${d.light_rule ? "下跌趨勢（深綠、淺綠）的股票裡，" : ""}下跌虛線第 ${days} 天跌最多的買認售；`
       + `各前 10 檔，沒有符合條件權證的股票跳過${floor == null ? "；權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）" : `，最好的權證可行機率不到 ${pct(floor)}（不建議）的也跳過（你要求的）`}`
       + `${few.length || skipped ? `（今天${[skipped, few.join("、")].filter(Boolean).join("；")}）` : ""}。`
       + (d.light_rule ? "" : "這次讀不到個股燈號，所以沒有篩燈號。")
@@ -312,13 +312,16 @@ function lightOf(x) {
   const t = lightTurn(x);
   return t === "down" ? "↓由上轉下" : t === "up" ? "↑由下轉上" : lightName(x?.light);
 }
-function lightDot(x) {
+// 轉折燈：上半淺紅、下半淺綠（燈號和虛線換邊的那天都用這個）
+function turnDot() {
   const svg = svgEl("svg", { viewBox: "0 0 12 12", "aria-hidden": "true", class: "lt-dot" });
-  if (lightTurn(x)) {
-    svg.append(svgEl("path", { d: "M1 6 A5 5 0 0 1 11 6 Z", class: "lh-c lh-Y" }), svgEl("path", { d: "M1 6 A5 5 0 0 0 11 6 Z", class: "lh-c lh-B" }));
-  } else {
-    svg.append(svgEl("circle", { cx: 6, cy: 6, r: 5, class: `lh-c lh-${LIGHT_CODE[x?.light] ?? "N"}` }));
-  }
+  svg.append(svgEl("path", { d: "M1 6 A5 5 0 0 1 11 6 Z", class: "lh-c lh-Y" }), svgEl("path", { d: "M1 6 A5 5 0 0 0 11 6 Z", class: "lh-c lh-B" }));
+  return svg;
+}
+function lightDot(x) {
+  if (lightTurn(x)) return turnDot();
+  const svg = svgEl("svg", { viewBox: "0 0 12 12", "aria-hidden": "true", class: "lt-dot" });
+  svg.append(svgEl("circle", { cx: 6, cy: 6, r: 5, class: `lh-c lh-${LIGHT_CODE[x?.light] ?? "N"}` }));
   return svg;
 }
 function lightEl(x, suffix = "") {
@@ -694,18 +697,23 @@ const upDownCell = (lights, sid, down) => {
 };
 
 // ---------------------------------------------------------------- 虛線走勢（使用者 2026-12-04 要求：操作建議的做多、看好、做空、不看好都用虛線走勢顯示）
-// 每檔自己過去最像現在的兩段，之後 30 個交易日怎麼走，換算成從現在的價格出發（和線圖比對的兩條虛線相同：紅＝之後漲、綠＝之後跌）。
+// 每檔自己過去最像現在的兩段，之後 30 個交易日怎麼走，換算成從現在的價格出發（和線圖比對的兩條虛線相同：上漲虛線＝之後漲、下跌虛線＝之後跌）。
 // 刻意各挑一段漲、一段跌，只是例子，不是預測；名單怎麼挑、表上的機會都不變。
+// 2026-12-07 起（使用者要求「所有的虛線可以用燈號來畫」）虛線照燈號上色：每一天照「股價照這條線走到這裡時的燈號」（o.lights），
+// 紅＝上漲趨勢、綠＝下跌趨勢，換邊的那天畫半紅半綠的轉折燈；同一條線會換色，所以不再叫紅色、綠色虛線。
+// 燈號跟著大盤的 ETF 沒有 o.lights，照舊整條紅（之後漲）或綠（之後跌）
 const SPARK_W = 120;
 const SPARK_H = 34;
 const SPARK_MIN = 0.1;  // 每格的上下範圍照那一格兩條線最大的漲跌（至少 ±10%，小漲小跌不會被放大）；兩條線同一個範圍，比大小看數字
 const SPARK_NOTE = "虛線走勢：這檔自己過去最像現在的兩段，之後 30 個交易日怎麼走，換算成從現在的價格出發（和線圖比對的兩條虛線相同）："
-  + "紅色虛線是之後漲的那段、綠色虛線是之後跌的那段，旁邊的數字是 30 個交易日後的漲跌，上面是紅線、下面是綠線；每格的上下範圍照那一格最大的漲跌（至少 ±10%），各檔比大小請看數字。"
+  + "上漲虛線是之後漲的那段、下跌虛線是之後跌的那段，旁邊的數字是 30 個交易日後的漲跌，上面是上漲虛線、下面是下跌虛線。"
+  + "虛線照燈號上色：股價照這條線走的話，紅色那幾天是上漲趨勢、綠色那幾天是下跌趨勢，半紅半綠的點是燈號換邊的那天。"
+  + "每格的上下範圍照那一格最大的漲跌（至少 ±10%），各檔比大小請看數字。"
   + "兩段是刻意各挑一段漲、一段跌的例子，只是例子，不是預測，也不代表哪一邊機會比較大；機會請看表上的數字。";
 const SPARK_TH = `<th title="${SPARK_NOTE}">虛線走勢（30 天，只是例子）</th>`;
 // 做多、做空名單照虛線排（使用者 2026-12-04 要求「做多與做空的名單請依個股虛線上漲與下跌top 10來顯示」「虛線15天上漲與下跌」，
-// 同一天再要求「改為與燈號一致top 10」）：做多＝上漲趨勢（深紅、淺紅）的股票裡，紅色虛線第 15 天漲最多的 10 檔；
-// 做空＝下跌趨勢（深綠、淺綠）的股票裡，綠色虛線第 15 天跌最多的 10 檔。排法和個股燈號分頁的 15 天排序相同（不含 ETF），只是先篩燈號。
+// 同一天再要求「改為與燈號一致top 10」）：做多＝上漲趨勢（深紅、淺紅）的股票裡，上漲虛線第 15 天漲最多的 10 檔；
+// 做空＝下跌趨勢（深綠、淺綠）的股票裡，下跌虛線第 15 天跌最多的 10 檔。排法和個股燈號分頁的 15 天排序相同（不含 ETF），只是先篩燈號。
 // 方向型權證（ml/warrants.py）用同樣的挑法，另外跳過沒有符合條件權證的股票（2026-12-07 起權證貴不貴不影響）；同一天使用者要求「操作建議的做多與做空
 // 應與權證的個股一致」，所以操作建議直接用權證名單（directionCard），dashedTop 只在權證名單還沒算好時用
 const DASH_DAYS = 15;
@@ -716,8 +724,46 @@ function ownPaths(cc, id) {
   const own = (c?.own ?? []).filter((o) => o.fwd?.length);
   if (!own.length || !c.close?.length) return null;
   const now = c.close[c.close.length - 1];
-  return own.map((o) => ({ up: o.up, date: o.date, end: o.fwd[o.fwd.length - 1], rel: o.fwd.map((v) => v / now - 1) }))
-    .sort((a, b) => b.up - a.up);  // 之後漲的（紅）在前
+  return own.map((o) => ({ up: o.up, date: o.date, end: o.fwd[o.fwd.length - 1], rel: o.fwd.map((v) => v / now - 1), lights: o.lights }))
+    .sort((a, b) => b.up - a.up);  // 上漲虛線在前
+}
+
+// 虛線的名稱（2026-12-07 起照燈號上色，同一條線會換色，不再叫紅色、綠色虛線）
+const dashName = (up) => (up ? "上漲虛線" : "下跌虛線");
+const flipArrow = (up) => (up ? "↑由下轉上" : "↓由上轉下");
+// 今天的趨勢：線圖資料沒有燈號，from_high 是下跌趨勢（等著從低點漲回確認價位），和個股燈號的 state 一致（2026-12-07 核對 102 檔）
+const trendNow = (c, x) => (x?.state != null ? x.state > 0 : !c?.from_high);
+// 照虛線走的燈號（一天一個 U／D）哪幾天換邊：[{ day, up }]，up 是換成上漲趨勢；up0 是今天的趨勢
+function lightFlips(codes, up0) {
+  const out = [];
+  let prev = up0;
+  [...codes].forEach((v, i) => {
+    const u = v === "U";
+    if (u !== prev) out.push({ day: i + 1, up: u });
+    prev = u;
+  });
+  return out;
+}
+const flipText = (flips, up0) => (flips.length ? flips.map((f) => `第 ${f.day} 天 ${flipArrow(f.up)}`).join("、")
+  : `30 個交易日都還是${up0 ? "上漲" : "下跌"}趨勢`);
+// 同一個燈號連續的幾天：[起, 迄, 代號]，畫第「起－1」天到第「迄」天的線段（第 k 天的線段照第 k 天的燈號上色）
+function lightRuns(codes) {
+  const out = [];
+  [...codes].forEach((v, i) => {
+    const last = out[out.length - 1];
+    if (last && last[2] === v) last[1] = i + 1;
+    else out.push([i + 1, i + 1, v]);
+  });
+  return out;
+}
+// 轉折燈（和燈號的轉折燈同樣上半淺紅、下半淺綠）；外面一圈底色，壓在線上也看得清楚
+function turnMark(cx, cy, r, tip) {
+  const g = svgEl("g", { class: "turn-mark" });
+  const half = (sweep, cls) => svgEl("path", { class: `lh-c ${cls}`,
+    d: `M${(cx - r).toFixed(1)} ${cy.toFixed(1)}A${r} ${r} 0 0 ${sweep} ${(cx + r).toFixed(1)} ${cy.toFixed(1)}Z` });
+  if (tip) g.append(svgEl("title", {}, tip));
+  g.append(svgEl("circle", { class: "turn-ring", cx: cx.toFixed(1), cy: cy.toFixed(1), r: r + 1.3 }), half(1, "lh-Y"), half(0, "lh-B"));
+  return g;
 }
 
 // mark：在第幾天畫一條直線（做多、做空名單照第 15 天排，畫出來對照）
@@ -744,18 +790,28 @@ function drawSparkCell(cc, id, mark) {
   const top = Math.max(SPARK_MIN, ...own.flatMap((o) => o.rel.map(Math.abs)));
   const x = (i) => 3 + (i * (SPARK_W - 6)) / 30;
   const y = (r) => SPARK_H / 2 - (r / top) * (SPARK_H / 2 - 2);
+  const up0 = trendNow(cc.stocks[id]);
   const tip = `${id} 的虛線走勢（只是例子，不是預測）：`
-    + own.map((o) => `照${o.up ? "紅" : "綠"}色虛線（自己 ${ymd(o.date)} 那段之後${o.up ? "漲" : "跌"}）走，`
+    + own.map((o) => `照${dashName(o.up)}（自己 ${ymd(o.date)} 那段之後${o.up ? "漲" : "跌"}）走，`
       + (mark ? `第 ${mark} 天 ${chg1(o.rel[mark - 1])}、` : "")
-      + `30 個交易日後 ${priceFmt(o.end)}（${chg1(o.rel[o.rel.length - 1])}）`).join("；");
+      + `30 個交易日後 ${priceFmt(o.end)}（${chg1(o.rel[o.rel.length - 1])}）`
+      + (o.lights ? `，燈號${flipText(lightFlips(o.lights, up0), up0)}` : "")).join("；");
   const svg = svgEl("svg", { class: "spark", viewBox: `0 0 ${SPARK_W} ${SPARK_H}`, width: SPARK_W, height: SPARK_H, role: "img", "aria-label": tip });
   svg.append(svgEl("title", {}, tip), svgEl("line", { class: "spark-base", x1: x(0), x2: x(30), y1: y(0), y2: y(0) }));
   if (mark) svg.append(svgEl("line", { class: "spark-mark", x1: x(mark), x2: x(mark), y1: 1, y2: SPARK_H - 1 }));
+  const marks = [];
   for (const o of own) {
-    const d = [0, ...o.rel].map((r, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(r).toFixed(1)}`).join("");
-    svg.append(svgEl("path", { class: `spark-line ${o.up ? "own-up" : "own-down"}`, d }));
+    const pts = [0, ...o.rel].map((r, i) => [x(i), y(r)]);
+    const path = (a, b, cls) => svgEl("path", { class: `spark-line ${cls}`,
+      d: pts.slice(a, b + 1).map(([px, py], i) => `${i ? "L" : "M"}${px.toFixed(1)} ${py.toFixed(1)}`).join("") });
+    if (!o.lights) {
+      svg.append(path(0, 30, o.up ? "own-up" : "own-down"));
+      continue;
+    }
+    for (const [a, b, v] of lightRuns(o.lights)) svg.append(path(a - 1, b, `t-${v}`));
+    for (const f of lightFlips(o.lights, up0)) marks.push(turnMark(...pts[f.day], 3));
   }
-  svg.append(svgEl("circle", { class: "spark-dot", cx: x(0), cy: y(0), r: 2 }));
+  svg.append(...marks, svgEl("circle", { class: "spark-dot", cx: x(0), cy: y(0), r: 2 }));
   const val = document.createElement("span");
   val.className = "spark-val";
   val.append(...own.map((o) => Object.assign(document.createElement("span"), { textContent: chg1(o.rel[o.rel.length - 1]) })));
@@ -814,11 +870,11 @@ function dashedTable(title, rows, up, cc, lights, other, beatName, src = null) {
     return wrap;
   }
   h.textContent = `${title}（${same ? `${same}：` : ""}${trend}`
-    + `${up ? "紅" : "綠"}色虛線第 ${DASH_DAYS} 天${up ? "漲" : "跌"}最多${cond}的 ${rows.length} 檔）`;
+    + `${dashName(up)}第 ${DASH_DAYS} 天${up ? "漲" : "跌"}最多${cond}的 ${rows.length} 檔）`;
   const table = document.createElement("table");
   table.className = "stocks";
   const head = document.createElement("thead");
-  head.innerHTML = `<tr><th>代號</th><th>名稱</th>${SPARK_TH}<th class="num">${up ? "紅" : "綠"}色虛線第 ${DASH_DAYS} 天</th>`
+  head.innerHTML = `<tr><th>代號</th><th>名稱</th>${SPARK_TH}<th class="num">${dashName(up)}第 ${DASH_DAYS} 天</th>`
     + `<th class="num" title="方向機率：接下來 20 個交易日比現在${up ? "高" : "低"}的機會（有歷史驗證）">一個月${up ? "上漲" : "下跌"}（方向機率）</th>`
     + (src ? `<th class="num" title="權證分頁方向型名單上這檔的${kind}權證：放 15 個交易日賺錢的可行機率（不押方向，只看權證貴不貴，只供參考）">${kind}權證可行機率</th>` : "")
     + `<th class="num">${beatName}（一個月）</th>`
@@ -981,8 +1037,8 @@ function directionCard(d, lights, cc = null, uni = null, w = null) {
       ? `權證名單是照 ${wd.chart_as_of} 的虛線挑的（表上的虛線第 ${days} 天也是那天的，小圖是最新的）。` : "";
     pairs.push(["做多、做空名單", `和權證（放 ${w.horizon ?? 15} 個交易日）的方向型名單是同一批股票（你要求的，2026-12-04 起）：`
       + "做多＝看好、買認購的股票，做空＝不看好、買認售的股票。"
-      + `挑法：${lit ? "上漲趨勢（深紅、淺紅）的股票裡，" : ""}紅色虛線第 ${days} 天漲最多的做多，`
-      + `${lit ? "下跌趨勢（深綠、淺綠）的股票裡，" : ""}綠色虛線第 ${days} 天跌最多的做空，各前 ${DASH_N} 檔；`
+      + `挑法：${lit ? "上漲趨勢（深紅、淺紅）的股票裡，" : ""}上漲虛線第 ${days} 天漲最多的做多，`
+      + `${lit ? "下跌趨勢（深綠、淺綠）的股票裡，" : ""}下跌虛線第 ${days} 天跌最多的做空，各前 ${DASH_N} 檔；`
       + `沒有符合條件權證${floor == null ? "" : `、或最好的權證可行機率不到 ${pct(floor)}（不建議）`}的股票跳過、往下遞補`
       + `${floor == null ? "（權證貴不貴不影響，你要求的，2026-12-07 起：只看方向）" : ""}，`
       + `所以可能不到 ${DASH_N} 檔（今天做多 ${longs.length} 檔、做空 ${shorts.length} 檔）。`
@@ -991,8 +1047,8 @@ function directionCard(d, lights, cc = null, uni = null, w = null) {
       + "加上燈號和權證條件的挑法還沒有檢驗過；下面是只照虛線排（不看燈號）的檢驗結果。" + dashedCheckText(cc) + strat]);
   } else if (cc) {
     const lit = lights?.size > 0;
-    pairs.push(["做多、做空名單", `權證名單還沒算好，這次照同樣的挑法自己排（沒有看權證）：做多是${lit ? "上漲趨勢（深紅、淺紅）的股票裡，" : ""}紅色虛線第 ${DASH_DAYS} 天漲最多的 ${DASH_N} 檔，`
-      + `做空是${lit ? "下跌趨勢（深綠、淺綠）的股票裡，" : ""}綠色虛線第 ${DASH_DAYS} 天跌最多的 ${DASH_N} 檔，從選股範圍的 ${dashIds.length} 檔股票裡排`
+    pairs.push(["做多、做空名單", `權證名單還沒算好，這次照同樣的挑法自己排（沒有看權證）：做多是${lit ? "上漲趨勢（深紅、淺紅）的股票裡，" : ""}上漲虛線第 ${DASH_DAYS} 天漲最多的 ${DASH_N} 檔，`
+      + `做空是${lit ? "下跌趨勢（深綠、淺綠）的股票裡，" : ""}下跌虛線第 ${DASH_DAYS} 天跌最多的 ${DASH_N} 檔，從選股範圍的 ${dashIds.length} 檔股票裡排`
       + `（排法和個股燈號分頁「依 ${DASH_DAYS} 天上漲／下跌幅度」相同，${lit ? "只是先篩和燈號一致的，" : ""}不含 ETF；權證組合分頁的方向型權證也是這樣挑）。`
       + (lit ? "" : "今天讀不到個股燈號，所以沒有篩燈號。")
       + "虛線是這檔自己過去最像、之後漲或跌的那一段，照這檔現在平常的漲跌幅度換算，不是預測。"
@@ -1309,7 +1365,7 @@ function directionalCard(d, paper, horizon, lights = new Map()) {
   const rows = d.top.map((c, k) => [
     [String(k + 1), "num"], [`${c.stock_id} ${c.stock_name}`], [`${c.side === "看多" ? "看好" : c.side === "看空" ? "不看好" : c.side}${dashed ? "" : lowF(c)}`],
     [lightText(lights.get(c.stock_id), c.side)],
-    ...(dashed ? [[c.dash == null ? "—" : `${c.side === "看多" ? "紅" : "綠"}色虛線 ${chg1(c.dash)}`, "num"], [dirChance(lights, c), "num"]]
+    ...(dashed ? [[c.dash == null ? "—" : `${dashName(c.side === "看多")} ${chg1(c.dash)}`, "num"], [dirChance(lights, c), "num"]]
       : [[pct(c.p_dir), "num"], [c.excess == null ? "—" : signedPct(c.excess), "num"]]),
     [`${c.leg.code} ${c.leg.name}`], [c.leg.ask.toFixed(2), "num"], [pct(c.leg.iv_ask), "num"], [pct(c.pred_vol), "num"],
     [fmtNum(Math.round(c.leg.volume)), "num"],
@@ -1678,7 +1734,7 @@ async function loadSummary() {
     // 跨式（不押方向）可行機率不到 50%（不建議）的不列；方向型 2026-12-07 起不看權證貴不貴（使用者要求「只要方向對就是好的」），附上方向機率
     const nDir = w.directional?.rule === "虛線" ? 10 : 3;
     const ok = (c) => !lowF(c);
-    const dashOf = (c) => (c.dash == null ? "—" : `${c.side === "看多" ? "紅" : "綠"} ${chg1(c.dash)}`);
+    const dashOf = (c) => (c.dash == null ? "—" : `${c.side === "看多" ? "上漲" : "下跌"} ${chg1(c.dash)}`);
     const dirRows = (side, label) => dir.filter((c) => c.side === side).slice(0, nDir).map((c) => [[`方向型・${label}`],
       [`${c.stock_id} ${c.stock_name}`], [lightText(lights.get(c.stock_id), c.side)], [dashOf(c), "num"], [dirChance(lights, c), "num"], [`${c.leg.code} ${c.leg.name}`],
       [pct(c.feasibility), "num"], [signedPct(c.mean), "num"]]);
@@ -1729,17 +1785,18 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const CHART_KEY = "fincial.chart";
 const CHART_SORT_KEY = "fincial.chart.sort";
 // 比較圖股票清單的排序（使用者要求）；上漲／下跌機會和其他分頁相同（接下來一個月，照過去走勢比對）。
-// 15 天、30 天上漲／下跌幅度：看圖上的虛線（使用者 2026-12-03 說明「是綠色虛線與紅色虛線」；同一天顏色改成台股習慣）。
-// 上漲看紅色虛線、下跌看綠色虛線（這檔自己過去最像、之後漲／之後跌的那一段），第 15、30 天換算成現在價格的漲跌幅。
+// 15 天、30 天上漲／下跌幅度：看圖上的虛線（使用者 2026-12-03 說明「是綠色虛線與紅色虛線」；同一天顏色改成台股習慣，
+// 2026-12-07 起虛線照燈號上色，改叫上漲虛線、下跌虛線）。上漲看上漲虛線、下跌看下跌虛線（這檔自己過去最像、之後漲／之後跌的那一段），
+// 第 15、30 天換算成現在價格的漲跌幅。
 // 是過去的例子，不是預測
 const CHART_SORTS = {
   code: "依股票代號", up: "依上漲機會（高到低）", down: "依下跌機會（高到低）",
-  up15: "依 15 天上漲幅度（紅色虛線）", down15: "依 15 天下跌幅度（綠色虛線）",
-  up30: "依 30 天上漲幅度（紅色虛線）", down30: "依 30 天下跌幅度（綠色虛線）",
+  up15: "依 15 天上漲幅度（上漲虛線）", down15: "依 15 天下跌幅度（下跌虛線）",
+  up30: "依 30 天上漲幅度（上漲虛線）", down30: "依 30 天下跌幅度（下跌虛線）",
 };
 // 漲跌幅：小數一位，帶正負號（例如 +3.3%、−0.4%）
 const chg1 = (v) => (v == null ? "—" : `${v >= 0 ? "+" : "−"}${(Math.abs(v) * 100).toFixed(1)}%`);
-// 紅色（up = true，之後漲）或綠色虛線（之後跌）第 t 天，換算成現在價格的漲跌幅；和圖上畫的、表格「換算成現在」的算法相同
+// 上漲虛線（up = true，之後漲）或下跌虛線（之後跌）第 t 天，換算成現在價格的漲跌幅；和圖上畫的、表格「換算成現在」的算法相同
 const ownChg = (c, up, t) => {
   const o = (c?.own ?? []).find((x) => x.up === up);
   const now = c?.close?.[c.close.length - 1];
@@ -1833,15 +1890,35 @@ function compareSvg(c, id, x) {
     pl.append(svgEl("title", {}, `${m.name || m.stock_id} ${m.date}`));
     g.append(pl);
   }
-  // 這檔自己過去最像的兩段（之後漲、之後跌；使用者要求）：只是讓人對照的例子，不是預測，也不參與算機率
+  // 這檔自己過去最像的兩段（上漲虛線＝之後漲、下跌虛線＝之後跌；使用者要求）：只是讓人對照的例子，不是預測，也不參與算機率。
+  // 2026-12-07 起照燈號上色（使用者要求「所有的虛線可以用燈號來畫」）：今天以後每一天照「股價照這條線走到這裡時的燈號」
+  // （o.lights，ml/stock_turning.py 的 path_trend），紅＝上漲趨勢、綠＝下跌趨勢，換邊的那天畫轉折燈加箭頭；
+  // 今天以前是例子自己的過去，畫灰色。燈號跟著大盤的 ETF 沒有 o.lights，照舊整條紅（之後漲）或綠（之後跌）
   const labels = [];
+  const flipMarks = [];
+  const up0 = trendNow(c, x);
   for (const o of own) {
-    const pts = [[...o.back.map((_, j) => -60 + 3 * j), ...days(1, 30)], [...o.back, ...o.fwd]];
+    const back = o.back.map((_, j) => -60 + 3 * j);
+    const pts = [[...back, ...days(1, 30)], [...o.back, ...o.fwd]];
+    const flips = o.lights ? lightFlips(o.lights, up0) : [];
     const og = svgEl("g", { class: o.up ? "own-up" : "own-down" });
-    og.append(svgEl("title", {}, `${id} 自己 ${ymd(o.date)} 那段：之後 30 個交易日實際 ${chg(o.ret)}（${o.scenario}）`),
-      line(...pts, "hit"), line(...pts, "own-line"));
+    og.append(svgEl("title", {}, `${dashName(o.up)}：${id} 自己 ${ymd(o.date)} 那段，之後 30 個交易日實際 ${chg(o.ret)}（${o.scenario}）`
+      + (o.lights ? `；照這條線走，燈號${flipText(flips, up0)}（只是例子）` : "")), line(...pts, "hit"));
+    if (o.lights) {
+      og.append(line(back, o.back, "own-line own-past"));
+      for (const [a, b, v] of lightRuns(o.lights)) {
+        og.append(line(days(a - 1, b), [a > 1 ? o.fwd[a - 2] : o.back[o.back.length - 1], ...o.fwd.slice(a - 1, b)], `own-line t-${v}`));
+      }
+      for (const f of flips) {
+        flipMarks.push({ cx: sx(f.day), cy: sy(o.fwd[f.day - 1]), up: f.up, text: `第 ${f.day} 天 ${flipArrow(f.up)}`,
+          tip: `${dashName(o.up)}第 ${f.day} 天 ${flipArrow(f.up)}：股價照這條虛線走的話，這天${f.up ? "漲過" : "跌破"}確認價位，`
+            + `燈號換成${f.up ? "上漲" : "下跌"}趨勢（只是例子，不是預測）` });
+      }
+    } else {
+      og.append(line(...pts, "own-line"));
+    }
     g.append(og);
-    labels.push({ y: sy(o.fwd[29]), y0: sy(o.fwd[29]), text: `自己 ${ymd(o.date).slice(0, 7)} 之後${o.up ? "漲" : "跌"}`, cls: "own-label" });
+    labels.push({ y: sy(o.fwd[29]), y0: sy(o.fwd[29]), text: `${dashName(o.up)} ${ymd(o.date).slice(0, 7)}`, cls: "own-label" });
   }
   svg.append(g);
   if (showConfirm) {
@@ -1860,14 +1937,44 @@ function compareSvg(c, id, x) {
   // 它們各自校正、偏向平均（台積電 54% vs 上漲 65%，使用者發現）；對齊的兩段式沒通過檢驗，依事先設定改標這裡
   // （docs/preregistration/chart_compare.md 2026-12-03 補充）
   const up = x?.prob?.up;
+  // 字佔的範圍（估的：中文一個字寬、英數字六成），轉折燈的字用來避開別的字和燈
+  const textW = (s, size) => [...s].reduce((w, ch) => w + (ch.codePointAt(0) > 0x2000 ? size : 0.6 * size), 0);
+  const boxOf = (tx, ty, w, anchor) => {
+    const x0 = anchor === "end" ? tx - w : anchor === "middle" ? tx - w / 2 : tx;
+    return [x0, ty - 10, x0 + w, ty + 3];
+  };
+  const boxes = flipMarks.map((m) => [m.cx - 8, m.cy - 8, m.cx + 8, m.cy + 8]);
   if (up != null) {
     const note = String(x.prob.up_label ?? "有歷史驗證").startsWith("有歷史驗證") ? "" : "（僅供參考）";
     const top = sy(c.band.q90[20]), bottom = sy(c.band.q10[20]);
+    const t1 = `第 20 天漲的機會 ${pct(up)}${note}`, t2 = `跌的機會 ${pct(1 - up)}${note}`;
+    const y1 = Math.max(T + 12, top - 8), y2 = Math.min(H - B - 6, bottom + 16);
+    boxes.push(boxOf(sx(20) - 4, y1, textW(t1, 12), "end"), boxOf(sx(20) - 4, y2, textW(t2, 12), "end"));
     svg.append(svgEl("line", { x1: sx(20), x2: sx(20), y1: top, y2: bottom, class: "mark" }),
-      svgEl("text", { x: sx(20) - 4, y: Math.max(T + 12, top - 8), "text-anchor": "end", class: "branch-label up-text" },
-        `第 20 天漲的機會 ${pct(up)}${note}`),
-      svgEl("text", { x: sx(20) - 4, y: Math.min(H - B - 6, bottom + 16), "text-anchor": "end", class: "branch-label down-text" },
-        `跌的機會 ${pct(1 - up)}${note}`));
+      svgEl("text", { x: sx(20) - 4, y: y1, "text-anchor": "end", class: "branch-label up-text" }, t1),
+      svgEl("text", { x: sx(20) - 4, y: y2, "text-anchor": "end", class: "branch-label down-text" }, t2));
+  }
+  // 轉折燈畫在最上層（四種走勢的實線也不會蓋住），超出圖的範圍就截掉，和虛線一樣
+  if (flipMarks.length) {
+    const mg = svgEl("g", { "clip-path": `url(#${clipId})` });
+    mg.append(...flipMarks.map((m) => turnMark(m.cx, m.cy, 6, m.tip)));
+    svg.append(mg);
+  }
+  // 轉折燈旁邊寫第幾天、往哪邊轉：放在線比較空的那一側（往上轉的線從左下來、往右上去，字放左上或右下；往下轉的相反），
+  // 和別的字、別的燈重疊就換一邊，都擠不下只留燈（滑過去看得到）
+  for (const m of flipMarks) {
+    if (m.cy < T || m.cy > H - B) continue;
+    const w = textW(m.text, 11.5);
+    const tries = m.up ? [["end", -8, -8], ["start", 8, 17], ["middle", 0, -10], ["middle", 0, 20]]
+      : [["end", -8, 17], ["start", 8, -8], ["middle", 0, 20], ["middle", 0, -10]];
+    for (const [anchor, dx, dy] of tries) {
+      const b = boxOf(m.cx + dx, m.cy + dy, w, anchor);
+      if (b[0] < L + 2 || b[2] > sx(30) - 2 || b[1] < T + 2 || b[3] > H - B - 2) continue;
+      if (boxes.some((o) => b[0] < o[2] && o[0] < b[2] && b[1] < o[3] && o[1] < b[3])) continue;
+      boxes.push(b);
+      svg.append(svgEl("text", { x: m.cx + dx, y: m.cy + dy, "text-anchor": anchor, class: "flip-label" }, m.text));
+      break;
+    }
   }
   labels.sort((a, b) => a.y - b.y);
   for (let i = 1; i < labels.length; i++) labels[i].y = Math.max(labels[i].y, labels[i - 1].y + 15);
@@ -1947,7 +2054,8 @@ function lightLegend(lh, showRecon = true) {
 
 // ---------------------------------------------------------------- 換邊的機會與虛線的例子（docs/preregistration/turn_30.md）
 // 預測：到第 k 個交易日為止，上漲／下跌趨勢換過的機會（第 5、10、20、30 天有歷史驗證）；顏色越深越可能已經換了。
-// 虛線的例子：股價照比較圖的紅色、綠色虛線走的話，每天是上漲（U）還是下跌（D）趨勢（使用者 2026-12-04 要求；只是例子，不是預測）
+// 虛線的例子：股價照比較圖的上漲、下跌虛線走的話，每天是上漲（U）還是下跌（D）趨勢（使用者 2026-12-04 要求；只是例子，不是預測）；
+// 2026-12-07 起比較圖和小圖的虛線也照這個上色
 const CHECK_DAYS = [5, 10, 20, 30];
 const otherWay = (up) => (up ? "下跌" : "上漲");
 const pAt = (curve, k) => curve?.[k - 1];
@@ -1965,7 +2073,7 @@ function probStrip(curve, tip, label) {
   return svg;
 }
 
-// 虛線的例子：一格一天，上漲趨勢畫在上半（綠）、下跌趨勢畫在下半（紅）；外框是虛線，表示只是例子
+// 虛線的例子：一格一天，上漲趨勢畫在上半（紅）、下跌趨勢畫在下半（綠），和虛線同色；外框是虛線，表示只是例子
 function trendStrip(codes, tip, label) {
   const n = codes.length;
   const svg = svgEl("svg", { class: "lh-strip big", viewBox: `0 0 ${n * LH_W} ${LH_H}`, role: "img", "aria-label": label });
@@ -2081,9 +2189,9 @@ function lightHistoryBlock(lh, id, x, c) {
   const fut = document.createElement("div");
   fut.className = "lh-rows";
   for (const o of own) {
-    lhRow(fut, `照${o.up ? "紅" : "綠"}色虛線走`, trendStrip(o.lights,
-      (i, v) => `第 ${i + 1} 個交易日：照${o.up ? "紅" : "綠"}色虛線走的話是${v === "U" ? "上漲趨勢（深紅或淺紅）" : "下跌趨勢（深綠或淺綠）"}（只是例子）`,
-      `照${o.up ? "紅" : "綠"}色虛線走的燈號`), o.up ? "own-up" : "own-down");
+    lhRow(fut, `照${dashName(o.up)}走`, trendStrip(o.lights,
+      (i, v) => `第 ${i + 1} 個交易日：照${dashName(o.up)}走的話是${v === "U" ? "上漲趨勢（深紅或淺紅）" : "下跌趨勢（深綠或淺綠）"}（只是例子）`,
+      `照${dashName(o.up)}走的燈號`), "own-any");
   }
   if (curve) {
     lhRow(fut, "換邊的機會", probStrip(curve,
@@ -2095,7 +2203,7 @@ function lightHistoryBlock(lh, id, x, c) {
   const lines = [];
   for (const o of own) {
     const i = [...o.lights].findIndex((v) => (v === "U") !== up);
-    lines.push(`照${o.up ? "紅" : "綠"}色虛線（${ymd(o.date)} 那段之後${o.up ? "漲" : "跌"}）走：`
+    lines.push(`照${dashName(o.up)}（${ymd(o.date)} 那段之後${o.up ? "漲" : "跌"}）走：`
       + (i < 0 ? `30 個交易日都還是${up ? "上漲" : "下跌"}趨勢` : `第 ${i + 1} 個交易日${up ? "跌破" : "漲過"}確認價位，轉成${otherWay(up)}趨勢`));
   }
   if (own.length) {
@@ -2268,13 +2376,17 @@ function chartBody(cc, id, stl) {
   }));
   const legend = document.createElement("div");
   legend.className = "cc-legend";
+  const litOwn = own.some((o) => o.lights);
   for (const [cls, t] of [["now", "這檔股票最近 60 個交易日"], ["match", "過去最像的 8 張線圖"], ["band", riskBand ? "灰色範圍（風險模型）：深色是一半的機會，淺色是八成" : "200 種模擬走法：深色是中間一半，淺色是八成"],
     ["up", "那一段漲"], ["down", "那一段跌"],
-    ...(own.some((o) => o.up) ? [["own-up", "虛線：自己過去最像、之後漲的例子"]] : []),
-    ...(own.some((o) => !o.up) ? [["own-down", "虛線：自己過去最像、之後跌的例子"]] : []),
+    // 虛線照燈號上色（2026-12-07 起）；燈號跟著大盤的 ETF 照舊用顏色分上漲、下跌虛線
+    ...(litOwn ? [["own-up", "虛線紅色：照這條虛線走是上漲趨勢"], ["own-down", "虛線綠色：下跌趨勢"], ["own-past", "虛線灰色：例子自己的過去"],
+      ...(own.some((o) => lightFlips(o.lights ?? "", trendNow(c, x)).length) ? [["turn", "轉折燈：照虛線走、燈號換邊的那天"]] : [])]
+      : [...(own.some((o) => o.up) ? [["own-up", "上漲虛線：自己過去最像、之後漲的例子"]] : []),
+        ...(own.some((o) => !o.up) ? [["own-down", "下跌虛線：自己過去最像、之後跌的例子"]] : [])]),
     ...(c.confirm ? [["confirm", "確認轉向的價位"]] : [])]) {
     const item = document.createElement("span");
-    item.append(Object.assign(document.createElement("i"), { className: `sw ${cls}` }), document.createTextNode(t));
+    item.append(cls === "turn" ? turnDot() : Object.assign(document.createElement("i"), { className: `sw ${cls}` }), document.createTextNode(t));
     legend.append(item);
   }
   out.push(legend);
@@ -2292,16 +2404,18 @@ function chartBody(cc, id, stl) {
     out.push(Object.assign(document.createElement("p"), {
       className: "small",
       // 使用者看到「之後跌」的虛線和偏漲的機會方向相反而困惑：寫明是刻意一漲一跌各挑一段
-      textContent: `兩條虛線是刻意各挑一段「之後漲」、一段「之後跌」的例子，都是 ${id} 自己過去最像現在的：`
+      textContent: `兩條虛線是刻意各挑一段「之後漲」（上漲虛線）、一段「之後跌」（下跌虛線）的例子，都是 ${id} 自己過去最像現在的：`
         + `${own.map((o) => `${ymd(o.date)} 那段之後${o.up ? "漲" : "跌"}`).join("、")}。`
         + "它們讓你看兩種結果的樣子，不是預測，也不代表哪一邊機會比較大；"
         + (c.mirror_of ? `機會是用 ${c.mirror_of.stock_id} 的 200 張反過來算的。`
-          : `機會是用全部股票裡最像的 200 張算的${n != null ? `（其中 ${n} 張是 ${id} 自己的過去）` : ""}。`),
+          : `機會是用全部股票裡最像的 200 張算的${n != null ? `（其中 ${n} 張是 ${id} 自己的過去）` : ""}。`)
+        + (litOwn ? "虛線照燈號上色：股價照這條線走的話，紅色那幾天是上漲趨勢、綠色那幾天是下跌趨勢，換邊的那天畫轉折燈加箭頭；"
+          + "所以上漲虛線也可能先是綠色（還沒漲過確認價位），下跌虛線也可能先是紅色（還沒跌破）。" : ""),
     }));
     out.push(simpleTable([["虛線"], ["那時候（對應今天）"], ["之後 30 個交易日實際", "num"], ["走勢"], ["換算成現在，30 天後", "num"], ["像的程度"]],
       own.map((o) => {
         const end = o.fwd[29];
-        return [[o.up ? "之後漲" : "之後跌"], [ymd(o.date)], [chg(o.ret), "num"], [o.scenario],
+        return [[dashName(o.up)], [ymd(o.date)], [chg(o.ret), "num"], [o.scenario],
           [`${priceFmt(end)}（${chg(end / now - 1)}）`, "num"], [o.as_close == null ? "—" : o.as_close ? "很像" : "沒那麼像"]];
       })));
     out.push(Object.assign(document.createElement("p"), {
@@ -2450,7 +2564,7 @@ function stockWarrants(wt, id, x) {
     const view = wt.directional.rule === "虛線"
       ? "權證的漲跌只照這檔平常的漲跌幅度推算，不猜會漲還是會跌（虛線檢驗過猜不出方向）"
         + (e.dash_up == null && e.dash_down == null ? ""
-          : `；比較圖的紅色虛線第 ${days} 天 ${chg1(e.dash_up)}、綠色虛線 ${chg1(e.dash_down)}（只是例子）`)
+          : `；比較圖的上漲虛線第 ${days} 天 ${chg1(e.dash_up)}、下跌虛線 ${chg1(e.dash_down)}（只是例子）`)
         + (inList ? `；這檔在方向型名單上（${inList.side === "看多" ? "看好，買認購；也是操作建議的做多" : "不看好，買認售；也是操作建議的做空"}）` : "")
       : e.side == null
       ? "這檔不在方向模型裡：權證的漲跌只照這檔平常的漲跌幅度推算，不猜會漲還是會跌"
@@ -2502,13 +2616,13 @@ function chartCard(cc, stl, wt = null) {
   const fill = () => {
     const by = sortSel.value;
     // 校正後的機會只有幾個等級（很多檔一樣），一樣的照代號排；不用校正前的比例細分，因為驗證時那些差別不成立
-    // 15 天、30 天上漲／下跌幅度：[天數, 上漲（紅色虛線）還是下跌（綠色虛線）]
+    // 15 天、30 天上漲／下跌幅度：[天數, 上漲虛線還是下跌虛線]
     const span = { up15: [15, true], down15: [15, false], up30: [30, true], down30: [30, false] }[by];
     const own = (id) => (span ? ownChg(cc.stocks[id], span[1], span[0]) : null);
     hint.hidden = by === "code";
     hint.textContent = by === "code" ? ""
-      : span ? `排在前面的：${span[1] ? "紅" : "綠"}色虛線第 ${span[0]} 天${span[1] ? "漲" : "跌"}最多的股票。`
-        + `${span[1] ? "紅" : "綠"}色虛線是這檔自己過去最像、之後${span[1] ? "漲" : "跌"}的那一段；是過去真的發生過的例子，不是預測。`
+      : span ? `排在前面的：${dashName(span[1])}第 ${span[0]} 天${span[1] ? "漲" : "跌"}最多的股票。`
+        + `${dashName(span[1])}是這檔自己過去最像、之後${span[1] ? "漲" : "跌"}的那一段；是過去真的發生過的例子，不是預測。`
         + "它照這檔現在平常的漲跌幅度放大或縮小（和圖上相同），所以可能比當時實際的漲跌大很多。"
         + (span[0] === 15 ? `這一段是照 30 天後的結果挑的，第 15 天有可能還比現在${span[1] ? "低" : "高"}。` : "")
         + sortCheckText(cc, span[0], span[1])
