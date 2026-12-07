@@ -1522,6 +1522,15 @@ function monthAhead(t) {
   const check = ok("轉空預警（20 日內跌 ≥ 8%）") && ok("轉多預警（20 日內漲 ≥ 8%）") ? "（有歷史驗證）" : "（僅供參考：沒有通過歷史驗證）";
   return `接下來一個月${lead}：跌超過 8% 的機會 ${pct(d)}、漲超過 8% 的機會 ${pct(u)}${usual}${check}。一個月後是漲還是跌，沒有把握。`;
 }
+// 之後 5 個交易日：只講平常的上漲比例（ml/turning_points.py 的 next5）。2026-12-07 使用者要求；
+// 測過 7 種方法都沒有比這個比例準（docs/preregistration/market_direction_5d.md、market_rebound_5d.md）。和大腦的 next5_line 相同
+function next5Line(t) {
+  const n = t.next5;
+  if (n?.up_rate == null) return "—";
+  return `平常約 ${Math.round(n.up_rate * 10)} 成會漲：${String(n.since ?? "").slice(0, 4)} 年起，5 個交易日後比當天高的比例 ${pct(n.up_rate)}（有歷史驗證）。`
+    + "2026-12-07 測過 7 種方法（線圖比對、個股燈號的多數和深淺、下跌趨勢的股票多時會不會反彈等），都沒有比這個比例準，"
+    + "所以這次會漲還是會跌，看不出和平常有什麼不同。";
+}
 // 做多／做空（接下來）：先列有歷史驗證的大跌、大漲機會，再列方向模型的漲跌機會（僅供參考）。
 // 2026-12-07 使用者要求，取代「照燈號操作」的過去成績。dir 是 paper_trading.json 的 direction
 function longShort(t, dir) {
@@ -1615,6 +1624,7 @@ function turningCard(t, breadth, dir) {
     + "0050、00631L 的燈號跟著它，00632R 反過來。";
   const pairs = [
     ["一句話", monthAhead(t)],
+    ["之後 5 個交易日", next5Line(t)],
     ["做多／做空（接下來）", longShort(t, dir)],
     ["正常的漲跌幅度（照最近三個月算）", normal],
     ["現在的位置", where + (sw["一個月內確認反轉的機率"] != null && prev

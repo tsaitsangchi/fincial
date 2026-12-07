@@ -28,6 +28,8 @@ import market_model as mm  # noqa: E402
 import stock_model as s1  # noqa: E402
 
 OUT = Path("data/turning_points.json")
+# 之後 5 個交易日：平常的上漲比例從這天算起（大盤燈號卡片，使用者 2026-12-07 要求）
+NEXT5_FROM = "2010-01-01"
 OOS = 2012
 PERIODS = {"2012–2022（主要檢驗）": ("2012-01-01", "2022-12-31"), "2023 起（參考）": ("2023-01-01", "2100-01-01")}
 COST_UNIT = 0.001  # 部位每變動 1 個單位的成本（0050 → 00632R 為 2 個單位 = 0.2%）
@@ -460,6 +462,11 @@ def main() -> None:
             # turn5：5 個交易日內（一週；個股燈號頁跟著大盤燈號走的 ETF 用，docs/preregistration/turn_week.md）
             light_pos.update({"turn": hit(light_pos["confirm"]), "turn5": hit(light_pos["confirm"], 5), "turn_label": "僅供參考"})
     flags_today = {FLAG_NAMES[k]: bool(d[k].iloc[-1] > 0) for k in FLAG_NAMES}
+    # 之後 5 個交易日比當天高的平常比例。測過 7 種方法都沒有比它準（docs/preregistration/market_direction_5d.md、
+    # market_rebound_5d.md），所以卡片只講平常的比例
+    ahead5 = c.shift(-5)
+    up5 = (ahead5 > c)[(c.index >= NEXT5_FROM) & ahead5.notna()]
+    next5 = {"up_rate": float(up5.mean()), "since": str(up5.index[0].date()), "days": int(len(up5))}
     out = {
         "as_of": str(last.date()),
         "light": light, "state": state_today, "base_state": base_state, "rule": chosen, "bias_module": bool(use_bias),
@@ -469,7 +476,7 @@ def main() -> None:
         "flags": flags_today, "z20": float(d["z20"].iloc[-1]), "sig_daily": float(d["sig"].iloc[-1]),
         "reasonable_move": {"1 日": float(d["sig"].iloc[-1] * c.iloc[-1]), "5 日": float(d["sig"].iloc[-1] * np.sqrt(5) * c.iloc[-1]),
                             "20 日": float(d["sig"].iloc[-1] * np.sqrt(20) * c.iloc[-1])},
-        "swing": swing, "switches": switches, "light_position": light_pos,
+        "swing": swing, "switches": switches, "light_position": light_pos, "next5": next5,
         "warnings": {k: {kk: v[kk] for kk in ("可行機率", "期數", "實際比例", "通過")} for k, v in warn.items()},
         "evaluation": {"一直持有 0050": res["一直持有 0050"], **{k: ev[k] for k in rules}, f"{chosen}＋乖離模組": ev_bias},
         "show_history": show,

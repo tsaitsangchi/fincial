@@ -1110,7 +1110,11 @@ impl Brain {
         }
 
         let mut dir = Section::new("漲或跌");
-        let mut unsure = true;
+        // 之後 5 個交易日：只講平常的上漲比例（測過 7 種方法都沒有比它準）；和頁面的大盤燈號卡相同（2026-12-07 使用者要求）
+        if let Some(line) = next5_line(t) {
+            dir = dir.fact("5 個交易日後會漲", line, VERIFIED);
+        }
+        let (mut unsure, mut models) = (true, false);
         for (days, m) in d["market"].as_object().into_iter().flatten() {
             if let Some(up) = num(&m["up"]) {
                 let base = num(&m["base"]).map(|b| format!("（平常 {}）", pct(b))).unwrap_or_default();
@@ -1118,11 +1122,12 @@ impl Brain {
                 let f = m["feasibility"].as_array().and_then(|f| Some((num(f.first()?)?, num(f.get(1)?)?)));
                 let feas = f.map(|(lo, hi)| format!("；照這個機率進出的可行機率 {}–{}", pct(lo), pct(hi))).unwrap_or_default();
                 unsure &= f.is_some_and(|(_, hi)| hi < 0.5);
+                models = true;
                 dir = dir.fact(format!("{days} 個交易日後會漲"), format!("{}{base}{feas}", pct(up)), REFERENCE);
             }
         }
         if !dir.facts.is_empty() {
-            if unsure {
+            if models && unsure {
                 dir = dir.line("方向沒有把握：可行機率都不到 50%。");
             }
             dir = dir.line("系統檢驗過：大盤漲或跌，沒有方法比「歷史上漲的比例」準；比較有把握的是大漲、大跌的機會。");
@@ -2627,6 +2632,18 @@ fn month_ahead(t: &Value) -> String {
 
 /// 大盤（加權指數）和多數個股的趨勢方向不同時補一句（和頁面的大盤燈號卡相同）：
 /// 個股的轉向門檻是 max(10%, 2 × 一個月合理波動)，比大盤的 10% 大，轉得比較慢。
+/// 之後 5 個交易日：平常的上漲比例（ml/turning_points.py 的 next5）。測過 7 種方法都沒有比這個比例準
+/// （docs/preregistration/market_direction_5d.md、market_rebound_5d.md），所以只講平常的比例；和頁面的 next5Line 相同
+fn next5_line(t: &Value) -> Option<String> {
+    let r = num(&t["next5"]["up_rate"])?;
+    let since = t["next5"]["since"].as_str().and_then(|s| s.get(..4)).map_or(String::new(), |y| format!("{y} 年起 "));
+    Some(format!(
+        "平常約 {} 成會漲（{since}5 個交易日後比當天高的比例 {}）。測過 7 種方法都沒有比這個比例準，這次會漲還是會跌，看不出和平常有什麼不同",
+        (r * 10.0).round() as i64,
+        pct(r)
+    ))
+}
+
 fn split_note(light: &str, breadth: &Value) -> String {
     let market_up = match light {
         "綠燈" | "黃燈" => true,
@@ -2726,7 +2743,8 @@ mod tests {
         let tp = json!({"as_of": "2026-12-03", "light": "黃燈",
             "today": {"轉空預警": 0.42, "轉多預警": 0.31}, "bases": {"轉空預警": 0.09, "轉多預警": 0.08},
             "warnings": {"轉空預警（20 日內跌 ≥ 8%）": {"通過": true}, "轉多預警（20 日內漲 ≥ 8%）": {"通過": true}},
-            "reasonable_move": {"1 日": 300.0, "20 日": 1800.0}, "swing": {"最新": 28000.0}});
+            "reasonable_move": {"1 日": 300.0, "20 日": 1800.0}, "swing": {"最新": 28000.0},
+            "next5": {"up_rate": 0.5754, "since": "2010-01-04", "days": 4089}});
         let pt = json!({"direction": {"market": {"10": {"up": 0.66, "base": 0.61, "feasibility": [0.15, 0.28]}},
             "big_down": {"p": 0.14, "base": 0.047, "calib_max": 0.12}, "big_up": {"p": 0.58, "base": 0.21}}});
         let wt = json!({"as_of": "2026-12-03", "horizon": 15, "directional": {"dash_days": 15, "light_rule": true,
@@ -2888,6 +2906,12 @@ mod tests {
         };
         assert!(month < light, "{titles:?}");
         assert!(m.sections[light].lines[0].starts_with("淺紅：接下來一個月要小心大跌，機會比平常高很多；現在這一波還算上漲"), "{:?}", m.sections[light].lines);
+        // 之後 5 個交易日：只講平常的比例（有歷史驗證），和頁面相同
+        let dir = m.sections.iter().find(|s| s.title == "漲或跌").expect("漲或跌");
+        assert_eq!(dir.facts[0].label, "5 個交易日後會漲");
+        assert!(dir.facts[0].value.starts_with("平常約 6 成會漲（2010 年起 5 個交易日後比當天高的比例 58%）。測過 7 種方法"), "{}", dir.facts[0].value);
+        assert_eq!(dir.facts[0].check, VERIFIED);
+        assert_eq!(next5_line(&json!({})), None);
         // 個股的黃燈、藍燈是「可能接近這一波的高點／低點」，和大盤不同；跟著大盤的 ETF 用大盤的說法
         assert!(ask("2330").headline.starts_with("2330 台積電：深綠，沒有快轉漲的提醒；現在這一波是下跌"), "{}", ask("2330").headline);
         assert!(ask("00632R").headline.contains("深綠，接下來一個月沒有大漲訊號"), "{}", ask("00632R").headline);
