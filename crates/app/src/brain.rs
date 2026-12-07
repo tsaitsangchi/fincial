@@ -652,6 +652,18 @@ impl Brain {
         if has_any(q, WARRANT_WORDS) || contains_word(q, "PUT") || contains_word(q, "CALL") {
             return self.warrants(q);
         }
+        // 「15 天下跌前 10 名」「哪些股票會跌」：一群股票的漲跌排行（問名單、做多做空的照舊回名單）
+        if let Some(up) = trend_of(q)
+            && is_listish(q)
+            && !has_any(q, TURN_WORDS)
+            && !has_any(q, &["名單", "做多", "做空", "看好", "看空", "操作建議", "推薦"])
+        {
+            return match days_of(q) {
+                Some(days) => self.dash_rank(up, days, q),
+                None if q.contains("虛線") => self.dash_rank(up, 15, q),
+                None => self.chance_rank(up, q),
+            };
+        }
         if has_any(q, LIST_WORDS) || contains_word(q, "TOP") {
             return self.lists(side_of(q), q);
         }
@@ -1010,7 +1022,7 @@ impl Brain {
                     format!("{} {}", c["stock_id"].as_str().unwrap_or(""), c["stock_name"].as_str().unwrap_or("")),
                     format!(
                         "{color}色虛線第 {days} 天 {}；權證 {}{}，可行機率 {}",
-                        num(&c["dash"]).map_or("—".into(), signed_pct1),
+                        num(&c["dash"]).map_or("—".into(), chg1),
                         leg["name"].as_str().unwrap_or("—"),
                         if about.is_empty() { String::new() } else { format!("（{}）", about.join("、")) },
                         num(&c["feasibility"]).map_or("—".into(), pct)
@@ -1030,11 +1042,19 @@ impl Brain {
                     sec = sec.line(format!("只列前 {limit} 檔；名單共 {} 檔。", all.len()));
                 }
                 if all.len() < 10 && skipped > 0 {
-                    sec = sec.line(format!(
-                        "名單最多 10 檔，今天只有 {} 檔：另外 {skipped} 檔股票最好的{}權證可行機率也不到 {floor}（不建議，不列）。",
-                        all.len(),
-                        kind(s)
-                    ));
+                    let trend = if s == "看多" { "上漲趨勢（綠、黃燈）" } else { "下跌趨勢（紅、藍燈）" };
+                    sec = sec.line(match d[if s == "看多" { "calls_pool" } else { "puts_pool" }].as_i64() {
+                        Some(pool) => format!(
+                            "名單最多 10 檔，今天只有 {} 檔：{trend}、有符合條件{k}權證的 {pool} 檔股票裡，{skipped} 檔最好的{k}權證可行機率不到 {floor}（不建議，不列）。",
+                            all.len(),
+                            k = kind(s)
+                        ),
+                        None => format!(
+                            "名單最多 10 檔，今天只有 {} 檔：另外 {skipped} 檔股票最好的{}權證可行機率也不到 {floor}（不建議，不列）。",
+                            all.len(),
+                            kind(s)
+                        ),
+                    });
                 }
             }
             sec
@@ -1068,7 +1088,10 @@ impl Brain {
                     .line(format!(
                         "上漲趨勢（綠、黃燈）的股票裡，紅色虛線第 {days} 天漲最多的；下跌趨勢（紅、藍燈）的股票裡，綠色虛線第 {days} 天跌最多的；各最多 10 檔。"
                     ))
-                    .line("虛線只用來挑股票：檢驗過照虛線排猜不出之後的漲跌，所以可行機率不押方向，只看權證本身貴不貴。"),
+                    .line("虛線只用來挑股票：檢驗過照虛線排猜不出之後的漲跌，所以可行機率不押方向，只看權證本身貴不貴。")
+                    .line(format!(
+                        "名單還要權證划算（可行機率 {floor} 以上），所以常常不到 10 檔；只看虛線的排行請問「15 天上漲前 10 名」「15 天下跌前 10 名」。"
+                    )),
             )
             .suggest(&first)
             .suggest(&[other, "虛線是什麼意思", "可行機率是什麼意思"]);
@@ -1131,6 +1154,112 @@ impl Brain {
         .suggest(&["不看好的認售權證", "看好的認購權證", "可行機率是什麼意思"]);
         r.note = Some(ADVICE_NOTE.into());
         r
+    }
+
+    /// 「15 天下跌前 10 名」：照紅色（漲）或綠色（跌）虛線第 `days` 天的漲跌幅排，和個股燈號頁的 15／30 天排序相同。
+    /// 虛線是過去的例子、不是預測；附上頁面同樣的歷史檢驗，並列出這幾檔有驗證過的一個月機會對照。
+    fn dash_rank(&self, up: bool, days: usize, q: &str) -> BrainReply {
+        let (word, verb, color) = if up { ("上漲", "漲", "紅") } else { ("下跌", "跌", "綠") };
+        let mut rows: Vec<(String, f64)> =
+            self.cc["stocks"].as_object().into_iter().flatten().filter_map(|(id, c)| own_chg(c, up, days).map(|v| (id.clone(), v))).collect();
+        if rows.is_empty() {
+            return BrainReply::new("rank", "還沒有今天的線圖比對（每晚的每日更新會產生）。").suggest(&[format!("{word}機會最高的股票")]);
+        }
+        let key = |v: f64| if up { -v } else { v };
+        rows.sort_by(|a, b| key(a.1).partial_cmp(&key(b.1)).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+        rows.truncate(top_n(q).unwrap_or(10));
+        let mut list = Section::new(format!("{color}色虛線第 {days} 天，換算成現在的價格"));
+        let mut chances = Vec::new();
+        for (id, v) in &rows {
+            let x = self.entry(id);
+            let light = x.and_then(|x| x["light"].as_str()).unwrap_or("—");
+            list = list.fact(format!("{id} {}", self.cc["stocks"][id]["name"].as_str().unwrap_or("")), format!("{}；燈號 {light}", chg1(*v)), REFERENCE);
+            if let Some(u) = x.and_then(|x| num(&x["prob"]["up"])) {
+                chances.push(if up { u } else { 1.0 - u });
+            }
+        }
+        let check = sort_check_text(&self.cc, days, up);
+        let mut how = Section::new("怎麼看").line(format!(
+            "{color}色虛線是這檔自己過去最像、之後{verb}的那一段：是過去真的發生過的例子，不是預測；照這檔現在平常的漲跌幅度放大或縮小，可能比當時實際的漲跌大很多。"
+        ));
+        if days == 15 {
+            how = how.line(format!("這一段是照 30 天後的結果挑的，第 15 天有可能還比現在{}。", if up { "低" } else { "高" }));
+        }
+        if let Some((text, _)) = &check {
+            how = how.line(text.clone());
+        }
+        if let (Some(lo), Some(hi)) = (chances.iter().copied().reduce(f64::min), chances.iter().copied().reduce(f64::max)) {
+            let range = if pct(lo) == pct(hi) { pct(lo) } else { format!("{}–{}", pct(lo), pct(hi)) };
+            how = how.line(format!("這幾檔一個月後{word}的機會（有歷史驗證）是 {range}；要找會{verb}的股票，請看「{word}機會最高的股票」。"));
+        }
+        let what = match &check {
+            Some((_, p)) if *p >= 0.8 => "檢驗過比隨便挑好一點，但仍只是過去的例子".to_string(),
+            Some(_) => format!("這是過去的例子，檢驗過不能用來找會{verb}的股票"),
+            None => "虛線是過去的例子，不是預測".to_string(),
+        };
+        BrainReply::new(
+            "rank",
+            format!("照{color}色虛線第 {days} 天排的{word}前 {} 名（{} 的資料）：{what}。", rows.len(), self.cc["as_of"].as_str().unwrap_or("")),
+        )
+        .section(list)
+        .section(how)
+        .suggest(&[format!("{word}機會最高的股票"), (if up { "做多名單" } else { "做空名單" }).to_string(), "虛線是什麼意思".to_string()])
+    }
+
+    /// 「下跌機會最高的股票」：照一個月後上漲、下跌的機會排（有歷史驗證），和個股燈號頁的「依上漲／下跌機會」排序相同。
+    fn chance_rank(&self, up: bool, q: &str) -> BrainReply {
+        let (word, verb, color) = if up { ("上漲", "漲", "紅") } else { ("下跌", "跌", "綠") };
+        let ids: Vec<String> = match self.cc["stocks"].as_object() {
+            Some(m) if !m.is_empty() => m.keys().cloned().collect(),
+            _ => page_stocks(&self.st).filter_map(|x| x["stock_id"].as_str().map(String::from)).collect(),
+        };
+        let mut rows: Vec<(String, f64, &Value)> = ids
+            .iter()
+            .filter_map(|id| {
+                let x = self.entry(id)?;
+                let u = num(&x["prob"]["up"])?;
+                Some((id.clone(), if up { u } else { 1.0 - u }, x))
+            })
+            .collect();
+        if rows.is_empty() {
+            return BrainReply::new("rank", "還沒有今天的上漲、下跌機會（每晚的每日更新會產生）。");
+        }
+        rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+        // 有歷史驗證的最高值（反向 ETF 這類「僅供參考」的另外說）
+        let best = rows.iter().filter(|r| label(&r.2["prob"]["up_label"], VERIFIED) == VERIFIED).map(|r| r.1).reduce(f64::max);
+        let (top_id, top_p, top_x) = (rows[0].0.clone(), rows[0].1, rows[0].2);
+        rows.truncate(top_n(q).unwrap_or(10));
+        let mut list = Section::new(format!("一個月（20 個交易日）後{word}的機會"));
+        for (id, p, x) in &rows {
+            list = list.fact(
+                format!("{id} {}", x["name"].as_str().unwrap_or("")),
+                format!("{}；燈號 {}", pct(*p), x["light"].as_str().unwrap_or("—")),
+                label(&x["prob"]["up_label"], VERIFIED),
+            );
+        }
+        let as_of = self.st["as_of"].as_str().unwrap_or("");
+        let verified = |b: f64| format!("最高 {}{}", pct(b), if b <= 0.5 { format!("，沒有一檔{word}的機會超過一半") } else { String::new() });
+        let headline = match best {
+            Some(b) if b >= top_p => format!("一個月後{word}機會最高的 {} 檔（{as_of} 的資料）：{}。", rows.len(), verified(b)),
+            _ => format!(
+                "一個月後{word}機會最高的 {} 檔（{as_of} 的資料）：第一名 {top_id} {} {}（僅供參考）{}。",
+                rows.len(),
+                top_x["name"].as_str().unwrap_or(""),
+                pct(top_p),
+                best.map(|b| format!("；有歷史驗證的{}", verified(b))).unwrap_or_default()
+            ),
+        };
+        BrainReply::new("rank", headline)
+            .section(list)
+            .section(
+                Section::new("怎麼看")
+                    .line(format!("機會只分幾個等級，很多檔一樣，一樣的照股票代號排（和個股燈號頁「依{word}機會」排序相同）。"))
+                    .line(format!(
+                        "這是接下來一個月（20 個交易日）的機會；系統沒有驗證過的 15 天漲跌機會。「15 天{word}」的排行看的是{color}色虛線，問「15 天{word}前 10 名」。"
+                    ))
+                    .line(format!("想買賣權證的，看「{}」：那份名單還要權證划算。", if up { "做多名單" } else { "做空名單" })),
+            )
+            .suggest(&[format!("15 天{word}前 10 名"), (if up { "做多名單" } else { "做空名單" }).to_string(), format!("會{verb}的機會準不準")])
     }
 
     fn turn_list(&self) -> BrainReply {
@@ -1382,6 +1511,7 @@ impl Brain {
                     .line("大盤：「大盤現在怎樣」「會大跌嗎」")
                     .line("名單：「做多名單」「做空名單」「一週內可能轉向的股票」")
                     .line("權證：「認售權證前 10 名」「認購權證」「權證組合」")
+                    .line("排行：「15 天下跌前 10 名」「30 天上漲前 5 名」「下跌機會最高的股票」")
                     .line("系統：「系統準不準」「系統健康嗎」「你學了什麼」")
                     .line("方法：「技術指標有用嗎」「Graham 有用嗎」（查實驗紀錄）")
                     .line("名詞：「黃燈是什麼意思」「可行機率是什麼」"),
@@ -1399,7 +1529,7 @@ impl Brain {
             .section(
                 Section::new("")
                     .line(
-                        "我懂的是：個股（代號或名稱）、大盤、做多做空名單、權證（認購、認售、組合）、一週內可能轉向的股票、系統準不準、系統健康、我學了什麼、名詞解釋、某個方法有沒有用。",
+                        "我懂的是：個股（代號或名稱）、大盤、做多做空名單、權證（認購、認售、組合）、漲跌排行、一週內可能轉向的股票、系統準不準、系統健康、我學了什麼、名詞解釋、某個方法有沒有用。",
                     )
                     .line("問不懂的問題會記下來，之後拿來加新的問法。"),
             )
@@ -1535,6 +1665,7 @@ const OPTION_NOTE: &str = "「賣權」「買權」在這裡指認售、認購�
 /// 不懂的問題用來找「你可能想問」的例句
 const EXAMPLES: &[&str] = &[
     "台積電怎麼樣", "大盤現在怎樣", "會大跌嗎", "做多名單", "做空名單", "認售權證前 10 名", "認購權證", "權證組合", "一週內可能轉向的股票",
+    "15 天下跌前 10 名", "15 天上漲前 10 名", "下跌機會最高的股票", "上漲機會最高的股票",
     "系統準不準", "系統健康嗎", "你學了什麼", "技術指標有用嗎", "Graham 有用嗎", "黃燈是什麼意思", "可行機率是什麼",
 ];
 const MARKET_WORDS: &[&str] = &[
@@ -1602,6 +1733,64 @@ fn top_n(q: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// 問題問的是漲（true）還是跌（false）；兩個都有（例如「漲跌」）或都沒有就是 None。
+fn trend_of(q: &str) -> Option<bool> {
+    match (q.contains('漲'), q.contains('跌')) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// 問的是一群股票（排行、前幾名），不是大盤或一檔股票
+fn is_listish(q: &str) -> bool {
+    has_any(q, &["個股", "股票", "哪些", "哪幾", "排行", "排序", "排名", "幾檔", "前十"]) || contains_word(q, "TOP") || top_n(q).is_some()
+}
+
+/// 「15 天」「30 日」「三十個交易日」：虛線的排行只有 15、30 天
+fn days_of(q: &str) -> Option<usize> {
+    let compact: String = q.chars().filter(|c| !c.is_whitespace()).collect();
+    for (days, names) in [(15, ["15", "十五"]), (30, ["30", "三十"])] {
+        for name in names {
+            if ["天", "日", "個交易日", "交易日"].iter().any(|unit| compact.contains(&format!("{name}{unit}"))) {
+                return Some(days);
+            }
+        }
+    }
+    None
+}
+
+/// 紅色（`up`）或綠色虛線第 `t` 天，換算成現在價格的漲跌幅（和頁面的 ownChg 相同）
+fn own_chg(c: &Value, up: bool, t: usize) -> Option<f64> {
+    let own = c["own"].as_array()?.iter().find(|x| x["up"].as_bool() == Some(up))?;
+    let now = c["close"].as_array()?.last().and_then(num)?;
+    let v = own["fwd"].get(t.checked_sub(1)?).and_then(num)?;
+    (now != 0.0).then(|| v / now - 1.0)
+}
+
+/// 虛線排行的歷史檢驗，和頁面（sortCheckText）相同的說法；也回傳「比隨便挑好」的機率
+fn sort_check_text(cc: &Value, days: usize, up: bool) -> Option<(String, f64)> {
+    let r = &cc["sort_check"][format!("{days} 天{}", if up { "上漲" } else { "下跌" })];
+    let (ex, hit, all, p_rand) = (num(&r["ex"])?, num(&r["hit"])?, num(&r["hit_all"])?, num(&r["p_rand"])?);
+    let verb = if up { "漲" } else { "跌" };
+    let ex_text = if ex.abs() < 0.001 {
+        "和全部股票平均差不多".to_string()
+    } else {
+        format!("{}比全部股票平均{} {:.1}%", if !up && ex > 0.0 { "反而" } else { "" }, if ex > 0.0 { "多漲" } else { "少漲" }, (ex.abs() * 1000.0).round() / 10.0)
+    };
+    let verdict = if p_rand >= 0.8 {
+        "比隨便挑好一點".to_string()
+    } else {
+        format!("{}，不能用來找會{verb}的股票", if p_rand <= 0.2 { "比隨便挑還差" } else { "和隨便挑差不多" })
+    };
+    Some((format!("檢驗（2021 年起）：照這個排序挑前 10 名，之後 {days} 天{ex_text}，真的{verb}的有 {}（全部股票 {}），{verdict}。", pct(hit), pct(all)), p_rand))
+}
+
+/// 漲跌幅：小數一位、帶正負號，負號用「−」（和頁面相同）
+fn chg1(p: f64) -> String {
+    format!("{}{:.1}%", if p >= 0.0 { "+" } else { "−" }, (p.abs() * 1000.0).round() / 10.0)
 }
 
 /// 不懂的問題：和例句共有的兩個字越多越像，最多 3 句。
@@ -1875,7 +2064,8 @@ mod tests {
                  "prob": {"up": 0.55, "turn5": 0.62, "turn5_label": "有歷史驗證", "turn": 0.7, "turn_label": "有歷史驗證"}},
                 {"stock_id": "3661", "name": "世芯-KY", "light": "黃燈", "prob": {"up": 0.5}}
             ],
-            "watch": [{"stock_id": "00632R", "name": "元大台灣50反1", "light": "紅燈", "light_from": "TAIEX", "light_k": -1, "prob": {}}]
+            "watch": [{"stock_id": "00632R", "name": "元大台灣50反1", "light": "紅燈", "light_from": "TAIEX", "light_k": -1,
+                       "prob": {"up": 0.31, "up_label": "僅供參考"}}]
         });
         let tp = json!({"as_of": "2026-12-03", "light": "黃燈",
             "today": {"轉空預警": 0.42, "轉多預警": 0.31}, "bases": {"轉空預警": 0.09, "轉多預警": 0.08},
@@ -1906,7 +2096,17 @@ mod tests {
             ),
             ..Default::default()
         };
-        Brain::from_parts(k, st, json!({}), tp, pt, wt, json!({}), json!({}), json!({}))
+        let line = |close: f64, up: f64, down: f64| {
+            json!({"close": [close], "own": [{"up": true, "fwd": vec![up; 30]}, {"up": false, "fwd": vec![down; 30]}]})
+        };
+        let mut cc = json!({"as_of": "2026-12-03",
+            "sort_check": {"15 天下跌": {"ex": 0.004, "hit": 0.48, "hit_all": 0.487, "p_rand": 0.05}},
+            "stocks": {"2330": line(100.0, 110.0, 95.0), "2454": line(200.0, 260.0, 140.0), "3661": line(50.0, 51.0, 49.0),
+                       "00632R": line(20.0, 20.2, 19.8)}});
+        for (id, name) in [("2330", "台積電"), ("2454", "聯發科"), ("3661", "世芯-KY"), ("00632R", "元大台灣50反1")] {
+            cc["stocks"][id]["name"] = json!(name);
+        }
+        Brain::from_parts(k, st, cc, tp, pt, wt, json!({}), json!({}), json!({}))
     }
 
     fn ask(q: &str) -> BrainReply {
@@ -2049,6 +2249,37 @@ mod tests {
         assert!(ask("權證組合是什麼").headline.starts_with("權證組合：同一檔股票的認購和認售一起買"));
         assert_eq!((top_n("前十大"), top_n("TOP 3"), top_n("前 5 名")), (Some(10), Some(3), Some(5)));
         assert_eq!((top_n("目前一週內"), top_n("前一天"), top_n("STOP 5")), (None, None, None));
+    }
+
+    #[test]
+    fn ranking_questions() {
+        // 使用者問過的：「15 天內下跌」是綠色虛線第 15 天跌最多的（個股燈號頁的排序），不是做空名單
+        let r = ask("15天內下跌top 10個股");
+        assert_eq!(r.kind, "rank");
+        assert!(r.headline.contains("檢驗過不能用來找會跌的股票"), "{}", r.headline);
+        let f: Vec<&Fact> = r.sections.iter().flat_map(|s| &s.facts).collect();
+        assert_eq!(f.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), vec!["2454 聯發科", "2330 台積電", "3661 世芯-KY", "00632R 元大台灣50反1"]);
+        assert!(f[0].value.starts_with("−30.0%；燈號 綠燈") && f[0].check == REFERENCE, "{}", f[0].value);
+        let lines: Vec<&String> = r.sections.iter().flat_map(|s| &s.lines).collect();
+        assert!(lines.iter().any(|l| l.contains("之後 15 天反而比全部股票平均多漲 0.4%，真的跌的有 48%（全部股票 49%），比隨便挑還差")));
+        assert!(lines.iter().any(|l| l.contains("一個月後下跌的機會（有歷史驗證）是 36%–69%")));
+        let r = ask("30 天上漲前 2 名");
+        assert_eq!(r.sections[0].facts.len(), 2);
+        assert!(r.sections[0].facts[0].value.starts_with("+30.0%"), "{}", r.sections[0].facts[0].value);
+        assert!(r.headline.contains("虛線是過去的例子，不是預測"), "{}", r.headline);
+        // 反向 ETF 排第一但只是僅供參考：標題另外說有歷史驗證的最高值
+        let r = ask("下跌機會最高的股票");
+        assert!(r.headline.contains("第一名 00632R 元大台灣50反1 69%（僅供參考）；有歷史驗證的最高 50%，沒有一檔下跌的機會超過一半"), "{}", r.headline);
+        assert_eq!((r.sections[0].facts[1].label.as_str(), r.sections[0].facts[1].check.as_str()), ("3661 世芯-KY", VERIFIED));
+        assert!(ask("上漲機會最高的前 2 檔").headline.contains("：最高 64%。"));
+        assert_eq!(ask("哪些股票會跌").kind, "rank");
+        assert_eq!(ask("做空名單").kind, "list");
+        assert_eq!(ask("大盤會跌嗎").kind, "market");
+        assert_eq!(ask("一週內可能轉向的股票").kind, "turn");
+        // 做空名單不到 10 檔時說明三個條件
+        assert!(ask("做多名單").sections.iter().flat_map(|s| &s.lines).any(|l| l.contains("只看虛線的排行請問「15 天上漲前 10 名」")));
+        assert_eq!((days_of("15天內"), days_of("三十 個交易日"), days_of("10 天")), (Some(15), Some(30), None));
+        assert_eq!((chg1(-0.124), chg1(0.0)), ("−12.4%".to_string(), "+0.0%".to_string()));
     }
 
     #[test]
