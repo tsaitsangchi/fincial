@@ -12,7 +12,7 @@ use fincial_core::{
 
 mod sqlite;
 
-pub use sqlite::SqliteStorage;
+pub use sqlite::{PredictionKind, SqliteStorage, TableOverview};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {

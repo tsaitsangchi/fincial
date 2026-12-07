@@ -187,7 +187,8 @@ scripts/build_android.sh          # NDK 位置：ANDROID_NDK_HOME（預設 ~/And
 ## 桌面版與網頁版（同一套畫面）
 
 畫面在 `ui/`，桌面版（Tauri）與網頁版（`fincial serve`）共用；計算都呼叫 `crates/app`，與 CLI 相同。
-兩者都**只讀取資料、不寫入紙上交易紀錄**（那由 `fincial daily` 負責）。三個分頁：今日風險、我的持股、紙上交易評估。
+兩者都**只讀取資料、不寫入紙上交易紀錄**（那由 `fincial daily` 負責）。分頁：今日重點、今日風險、我的持股、操作建議、個股燈號、權證組合、風險預測對帳、AI 對話。
+「AI 對話」是和系統的大腦（Rust，`crates/app/src/brain.rs`）對話：用系統自己的數字回答，不用付費 AI，見 [docs/BRAIN.md](docs/BRAIN.md)。
 
 ### 網頁版（電腦瀏覽器、iPhone）
 

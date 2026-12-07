@@ -3,6 +3,7 @@
 //! 每個函式回傳結構化的結果（可序列化成 JSON），不輸出文字；排版由呼叫端（例如 `fincial` CLI）負責。
 
 pub mod advice;
+pub mod brain;
 pub mod health;
 pub mod turning;
 pub mod warrants;
@@ -33,6 +34,7 @@ pub fn last_close(store: &fincial_storage::SqliteStorage, stock_id: &str, on_or_
 }
 
 pub use advice::{ADVICE_FILE, AdviceReport, advice};
+pub use brain::{BRAIN_FILE, Brain, BrainCtx, BrainReply, Knowledge, UNKNOWN_FILE, learn, record_unknown};
 pub use health::{Health, STATUS_FILE, health, missed_daily};
 pub use turning::{CHART_COMPARE_FILE, LIVE_REVIEW_FILE, STOCK_TURNING_FILE, TURNING_FILE, turning};
 pub use warrants::{WARRANT_LIST_FILE, WARRANTS_FILE, warrant_list, warrant_list_in, warrants};

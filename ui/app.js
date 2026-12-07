@@ -2681,6 +2681,142 @@ function consistencyTable(c) {
   return wrap;
 }
 
+// ---------------------------------------------------------------- AI 對話（大腦）
+
+// 大腦（crates/app/src/brain.rs）用系統自己的數字回答，不用付費 AI、不編數字。
+// 對話只存在這個瀏覽器分頁（sessionStorage）：關掉就清掉；讀寫失敗時照常運作，只是不保留
+const CHAT_KEY = "fincial.chat.v1";
+const CHAT_MAX = 60;
+const chat = { items: [], ctx: {}, started: false, busy: false };
+
+function chatSave() {
+  try {
+    sessionStorage.setItem(CHAT_KEY, JSON.stringify({ items: chat.items, ctx: chat.ctx }));
+  } catch (_) {
+    /* 無法保存時只是不保留 */
+  }
+}
+
+function chatRestore() {
+  try {
+    const v = JSON.parse(sessionStorage.getItem(CHAT_KEY) ?? "null");
+    return v && Array.isArray(v.items) ? v : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// 一則回答：一句話、幾段事實（每個數字標明有沒有歷史驗證）、提醒、資料日期
+function brainReplyEl(r) {
+  const box = document.createElement("div");
+  box.className = "chat-brain";
+  box.append(Object.assign(document.createElement("p"), { className: "chat-head", textContent: r.headline ?? "" }));
+  for (const s of r.sections ?? []) {
+    const sec = document.createElement("div");
+    sec.className = "chat-sec";
+    if (s.title) sec.append(Object.assign(document.createElement("h3"), { textContent: s.title }));
+    if (s.facts?.length) {
+      const dl = document.createElement("dl");
+      for (const f of s.facts) {
+        const dd = Object.assign(document.createElement("dd"), { textContent: f.value });
+        if (f.check) {
+          dd.append(" ", Object.assign(document.createElement("span"), {
+            className: `vtag ${f.check.startsWith("有歷史驗證") ? "ok" : "ref"}`, textContent: f.check,
+          }));
+        }
+        dl.append(Object.assign(document.createElement("dt"), { textContent: f.label }), dd);
+      }
+      sec.append(dl);
+    }
+    for (const l of s.lines ?? []) sec.append(Object.assign(document.createElement("p"), { textContent: l }));
+    box.append(sec);
+  }
+  const foot = [r.note ? `※ ${r.note}` : "", r.as_of ? `資料日期：${r.as_of}` : ""].filter(Boolean).join("　");
+  if (foot) box.append(Object.assign(document.createElement("p"), { className: "muted small chat-foot", textContent: foot }));
+  return box;
+}
+
+const chatEl = (item) => (item.who === "me"
+  ? Object.assign(document.createElement("p"), { className: "chat-me", textContent: item.text })
+  : brainReplyEl(item.reply ?? {}));
+
+function chatChips(list) {
+  $("chat-chips").replaceChildren(...(list ?? []).map((s) => {
+    const b = Object.assign(document.createElement("button"), { type: "button", className: "chip", textContent: s });
+    b.addEventListener("click", () => askBrain(s));
+    return b;
+  }));
+}
+
+async function askBrain(question) {
+  if (chat.busy) return;
+  chat.busy = true;
+  const text = String(question ?? "").trim();
+  const log = $("chat-log");
+  let first = null;
+  if (text) {
+    const item = { who: "me", text };
+    chat.items.push(item);
+    first = chatEl(item);
+    log.append(first);
+  }
+  const wait = Object.assign(document.createElement("p"), { className: "muted small", textContent: "大腦查資料中…" });
+  log.append(wait);
+  (first ?? wait).scrollIntoView({ block: "start", behavior: "smooth" });
+  try {
+    const reply = await invoke("brain", { q: text, ctx: chat.ctx });
+    chat.ctx = reply.ctx ?? {};
+    const item = { who: "brain", reply };
+    chat.items.push(item);
+    wait.replaceWith(chatEl(item));
+    chatChips(reply.suggestions);
+    while (chat.items.length > CHAT_MAX) chat.items.shift();
+    chatSave();
+  } catch (e) {
+    wait.replaceWith(Object.assign(document.createElement("p"), { className: "error", textContent: `大腦沒有回應：${e?.message ?? e}` }));
+  } finally {
+    chat.busy = false;
+  }
+}
+
+function sendChat() {
+  const input = $("chat-input");
+  const v = input.value.trim();
+  if (!v || chat.busy) return;
+  input.value = "";
+  askBrain(v);
+}
+
+// 第一次打開分頁：接回這個分頁之前的對話；沒有的話先請大腦說明能問什麼
+function startChat() {
+  if (chat.started) return;
+  chat.started = true;
+  const saved = chatRestore();
+  if (saved?.items.length) {
+    chat.items = saved.items;
+    chat.ctx = saved.ctx ?? {};
+    $("chat-log").replaceChildren(...chat.items.map(chatEl));
+    chatChips([...chat.items].reverse().find((x) => x.who === "brain")?.reply?.suggestions);
+  } else {
+    askBrain("");
+  }
+}
+
+function clearChat() {
+  if (chat.busy) return;
+  chat.items = [];
+  chat.ctx = {};
+  try {
+    sessionStorage.removeItem(CHAT_KEY);
+  } catch (_) {
+    /* 無法清除時，畫面照樣清空 */
+  }
+  $("chat-log").replaceChildren();
+  chatChips([]);
+  chat.started = false;
+  startChat();
+}
+
 // ---------------------------------------------------------------- 分頁
 
 function selectTab(name) {
@@ -2695,6 +2831,7 @@ function selectTab(name) {
   if (name === "warrants") loadWarrants().catch(showError);
   if (name === "summary") loadSummary().catch(showError);
   if (name === "stocklights") loadStockLights().catch(showError);
+  if (name === "chat") startChat();
 }
 
 window.addEventListener("DOMContentLoaded", () => {
@@ -2702,6 +2839,15 @@ window.addEventListener("DOMContentLoaded", () => {
     b.addEventListener("click", () => selectTab(b.dataset.tab));
   }
   $("search").addEventListener("input", search);
+  $("chat-send").addEventListener("click", sendChat);
+  $("chat-clear").addEventListener("click", clearChat);
+  $("chat-input").addEventListener("keydown", (e) => {
+    // 中文輸入法選字時按 Enter 不送出
+    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      sendChat();
+    }
+  });
   $("calc").addEventListener("click", runDecision);
   for (const id of ["holdings", "target"]) {
     $(id).addEventListener("keydown", (e) => {

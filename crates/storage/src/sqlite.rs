@@ -239,6 +239,36 @@ pub struct SqliteStorage {
     conn: Connection,
 }
 
+/// 一個資料表的概況（[`SqliteStorage::table_overview`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableOverview {
+    pub name: String,
+    pub rows: i64,
+    /// 資料日期的範圍（`date` 或 `rebalance_date` 欄位；沒有時為 None）
+    pub first: Option<String>,
+    pub last: Option<String>,
+    /// 不同股票的檔數（有 `stock_id` 欄位時）
+    pub stocks: Option<i64>,
+}
+
+/// 預測對帳一種預測的概況（[`SqliteStorage::prediction_overview`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PredictionKind {
+    pub kind: String,
+    /// 交易日數
+    pub horizon: i64,
+    pub total: i64,
+    /// 已到期（有結果）的筆數
+    pub resolved: i64,
+    /// 已到期那些的平均機率（頁面上的數字）與實際發生的比例
+    pub resolved_p: Option<f64>,
+    pub resolved_hit: Option<f64>,
+    /// 平常的比例（平均）
+    pub base: Option<f64>,
+    pub first: String,
+    pub last: String,
+}
+
 impl SqliteStorage {
     /// 開啟（或建立）資料庫檔案，並套用尚未執行的 migration。
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -336,6 +366,76 @@ impl SqliteStorage {
     pub fn watch_remove(&mut self, id: &str) -> Result<bool> {
         self.ensure_watchlist()?;
         Ok(self.conn.execute("DELETE FROM watchlist WHERE stock_id = ?1", [id]).map_err(backend)? > 0)
+    }
+
+    /// 每個資料表的筆數、資料日期範圍（有 `date` 或 `rebalance_date` 欄位時）與股票檔數（有 `stock_id` 時）。
+    /// 大腦「重讀資料」用：大的資料表要掃整個表，全部約 1 分鐘。只讀。
+    pub fn table_overview(&self) -> Result<Vec<TableOverview>> {
+        let names: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+                .map_err(backend)?;
+            let rows = stmt.query_map([], |r| r.get(0)).map_err(backend)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(backend)?
+        };
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let cols = self.columns(&name)?;
+            let q = |sql: String| self.conn.query_row(&sql, [], |r| r.get::<_, Option<String>>(0)).map_err(backend);
+            let rows: i64 = self.conn.query_row(&format!("SELECT COUNT(*) FROM \"{name}\""), [], |r| r.get(0)).map_err(backend)?;
+            let (first, last) = match ["date", "rebalance_date"].into_iter().find(|c| cols.iter().any(|x| x == c)) {
+                Some(c) => (q(format!("SELECT MIN({c}) FROM \"{name}\""))?, q(format!("SELECT MAX({c}) FROM \"{name}\""))?),
+                None => (None, None),
+            };
+            let stocks = if cols.iter().any(|c| c == "stock_id") {
+                Some(self.conn.query_row(&format!("SELECT COUNT(DISTINCT stock_id) FROM \"{name}\""), [], |r| r.get(0)).map_err(backend)?)
+            } else {
+                None
+            };
+            out.push(TableOverview { name, rows, first, last, stocks });
+        }
+        Ok(out)
+    }
+
+    /// 預測對帳（`prediction_log`，由 ml/prediction_ledger.py 建立）每一種的筆數、已到期筆數、
+    /// 到期的平均機率與實際發生的比例。表格不存在時回傳空的。只讀。
+    pub fn prediction_overview(&self) -> Result<Vec<PredictionKind>> {
+        if self.columns("prediction_log")?.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT kind, horizon, COUNT(*), SUM(outcome IS NOT NULL),
+                        AVG(CASE WHEN outcome IS NOT NULL THEN p END), AVG(CASE WHEN outcome IS NOT NULL THEN outcome END),
+                        AVG(base), MIN(date), MAX(date)
+                 FROM prediction_log GROUP BY kind, horizon ORDER BY kind, horizon",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(PredictionKind {
+                    kind: r.get(0)?,
+                    horizon: r.get(1)?,
+                    total: r.get(2)?,
+                    resolved: r.get(3)?,
+                    resolved_p: r.get(4)?,
+                    resolved_hit: r.get(5)?,
+                    base: r.get(6)?,
+                    first: r.get(7)?,
+                    last: r.get(8)?,
+                })
+            })
+            .map_err(backend)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(backend)
+    }
+
+    /// 資料表的欄位名稱；表格不存在時回傳空的。
+    fn columns(&self, table: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT name FROM pragma_table_info(?1)").map_err(backend)?;
+        let rows = stmt.query_map([table], |r| r.get(0)).map_err(backend)?;
+        rows.collect::<rusqlite::Result<Vec<String>>>().map_err(backend)
     }
 
     pub fn schema_version(&self) -> Result<usize> {

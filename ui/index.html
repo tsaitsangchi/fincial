@@ -32,6 +32,7 @@
       <button role="tab" data-tab="stocklights" aria-selected="false">個股燈號</button>
       <button role="tab" data-tab="warrants" aria-selected="false">權證組合</button>
       <button role="tab" data-tab="eval" aria-selected="false">風險預測對帳</button>
+      <button role="tab" data-tab="chat" aria-selected="false">AI 對話</button>
     </nav>
   </header>
 
@@ -152,6 +153,23 @@
         <h2>風險預測對帳</h2>
         <p class="muted small">風險模型每天的預測，到期後和實際結果比對：大盤看 10 個交易日後、個股看 20 個交易日後。每個模型版本分開算。</p>
         <div id="eval-list"><p class="muted">載入中…</p></div>
+      </div>
+    </section>
+
+    <section id="tab-chat" class="tab" hidden>
+      <div class="card">
+        <h2>AI 對話：問系統的大腦</h2>
+        <p class="muted small">大腦用系統自己的數字回答，不用付費 AI、不編數字；每個數字標明「有歷史驗證」或「僅供參考」，和其他分頁相同。
+          它每晚重讀一次所有資料（股價、籌碼、財報、模型、實驗紀錄、上線對帳）。只懂固定幾類問題，不是自由聊天，也不是個人化的投資建議。</p>
+      </div>
+      <div id="chat-log" class="chat-log" aria-live="polite"></div>
+      <div class="chat-bar">
+        <div id="chat-chips" class="chips"></div>
+        <div class="chat-form">
+          <input id="chat-input" type="text" placeholder="例如：台積電怎麼樣、大盤現在怎樣、做多名單" autocomplete="off" enterkeyhint="send" aria-label="問大腦">
+          <button id="chat-send" type="button" class="primary">送出</button>
+        </div>
+        <button id="chat-clear" type="button" class="linkish small">清除對話</button>
       </div>
     </section>
   </main>

@@ -214,6 +214,10 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         step(&mut log, "備份實際紀錄", python(py, "ml/export_live_record.py", &opts.db), None);
     }
 
+    // 大腦重讀資料並學習（資料庫每個資料表、每個資料檔、實驗紀錄 → brain.json；「AI 對話」分頁使用）：
+    // 放在所有產生頁面資料的步驟之後，學到的是當天最後的狀態
+    fincial(&mut log, "大腦重讀資料", &["brain", "learn"], None);
+
     if let Some(h) = opts.holdings.as_deref().filter(|h| !h.trim().is_empty()) {
         let out = dir.join(format!("decision_{today}.txt"));
         let tv = opts.target_vol.to_string();

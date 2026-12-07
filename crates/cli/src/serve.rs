@@ -70,6 +70,15 @@ struct IdArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct BrainArgs {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    ctx: fincial_app::BrainCtx,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DecisionArgs {
     #[serde(default)]
     holdings: Vec<String>,
@@ -120,7 +129,7 @@ fn authorized(header: Option<&str>, password: &str) -> bool {
 /// 不用參數、只讀取的資料：也可以用 GET 取得，瀏覽器會記住內容和版本標記，下次資料沒變只回「沒變」（304），不重傳。
 const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants"];
 /// 要帶參數（或會記錄）的功能只能用 POST。
-const POST_API: &[&str] = &["decision", "warrant_list", "ui_log"];
+const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain"];
 
 /// 處理一個請求（不含網路傳輸）。
 pub fn route(cfg: &Config, method: &str, path: &str, auth: Option<&str>, body: &[u8]) -> Reply {
@@ -175,6 +184,18 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
                 Some(v) => Ok(Reply::json(&fincial_app::warrant_list_in(&v, args.id.trim()))),
                 None => fincial_app::warrant_list(&file, args.id.trim()).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}")),
             }
+        }
+        // 大腦（AI 對話分頁）：用資料庫旁的 brain.json 和頁面檔案回答；不用付費 AI
+        "brain" => {
+            let args: BrainArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            let reply = fincial_app::Brain::load(dir).ask(&args.q, &args.ctx);
+            // 還不會回答的問題記下來（data/brain_unknown.jsonl），之後用來加新的問法；記不下來也照常回答
+            if reply.kind == "unknown"
+                && let Err(e) = fincial_app::record_unknown(dir, &args.q)
+            {
+                eprintln!("無法記下大腦不會回答的問題：{e}");
+            }
+            Ok(Reply::json(&reply))
         }
         "ui_log" => Ok(Reply { status: 204, content_type: "text/plain", body: Vec::new(), cache: false }),
         _ => Ok(Reply::text(404, "找不到這個功能")),
@@ -516,6 +537,34 @@ mod tests {
         // 要參數的功能不能用 GET；不存在的回 404
         assert_eq!(route(&open, "GET", "/api/decision", None, b"").status, 405);
         assert_eq!(route(&open, "GET", "/api/nope", None, b"").status, 404);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn brain_answers_from_files_next_to_db() {
+        let dir = std::env::temp_dir().join(format!("fincial-brain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(fincial_app::STOCK_TURNING_FILE),
+            r#"{"as_of":"2026-12-03","stocks":[{"stock_id":"2330","name":"台積電","light":"紅燈","prob":{"up":0.64}}]}"#,
+        )
+        .unwrap();
+        let open = Config { db: dir.join("fincial.db"), password: None };
+        let r = route(&open, "POST", "/api/brain", None, r#"{"q":"台積電","ctx":{}}"#.as_bytes());
+        assert_eq!(r.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!((v["kind"].as_str(), v["ctx"]["stock"].as_str()), (Some("stock"), Some("2330")));
+        // 接著問「它」：帶上一題的股票
+        let r = route(&open, "POST", "/api/brain", None, r#"{"q":"它呢","ctx":{"stock":"2330"}}"#.as_bytes());
+        assert!(String::from_utf8_lossy(&r.body).contains("台積電"));
+        // 沒有資料也能回答（說明）；格式錯誤回 500；不能用 GET
+        let empty = route(&cfg(None), "POST", "/api/brain", None, br#"{"q":""}"#);
+        assert_eq!(empty.status, 200);
+        assert_eq!(route(&open, "POST", "/api/brain", None, b"{bad").status, 500);
+        assert_eq!(route(&open, "GET", "/api/brain", None, b"").status, 405);
+        // 還不會回答的問題記在資料目錄
+        assert_eq!(route(&open, "POST", "/api/brain", None, r#"{"q":"今天天氣好嗎","ctx":{}}"#.as_bytes()).status, 200);
+        assert!(std::fs::read_to_string(dir.join(fincial_app::UNKNOWN_FILE)).unwrap().contains("今天天氣好嗎"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -136,6 +136,9 @@ enum Command {
     /// 自選清單：選股範圍以外也要每天同步的股票或 ETF（例如 0050、00632R）
     #[command(subcommand)]
     Watch(WatchCommand),
+    /// 大腦：重讀所有資料並學習（learn），或問它問題（ask）；用系統自己的數字回答，不用付費 AI
+    #[command(subcommand)]
+    Brain(BrainCommand),
     /// 網頁版（iPhone／任何瀏覽器）：唯讀的今日風險、持股建議、紙上交易評估
     Serve {
         /// 監聽位址；給區域網路上的手機用時設為 0.0.0.0:8787（需要密碼）
@@ -153,6 +156,23 @@ enum Command {
         /// 保留最近幾份
         #[arg(long, default_value_t = 3)]
         keep: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum BrainCommand {
+    /// 重讀資料庫每個資料表、資料目錄裡每個 JSON 檔和實驗紀錄，學到的寫入資料庫旁的 brain.json（約 1 分鐘；每日更新最後會執行）
+    Learn,
+    /// 問大腦一個問題，例如：fincial brain ask 台積電怎麼樣
+    Ask {
+        #[arg(required = true)]
+        question: Vec<String>,
+        /// 上一題講到的股票（問「它」的時候用）
+        #[arg(long)]
+        stock: Option<String>,
+        /// 以 JSON 輸出
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -294,6 +314,7 @@ async fn main() -> Result<()> {
             let dir = dir.unwrap_or_else(|| daily::data_dir(&cli.db).join("backups"));
             backup(&store, &dir, keep)?
         }
+        Command::Brain(cmd) => brain(&store, &cli.db, cmd)?,
         Command::Watch(cmd) => match cmd {
             WatchCommand::Add { stock_ids } => {
                 for id in &stock_ids {
@@ -482,6 +503,58 @@ const OPTIONS_START: NaiveDate = NaiveDate::from_ymd_opt(2005, 1, 1).unwrap();
 
 /// 備份到 `dir/fincial_YYYYMMDD_HHMMSS.db`：先寫成暫存檔、通過 quick_check 才改名，
 /// 再刪掉超過 `keep` 份的舊備份（只動本工具產生的檔名）。
+/// `fincial brain learn`：重讀所有資料並學習；`fincial brain ask`：問大腦一個問題。
+fn brain(store: &SqliteStorage, db: &std::path::Path, cmd: BrainCommand) -> Result<()> {
+    let dir = daily::data_dir(db);
+    match cmd {
+        BrainCommand::Learn => {
+            // 實驗紀錄：資料目錄旁的 docs（專案的 data/ → docs/）；找不到時用目前目錄的 docs
+            let docs = [dir.parent().map(|p| p.join("docs")), Some(PathBuf::from("docs"))]
+                .into_iter()
+                .flatten()
+                .find(|d| d.join("EXPERIMENTS.md").exists());
+            let k = fincial_app::learn(store, &dir, docs.as_deref())?;
+            println!("大腦重讀資料完成（{:.0} 秒）：", k.seconds);
+            for line in &k.report {
+                println!("  {line}");
+            }
+            if docs.is_none() {
+                println!("  （找不到 docs/EXPERIMENTS.md，這次沒有讀實驗紀錄）");
+            }
+        }
+        BrainCommand::Ask { question, stock, json } => {
+            let r = fincial_app::Brain::load(&dir).ask(&question.join(" "), &fincial_app::BrainCtx { stock });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+                return Ok(());
+            }
+            println!("{}", r.headline);
+            for s in &r.sections {
+                if !s.title.is_empty() {
+                    println!("\n【{}】", s.title);
+                }
+                for f in &s.facts {
+                    let tag = if f.check.is_empty() { String::new() } else { format!("（{}）", f.check) };
+                    println!("  {}：{}{tag}", f.label, f.value);
+                }
+                for l in &s.lines {
+                    println!("  {l}");
+                }
+            }
+            if let Some(n) = &r.note {
+                println!("\n※ {n}");
+            }
+            if let Some(d) = &r.as_of {
+                println!("\n資料日期：{d}");
+            }
+            if !r.suggestions.is_empty() {
+                println!("可以接著問：{}", r.suggestions.join("、"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn backup(store: &SqliteStorage, dir: &std::path::Path, keep: usize) -> Result<()> {
     anyhow::ensure!(keep >= 1, "--keep 至少為 1");
     std::fs::create_dir_all(dir).with_context(|| format!("無法建立備份目錄 {}", dir.display()))?;

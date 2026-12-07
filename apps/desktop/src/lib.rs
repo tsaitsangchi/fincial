@@ -113,6 +113,24 @@ async fn warrant_list(id: String) -> Result<serde_json::Value, String> {
     .await
 }
 
+/// 大腦（AI 對話分頁）：用資料庫旁的 brain.json 和頁面檔案回答問題；不用付費 AI、不編數字。
+#[tauri::command]
+async fn brain(q: String, ctx: Option<fincial_app::BrainCtx>) -> Result<fincial_app::BrainReply, String> {
+    blocking(move || {
+        let db = find_db()?;
+        let dir = db.parent().unwrap_or(Path::new("."));
+        let reply = fincial_app::Brain::load(dir).ask(&q, &ctx.unwrap_or_default());
+        // 還不會回答的問題記下來，之後用來加新的問法；記不下來也照常回答
+        if reply.kind == "unknown"
+            && let Err(e) = fincial_app::record_unknown(dir, &q)
+        {
+            eprintln!("無法記下大腦不會回答的問題：{e}");
+        }
+        Ok(reply)
+    })
+    .await
+}
+
 /// 拐點燈號：讀取資料庫旁的 `turning_points.json`（由 `fincial daily` 的拐點燈號步驟產生）。
 #[tauri::command]
 async fn turning() -> Result<serde_json::Value, String> {
@@ -183,7 +201,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, ui_log])
+        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, brain, ui_log])
         .run(tauri::generate_context!())
         .expect("無法啟動 fincial");
 }
