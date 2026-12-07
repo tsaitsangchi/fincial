@@ -120,9 +120,9 @@ async fn brain(q: String, ctx: Option<fincial_app::BrainCtx>) -> Result<fincial_
         let db = find_db()?;
         let dir = db.parent().unwrap_or(Path::new("."));
         let reply = fincial_app::Brain::load(dir).ask(&q, &ctx.unwrap_or_default());
-        // 還不會回答的問題記下來，之後用來加新的問法；記不下來也照常回答
-        if reply.kind == "unknown"
-            && let Err(e) = fincial_app::record_unknown(dir, &q)
+        // 還不會回答、或有條件沒用上的問題記下來，之後用來加新的問法；記不下來也照常回答
+        if (reply.kind == "unknown" || !reply.missed.is_empty())
+            && let Err(e) = fincial_app::record_unknown(dir, &q, &reply.missed)
         {
             eprintln!("無法記下大腦不會回答的問題：{e}");
         }

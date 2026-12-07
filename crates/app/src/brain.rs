@@ -10,8 +10,9 @@
 //! - [`Brain::load`]＋[`Brain::ask`]：回答問題（網頁 POST /api/brain、桌面版 `brain` 指令、`fincial brain ask`）。
 //!   問題的數字每次直接讀頁面用的檔案，所以和頁面一致。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -29,7 +30,7 @@ const LIVE_CALIBRATION_FILE: &str = "live_calibration.json";
 const MODEL_HISTORY_FILE: &str = "model_history.json";
 /// 個人設定（備份資料夾的路徑），不讀。
 const SKIP_FILES: &[&str] = &[BRAIN_FILE, "live_backup.json"];
-/// 大腦還不會回答的問題（網頁版、桌面版記下的），見 [`record_unknown`]
+/// 大腦還不會回答、或有條件沒用上的問題（網頁版、桌面版記下的），見 [`record_unknown`]
 pub const UNKNOWN_FILE: &str = "brain_unknown.jsonl";
 const UNKNOWN_KEEP: usize = 500;
 /// 風險模型：訓練資料超過 30 天就重訓（`fincial daily`）；Python 的模型：訓練日起 30 天（ml/model_history.py）。
@@ -320,7 +321,7 @@ fn report(k: &Knowledge) -> Vec<String> {
         out.push(format!("預測對帳：{} 種預測、記了 {} 筆，已到期 {} 筆。", k.ledger.len(), thousands(total), thousands(resolved)));
     }
     if let Some(first) = k.unknown.first() {
-        out.push(format!("最近有 {} 個問題還不會回答（最新的是「{first}」），會拿來加新的問法。", k.unknown.len()));
+        out.push(format!("最近有 {} 個問題還不會回答或只答了一部分（最新的是「{first}」），會拿來加新的問法。", k.unknown.len()));
     }
     out
 }
@@ -476,7 +477,7 @@ pub struct BrainCtx {
 /// 大腦的回答：一句話＋幾段事實；每個數字標明「有歷史驗證」或「僅供參考」（空白表示是資料，不是預測）。
 #[derive(Debug, Clone, Serialize)]
 pub struct BrainReply {
-    /// 問題的種類：stock、compare、market、list、turn、accuracy、health、learned、experiments、glossary、help、unknown
+    /// 問題的種類：stock、compare、market、list、rank、turn、accuracy、health、learned、experiments、glossary、help、unknown
     pub kind: String,
     pub headline: String,
     pub sections: Vec<Section>,
@@ -486,6 +487,12 @@ pub struct BrainReply {
     /// 數字的資料日期
     pub as_of: Option<String>,
     pub note: Option<String>,
+    /// 問題裡有、但這個回答沒有用上的條件（例如「紅燈」）；網頁版、桌面版會把這題記下來，之後加新的問法
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missed: Vec<String>,
+    /// 這個回答用上的條件（[`SLOT_LIGHT`] 等），用來算 `missed`
+    #[serde(skip)]
+    used: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -505,7 +512,24 @@ pub struct Fact {
 
 impl BrainReply {
     fn new(kind: &str, headline: impl Into<String>) -> Self {
-        Self { kind: kind.into(), headline: headline.into(), sections: Vec::new(), suggestions: Vec::new(), ctx: BrainCtx::default(), as_of: None, note: None }
+        Self {
+            kind: kind.into(),
+            headline: headline.into(),
+            sections: Vec::new(),
+            suggestions: Vec::new(),
+            ctx: BrainCtx::default(),
+            as_of: None,
+            note: None,
+            missed: Vec::new(),
+            used: Vec::new(),
+        }
+    }
+    /// 記下這個回答用上了哪種條件（`yes` 是 false 時不記）
+    fn uses(mut self, slot: &'static str, yes: bool) -> Self {
+        if yes && !self.used.contains(&slot) {
+            self.used.push(slot);
+        }
+        self
     }
     fn section(mut self, s: Section) -> Self {
         if !s.facts.is_empty() || !s.lines.is_empty() {
@@ -601,6 +625,15 @@ impl Brain {
     pub fn ask(&self, question: &str, ctx: &BrainCtx) -> BrainReply {
         let q = normalize(question);
         let mut r = self.route(&q, ctx);
+        // 排行、名單問到的燈號、權證、天數沒有用上：說清楚，不假裝回答了（網頁版、桌面版會把這題記下來）
+        if CHECKED_KINDS.contains(&r.kind.as_str()) && !r.sections.is_empty() {
+            r.missed = conditions(&q).into_iter().filter(|(slot, _)| !r.used.contains(slot)).map(|(_, text)| text).collect();
+            if !r.missed.is_empty() {
+                let parts: String = r.missed.iter().map(|m| format!("「{m}」")).collect();
+                let it = if r.missed.len() > 1 { "這些條件" } else { "這個條件" };
+                r.sections.insert(0, Section::new("").line(format!("這題的{parts}我還不會一起用，下面的回答沒有照{it}挑。這個問法會記下來，之後拿來加新的問法。")));
+            }
+        }
         if has_any(&q, ADVICE_WORDS) && r.note.is_none() {
             r.note = Some(ADVICE_NOTE.into());
         }
@@ -649,14 +682,17 @@ impl Brain {
                 return self.experiments(&hits);
             }
         }
-        if has_any(q, WARRANT_WORDS) || contains_word(q, "PUT") || contains_word(q, "CALL") {
-            return self.warrants(q);
-        }
-        // 「15 天下跌前 10 名」「哪些股票會跌」：一群股票的漲跌排行（問名單、做多做空的照舊回名單）
+        let warrant = asks_warrant(q);
+        let list_words = ["名單", "做多", "做空", "看好", "看空", "操作建議", "推薦"];
+        // 「15 天下跌前 10 名」「哪些股票會跌」：一群股票的漲跌排行；可以加燈號條件、附上每檔的權證
+        // （「15天內下跌top 10個股 又是紅燈對應的權證」）。問名單、做多做空、權證組合的照舊；
+        // 只問「下跌的認售權證前 10 名」（沒有天數、機會、虛線）的回名單。
         if let Some(up) = trend_of(q)
             && is_listish(q)
             && !has_any(q, TURN_WORDS)
-            && !has_any(q, &["名單", "做多", "做空", "看好", "看空", "操作建議", "推薦"])
+            && !has_any(q, &list_words)
+            && !has_any(q, PAIR_WORDS)
+            && (!warrant || day_count(q).is_some() || has_any(q, &["機會", "虛線"]))
         {
             return match days_of(q) {
                 Some(days) => self.dash_rank(up, days, q),
@@ -664,11 +700,23 @@ impl Brain {
                 None => self.chance_rank(up, q),
             };
         }
+        // 「紅燈的股票有哪些」：那幾種燈的股票，照一個月後的機會排（紅、藍燈看下跌，綠、黃燈看上漲）
+        if !warrant
+            && is_listish(q)
+            && !has_any(q, TURN_WORDS)
+            && !has_any(q, &list_words)
+            && let Some(side) = light_side(&lights_of(q))
+        {
+            return self.chance_rank(side == "看多", q);
+        }
+        if warrant {
+            return self.warrants(q);
+        }
         if has_any(q, LIST_WORDS) || contains_word(q, "TOP") {
             return self.lists(side_of(q), q);
         }
         if has_any(q, TURN_WORDS) {
-            return self.turn_list();
+            return self.turn_list(q);
         }
         if has_any(q, MARKET_WORDS) {
             return self.market();
@@ -1002,17 +1050,23 @@ impl Brain {
         let Some(top) = d["top"].as_array() else {
             return BrainReply::new("list", "還沒有今天的做多、做空名單（每晚的每日更新會產生）。");
         };
+        let lights = lights_of(q);
+        let lt = lights.join("、");
+        // 沒說哪一邊：照問到的燈號（紅、藍燈在不看好那一邊）或漲跌（「下跌的權證」）
+        let side = side.or_else(|| light_side(&lights)).or_else(|| trend_of(q).map(|up| if up { "看多" } else { "看空" }));
         let days = d["dash_days"].as_i64().unwrap_or(15);
         let hold = self.wt["horizon"].as_i64().unwrap_or(15);
         let floor = num(&d["min_feasibility"]).map_or("50%".into(), pct);
         let limit = top_n(q).unwrap_or(10);
         let kind = |s: &str| if s == "看多" { "認購" } else { "認售" };
         let picked = |s: &str| top.iter().filter(|c| c["side"].as_str() == Some(s)).collect::<Vec<_>>();
+        // 問到燈號：只留那幾種燈的股票
+        let shown = |s: &str| picked(s).into_iter().filter(|c| self.light_ok(c["stock_id"].as_str().unwrap_or(""), &lights)).collect::<Vec<_>>();
         let section = |s: &str, color: &str| {
             let title = if s == "看多" { "看好：買認購" } else { "不看好：買認售" };
             let mut sec = Section::new(format!("{title}，放 {hold} 個交易日"));
-            let all = picked(s);
-            for c in all.iter().take(limit) {
+            let (all, rows) = (picked(s), shown(s));
+            for c in rows.iter().take(limit) {
                 let leg = &c["leg"];
                 let about: Vec<String> = [leg["code"].as_str().map(|v| format!("代號 {v}")), leg["last_day"].as_str().map(|v| format!("到期 {v}"))]
                     .into_iter()
@@ -1030,6 +1084,14 @@ impl Brain {
                     REFERENCE,
                 );
             }
+            if !lights.is_empty() {
+                let other_side = light_side(&lights).is_some_and(|ls| ls != s);
+                sec = sec.line(if other_side && rows.is_empty() {
+                    format!("這份名單只有{}的股票，沒有{lt}的。", if s == "看多" { "綠、黃燈" } else { "紅、藍燈" })
+                } else {
+                    format!("名單共 {} 檔，{lt}的有 {} 檔。", all.len(), rows.len())
+                });
+            }
             let skipped = d["skipped_low"][s].as_i64().unwrap_or(0);
             if all.is_empty() {
                 sec = sec.line(if skipped > 0 {
@@ -1038,8 +1100,8 @@ impl Brain {
                     "今天沒有。".to_string()
                 });
             } else {
-                if all.len() > limit {
-                    sec = sec.line(format!("只列前 {limit} 檔；名單共 {} 檔。", all.len()));
+                if rows.len() > limit {
+                    sec = sec.line(format!("只列前 {limit} 檔；共 {} 檔。", rows.len()));
                 }
                 if all.len() < 10 && skipped > 0 {
                     let trend = if s == "看多" { "上漲趨勢（綠、黃燈）" } else { "下跌趨勢（紅、藍燈）" };
@@ -1060,14 +1122,19 @@ impl Brain {
             sec
         };
         let as_of = self.wt["as_of"].as_str().unwrap_or("");
+        let pre = if lights.is_empty() { String::new() } else { format!("裡{lt}的股票") };
         let headline = match side {
             Some(s) => format!(
-                "{}（買{}權證）名單：今天 {} 檔（{as_of} 的資料）。",
+                "{}（買{}權證）名單{pre}：今天 {} 檔（{as_of} 的資料）。",
                 if s == "看多" { "看好" } else { "不看好" },
                 kind(s),
-                picked(s).len()
+                shown(s).len()
             ),
-            None => format!("操作建議的做多、做空名單（和權證名單相同；{as_of} 的資料）：看好 {} 檔、不看好 {} 檔。", picked("看多").len(), picked("看空").len()),
+            None => format!(
+                "操作建議的做多、做空名單{pre}（和權證名單相同；{as_of} 的資料）：看好 {} 檔、不看好 {} 檔。",
+                shown("看多").len(),
+                shown("看空").len()
+            ),
         };
         let mut r = BrainReply::new("list", headline);
         if side != Some("看空") {
@@ -1094,7 +1161,10 @@ impl Brain {
                     )),
             )
             .suggest(&first)
-            .suggest(&[other, "虛線是什麼意思", "可行機率是什麼意思"]);
+            .suggest(&[other, "虛線是什麼意思", "可行機率是什麼意思"])
+            .uses(SLOT_LIGHT, true)
+            .uses(SLOT_WARRANT, true)
+            .uses(SLOT_DAYS, day_count(q).is_none_or(|n| n as i64 == hold));
         r.note = Some(ADVICE_NOTE.into());
         r
     }
@@ -1118,7 +1188,8 @@ impl Brain {
             return BrainReply::new("list", "還沒有今天的權證組合（每晚的每日更新會產生）。").suggest(&["做多名單"]);
         };
         let hold = self.wt["horizon"].as_i64().unwrap_or(15);
-        let shown: Vec<&Value> = top.iter().take(top_n(q).unwrap_or(10)).collect();
+        let lights = lights_of(q);
+        let shown: Vec<&Value> = top.iter().filter(|c| self.light_ok(c["stock_id"].as_str().unwrap_or(""), &lights)).take(top_n(q).unwrap_or(10)).collect();
         let mut s = Section::new(format!("認購＋認售一起買，放 {hold} 個交易日（可行機率高的在前）"));
         for c in &shown {
             let f = num(&c["feasibility"]);
@@ -1147,33 +1218,55 @@ impl Brain {
         }
         let mut r = BrainReply::new(
             "list",
-            format!("權證組合（{} 的資料）：可行機率最高的 {} 組裡，{good} 組在 50% 以上。", self.wt["as_of"].as_str().unwrap_or(""), shown.len()),
+            format!(
+                "權證組合（{} 的資料）：{}可行機率最高的 {} 組裡，{good} 組在 50% 以上。",
+                self.wt["as_of"].as_str().unwrap_or(""),
+                if lights.is_empty() { String::new() } else { format!("{}的股票裡，", lights.join("、")) },
+                shown.len()
+            ),
         )
         .section(s)
         .section(how)
-        .suggest(&["不看好的認售權證", "看好的認購權證", "可行機率是什麼意思"]);
+        .suggest(&["不看好的認售權證", "看好的認購權證", "可行機率是什麼意思"])
+        .uses(SLOT_LIGHT, true)
+        .uses(SLOT_WARRANT, true)
+        .uses(SLOT_DAYS, day_count(q).is_none_or(|n| n as i64 == hold));
         r.note = Some(ADVICE_NOTE.into());
         r
     }
 
     /// 「15 天下跌前 10 名」：照紅色（漲）或綠色（跌）虛線第 `days` 天的漲跌幅排，和個股燈號頁的 15／30 天排序相同。
     /// 虛線是過去的例子、不是預測；附上頁面同樣的歷史檢驗，並列出這幾檔有驗證過的一個月機會對照。
+    /// 問到燈號（「紅燈」）只排那幾種燈的股票；問到權證，每檔附上那一邊可行機率最高的權證。
     fn dash_rank(&self, up: bool, days: usize, q: &str) -> BrainReply {
         let (word, verb, color) = if up { ("上漲", "漲", "紅") } else { ("下跌", "跌", "綠") };
-        let mut rows: Vec<(String, f64)> =
+        let kind = if up { "認購" } else { "認售" };
+        let (lights, warrant) = (lights_of(q), asks_warrant(q));
+        let lt = lights.join("、");
+        let mut all: Vec<(String, f64)> =
             self.cc["stocks"].as_object().into_iter().flatten().filter_map(|(id, c)| own_chg(c, up, days).map(|v| (id.clone(), v))).collect();
-        if rows.is_empty() {
+        if all.is_empty() {
             return BrainReply::new("rank", "還沒有今天的線圖比對（每晚的每日更新會產生）。").suggest(&[format!("{word}機會最高的股票")]);
         }
         let key = |v: f64| if up { -v } else { v };
-        rows.sort_by(|a, b| key(a.1).partial_cmp(&key(b.1)).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
-        rows.truncate(top_n(q).unwrap_or(10));
+        all.sort_by(|a, b| key(a.1).partial_cmp(&key(b.1)).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+        let n = top_n(q).unwrap_or(10);
+        let rows: Vec<&(String, f64)> = all.iter().filter(|(id, _)| self.light_ok(id, &lights)).take(n).collect();
         let mut list = Section::new(format!("{color}色虛線第 {days} 天，換算成現在的價格"));
-        let mut chances = Vec::new();
-        for (id, v) in &rows {
+        let (mut chances, mut no_warrant) = (Vec::new(), false);
+        for (id, v) in rows.iter().copied() {
             let x = self.entry(id);
-            let light = x.and_then(|x| x["light"].as_str()).unwrap_or("—");
-            list = list.fact(format!("{id} {}", self.cc["stocks"][id]["name"].as_str().unwrap_or("")), format!("{}；燈號 {light}", chg1(*v)), REFERENCE);
+            let mut value = format!("{}；燈號 {}", chg1(*v), x.and_then(|x| x["light"].as_str()).unwrap_or("—"));
+            if warrant {
+                match self.best_warrant(id, up) {
+                    Some(w) => value = format!("{value}；{kind}權證 {w}"),
+                    None => {
+                        no_warrant = true;
+                        value = format!("{value}；沒有符合條件的{kind}權證");
+                    }
+                }
+            }
+            list = list.fact(format!("{id} {}", self.cc["stocks"][id]["name"].as_str().unwrap_or("")), value, REFERENCE);
             if let Some(u) = x.and_then(|x| num(&x["prob"]["up"])) {
                 chances.push(if up { u } else { 1.0 - u });
             }
@@ -1188,81 +1281,187 @@ impl Brain {
         if let Some((text, _)) = &check {
             how = how.line(text.clone());
         }
+        if !lights.is_empty() {
+            let ids: Vec<&str> = all.iter().map(|r| r.0.as_str()).collect();
+            how = how.line(self.light_note(&ids, &lights, n)).line("加上燈號條件的排法沒有另外檢驗過。");
+        }
         if let (Some(lo), Some(hi)) = (chances.iter().copied().reduce(f64::min), chances.iter().copied().reduce(f64::max)) {
             let range = if pct(lo) == pct(hi) { pct(lo) } else { format!("{}–{}", pct(lo), pct(hi)) };
             how = how.line(format!("這幾檔一個月後{word}的機會（有歷史驗證）是 {range}；要找會{verb}的股票，請看「{word}機會最高的股票」。"));
+        }
+        if warrant {
+            how = self.warrant_lines(how, up, no_warrant);
         }
         let what = match &check {
             Some((_, p)) if *p >= 0.8 => "檢驗過比隨便挑好一點，但仍只是過去的例子".to_string(),
             Some(_) => format!("這是過去的例子，檢驗過不能用來找會{verb}的股票"),
             None => "虛線是過去的例子，不是預測".to_string(),
         };
-        BrainReply::new(
-            "rank",
-            format!("照{color}色虛線第 {days} 天排的{word}前 {} 名（{} 的資料）：{what}。", rows.len(), self.cc["as_of"].as_str().unwrap_or("")),
-        )
-        .section(list)
-        .section(how)
-        .suggest(&[format!("{word}機會最高的股票"), (if up { "做多名單" } else { "做空名單" }).to_string(), "虛線是什麼意思".to_string()])
+        let as_of = self.cc["as_of"].as_str().unwrap_or("");
+        let headline = if rows.is_empty() {
+            format!("今天沒有{lt}的股票有{color}色虛線（{as_of} 的資料）。")
+        } else {
+            format!(
+                "{}照{color}色虛線第 {days} 天排的{word}前 {} 名{}（{as_of} 的資料）：{what}。",
+                if lights.is_empty() { String::new() } else { format!("{lt}的股票裡，") },
+                rows.len(),
+                if warrant { format!("和{kind}權證") } else { String::new() }
+            )
+        };
+        let mut r = BrainReply::new("rank", headline)
+            .section(list)
+            .section(how)
+            .suggest(&[format!("{word}機會最高的股票"), (if up { "做多名單" } else { "做空名單" }).to_string(), "虛線是什麼意思".to_string()])
+            .uses(SLOT_LIGHT, true)
+            .uses(SLOT_WARRANT, true)
+            .uses(SLOT_DAYS, day_count(q).is_none_or(|d| d == days));
+        if warrant {
+            r.note = Some(ADVICE_NOTE.into());
+        }
+        r
     }
 
     /// 「下跌機會最高的股票」：照一個月後上漲、下跌的機會排（有歷史驗證），和個股燈號頁的「依上漲／下跌機會」排序相同。
+    /// 可以加燈號條件（「紅燈的股票有哪些」）；問到權證，另一段列出每檔那一邊可行機率最高的權證（僅供參考）。
     fn chance_rank(&self, up: bool, q: &str) -> BrainReply {
         let (word, verb, color) = if up { ("上漲", "漲", "紅") } else { ("下跌", "跌", "綠") };
+        let kind = if up { "認購" } else { "認售" };
+        let (lights, warrant) = (lights_of(q), asks_warrant(q));
+        let lt = lights.join("、");
         let ids: Vec<String> = match self.cc["stocks"].as_object() {
             Some(m) if !m.is_empty() => m.keys().cloned().collect(),
             _ => page_stocks(&self.st).filter_map(|x| x["stock_id"].as_str().map(String::from)).collect(),
         };
         let mut rows: Vec<(String, f64, &Value)> = ids
             .iter()
+            .filter(|id| self.light_ok(id, &lights))
             .filter_map(|id| {
                 let x = self.entry(id)?;
                 let u = num(&x["prob"]["up"])?;
                 Some((id.clone(), if up { u } else { 1.0 - u }, x))
             })
             .collect();
+        let as_of = self.st["as_of"].as_str().unwrap_or("");
         if rows.is_empty() {
-            return BrainReply::new("rank", "還沒有今天的上漲、下跌機會（每晚的每日更新會產生）。");
+            return BrainReply::new(
+                "rank",
+                if lights.is_empty() { "還沒有今天的上漲、下跌機會（每晚的每日更新會產生）。".to_string() } else { format!("今天沒有{lt}的股票（{as_of} 的資料）。") },
+            );
         }
         rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
         // 有歷史驗證的最高值（反向 ETF 這類「僅供參考」的另外說）
         let best = rows.iter().filter(|r| label(&r.2["prob"]["up_label"], VERIFIED) == VERIFIED).map(|r| r.1).reduce(f64::max);
         let (top_id, top_p, top_x) = (rows[0].0.clone(), rows[0].1, rows[0].2);
+        let total = rows.len();
         rows.truncate(top_n(q).unwrap_or(10));
         let mut list = Section::new(format!("一個月（20 個交易日）後{word}的機會"));
+        let mut warrants = Section::new(format!("對應的{kind}權證（每檔可行機率最高的一檔）"));
+        let mut no_warrant = false;
         for (id, p, x) in &rows {
-            list = list.fact(
-                format!("{id} {}", x["name"].as_str().unwrap_or("")),
-                format!("{}；燈號 {}", pct(*p), x["light"].as_str().unwrap_or("—")),
-                label(&x["prob"]["up_label"], VERIFIED),
-            );
+            let name = format!("{id} {}", x["name"].as_str().unwrap_or(""));
+            list = list.fact(name.clone(), format!("{}；燈號 {}", pct(*p), x["light"].as_str().unwrap_or("—")), label(&x["prob"]["up_label"], VERIFIED));
+            if warrant {
+                let w = self.best_warrant(id, up);
+                no_warrant |= w.is_none();
+                warrants = warrants.fact(name, w.unwrap_or_else(|| format!("沒有符合條件的{kind}權證")), REFERENCE);
+            }
         }
-        let as_of = self.st["as_of"].as_str().unwrap_or("");
         let verified = |b: f64| format!("最高 {}{}", pct(b), if b <= 0.5 { format!("，沒有一檔{word}的機會超過一半") } else { String::new() });
+        let pre = if lights.is_empty() { String::new() } else { format!("{lt}的股票有 {total} 檔；") };
         let headline = match best {
-            Some(b) if b >= top_p => format!("一個月後{word}機會最高的 {} 檔（{as_of} 的資料）：{}。", rows.len(), verified(b)),
+            Some(b) if b >= top_p => format!("{pre}一個月後{word}機會最高的 {} 檔（{as_of} 的資料）：{}。", rows.len(), verified(b)),
             _ => format!(
-                "一個月後{word}機會最高的 {} 檔（{as_of} 的資料）：第一名 {top_id} {} {}（僅供參考）{}。",
+                "{pre}一個月後{word}機會最高的 {} 檔（{as_of} 的資料）：第一名 {top_id} {} {}（僅供參考）{}。",
                 rows.len(),
                 top_x["name"].as_str().unwrap_or(""),
                 pct(top_p),
                 best.map(|b| format!("；有歷史驗證的{}", verified(b))).unwrap_or_default()
             ),
         };
-        BrainReply::new("rank", headline)
+        let how = Section::new("怎麼看")
+            .line(format!("機會只分幾個等級，很多檔一樣，一樣的照股票代號排（和個股燈號頁「依{word}機會」排序相同）。"))
+            .line(format!(
+                "這是接下來一個月（20 個交易日）的機會；系統沒有驗證過的 15 天漲跌機會。「15 天{word}」的排行看的是{color}色虛線，問「15 天{word}前 10 名」。"
+            ));
+        let how = if warrant {
+            self.warrant_lines(how, up, no_warrant)
+        } else {
+            how.line(format!("想買賣權證的，看「{}」：那份名單還要權證划算。", if up { "做多名單" } else { "做空名單" }))
+        };
+        let mut r = BrainReply::new("rank", headline)
             .section(list)
-            .section(
-                Section::new("怎麼看")
-                    .line(format!("機會只分幾個等級，很多檔一樣，一樣的照股票代號排（和個股燈號頁「依{word}機會」排序相同）。"))
-                    .line(format!(
-                        "這是接下來一個月（20 個交易日）的機會；系統沒有驗證過的 15 天漲跌機會。「15 天{word}」的排行看的是{color}色虛線，問「15 天{word}前 10 名」。"
-                    ))
-                    .line(format!("想買賣權證的，看「{}」：那份名單還要權證划算。", if up { "做多名單" } else { "做空名單" })),
-            )
+            .section(warrants)
+            .section(how)
             .suggest(&[format!("15 天{word}前 10 名"), (if up { "做多名單" } else { "做空名單" }).to_string(), format!("會{verb}的機會準不準")])
+            .uses(SLOT_LIGHT, true)
+            .uses(SLOT_WARRANT, true)
+            .uses(SLOT_DAYS, day_count(q).is_none_or(|d| d == 20));
+        if warrant {
+            r.note = Some(ADVICE_NOTE.into());
+        }
+        r
     }
 
-    fn turn_list(&self) -> BrainReply {
+    /// 燈號條件：沒問燈號都算；問了只留那幾種燈的股票
+    fn light_ok(&self, id: &str, lights: &[&str]) -> bool {
+        lights.is_empty() || self.entry(id).and_then(|x| x["light"].as_str()).is_some_and(|l| lights.contains(&l))
+    }
+
+    /// 不分燈號的前 `n` 名裡符合燈號的（「前 10 名又是紅燈的」也可能是這個意思）
+    fn light_note(&self, ids: &[&str], lights: &[&str], n: usize) -> String {
+        let lt = lights.join("、");
+        let hit: Vec<String> = ids.iter().take(n).filter(|id| self.light_ok(id, lights)).map(|id| format!("{id} {}", self.name_of(id))).collect();
+        if hit.is_empty() {
+            format!("不分燈號的前 {n} 名裡沒有{lt}的股票。")
+        } else {
+            format!("不分燈號的前 {n} 名裡，{lt}的有 {} 檔：{}。", hit.len(), hit.join("、"))
+        }
+    }
+
+    /// 這檔股票那一邊可行機率最高的權證（`warrants_top.json` 每檔的前 5 名，第一名就是名單會用的那一檔）；沒有符合條件的是 None
+    fn best_warrant(&self, id: &str, up: bool) -> Option<String> {
+        let w = self.wt["directional"]["each"][id][if up { "calls" } else { "puts" }].as_array()?.first()?;
+        let f = num(&w["feasibility"]);
+        let about: Vec<String> =
+            [w["code"].as_str().map(|v| format!("代號 {v}")), w["last_day"].as_str().map(|v| format!("到期 {v}"))].into_iter().flatten().collect();
+        Some(format!(
+            "{}{}，可行機率 {}{}",
+            w["name"].as_str().unwrap_or("—"),
+            if about.is_empty() { String::new() } else { format!("（{}）", about.join("、")) },
+            f.map_or("—".into(), pct),
+            low_note(f)
+        ))
+    }
+
+    /// 排行附上權證時的說明：權證怎麼挑、沒有權證的原因、照名單的規則今天有哪幾檔
+    fn warrant_lines(&self, how: Section, up: bool, no_warrant: bool) -> Section {
+        let d = &self.wt["directional"];
+        let floor = num(&d["min_feasibility"]).map_or("50%".into(), pct);
+        let (side, list, trend) = if up { ("看多", "做多名單", "綠、黃燈") } else { ("看空", "做空名單", "紅、藍燈") };
+        let mut how = how.line(format!(
+            "權證是每檔可行機率最高的一檔（和{list}同樣的挑法）；可行機率只看權證本身貴不貴，不押方向，不到 {floor} 的標「不建議」，{list}不列。"
+        ));
+        if !d["each"].is_object() {
+            return how.line("還沒有今天的權證資料（每晚的每日更新會產生）。");
+        }
+        if no_warrant {
+            how = how.line("「沒有符合條件的權證」：這檔的權證都到期太近、履約價離現價太遠、成交或掛單太少，或買賣價差太大。");
+        }
+        let names: Vec<String> = d["top"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["side"].as_str() == Some(side))
+            .map(|c| format!("{} {}", c["stock_id"].as_str().unwrap_or(""), c["stock_name"].as_str().unwrap_or("")))
+            .collect();
+        how.line(if names.is_empty() {
+            format!("照{list}的規則（{trend}、可行機率 {floor} 以上），今天沒有股票。")
+        } else {
+            format!("照{list}的規則（{trend}、可行機率 {floor} 以上），今天有 {} 檔：{}。", names.len(), names.join("、"))
+        })
+    }
+
+    fn turn_list(&self, q: &str) -> BrainReply {
         let mut near: Vec<&Value> =
             self.st["stocks"].as_array().into_iter().flatten().filter(|x| num(&x["prob"]["turn5"]).is_some() && x["position"].is_object()).collect();
         near.sort_by(|a, b| num(&b["prob"]["turn5"]).partial_cmp(&num(&a["prob"]["turn5"])).unwrap_or(std::cmp::Ordering::Equal));
@@ -1296,7 +1495,11 @@ impl Brain {
         }
         s = s.line("確認轉向：漲跌超過這檔股票正常的波動，才算從上漲變下跌（或反過來）。");
         let first: Vec<String> = hits.iter().take(2).filter_map(|x| x["stock_id"].as_str().map(|id| format!("{id} 怎麼樣"))).collect();
-        BrainReply::new("turn", headline).section(s).suggest(&first).suggest(&["轉折是什麼意思", "大盤現在怎樣"])
+        BrainReply::new("turn", headline)
+            .section(s)
+            .suggest(&first)
+            .suggest(&["轉折是什麼意思", "大盤現在怎樣"])
+            .uses(SLOT_DAYS, day_count(q).is_none_or(|n| n == 5 || n == 7))
     }
 
     // ---------------------------------------------------------------- 準不準、健康、學了什麼
@@ -1467,7 +1670,7 @@ impl Brain {
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                let (name, rest) = (e.name.to_uppercase(), format!("{} {}", e.rule, e.section).to_uppercase());
+                let (name, rest) = (normalize(&e.name), normalize(&format!("{} {}", e.rule, e.section)));
                 let score = |t: &String| match (name.contains(t.as_str()), rest.contains(t.as_str())) {
                     (true, _) => 3,
                     (false, true) if t.is_ascii() => 2,
@@ -1511,7 +1714,7 @@ impl Brain {
                     .line("大盤：「大盤現在怎樣」「會大跌嗎」")
                     .line("名單：「做多名單」「做空名單」「一週內可能轉向的股票」")
                     .line("權證：「認售權證前 10 名」「認購權證」「權證組合」")
-                    .line("排行：「15 天下跌前 10 名」「30 天上漲前 5 名」「下跌機會最高的股票」")
+                    .line("排行：「15 天下跌前 10 名」「30 天上漲前 5 名」「下跌機會最高的股票」；可以加燈號、權證，例如「紅燈 15 天下跌前 10 名的權證」")
                     .line("系統：「系統準不準」「系統健康嗎」「你學了什麼」")
                     .line("方法：「技術指標有用嗎」「Graham 有用嗎」（查實驗紀錄）")
                     .line("名詞：「黃燈是什麼意思」「可行機率是什麼」"),
@@ -1662,10 +1865,18 @@ const PAIR_WORDS: &[&str] = &["組合", "配對", "兩邊", "不押方向", "雙
 const PUT_WORDS: &[&str] = &["賣權", "認售", "售權", "做空", "看空", "放空", "看跌", "會跌的", "賣什麼", "不看好"];
 const CALL_WORDS: &[&str] = &["買權", "認購", "購權", "做多", "看多", "看好", "看漲", "會漲的", "買什麼", "買哪"];
 const OPTION_NOTE: &str = "「賣權」「買權」在這裡指認售、認購權證；系統沒有做選擇權（台指選）的名單。";
+/// 問題裡可以當條件的三種東西：燈號（「紅燈」）、權證、天數（「15 天」）；回答用上哪幾種見 [`BrainReply::uses`]
+const SLOT_LIGHT: &str = "燈號";
+const SLOT_WARRANT: &str = "權證";
+const SLOT_DAYS: &str = "天數";
+/// 要檢查條件有沒有用上的回答（其他種類是問一檔股票、大盤或名詞，問題裡的燈號就是在問它）
+const CHECKED_KINDS: &[&str] = &["rank", "list", "turn"];
+/// 個股燈號頁的四種燈
+const LIGHTS: &[&str] = &["紅燈", "藍燈", "綠燈", "黃燈"];
 /// 不懂的問題用來找「你可能想問」的例句
 const EXAMPLES: &[&str] = &[
     "台積電怎麼樣", "大盤現在怎樣", "會大跌嗎", "做多名單", "做空名單", "認售權證前 10 名", "認購權證", "權證組合", "一週內可能轉向的股票",
-    "15 天下跌前 10 名", "15 天上漲前 10 名", "下跌機會最高的股票", "上漲機會最高的股票",
+    "15 天下跌前 10 名", "15 天上漲前 10 名", "下跌機會最高的股票", "上漲機會最高的股票", "紅燈 15 天下跌前 10 名的權證", "紅燈的股票有哪些",
     "系統準不準", "系統健康嗎", "你學了什麼", "技術指標有用嗎", "Graham 有用嗎", "黃燈是什麼意思", "可行機率是什麼",
 ];
 const MARKET_WORDS: &[&str] = &[
@@ -1749,17 +1960,117 @@ fn is_listish(q: &str) -> bool {
     has_any(q, &["個股", "股票", "哪些", "哪幾", "排行", "排序", "排名", "幾檔", "前十"]) || contains_word(q, "TOP") || top_n(q).is_some()
 }
 
-/// 「15 天」「30 日」「三十個交易日」：虛線的排行只有 15、30 天
+/// 虛線的排行只有 15、30 天
 fn days_of(q: &str) -> Option<usize> {
-    let compact: String = q.chars().filter(|c| !c.is_whitespace()).collect();
-    for (days, names) in [(15, ["15", "十五"]), (30, ["30", "三十"])] {
-        for name in names {
-            if ["天", "日", "個交易日", "交易日"].iter().any(|unit| compact.contains(&format!("{name}{unit}"))) {
-                return Some(days);
+    day_count(q).filter(|d| *d == 15 || *d == 30)
+}
+
+/// 問題裡的天數：「15 天」「十五日」「30 個交易日」「第 15 天」；「12月15日」是日期，「前一天」「每一天」不算。
+fn day_count(q: &str) -> Option<usize> {
+    let chars: Vec<char> = q.chars().filter(|c| !c.is_whitespace()).collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c != '天' && c != '日' {
+            continue;
+        }
+        let mut end = i;
+        if c == '日' {
+            for unit in [&['個', '交', '易'][..], &['交', '易'][..]] {
+                if chars[..i].ends_with(unit) {
+                    end = i - unit.len();
+                    break;
+                }
+            }
+        }
+        let mut start = end;
+        while start > 0 && (chars[start - 1].is_ascii_digit() || "一二兩三四五六七八九十".contains(chars[start - 1])) {
+            start -= 1;
+        }
+        let before = start.checked_sub(1).map(|b| chars[b]);
+        if start == end || before == Some('月') {
+            continue;
+        }
+        let Some(n) = parse_count(&chars[start..end].iter().collect::<String>()) else { continue };
+        if n == 1 && before.is_some_and(|b| "前後隔同當這那每".contains(b)) {
+            continue;
+        }
+        return Some(n);
+    }
+    None
+}
+
+/// 「15」「十五」「三十」「兩」→ 數字（中文到 99）
+fn parse_count(s: &str) -> Option<usize> {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
+        return s.parse().ok().filter(|&n| n > 0);
+    }
+    let d = |c: char| "一二三四五六七八九".chars().position(|x| x == c).map(|p| p + 1).or((c == '兩').then_some(2));
+    match s.chars().collect::<Vec<_>>().as_slice() {
+        ['十'] => Some(10),
+        ['十', b] => Some(10 + d(*b)?),
+        [a, '十'] => Some(d(*a)? * 10),
+        [a, '十', b] => Some(d(*a)? * 10 + d(*b)?),
+        [a] => d(*a),
+        _ => None,
+    }
+}
+
+/// 問題裡當條件的燈號：「紅燈」「紅、藍燈」「紅燈或藍燈」「下跌趨勢」（紅、藍燈）；只有「燈號」兩個字不算。
+fn lights_of(q: &str) -> Vec<&'static str> {
+    let chars: Vec<char> = q.chars().collect();
+    let mut out: Vec<&'static str> = Vec::new();
+    for i in chars.iter().enumerate().filter(|(_, c)| **c == '燈').map(|(i, _)| i) {
+        for &p in chars[..i].iter().rev() {
+            if let Some(l) = LIGHTS.iter().find(|l| l.starts_with(p)) {
+                if !out.contains(l) {
+                    out.push(l);
+                }
+            } else if !"、，,和或跟與及/ ".contains(p) {
+                break;
             }
         }
     }
-    None
+    for (words, lights) in [(["下跌趨勢", "空頭趨勢"], ["紅燈", "藍燈"]), (["上漲趨勢", "多頭趨勢"], ["綠燈", "黃燈"])] {
+        if has_any(q, &words) {
+            for l in lights {
+                if !out.contains(&l) {
+                    out.push(l);
+                }
+            }
+        }
+    }
+    out.sort_by_key(|l| LIGHTS.iter().position(|x| x == l));
+    out
+}
+
+/// 燈號對應名單的哪一邊：紅、藍燈（下跌趨勢）是不看好，綠、黃燈（上漲趨勢）是看好；兩邊都有或沒問燈號是 None。
+fn light_side(lights: &[&str]) -> Option<&'static str> {
+    let down = |l: &&str| matches!(*l, "紅燈" | "藍燈");
+    match (lights.iter().any(down), lights.iter().any(|l| !down(l))) {
+        (true, false) => Some("看空"),
+        (false, true) => Some("看多"),
+        _ => None,
+    }
+}
+
+fn asks_warrant(q: &str) -> bool {
+    has_any(q, WARRANT_WORDS) || contains_word(q, "PUT") || contains_word(q, "CALL")
+}
+
+/// 問題裡當條件的部分（燈號、權證、天數）：(種類, 問題裡的寫法)；回答沒用上的要說，並記下來
+fn conditions(q: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let lights = lights_of(q);
+    if !lights.is_empty() {
+        out.push((SLOT_LIGHT, lights.join("、")));
+    }
+    let warrant = WARRANT_WORDS.iter().copied().find(|w| q.contains(w)).or_else(|| ["PUT", "CALL"].into_iter().find(|w| contains_word(q, w)));
+    if let Some(w) = warrant {
+        out.push((SLOT_WARRANT, w.to_string()));
+    }
+    if let Some(d) = day_count(q) {
+        out.push((SLOT_DAYS, format!("{d} 天")));
+    }
+    out
 }
 
 /// 紅色（`up`）或綠色虛線第 `t` 天，換算成現在價格的漲跌幅（和頁面的 ownChg 相同）
@@ -1811,12 +2122,17 @@ fn low_note(f: Option<f64>) -> &'static str {
 }
 
 /// 記下大腦還不會回答的問題（`dir` 裡的 [`UNKNOWN_FILE`]，每行一筆 JSON；只留最近 500 筆），之後用來加新的問法。
-pub fn record_unknown(dir: &Path, question: &str) -> std::io::Result<()> {
+/// `missed` 是回答了、但有條件沒用上的（例如「紅燈」），一起記下來。
+pub fn record_unknown(dir: &Path, question: &str, missed: &[String]) -> std::io::Result<()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = dir.join(UNKNOWN_FILE);
     let mut lines: Vec<String> = std::fs::read_to_string(&path).map(|s| s.lines().map(String::from).collect()).unwrap_or_default();
-    lines.push(serde_json::json!({ "time": chrono::Local::now().format("%F %T").to_string(), "q": question.trim() }).to_string());
+    let mut row = serde_json::json!({ "time": chrono::Local::now().format("%F %T").to_string(), "q": question.trim() });
+    if !missed.is_empty() {
+        row["missed"] = serde_json::json!(missed);
+    }
+    lines.push(row.to_string());
     let start = lines.len().saturating_sub(UNKNOWN_KEEP);
     std::fs::write(&path, lines[start..].join("\n") + "\n")
 }
@@ -1837,13 +2153,19 @@ fn recent_unknown(dir: &Path, n: usize) -> Vec<String> {
     out
 }
 
-/// 全形英數字和標點轉半形、英文字母轉大寫。
+/// 簡體字、異體字（「権証」「权证」「红灯」）→ 大腦關鍵字用的繁體字；兩個字串一個字對一個字。
+/// 只收問題裡常用、換了不會變意思的字；「只」「台」「干」「里」「划」這類繁體也常用的字不換。
+const VARIANT_FROM: &str = "証证権权认购涨灯红绿蓝黄号单机会个买卖线綫虚势趋转选择组历验检盘么几学习训练读资库统吗准确绩际结说説释义样实试测预报财术标价钱赚场进损码东风险们这时间后档张数据级变动对帐账賬赢输现战发观点种类别关为爲还没应该当规则条筛产业电积联华鸿湾国广达兴强稳极内问题请周礼坏错败与绍帮谁贵长头图亏赔优筹两边双随万亿笔臺";
+const VARIANT_TO: &str = "證證權權認購漲燈紅綠藍黃號單機會個買賣線線虛勢趨轉選擇組歷驗檢盤麼幾學習訓練讀資庫統嗎準確績際結說說釋義樣實試測預報財術標價錢賺場進損碼東風險們這時間後檔張數據級變動對帳帳帳贏輸現戰發觀點種類別關為為還沒應該當規則條篩產業電積聯華鴻灣國廣達興強穩極內問題請週禮壞錯敗與紹幫誰貴長頭圖虧賠優籌兩邊雙隨萬億筆台";
+static VARIANTS: LazyLock<HashMap<char, char>> = LazyLock::new(|| VARIANT_FROM.chars().zip(VARIANT_TO.chars()).collect());
+
+/// 全形英數字和標點轉半形、英文字母轉大寫、簡體字和異體字轉繁體（[`VARIANT_FROM`]）。
 fn normalize(q: &str) -> String {
     q.chars()
         .map(|c| match c {
             '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
             '\u{3000}' => ' ',
-            c => c,
+            c => VARIANTS.get(&c).copied().unwrap_or(c),
         })
         .collect::<String>()
         .to_ascii_uppercase()
@@ -2075,6 +2397,8 @@ mod tests {
             "big_down": {"p": 0.14, "base": 0.047, "calib_max": 0.12}, "big_up": {"p": 0.58, "base": 0.21}}});
         let wt = json!({"as_of": "2026-12-03", "horizon": 15, "directional": {"dash_days": 15, "min_feasibility": 0.5,
             "skipped_low": {"看多": 20, "看空": 33},
+            "each": {"2330": {"puts": [{"code": "07001P", "name": "台積電售01", "last_day": "2027-02-01", "feasibility": 0.12}], "calls": []},
+                     "2454": {"calls": [{"code": "070001", "name": "聯發科購01", "last_day": "2027-03-01", "feasibility": 0.66}], "puts": []}},
             "top": [{"stock_id": "2454", "stock_name": "聯發科", "side": "看多", "dash": 0.12, "feasibility": 0.66,
                      "leg": {"name": "聯發科購01", "code": "070001", "last_day": "2027-03-01"}}]},
             "note": "權證的機率是模型推算的。",
@@ -2283,6 +2607,80 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_simplified_and_variant_characters() {
+        assert_eq!(normalize("15天内下跌top 10个股 又是红灯对应的权証"), "15天內下跌TOP 10個股 又是紅燈對應的權證");
+        assert_eq!(VARIANT_FROM.chars().count(), VARIANT_TO.chars().count());
+        // 關鍵字、例句、名詞本身不會被換掉
+        let focus = STOCK_FOCUS.concat();
+        let lists: [&[&str]; 19] = [
+            PRONOUNS, HELP_WORDS, LEARN_WORDS, HEALTH_WORDS, ACCURACY_WORDS, MEANING_WORDS, EXPERIMENT_WORDS, LIST_WORDS, TURN_WORDS, WARRANT_WORDS,
+            PAIR_WORDS, PUT_WORDS, CALL_WORDS, EXAMPLES, MARKET_WORDS, ADVICE_WORDS, STOP_TERMS, LIGHTS, &focus,
+        ];
+        for w in lists.into_iter().flatten().chain(GLOSSARY.iter().flat_map(|g| g.0.iter())) {
+            assert!(!w.chars().any(|c| VARIANTS.contains_key(&c)), "{w}");
+        }
+    }
+
+    #[test]
+    fn compound_questions() {
+        let facts = |r: &BrainReply| r.sections.iter().flat_map(|s| s.facts.clone()).collect::<Vec<_>>();
+        let lines = |r: &BrainReply| r.sections.iter().flat_map(|s| s.lines.clone()).collect::<Vec<_>>();
+        // 使用者問過、原本只回了虛線排行的問題：「権証」是異體字；燈號、權證要和排行一起用
+        let r = ask("15天內下跌top 10個股 又是紅燈對應的権証?");
+        assert_eq!(r.kind, "rank");
+        assert!(r.missed.is_empty(), "{:?}", r.missed);
+        assert!(r.headline.starts_with("紅燈的股票裡，照綠色虛線第 15 天排的下跌前 2 名和認售權證"), "{}", r.headline);
+        let f = facts(&r);
+        assert_eq!(f.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), vec!["2330 台積電", "00632R 元大台灣50反1"]);
+        assert_eq!(f[0].value, "−5.0%；燈號 紅燈；認售權證 台積電售01（代號 07001P、到期 2027-02-01），可行機率 12%（可行機率低，不建議）");
+        assert!(f[1].value.ends_with("沒有符合條件的認售權證"), "{}", f[1].value);
+        let l = lines(&r);
+        assert!(l.iter().any(|x| x == "不分燈號的前 10 名裡，紅燈的有 2 檔：2330 台積電、00632R 元大台灣50反1。"), "{l:?}");
+        assert!(l.iter().any(|x| x == "照做空名單的規則（紅、藍燈、可行機率 50% 以上），今天沒有股票。"), "{l:?}");
+        assert!(l.iter().any(|x| x.starts_with("「沒有符合條件的權證」")));
+        assert!(r.note.is_some());
+        // 簡體字也一樣
+        assert_eq!(ask("15天内下跌前10名 红灯 权证").headline, r.headline);
+        // 下跌機會排行加燈號、附權證：權證另一段、標僅供參考
+        let r = ask("紅燈裡下跌機會最高的股票和權證");
+        assert!(r.headline.starts_with("紅燈的股票有 2 檔；一個月後下跌機會最高的 2 檔"), "{}", r.headline);
+        let w = r.sections.iter().find(|s| s.title.starts_with("對應的認售權證")).expect("權證那一段");
+        assert_eq!((w.facts[1].label.as_str(), w.facts[1].check.as_str()), ("2330 台積電", REFERENCE));
+        // 「紅燈的股票有哪些」：紅燈的股票照下跌機會排
+        let r = ask("紅燈的股票有哪些");
+        assert_eq!(r.kind, "rank");
+        assert!(r.headline.starts_with("紅燈的股票有 2 檔"), "{}", r.headline);
+        assert_eq!(ask("紅燈是什麼意思").kind, "glossary");
+        // 名單也能加燈號；沒說哪一邊時照燈號、漲跌猜
+        assert!(ask("綠燈的權證").headline.starts_with("看好（買認購權證）名單裡綠燈的股票：今天 1 檔"));
+        assert!(ask("黃燈的認購權證").headline.contains("今天 0 檔"));
+        assert!(lines(&ask("紅燈的做多名單")).iter().any(|x| x == "這份名單只有綠、黃燈的股票，沒有紅燈的。"));
+        assert!(ask("下跌的權證").headline.starts_with("不看好"));
+        assert!(ask("認售權證前 10 名").headline.starts_with("不看好"));
+        // 用不上的條件要說出來，並讓網頁版記下來
+        let r = ask("一週內可能轉向的紅燈股票");
+        assert_eq!((r.kind.as_str(), r.missed.clone()), ("turn", vec!["紅燈".to_string()]));
+        assert!(r.sections[0].lines[0].starts_with("這題的「紅燈」我還不會一起用，下面的回答沒有照這個條件挑"), "{}", r.sections[0].lines[0]);
+        assert_eq!(ask("10 天內下跌機會最高的股票").missed, vec!["10 天"]);
+        for q in ["下跌機會最高的股票", "2330 是紅燈嗎", "大盤會跌嗎", "做空名單", "15 天下跌前 10 名"] {
+            assert!(ask(q).missed.is_empty(), "{q}");
+        }
+        assert!(serde_json::to_string(&ask("做空名單")).unwrap().find("missed").is_none());
+    }
+
+    #[test]
+    fn parses_days_and_lights() {
+        let days = ["15天內", "三十 個交易日", "十五日", "第 15 天", "二十個交易日", "兩天"].map(day_count);
+        assert_eq!(days, [Some(15), Some(30), Some(15), Some(15), Some(20), Some(2)]);
+        assert_eq!(["12月15日", "今天", "前一天", "每天", "一週內"].map(day_count), [None; 5]);
+        assert_eq!(lights_of("紅、藍燈"), vec!["紅燈", "藍燈"]);
+        assert_eq!(lights_of("藍燈或紅燈"), vec!["紅燈", "藍燈"]);
+        assert_eq!(lights_of("下跌趨勢"), vec!["紅燈", "藍燈"]);
+        assert!(lights_of("燈號和綠色虛線").is_empty());
+        assert_eq!((light_side(&["紅燈"]), light_side(&["綠燈", "黃燈"]), light_side(&["紅燈", "綠燈"])), (Some("看空"), Some("看多"), None));
+    }
+
+    #[test]
     fn unknown_questions_are_recorded_and_suggest_close_ones() {
         assert_eq!(closest("大盤會不會崩")[0], "大盤現在怎樣");
         assert!(closest("今天天氣好嗎").is_empty());
@@ -2291,10 +2689,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fincial-brain-unknown-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for q in ["甲", "乙", "甲", " "] {
-            record_unknown(&dir, q).unwrap();
+            record_unknown(&dir, q, &[]).unwrap();
         }
         assert_eq!(recent_unknown(&dir, 10), vec!["甲", "乙"]);
         assert_eq!(recent_unknown(&dir, 1), vec!["甲"]);
+        // 回答了、但有條件沒用上的，連條件一起記
+        record_unknown(&dir, "丙", &["紅燈".to_string()]).unwrap();
+        assert!(std::fs::read_to_string(dir.join(UNKNOWN_FILE)).unwrap().lines().last().unwrap().contains(r#""missed":["紅燈"]"#));
+        assert_eq!(recent_unknown(&dir, 1), vec!["丙"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

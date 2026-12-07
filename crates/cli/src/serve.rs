@@ -189,9 +189,9 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
         "brain" => {
             let args: BrainArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
             let reply = fincial_app::Brain::load(dir).ask(&args.q, &args.ctx);
-            // 還不會回答的問題記下來（data/brain_unknown.jsonl），之後用來加新的問法；記不下來也照常回答
-            if reply.kind == "unknown"
-                && let Err(e) = fincial_app::record_unknown(dir, &args.q)
+            // 還不會回答、或有條件沒用上的問題記下來（data/brain_unknown.jsonl），之後用來加新的問法；記不下來也照常回答
+            if (reply.kind == "unknown" || !reply.missed.is_empty())
+                && let Err(e) = fincial_app::record_unknown(dir, &args.q, &reply.missed)
             {
                 eprintln!("無法記下大腦不會回答的問題：{e}");
             }
