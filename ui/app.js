@@ -1391,15 +1391,15 @@ function summaryCard(title, children) {
 
 // 大盤燈號：用白話說明今天的判斷，並標出哪些數字有歷史驗證（ml/turning_points.py）
 const LIGHT_MEANING = {
-  綠燈: "偏多：目前算上漲趨勢",
-  黃燈: "偏多，但要小心大跌：目前算上漲趨勢，不過一個月內大跌的機會比平常高很多",
-  紅燈: "偏空：目前算下跌趨勢",
-  藍燈: "偏空，但可能大漲：目前算下跌趨勢，不過一個月內大漲的機會比平常高很多",
+  綠燈: "上漲趨勢（說的是現在的走勢，不是預測會漲）",
+  黃燈: "上漲趨勢，但要小心大跌：一個月內大跌的機會比平常高很多",
+  紅燈: "下跌趨勢（說的是現在的走勢，不是預測會跌）",
+  藍燈: "下跌趨勢，但可能大漲：一個月內大漲的機會比平常高很多",
 };
 const RULE_PLAIN = {
-  R1: "站上 200 日平均價格就算多",
-  R2: "站上 120 日平均價格就算多",
-  R3: "從最低點反彈超過 10% 就算轉多，從最高點拉回超過 10% 就算轉空",
+  R1: "站上 200 日平均價格就算上漲趨勢",
+  R2: "站上 120 日平均價格就算上漲趨勢",
+  R3: "從最低點反彈超過 10% 就算轉成上漲趨勢，從最高點拉回超過 10% 就算轉成下跌趨勢",
   R4: "看價格和成交量的變化",
   R4v: "看價格和成交量的變化，並扣掉正常的波動",
   R5: "電腦學過去的價量型態",
@@ -1450,7 +1450,7 @@ function turningCard(t, breadth) {
   // 各種判斷方法
   const ups = [], downs = [];
   for (const [k, v] of Object.entries(t.rule_states ?? {})) (v > 0 ? ups : downs).push(ruleName(k));
-  const rules = `看漲 ${ups.length} 種${ups.length ? `（${ups.join("、")}）` : ""}、看跌 ${downs.length} 種${downs.length ? `（${downs.join("、")}）` : ""}。`
+  const rules = `算上漲趨勢 ${ups.length} 種${ups.length ? `（${ups.join("、")}）` : ""}、算下跌趨勢 ${downs.length} 種${downs.length ? `（${downs.join("、")}）` : ""}。`
     + `燈號用的是「${ruleName(t.rule)}」：${RULE_PLAIN[ruleCode(t.rule)] ?? ""}。`;
   const flags = Object.entries(t.flags ?? {}).filter(([, v]) => v).map(([k]) => k);
   // 照燈號操作的過去成績（燈號採用的方法；數字直接取自檢驗結果）
@@ -1484,9 +1484,9 @@ function turningCard(t, breadth) {
     ["在這一波的位置", `接近高點的機會 ${chance("會議高檔")}；接近低點的機會 ${chance("會議低檔")}（僅供參考：用來抓轉折時機，過去沒有及格）。`],
     ["7 種判斷方法", rules],
     ...(breadth?.weighted != null ? [["所有個股加權（參考）", `上漲趨勢的股票按成交金額加權占 ${pct(breadth.weighted)}（每檔相同權重 ${pct(breadth.equal)}，共 ${breadth.stocks} 檔）；`
-      + `用「${pct(breadth.up_at)} 以上算偏多、${pct(breadth.down_at)} 以下算偏空」來看，現在${breadth.weighted >= breadth.up_at ? "偏多" : breadth.weighted <= breadth.down_at ? "偏空" : "在中間"}。`
+      + `用「${pct(breadth.up_at)} 以上算大盤上漲趨勢、${pct(breadth.down_at)} 以下算下跌趨勢」來看，現在${breadth.weighted >= breadth.up_at ? "是上漲趨勢" : breadth.weighted <= breadth.down_at ? "是下跌趨勢" : "在中間"}。`
       + "檢驗過，用這個判斷大盤沒有比現在的燈號可靠，只供參考。"]] : []),
-    ["照燈號操作（你的設計）", `偏多買 0050、偏空改買 00632R → 現在對應 ${t.holding}。${past}`
+    ["照燈號操作（你的設計）", `上漲趨勢（綠燈、黃燈）買 0050、下跌趨勢（紅燈、藍燈）改買 00632R → 現在對應 ${t.holding}。${past}`
       + (t.show_history ? "" : "這套切換沒有通過你的及格標準。")],
   ];
   card.append(h, dl(pairs));
@@ -1527,10 +1527,11 @@ async function loadSummary() {
   if (stl?.counts) {
     const c = stl.counts;
     const bull = (c["綠燈"] ?? 0) + (c["黃燈"] ?? 0);
+    const bear = (c["紅燈"] ?? 0) + (c["藍燈"] ?? 0);
     const total = Object.values(c).reduce((s, x) => s + x, 0);
     cards.push(summaryCard(`個股燈號（${stl.as_of}，${total} 檔）`, [
-      simpleTable([["綠燈（上漲）"], ["黃燈（上漲、近高點）"], ["紅燈（下跌）"], ["藍燈（下跌、近低點）"], ["上漲趨勢的比例", "num"]],
-        [[[String(c["綠燈"] ?? 0)], [String(c["黃燈"] ?? 0)], [String(c["紅燈"] ?? 0)], [String(c["藍燈"] ?? 0)], [pct(bull / total), "num"]]]),
+      simpleTable([["綠燈（上漲）"], ["黃燈（上漲、近高點）"], ["紅燈（下跌）"], ["藍燈（下跌、近低點）"], ["上漲趨勢的比例", "num"], ["下跌趨勢的比例", "num"]],
+        [[[String(c["綠燈"] ?? 0)], [String(c["黃燈"] ?? 0)], [String(c["紅燈"] ?? 0)], [String(c["藍燈"] ?? 0)], [pct(bull / total), "num"], [pct(bear / total), "num"]]]),
       Object.assign(document.createElement("p"), {
         className: "muted small",
         textContent: "每檔的燈號和現在的位置在「個股燈號」分頁。上漲／下跌趨勢有歷史驗證；黃燈、藍燈的「快轉向」提醒沒有。",
