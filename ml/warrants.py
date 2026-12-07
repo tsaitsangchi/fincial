@@ -445,8 +445,8 @@ STOCK_TURNING = Path("data/stock_turning.json")
 CHART_COMPARE = Path("data/chart_compare.json")
 DASH_DAYS = 15  # 方向型名單看虛線第幾天（和操作建議的做多、做空名單相同）
 DIR_RULE = "虛線"  # 方向型名單的挑法（2026-12-04 起）；之前是「方向模型」
-# 可行機率低於這個，頁面標「不建議」（ui/app.js lowF）；方向型名單不列，往下遞補（使用者 2026-12-04 要求「排除不建議的個股」）
-MIN_FEAS = 0.5
+# 2026-12-04 到 12-07 方向型名單跳過可行機率不到 50%（不建議）的股票；12-07 起使用者要求「不考慮權證偏貴，只要方向對就是好的」，
+# 權證貴不貴不再影響挑哪幾檔（可行機率照樣算、照樣顯示，只供參考）
 DIR_SCHEMA = """
 CREATE TABLE IF NOT EXISTS warrant_dir_paper (
     signal_date TEXT    NOT NULL,
@@ -555,8 +555,9 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
     """方向型名單（2026-12-04 起，使用者要求「資料來源為虛線，方向型各top 10」，同一天要求做多、做空「與燈號一致top 10」）：
     上漲趨勢（綠、黃燈）的股票裡，紅色虛線第 15 天漲最多的買認購；
     下跌趨勢（紅、藍燈）的股票裡，綠色虛線第 15 天跌最多的買認售；各取前 10 檔，沒有符合條件權證的股票跳過、往下遞補。
-    每檔取可行機率最高的一檔權證（一樣時平均報酬高的在前）；那一檔的可行機率不到 MIN_FEAS（頁面標「不建議」）的股票也跳過、往下遞補
-    （使用者同一天要求「排除不建議的個股」），所以一邊可能不到 10 檔。沒有燈號資料（個股燈號步驟沒跑）時不篩燈號。
+    每檔取可行機率最高的一檔權證（一樣時平均報酬高的在前）。權證貴不貴不影響挑哪幾檔股票（使用者 2026-12-07 要求「不考慮權證偏貴，
+    只要方向對就是好的」；12-04 到 12-07 曾跳過可行機率不到 50% 的），所以一邊不到 10 檔只會是有符合條件權證的股票不夠。
+    沒有燈號資料（個股燈號步驟沒跑）時不篩燈號。
     操作建議的做多、做空名單直接用這份的看好、不看好（使用者同一天要求「操作建議的做多與做空應與權證的個股一致」；ui/app.js directionCard）。
 
     虛線只用來挑股票：檢驗過，照虛線排猜不出之後的漲跌（docs/preregistration/chart_sort_compare.md），
@@ -621,7 +622,7 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
                         "moneyness": float(r.money), "volume": float(r.volume), "bid_size": float(r.bid_size),
                         "ask_size": float(r.ask_size)}}
 
-    top, pools, low = [], {}, {}
+    top, pools = [], {}
     for call, side in ((True, "看多"), (False, "看空")):
         i = 0 if call else 1
         # 和頁面的 dashedTop 相同：照虛線第 15 天排（看多由高到低、看空由低到高），一樣的照代號
@@ -629,16 +630,7 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
                          if call in sides and agree(sid, call) and dash.get(sid, (None, None))[i] is not None),
                         key=lambda sid: ((-1 if call else 1) * dash[sid][i], sid))
         pools[side] = len(ranked)
-        picks, low[side] = [], 0
-        for sid in ranked:  # 不建議的跳過、往下遞補；low 是因為不建議被跳過的檔數
-            c = pick(sid, call)
-            if c["feasibility"] >= MIN_FEAS:
-                picks.append(c)
-            else:
-                low[side] += 1
-            if len(picks) == TOP:
-                break
-        top += picks
+        top += [pick(sid, call) for sid in ranked[:TOP]]  # 權證貴不貴不影響（2026-12-07 起）
     for c in top:
         print(f"  方向型｜{c['side']}｜虛線第 {DASH_DAYS} 天 {c['dash']:+.1%}｜可行 {c['feasibility']:.0%}｜獲利 {c['p_win']:.0%}｜"
               f"平均 {c['mean']:+.1%}｜{c['stock_id']} {c['stock_name']}｜{c['leg']['code']} {c['leg']['name']}"
@@ -646,12 +638,11 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
     return {"rule": DIR_RULE, "dash_days": DASH_DAYS, "stocks": len(sides_of), "top": top, "each": each,
             # 照虛線排的候選：上漲趨勢、有符合條件的認購（看多）／下跌趨勢、有符合條件的認售（看空）的股票數
             "calls_pool": pools["看多"], "puts_pool": pools["看空"],
-            # 可行機率不到這個的不列（不建議）；各邊因此跳過的檔數
-            "min_feasibility": MIN_FEAS, "skipped_low": low,
             "chart_as_of": chart_as_of, "light_rule": bool(lights), "light_as_of": light_as_of,
             "note": "做法：和操作建議的做多、做空名單同樣的挑法（上漲趨勢的股票裡紅色虛線第 15 天漲最多的買認購，"
-                    "下跌趨勢的股票裡綠色虛線第 15 天跌最多的買認售，各前 10 檔；沒有符合條件權證、或可行機率不到 50%（不建議）的跳過）。"
-                    "虛線只用來挑股票：檢驗過照虛線排猜不出之後的漲跌，所以可行機率不押方向，只看權證本身貴不貴；"
+                    "下跌趨勢的股票裡綠色虛線第 15 天跌最多的買認售，各前 10 檔；沒有符合條件權證的跳過）。"
+                    "權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）。"
+                    "虛線只用來挑股票：檢驗過照虛線排猜不出之後的漲跌，所以可行機率不押方向，只看權證本身貴不貴，只供參考；"
                     "假設權證的貴度不變；機率沒算手續費。"}
 
 

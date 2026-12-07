@@ -885,7 +885,8 @@ def main() -> None:
     for x in watch:  # 自選清單的 ETF：四種走勢只在一般股票上驗證過
         if x["stock_id"] in charts:
             charts[x["stock_id"]]["scenario_label"] = "僅供參考"
-    # 所有個股的加權上漲比例（大盤燈號卡片的參考；docs/preregistration/breadth_turn_light.md：檢驗過，沒有比大盤燈號可靠）
+    # 所有個股的加權上漲比例（大盤燈號卡片的參考；docs/preregistration/breadth_turn_light.md：
+    # 2012–2022 比大盤燈號好一點，2023 年後稍差，都沒通過及格標準；使用者 2026-12-02 選擇維持大盤燈號）
     ids_today = [x["stock_id"] for x in stocks]
     rc = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
     to = pd.read_sql(f"SELECT stock_id, date, turnover FROM daily_bars WHERE stock_id IN ({','.join('?' * len(ids_today))}) "

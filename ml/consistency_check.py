@@ -275,7 +275,8 @@ def warrant_dashed(st: dict, cc: dict, w: dict) -> dict:
         return f[days - 1] / close[-1] - 1 if close and close[-1] and len(f) >= days and f[days - 1] is not None else None
 
     each = dd.get("each") or {}
-    floor = dd.get("min_feasibility") or 0.0  # 每檔那一邊最好的一檔（each 依可行機率排）不到這個就跳過
+    # 12-07 以前的檔案有 min_feasibility：每檔那一邊最好的一檔（each 依可行機率排）不到這個就跳過；12-07 起權證貴不貴不影響名單（使用者要求）
+    floor = dd.get("min_feasibility") or 0.0
     bad = []
     for up, side, key in ((True, "看多", "calls"), (False, "看空", "puts")):
         ok = [sid for sid, e in each.items() if e.get(key) and e[key][0]["feasibility"] >= floor and move(sid, up) is not None
@@ -287,7 +288,8 @@ def warrant_dashed(st: dict, cc: dict, w: dict) -> dict:
     if bad:
         return result(name, BAD, "方向型權證的股票和照虛線、燈號重排的不同。", bad)
     n = len(dd.get("top") or [])
-    return result(name, OK, f"方向型權證 {n} 檔和照虛線第 {days} 天、燈號重排的完全相同（沒有符合條件權證、或不建議的股票跳過；"
+    skip = "沒有符合條件權證、或不建議的股票跳過" if floor else "沒有符合條件權證的股票跳過，權證貴不貴不影響"
+    return result(name, OK, f"方向型權證 {n} 檔和照虛線第 {days} 天、燈號重排的完全相同（{skip}；"
                             "操作建議的做多、做空直接用這份名單）。")
 
 
