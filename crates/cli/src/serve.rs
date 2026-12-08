@@ -548,7 +548,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join(fincial_app::STOCK_TURNING_FILE),
-            r#"{"as_of":"2026-12-03","stocks":[{"stock_id":"2330","name":"台積電","light":"紅燈","prob":{"up":0.64}}]}"#,
+            r#"{"as_of":"2026-12-03","stocks":[{"stock_id":"2330","name":"台積電","light":"紅","prob":{"up":0.64}}]}"#,
         )
         .unwrap();
         let open = Config { db: dir.join("fincial.db"), password: None };

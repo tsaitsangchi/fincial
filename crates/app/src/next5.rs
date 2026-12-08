@@ -22,9 +22,12 @@ fn calendar(store: &SqliteStorage) -> Result<(Vec<NaiveDate>, Vec<f64>)> {
     Ok((bars.iter().map(|b| b.date).collect(), bars.iter().map(|b| decimal::to_f64(b.close)).collect()))
 }
 
-/// 用資料庫裡全部的資料算今天的三個機會。
+/// 用資料庫裡全部的資料算今天的三個機會、燈號，和過去 30 個交易日的燈號（每一天用那天以前的資料重新訓練）。
 pub fn compute(store: &SqliteStorage) -> Result<Next5> {
-    next5::next5(&inputs(store)?).map_err(anyhow::Error::msg)
+    let inp = inputs(store)?;
+    let mut r = next5::next5(&inp).map_err(anyhow::Error::msg)?;
+    r.history = next5::history(&inp, next5::HISTORY_DAYS);
+    Ok(r)
 }
 
 /// 模型用的資料：交易日曆、加權指數收盤、15 個特徵（研究程式也用，例如逐年重新訓練的回測）。

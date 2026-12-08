@@ -17,8 +17,8 @@
 標的：照官方給的股票代號對（上市看證交所每日收盤行情，上櫃看櫃買中心的權證發行資料），沒有代號的才用名稱。
 每檔股票（選股範圍內和比較圖上的）還在交易的全部權證、第一個不符合的條件，寫入 data/warrants_by_stock.json（使用者 2026-12-03 要求）。
 組合：同一標的的認購＋認售（跨式／勒式，張數比讓 Delta 中性：股價小幅變動時兩邊盈虧互抵）；每檔標的取最好的一組，依可行機率、再依平均報酬排序，取前 10。
-方向型（2026-12-04 起，使用者要求）：和操作建議的做多、做空名單同樣的挑法——上漲趨勢的股票裡上漲虛線第 15 天漲最多的買認購、
-下跌趨勢的股票裡下跌虛線第 15 天跌最多的買認售，各前 10 檔；見 directional()。
+方向型（2026-12-04 起，使用者要求）：和操作建議的做多、做空名單同樣的挑法——紅色系燈號的股票裡上漲虛線第 15 天漲最多的買認購、
+綠色系燈號的股票裡下跌虛線第 15 天跌最多的買認售，各前 10 檔（2026-12-08 起燈號只說未來的機會）；見 directional()。
 
 用法：ml/.venv/bin/python ml/warrants.py
 """
@@ -471,12 +471,18 @@ CREATE TABLE IF NOT EXISTS warrant_dir_paper (
 """
 
 
+# 燈號的色系（docs/preregistration/future_lights.md，2026-12-08 起燈號只說未來的機會）：
+# 紅色系 = 往上的機會比平常高（1）、綠色系 = 往下的機會比平常高（−1）、灰 = 和平常差不多（0）
+LIGHT_SIDE = {"深紅": 1, "紅": 1, "淺紅": 1, "灰": 0, "淺綠": -1, "綠": -1, "深綠": -1}
+
+
 def light_states() -> tuple[str | None, dict[str, int]]:
-    """個股燈號的多空（data/stock_turning.json，同一晚個股燈號步驟產生）：代號 → 1 上漲趨勢（綠、黃燈）／−1 下跌趨勢（紅、藍燈）。"""
+    """個股燈號的色系（data/stock_turning.json，同一晚個股燈號步驟產生）：代號 → 1 紅色系／−1 綠色系／0 灰；沒有燈號的不列。"""
     if not STOCK_TURNING.exists():
         return None, {}
     st = json.loads(STOCK_TURNING.read_text())
-    return st.get("as_of"), {x["stock_id"]: int(x["state"]) for x in st.get("stocks", []) + st.get("watch", []) if x.get("state") is not None}
+    return st.get("as_of"), {x["stock_id"]: LIGHT_SIDE[x["light"]] for x in st.get("stocks", []) + st.get("watch", [])
+                             if x.get("light") in LIGHT_SIDE}
 
 
 def chart_stocks() -> set[str]:
@@ -553,8 +559,9 @@ def brief(r, feas: float, mean: float, pwin: float) -> dict:
 
 def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> dict:
     """方向型名單（2026-12-04 起，使用者要求「資料來源為虛線，方向型各top 10」，同一天要求做多、做空「與燈號一致top 10」）：
-    上漲趨勢（綠、黃燈，畫面上的深紅、淺紅）的股票裡，上漲虛線第 15 天漲最多的買認購；
-    下跌趨勢（紅、藍燈，畫面上的深綠、淺綠）的股票裡，下跌虛線第 15 天跌最多的買認售；各取前 10 檔，沒有符合條件權證的股票跳過、往下遞補。
+    紅色系燈號（深紅、紅、淺紅：一個月後上漲的機會比平常高；2026-12-08 起，之前是上漲趨勢）的股票裡，上漲虛線第 15 天漲最多的買認購；
+    綠色系燈號（淺綠、綠、深綠：上漲的機會比平常低）的股票裡，下跌虛線第 15 天跌最多的買認售；灰燈兩邊都不挑。
+    各取前 10 檔，沒有符合條件權證的股票跳過、往下遞補。
     每檔取可行機率最高的一檔權證（一樣時平均報酬高的在前）。權證貴不貴不影響挑哪幾檔股票（使用者 2026-12-07 要求「不考慮權證偏貴，
     只要方向對就是好的」；12-04 到 12-07 曾跳過可行機率不到 50% 的），所以一邊不到 10 檔只會是有符合條件權證的股票不夠。
     沒有燈號資料（個股燈號步驟沒跑）時不篩燈號。
@@ -591,7 +598,7 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
 
     def agree(sid: str, call: bool) -> bool:
         s = lights.get(sid)
-        return not lights or (s is not None and (s > 0) == call)
+        return not lights or (s is not None and (s > 0 if call else s < 0))
 
     def pick(sid: str, call: bool) -> dict:
         legs, feas, mean, pwin = sides_of[sid][call]
@@ -636,11 +643,11 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
               f"平均 {c['mean']:+.1%}｜{c['stock_id']} {c['stock_name']}｜{c['leg']['code']} {c['leg']['name']}"
               f"（賣價 {c['leg']['ask']}，隱波 {c['leg']['iv_ask']:.0%}，成交 {c['leg']['volume']:.0f} 張）")
     return {"rule": DIR_RULE, "dash_days": DASH_DAYS, "stocks": len(sides_of), "top": top, "each": each,
-            # 照虛線排的候選：上漲趨勢、有符合條件的認購（看多）／下跌趨勢、有符合條件的認售（看空）的股票數
+            # 照虛線排的候選：紅色系、有符合條件的認購（看多）／綠色系、有符合條件的認售（看空）的股票數
             "calls_pool": pools["看多"], "puts_pool": pools["看空"],
-            "chart_as_of": chart_as_of, "light_rule": bool(lights), "light_as_of": light_as_of,
-            "note": "做法：和操作建議的做多、做空名單同樣的挑法（上漲趨勢的股票裡上漲虛線第 15 天漲最多的買認購，"
-                    "下跌趨勢的股票裡下跌虛線第 15 天跌最多的買認售，各前 10 檔；沒有符合條件權證的跳過）。"
+            "chart_as_of": chart_as_of, "light_rule": bool(lights), "light_kind": "future", "light_as_of": light_as_of,
+            "note": "做法：和操作建議的做多、做空名單同樣的挑法（紅色系燈號的股票裡上漲虛線第 15 天漲最多的買認購，"
+                    "綠色系燈號的股票裡下跌虛線第 15 天跌最多的買認售，各前 10 檔；灰燈兩邊都不挑；沒有符合條件權證的跳過）。"
                     "權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）。"
                     "虛線只用來挑股票：檢驗過照虛線排猜不出之後的漲跌，所以可行機率不押方向，只看權證本身貴不貴，只供參考；"
                     "假設權證的貴度不變；機率沒算手續費。"}

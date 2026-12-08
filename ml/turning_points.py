@@ -28,6 +28,8 @@ import market_model as mm  # noqa: E402
 import stock_model as s1  # noqa: E402
 
 OUT = Path("data/turning_points.json")
+# 大盤燈號：Rust 每晚算的 5 天機會和燈號（fincial market-next5，在這個程式之前跑；docs/preregistration/future_lights.md）
+NEXT5_FILE = Path("data/market_next5.json")
 # 之後 5 個交易日：平常的上漲比例從這天算起（大盤燈號卡片，使用者 2026-12-07 要求）
 NEXT5_FROM = "2010-01-01"
 OOS = 2012
@@ -407,7 +409,12 @@ def main() -> None:
     dn = warn_ok[dn_name] and today["轉空預警"] >= 2 * live["轉空預警"]["base"]
     upw = warn_ok[up_name] and today["轉多預警"] >= 2 * live["轉多預警"]["base"]
     base_state = int(rules[chosen].iloc[-1])
-    light = ("綠燈" if not dn else "黃燈") if base_state == 1 else ("紅燈" if not upw else "藍燈")
+    # 原本的燈號（趨勢＋預警）：2026-12-08 起不當燈號顯示，只留給實際結果檢討（照趨勢規則持有）參考
+    trend_light = ("綠燈" if not dn else "黃燈") if base_state == 1 else ("紅燈" if not upw else "藍燈")
+    # 燈號只說未來的機會（使用者 2026-12-08 要求；docs/preregistration/future_lights.md）：之後 5 個交易日漲、跌超過 2% 的機會
+    # 和平常比，由 Rust 算好（market_next5.json），這裡只讀。算不出來時沒有燈號，不退回趨勢的燈號
+    n5 = json.loads(NEXT5_FILE.read_text()) if NEXT5_FILE.exists() else {}
+    light, light_as_of = n5.get("light") or None, n5.get("as_of")
     # 上線後自動校正（docs/preregistration/live_calibration.md）：燈號的預警門檻照原本的數字判斷（上面的 dn、upw，
     # 規則是用原本的數字驗證的）；頁面和預測對帳的兩個機會用調整後的，調整前的存在 today_raw（有調整的日子才有）
     import live_calibration as lc
@@ -424,6 +431,15 @@ def main() -> None:
              "之後極值": {"日期": str((cur_ext.idxmin() if last20[0] == "H" else cur_ext.idxmax()).date()),
                         "指數": float(cur_ext.min() if last20[0] == "H" else cur_ext.max())} if len(cur_ext) else None,
              "最新": float(c.iloc[-1])}
+    # 極值之後的反向極值：下跌波段是最低點之後的最高收盤（反彈高點），上漲波段是最高點之後的最低收盤（拉回低點）。
+    # 頁面的「現在的位置」用來說明現在的價格是怎麼來的，例如反彈到高點之後又跌回來（使用者 2026-12-08 要求）
+    if len(cur_ext):
+        ext_i = cur_ext.idxmin() if last20[0] == "H" else cur_ext.idxmax()
+        after_ext = cur_ext[cur_ext.index > ext_i]
+        if len(after_ext):
+            rev_i = after_ext.idxmax() if last20[0] == "H" else after_ext.idxmin()
+            swing["反向極值"] = {"日期": str(rev_i.date()), "指數": float(after_ext[rev_i]),
+                             "之後交易日數": int((after_ext.index > rev_i).sum())}
     # 未來 20 個交易日內碰到確認價位的機率（docs/preregistration/turn_probability.md；隨機漫步，用風險模型的大盤漲跌幅度預測）
     from scipy.stats import norm
     rc = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
@@ -459,6 +475,11 @@ def main() -> None:
                          "confirmed_date": str(lp[3].date()), "confirmed": float(c[lp[3]]),
                          "ext_date": str(ext_d.date()), "ext": ext_v, "latest": float(c.iloc[-1]),
                          "confirm": ext_v * (1.1 if lp[0] == "H" else 0.9)}
+            # 極值之後的反向極值（反彈高點或拉回低點），頁面「現在的位置」用（使用者 2026-12-08 要求）
+            after_e = after[after.index > ext_d]
+            if len(after_e):
+                rd = after_e.idxmax() if lp[0] == "H" else after_e.idxmin()
+                light_pos.update({"ret_date": str(rd.date()), "ret": float(after_e[rd]), "ret_days": int((after_e.index > rd).sum())})
             # turn5：5 個交易日內（一週；個股燈號頁跟著大盤燈號走的 ETF 用，docs/preregistration/turn_week.md）
             light_pos.update({"turn": hit(light_pos["confirm"]), "turn5": hit(light_pos["confirm"], 5), "turn_label": "僅供參考"})
     flags_today = {FLAG_NAMES[k]: bool(d[k].iloc[-1] > 0) for k in FLAG_NAMES}
@@ -469,7 +490,9 @@ def main() -> None:
     next5 = {"up_rate": float(up5.mean()), "since": str(up5.index[0].date()), "days": int(len(up5))}
     out = {
         "as_of": str(last.date()),
-        "light": light, "state": state_today, "base_state": base_state, "rule": chosen, "bias_module": bool(use_bias),
+        "light": light, "light_as_of": light_as_of, "light_rule": "future_5d",
+        "light_chances": {k: n5[k] for k in ("up", "down", "base_up", "base_down") if k in n5} or None,
+        "trend_light": trend_light, "state": state_today, "base_state": base_state, "rule": chosen, "bias_module": bool(use_bias),
         "holding": {1: "0050", -1: "00632R", 0: "空手（乖離模組等待中）"}[state_today],
         "today": today, **({"today_raw": warn_raw} if cal.active else {}),
         "bases": {k: live[k]["base"] for k in live}, "warn_ok": warn_ok, "rule_states": rule_states,
@@ -489,8 +512,9 @@ def main() -> None:
     raw_of = lambda k: warn_raw[k] if cal.active else None  # noqa: E731  自動校正之前的數字
     pl.record_rows(wcon, [(str(last.date()), "大盤 20 日內跌 ≥ 8%", "TAIEX", 20, today["轉空預警"], live["轉空預警"]["base"], raw_of("轉空預警")),
                           (str(last.date()), "大盤 20 日內漲 ≥ 8%", "TAIEX", 20, today["轉多預警"], live["轉多預警"]["base"], raw_of("轉多預警"))])
-    # 實際結果檢討：記下今天的燈號與持有（docs/preregistration/live_review.md）
-    pl.record_lights(wcon, [(str(last.date()), "TAIEX", light, state_today, out["holding"])])
+    # 實際結果檢討：記下今天的燈號與持有（docs/preregistration/live_review.md）；燈號是別天的（5 天機會那一步失敗）就不記
+    if light and light_as_of == str(last.date()):
+        pl.record_lights(wcon, [(str(last.date()), "TAIEX", light, state_today, out["holding"])])
     wcon.close()
 
     # 摘要
@@ -506,7 +530,7 @@ def main() -> None:
             print(f"  {k:<16} 及格 20%：{pr(g20)}｜10%：{pr(g10)}｜0050/00632R 年化 {bt['年化']:+.1%}、回撤 {bt['最大回撤']:.0%}、"
                   f"擇時 {bt['擇時可行機率']:.0%}、切換 {bt['每年切換']:.1f}｜空方空手 年化 {bc['年化']:+.1%}、回撤 {bc['最大回撤']:.0%}")
     print(f"選擇：{chosen}；乖離模組：{'採用' if use_bias else '不採用'}；歷史結果條件：{'通過' if show else '未通過'}")
-    print(f"今天（{last.date()}）：{light}｜持有 {out['holding']}｜各規則 {rule_states}｜今日機率 " + "、".join(f"{k} {v:.0%}" for k, v in today.items()))
+    print(f"今天（{last.date()}）：燈號 {light}（{light_as_of}）｜趨勢規則 {trend_light}｜持有 {out['holding']}｜各規則 {rule_states}｜今日機率 " + "、".join(f"{k} {v:.0%}" for k, v in today.items()))
     print(f"型態旗標：{[k for k, v in flags_today.items() if v]}；z20 {out['z20']:+.2f}；合理波動 1 日 {out['reasonable_move']['1 日']:.0f} 點、"
           f"5 日 {out['reasonable_move']['5 日']:.0f} 點；{swing}")
 

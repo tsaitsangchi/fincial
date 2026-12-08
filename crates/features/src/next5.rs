@@ -40,6 +40,53 @@ const C: f64 = 0.1;
 pub const UP_TOP: f64 = 0.549;
 pub const DOWN_TOP: f64 = 0.312;
 
+/// 七種燈號，由紅到綠（docs/preregistration/future_lights.md）：紅色系＝往上的機會比平常高，綠色系＝往下的機會比平常高，
+/// 灰＝和平常差不多。燈號只說未來的機會，不說過去的走勢（使用者 2026-12-08 要求），也不是買賣建議。
+pub const LIGHTS: [&str; 7] = ["深紅", "紅", "淺紅", "灰", "淺綠", "綠", "深綠"];
+/// 過去幾個交易日的燈號（頁面的燈號歷程）
+pub const HISTORY_DAYS: usize = 30;
+
+/// e（機會比平常多出多少）→ 燈號在 [`LIGHTS`] 的位置。分界 ±0.05、±0.15、±0.25；
+/// 剛好在 +0.05、+0.15、+0.25 算比較紅的那一級，剛好在 −0.05、−0.15、−0.25 算比較綠的那一級（和 lot_sizing 的 level() 相同）。
+pub fn light_level(e: f64) -> usize {
+    if e >= 0.25 {
+        0
+    } else if e >= 0.15 {
+        1
+    } else if e >= 0.05 {
+        2
+    } else if e > -0.05 {
+        3
+    } else if e > -0.15 {
+        4
+    } else if e > -0.25 {
+        5
+    } else {
+        6
+    }
+}
+
+/// 大盤的 e：(漲超過 2% 的機會 − 平常的比例) − (跌超過 2% 的機會 − 平常的比例)。
+pub fn market_edge(up: f64, down: f64, base_up: f64, base_down: f64) -> f64 {
+    (up - base_up) - (down - base_down)
+}
+
+/// 大盤的燈號名稱。
+pub fn market_light(up: f64, down: f64, base_up: f64, base_down: f64) -> &'static str {
+    LIGHTS[light_level(market_edge(up, down, base_up, base_down))]
+}
+
+/// 某一天的燈號：那天的兩個機會、平常的比例（都是用那天以前的資料訓練的）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LightDay {
+    pub date: NaiveDate,
+    pub up: f64,
+    pub down: f64,
+    pub base_up: f64,
+    pub base_down: f64,
+    pub light: String,
+}
+
 /// 依交易日排序的加權指數收盤與特徵；`features[j][i]` 是 [`FEATURES`] 第 j 個在第 i 天的值。
 pub struct Inputs {
     pub dates: Vec<NaiveDate>,
@@ -74,6 +121,12 @@ pub struct Next5 {
     pub train_to: NaiveDate,
     /// 今天缺值、沿用前幾天數值的特徵
     pub carried: Vec<String>,
+    /// 燈號（[`LIGHTS`] 之一；docs/preregistration/future_lights.md）
+    #[serde(default)]
+    pub light: String,
+    /// 過去 [`HISTORY_DAYS`] 個交易日的燈號，由舊到新，最後一天是今天（[`history`]；只有寫檔前才補上）
+    #[serde(default)]
+    pub history: Vec<LightDay>,
 }
 
 /// 一個事件（漲或跌）的模型。
@@ -109,8 +162,16 @@ impl Fit {
     }
 }
 
-/// 用 `inp` 全部已知結果的日子訓練，算最後一天的三個機會。
-pub fn next5(inp: &Inputs) -> Result<Next5, String> {
+/// 今天要用的兩個模型與特徵（[`next5`]、[`drivers`] 共用）。
+struct Today {
+    fit_up: Fit,
+    fit_down: Fit,
+    row: Vec<f64>,
+    carried: Vec<String>,
+    rows: Vec<usize>,
+}
+
+fn today(inp: &Inputs) -> Result<Today, String> {
     let n = inp.dates.len();
     if inp.close.len() != n || inp.features.len() != FEATURES.len() || inp.features.iter().any(|c| c.len() != n) {
         return Err("加權指數收盤和特徵的天數不一致".into());
@@ -139,6 +200,13 @@ pub fn next5(inp: &Inputs) -> Result<Next5, String> {
         }
         row.push(v);
     }
+    Ok(Today { fit_up, fit_down, row, carried, rows })
+}
+
+/// 用 `inp` 全部已知結果的日子訓練，算最後一天的三個機會。
+pub fn next5(inp: &Inputs) -> Result<Next5, String> {
+    let Today { fit_up, fit_down, row, carried, rows } = today(inp)?;
+    let last = inp.dates.len() - 1;
     let (up_raw, down_raw) = (fit_up.predict(&row), fit_down.predict(&row));
     let (up, flat, down) = split(up_raw, down_raw);
     Ok(Next5 {
@@ -159,7 +227,60 @@ pub fn next5(inp: &Inputs) -> Result<Next5, String> {
         train_from: inp.dates[rows[0]],
         train_to: inp.dates[*rows.last().expect("至少 200 天")],
         carried,
+        light: market_light(up, down, fit_up.base, fit_down.base).to_string(),
+        history: Vec::new(),
     })
+}
+
+/// 今天一個特徵對兩個機會的影響（說明「為什麼是這個燈號」用）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Driver {
+    pub feature: String,
+    /// 今天的值（缺值時是沿用的值）
+    pub value: f64,
+    /// 和訓練期間的平均差幾個標準差
+    pub z: f64,
+    /// 這個特徵如果是平常的水準（訓練期間的平均），漲超過 2%、跌超過 2% 的機會會少多少（模型原本的數字，負的是會變多）
+    pub up_pts: f64,
+    pub down_pts: f64,
+}
+
+/// 今天每個特徵的影響：把那一個特徵換成平常的水準，其他不變，兩個機會各差多少。
+pub fn drivers(inp: &Inputs) -> Result<Vec<Driver>, String> {
+    let t = today(inp)?;
+    let (up, down) = (t.fit_up.predict(&t.row), t.fit_down.predict(&t.row));
+    Ok(FEATURES
+        .iter()
+        .enumerate()
+        .map(|(j, f)| {
+            let mut usual = t.row.clone();
+            usual[j] = t.fit_up.mean[j]; // 兩個模型用同樣的資料訓練，平均和標準差相同
+            Driver {
+                feature: (*f).to_string(),
+                value: t.row[j],
+                z: (t.row[j] - t.fit_up.mean[j]) / t.fit_up.sd[j],
+                up_pts: up - t.fit_up.predict(&usual),
+                down_pts: down - t.fit_down.predict(&usual),
+            }
+        })
+        .collect())
+}
+
+/// 最後 `days` 個交易日每一天的燈號（由舊到新）：每一天只用那天和以前的資料，照 [`next5`] 重新訓練（和每晚的算法相同；
+/// 頁面標「重算」）。算不出來的日子（例如資料太少）略過。
+pub fn history(inp: &Inputs, days: usize) -> Vec<LightDay> {
+    let n = inp.dates.len();
+    (n.saturating_sub(days)..n)
+        .filter_map(|i| {
+            let part = Inputs {
+                dates: inp.dates[..=i].to_vec(),
+                close: inp.close[..=i].to_vec(),
+                features: inp.features.iter().map(|c| c[..=i].to_vec()).collect(),
+            };
+            let r = next5(&part).ok()?;
+            Some(LightDay { date: r.as_of, up: r.up, down: r.down, base_up: r.base_up, base_down: r.base_down, light: r.light })
+        })
+        .collect()
 }
 
 /// 逐年重新訓練的樣本外機率（和 `ml/turning_points.py` 的 `walk_forward(horizon = 5)` 相同）：
@@ -314,6 +435,47 @@ mod tests {
         assert_eq!(wf[..cut], wf2[..cut]);
         let (u, d) = wf[first].unwrap();
         assert!((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&d));
+    }
+
+    #[test]
+    fn light_levels_follow_the_preregistered_cuts() {
+        // docs/preregistration/future_lights.md：剛好在分界上，正的算比較紅、負的算比較綠
+        let cases = [
+            (0.40, "深紅"), (0.25, "深紅"), (0.2499, "紅"), (0.15, "紅"), (0.149, "淺紅"), (0.05, "淺紅"), (0.0499, "灰"),
+            (0.0, "灰"), (-0.0499, "灰"), (-0.05, "淺綠"), (-0.1499, "淺綠"), (-0.15, "綠"), (-0.2499, "綠"), (-0.25, "深綠"),
+            (-0.9, "深綠"),
+        ];
+        for (e, name) in cases {
+            assert_eq!(LIGHTS[light_level(e)], name, "e = {e}");
+        }
+        // 2026-12-07：漲 59.2%（平常 22.0%）、跌 19.3%（平常 15.9%）→ e = +0.34，深紅
+        assert!((market_edge(0.592, 0.193, 0.220, 0.159) - 0.338).abs() < 1e-9);
+        assert_eq!(market_light(0.592, 0.193, 0.220, 0.159), "深紅");
+        // 跌的機會多出很多 → 綠色系
+        assert_eq!(market_light(0.20, 0.40, 0.22, 0.16), "深綠");
+    }
+
+    #[test]
+    fn history_refits_each_day_with_only_its_past() {
+        let inp = sample(400);
+        let h = history(&inp, 5);
+        assert_eq!(h.len(), 5);
+        assert_eq!(h.iter().map(|d| d.date).collect::<Vec<_>>(), (395..400).map(day).collect::<Vec<_>>());
+        // 最後一天就是今天的結果；燈號照兩個機會和平常的比例換算
+        let today = next5(&inp).unwrap();
+        let last = h.last().unwrap();
+        assert_eq!((last.up, last.down, last.light.as_str()), (today.up, today.down, today.light.as_str()));
+        for d in &h {
+            assert_eq!(d.light, market_light(d.up, d.down, d.base_up, d.base_down));
+        }
+        // 前一天的數字和只給到前一天的資料算的一樣（沒有用到之後的資料）
+        let mut part = sample(400);
+        part.dates.truncate(399);
+        part.close.truncate(399);
+        for c in part.features.iter_mut() {
+            c.truncate(399);
+        }
+        assert_eq!(h[3].up, next5(&part).unwrap().up);
     }
 
     #[test]

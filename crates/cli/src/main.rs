@@ -453,6 +453,18 @@ fn market_next5(store: &mut SqliteStorage, db: &std::path::Path, dry_run: bool, 
             println!("  今天缺值、沿用最近一天：{}", r.carried.join("、"));
         }
         println!("  訓練 {} 天（{} 到 {}）", r.train_rows, r.train_from, r.train_to);
+        let e = fincial_features::next5::market_edge(r.up, r.down, r.base_up, r.base_down);
+        println!("  燈號：{}（和平常比 e = {e:+.3}；docs/preregistration/future_lights.md）", r.light);
+        let days: Vec<String> = r.history.iter().map(|d| format!("{} {}", d.date.format("%m/%d"), d.light)).collect();
+        println!("  過去 {} 個交易日（重算）：{}", days.len(), days.join("、"));
+        // 每個特徵換成平常的水準時，兩個機會各差多少（影響最大的在前）
+        let inp = next5::inputs(store)?;
+        let mut ds = fincial_features::next5::drivers(&inp).map_err(anyhow::Error::msg)?;
+        ds.sort_by(|a, b| (b.up_pts - b.down_pts).abs().total_cmp(&(a.up_pts - a.down_pts).abs()));
+        println!("  影響（這一項換成平常的水準時，漲、跌的機會少多少）：");
+        for d in &ds {
+            println!("    {:<16} 今天 {:>10.4}（{:+.1} 個標準差）漲 {:+5.1} 點、跌 {:+5.1} 點", d.feature, d.value, d.z, d.up_pts * 100.0, d.down_pts * 100.0);
+        }
     }
     if dry_run {
         return Ok(());

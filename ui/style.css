@@ -22,6 +22,15 @@
   --light-y: #f09595;
   --light-r: #1d7a46;
   --light-b: #97c459;
+  /* 燈號（2026-12-08 起只說未來的機會，七種；docs/preregistration/future_lights.md）：紅色系＝往上的機會比平常高、
+     綠色系＝往下的機會比平常高、灰＝差不多；深淺＝差多少。代號 1 深紅、2 紅、3 淺紅、4 灰、5 淺綠、6 綠、7 深綠 */
+  --lv-1: #8f1f1f;
+  --lv-2: #d9443c;
+  --lv-3: #f2a19c;
+  --lv-4: #9aa3ab;
+  --lv-5: #a6d48a;
+  --lv-6: #3f9e5c;
+  --lv-7: #166a3b;
   --radius: 10px;
   color-scheme: light;
 }
@@ -45,6 +54,13 @@
     --light-y: #f4b4ae;
     --light-r: #2b9459;
     --light-b: #a8d98a;
+    --lv-1: #e0483f;
+    --lv-2: #f07f77;
+    --lv-3: #f8c1bc;
+    --lv-4: #7d8a95;
+    --lv-5: #b9e3a0;
+    --lv-6: #5cc27f;
+    --lv-7: #2b9459;
     color-scheme: dark;
   }
 }
@@ -252,7 +268,14 @@ svg.lh-strip.big, .cc svg.lh-strip.big { max-width: 480px; margin: 4px 0 2px; }
 .lh-c.lh-Y { fill: var(--light-y); }
 .lh-c.lh-R { fill: var(--light-r); }
 .lh-c.lh-B { fill: var(--light-b); }
-.lh-c.lh-N { fill: var(--border); }
+.lh-c.lh-N, .lh-c.lv-N { fill: var(--border); }
+.lh-c.lv-1 { fill: var(--lv-1); }
+.lh-c.lv-2 { fill: var(--lv-2); }
+.lh-c.lv-3 { fill: var(--lv-3); }
+.lh-c.lv-4 { fill: var(--lv-4); }
+.lh-c.lv-5 { fill: var(--lv-5); }
+.lh-c.lv-6 { fill: var(--lv-6); }
+.lh-c.lv-7 { fill: var(--lv-7); }
 .lt { white-space: nowrap; }
 svg.lt-dot, .cc svg.lt-dot { display: inline-block; width: .8em; height: .8em; min-width: 0; margin: 0 .3em 0 0; vertical-align: -.05em; }
 .lh-c.recon { fill-opacity: .55; }
@@ -293,6 +316,8 @@ svg.lh-sw, .cc svg.lh-sw { display: block; width: 10px; height: 20px; min-width:
 .lh-ex { fill-opacity: .5; stroke-width: 1; stroke-dasharray: 2 1.5; }
 .lh-ex.lh-G { fill: var(--light-g); stroke: var(--light-g); }
 .lh-ex.lh-R { fill: var(--light-r); stroke: var(--light-r); }
+.lh-ex.lv-2 { fill: var(--rise); stroke: var(--rise); }
+.lh-ex.lv-6 { fill: var(--fall); stroke: var(--fall); }
 svg.lh-grad, .cc svg.lh-grad { display: block; width: 50px; height: 20px; min-width: 0; margin: 0; flex: none; }
 @media (max-width: 560px) {
   .lh-rows { grid-template-columns: minmax(0, 1fr); gap: 1px; }

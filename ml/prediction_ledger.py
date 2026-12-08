@@ -115,7 +115,7 @@ LIGHT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS light_log (
     date    TEXT    NOT NULL,   -- 資料日期（燈號依這天收盤後的資料）
     id      TEXT    NOT NULL,   -- TAIEX（大盤拐點燈號）或個股代號（個股燈號）
-    light   TEXT    NOT NULL,   -- 綠燈／黃燈／紅燈／藍燈
+    light   TEXT    NOT NULL,   -- 2026-12-08 起：深紅／紅／淺紅／灰／淺綠／綠／深綠（接下來的機會）；之前：綠燈／黃燈／紅燈／藍燈（趨勢）
     state   INTEGER NOT NULL,   -- 1 多頭、−1 空頭、0 空手（大盤乖離模組等待中）
     holding TEXT,               -- 大盤：0050／00632R／空手
     PRIMARY KEY (date, id)

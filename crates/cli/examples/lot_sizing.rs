@@ -8,7 +8,9 @@
 //! - `detail`：看過結果後的描述（僅供參考，不影響結論）：各燈號之後 5 天 0050 的漲跌、例子版本最大虧損的那一段、
 //!   和權證的打平條件（時間價值用 Black–Scholes 估計，沒有權證歷史價格可以驗證）。
 //!
-//! 用法：cargo run --release -p fincial-cli --example lot_sizing -- parity|run|detail
+//! - `lights`：燈號只講未來時的兩種畫法（2026-12-08 使用者要求燈號只表示未來的機會）：各顏色出現的比例、之後 5 天 0050 漲的比例（描述，僅供參考）。
+//!
+//! 用法：cargo run --release -p fincial-cli --example lot_sizing -- parity|run|detail|lights
 
 use std::collections::HashMap;
 
@@ -71,7 +73,8 @@ fn main() -> Result<()> {
         "parity" => parity(&inp, &r50, &r632),
         "run" => run(&inp, &r50, &r632),
         "detail" => detail(&inp, &r50, &r632),
-        _ => anyhow::bail!("用法：lot_sizing parity|run|detail"),
+        "lights" => lights(&inp, &r50),
+        _ => anyhow::bail!("用法：lot_sizing parity|run|detail|lights"),
     }
 }
 
@@ -528,4 +531,43 @@ fn bs_call(k: f64, sigma: f64, t: f64) -> f64 {
 /// Black–Scholes 認購的 delta。
 fn bs_delta(k: f64, sigma: f64, t: f64) -> f64 {
     norm_cdf(bs_d1(k, sigma, t))
+}
+
+/// 燈號只講未來的兩種畫法：A 照「漲超過 2%」減「跌超過 2%」的機會；B 兩個機會各自先減掉平常的比例再比。
+/// 列出各顏色出現的比例和之後 5 天 0050 漲的比例（逐年重新訓練的數字；描述，僅供參考）。
+fn lights(inp: &next5::Inputs, r50: &[f64]) -> Result<()> {
+    let cal = &inp.dates;
+    let wf = next5::walk_forward(inp, 2012);
+    let live = next5::next5(inp).map_err(|e| anyhow::anyhow!(e))?;
+    let (bu, bd) = (live.base_up, live.base_down);
+    println!("平常的比例：漲超過 2% {:.1}%、跌超過 2% {:.1}%；今天（{}）漲 {:.1}%、跌 {:.1}%", bu * 100.0, bd * 100.0, live.as_of, live.up * 100.0, live.down * 100.0);
+    for (title, f) in [("A 漲的機會 − 跌的機會", Box::new(|u: f64, d: f64| u - d) as Box<dyn Fn(f64, f64) -> f64>),
+                       ("B 和平常比（漲多出的 − 跌多出的）", Box::new(move |u: f64, d: f64| (u - bu) - (d - bd)))] {
+        println!("{title}：今天 {}", NAMES[level(f(live.up, live.down))]);
+        for (name, lo, hi) in PERIODS {
+            let r = range(cal, lo, hi);
+            let days: Vec<(usize, usize)> = r.clone().filter_map(|i| wf[i].map(|(u, d)| (i, level(f(u, d))))).collect();
+            let total = days.len() as f64;
+            let parts: Vec<String> = (0..7).filter_map(|k| {
+                let v: Vec<usize> = days.iter().filter(|(_, l)| *l == k).map(|(i, _)| *i).collect();
+                if v.is_empty() {
+                    return None;
+                }
+                let ahead: Vec<(usize, f64)> = v.iter().filter(|&&i| i + 5 < cal.len())
+                    .map(|&i| (i, (i + 1..=i + 5).map(|j| 1.0 + r50[j]).product::<f64>() - 1.0)).collect();
+                let m = ahead.len().max(1) as f64;
+                let up = ahead.iter().filter(|x| x.1 > 0.0).count() as f64 / m;
+                let mean = ahead.iter().map(|x| x.1).sum::<f64>() / m;
+                let big_dn = ahead.iter().filter(|x| x.1 <= -0.02).count() as f64 / m;
+                let (wi, worst) = ahead.iter().cloned().fold((0, f64::INFINITY), |a, b| if b.1 < a.1 { b } else { a });
+                let mut months: Vec<String> = v.iter().map(|&i| cal[i].to_string()[..7].to_string()).collect();
+                months.dedup();
+                let when = if k == 0 || k == 6 { format!("；出現在 {}", months.join(" ")) } else { String::new() };
+                Some(format!("{} {:.0}%／{} 天（5 天後漲 {:.0}%、平均 {:+.2}%、跌超過 2% {:.0}%、最差 {:+.1}% 在 {}{}）", NAMES[k], v.len() as f64 / total * 100.0,
+                             v.len(), up * 100.0, mean * 100.0, big_dn * 100.0, worst * 100.0, cal[wi], when))
+            }).collect();
+            println!("  {name}：{}", parts.join("、"));
+        }
+    }
+    Ok(())
 }

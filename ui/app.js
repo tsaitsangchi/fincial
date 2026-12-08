@@ -155,20 +155,30 @@ const dateShort = (d, asOf) => (asOf && d.slice(0, 4) === asOf.slice(0, 4)
 
 // 轉折位置的白話句子（大盤與個股共用），例如：
 // 「10/6 最高 49,823，跌到 11/20 最低 36,033，跌了 28%；現在 41,540，已從最低點反彈 15%。要漲到 43,240（還差 4%），才算確認轉成上漲的大波段。」
+// 有 retPrice（最低點之後的最高收盤，或最高點之後的最低收盤）而且現在離它 1% 以上時，說明現在的價格是從那裡回頭的
+// （使用者 2026-12-08 要求），例如「之後反彈到 12/3 的 42,043（從最低點漲了 17%），接著 2 個交易日又跌了 8%，所以現在是 38,886，比最低點高 8%。」
 function swingSentence(s, asOf) {
   const d = (x) => dateShort(x, asOf);
   const move = pct(Math.abs(s.extPrice / s.pivotPrice - 1));
   const back = Math.abs(s.latest / s.extPrice - 1);
   const gap = Math.abs(s.confirm / s.latest - 1);
   const need = pct(gap, gap < 0.01 ? 1 : 0); // 不到 1% 時多一位小數，避免顯示成「還差 0%」
+  const ret = s.retPrice ? Math.abs(s.latest / s.retPrice - 1) : 0;
+  const days = s.retDays ? ` ${s.retDays} 個交易日` : "";
   if (s.fromHigh) {
+    const now = ret >= 0.01
+      ? `之後反彈到 ${d(s.retDate)} 的 ${priceFmt(s.retPrice)}（從最低點漲了 ${pct(s.retPrice / s.extPrice - 1)}），`
+        + `接著${days}又跌了 ${pct(ret)}，所以現在是 ${priceFmt(s.latest)}，${back < 0.005 ? "回到最低點附近" : `比最低點高 ${pct(back)}`}。`
+      : `現在 ${priceFmt(s.latest)}，${back < 0.005 ? "就在最低點附近" : `已從最低點反彈 ${pct(back)}`}。`;
     return `${d(s.pivotDate)} 最高 ${priceFmt(s.pivotPrice)}，跌到 ${d(s.extDate)} 最低 ${priceFmt(s.extPrice)}，跌了 ${move}；`
-      + `現在 ${priceFmt(s.latest)}，${back < 0.005 ? "就在最低點附近" : `已從最低點反彈 ${pct(back)}`}。`
-      + `要漲到 ${priceFmt(s.confirm)}（還差 ${need}），才算確認轉成上漲的大波段。`;
+      + now + `要漲到 ${priceFmt(s.confirm)}（還差 ${need}），才算確認轉成上漲的大波段。`;
   }
+  const now = ret >= 0.01
+    ? `之後拉回到 ${d(s.retDate)} 的 ${priceFmt(s.retPrice)}（從最高點跌了 ${pct(1 - s.retPrice / s.extPrice)}），`
+      + `接著${days}又漲了 ${pct(ret)}，所以現在是 ${priceFmt(s.latest)}，${back < 0.005 ? "回到最高點附近" : `比最高點低 ${pct(back)}`}。`
+    : `現在 ${priceFmt(s.latest)}，${back < 0.005 ? "就在最高點附近" : `已從最高點拉回 ${pct(back)}`}。`;
   return `${d(s.pivotDate)} 最低 ${priceFmt(s.pivotPrice)}，漲到 ${d(s.extDate)} 最高 ${priceFmt(s.extPrice)}，漲了 ${move}；`
-    + `現在 ${priceFmt(s.latest)}，${back < 0.005 ? "就在最高點附近" : `已從最高點拉回 ${pct(back)}`}。`
-    + `要跌到 ${priceFmt(s.confirm)}（還差 ${need}），才算確認轉成下跌的大波段。`;
+    + now + `要跌到 ${priceFmt(s.confirm)}（還差 ${need}），才算確認轉成下跌的大波段。`;
 }
 
 // 各策略的白話說明（完整規則收在卡片下方）
@@ -227,22 +237,22 @@ function myHoldingsCard(stl) {
     const x = all.get(id);
     if (!x) return [[id], ["—"], ["—"], ["—", "num"], ["—", "num"], ["—", "num"], ["—", "num"], ["不在觀察的股票，也不在自選清單：要先加入自選清單（fincial watch add 代號）才會有資料"]];
     const p = x.position;
-    const trend = x.state > 0 ? "上漲趨勢" : "下跌趨勢";
     const probs = [[turnCell(x)], [upCell(x), "num"], [downCell(x), "num"], [probCell(x.prob?.beat), "num"], [probCell(x.prob?.extreme), "num"]];
-    if (!p) return [[`${x.stock_id} ${x.name}`], [lightEl(x, `（${trend}）`)], ...probs, ["—"]];
+    if (!p) return [[`${x.stock_id} ${x.name}`], [lightEl(x)], ...probs, ["—"]];
     const where = swingSentence({
       fromHigh: p.from_high, pivotDate: p.pivot_date, pivotPrice: p.pivot_price,
       extDate: p.ext_date, extPrice: p.ext_price, latest: p.latest, confirm: p.confirm,
+      retDate: p.ret_date, retPrice: p.ret_price, retDays: p.ret_days,
     }, stl.as_of);
-    return [[`${x.stock_id} ${x.name}`], [lightEl(x, `（${trend}）`)], ...probs, [where]];
+    return [[`${x.stock_id} ${x.name}`], [lightEl(x)], ...probs, [where]];
   });
   return summaryCard(`我的持股（${held.length} 檔，資料到 ${stl.as_of}）`, [
-    simpleTable([["股票"], ["現在：趨勢（燈號）"], ["接下來一個月：轉折（確認轉向）"], ["接下來一個月：上漲（比現在高）", "num"], ["接下來一個月：下跌（比現在低）", "num"], ["接下來一個月：跑贏大盤", "num"], ["接下來一個月：暴漲暴跌", "num"],
+    simpleTable([["股票"], ["接下來：燈號（和平常比）"], ["接下來一個月：轉折（確認轉向）"], ["接下來一個月：上漲（比現在高）", "num"], ["接下來一個月：下跌（比現在低）", "num"], ["接下來一個月：跑贏大盤", "num"], ["接下來一個月：暴漲暴跌", "num"],
       ["現在：位置與確認價位"]], rows),
     Object.assign(document.createElement("p"), {
       className: "muted small",
       textContent: "持股是你在「我的持股」分頁輸入的（只存在這個瀏覽器）。" + PROB_NOTE + mirrorNote(held.map((id) => all.get(id)))
-        + "每檔股票要漲跌多少才算轉向，依它最近的漲跌幅度而定（至少 10%）；大盤燈號是加權指數漲跌 10% 就算轉向。"
+        + LIGHT_NOTE + "每檔股票要漲跌多少才算轉向，依它最近的漲跌幅度而定（至少 10%）；大盤是加權指數漲跌 10% 就算轉向。"
         + "價格是還原除權息後的價格。這是模型的判斷，不是投資建議。",
     }),
   ]);
@@ -260,8 +270,9 @@ function lightAgree(top, lights, d = null) {
     const floor = d.min_feasibility;
     const skipped = floor == null ? "" : [["看多", "看好"], ["看空", "不看好"]].filter(([s]) => d.skipped_low?.[s])
       .map(([s, t]) => `${t}跳過 ${d.skipped_low[s]} 檔不建議的`).join("、");
-    return `操作建議的做多、做空就是這份名單的看好、不看好（你要求的，2026-12-04 起）。挑法：${d.light_rule ? "上漲趨勢（深紅、淺紅）的股票裡，" : ""}`
-      + `上漲虛線第 ${days} 天漲最多的買認購；${d.light_rule ? "下跌趨勢（深綠、淺綠）的股票裡，" : ""}下跌虛線第 ${days} 天跌最多的買認售；`
+    return `操作建議的做多、做空就是這份名單的看好、不看好（你要求的，2026-12-04 起）。挑法：${d.light_rule ? `${SIDE_WORDS.up}的股票裡，` : ""}`
+      + `上漲虛線第 ${days} 天漲最多的買認購；${d.light_rule ? `${SIDE_WORDS.down}的股票裡，` : ""}下跌虛線第 ${days} 天跌最多的買認售；`
+      + (d.light_rule ? "灰燈兩邊都不挑；" : "")
       + `各前 10 檔，沒有符合條件權證的股票跳過${floor == null ? "；權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）" : `，最好的權證可行機率不到 ${pct(floor)}（不建議）的也跳過（你要求的）`}`
       + `${few.length || skipped ? `（今天${[skipped, few.join("、")].filter(Boolean).join("；")}）` : ""}。`
       + (d.light_rule ? "" : "這次讀不到個股燈號，所以沒有篩燈號。")
@@ -270,21 +281,21 @@ function lightAgree(top, lights, d = null) {
   }
   if (d?.light_rule) {
     const few = [["看多", "看好"], ["看空", "不看好"]].filter(([s]) => (d.top ?? []).filter((c) => c.side === s).length < 5).map(([, t]) => t);
-    return "名單只列和個股燈號一致的股票（你要求的規則，2026-12-03 起；紙上交易也照這個名單）：看好的只列上漲趨勢（深紅、淺紅），"
-      + "不看好的只列下跌趨勢（深綠、淺綠）。"
+    return `名單只列和個股燈號一致的股票（你要求的規則，2026-12-03 起；紙上交易也照這個名單）：看好的只列${SIDE_WORDS.up}，`
+      + `不看好的只列${SIDE_WORDS.down}。`
       + (d.bullish_agree == null ? "" : `今天模型看好的 ${d.bullish} 檔中有 ${d.bullish_agree} 檔一致，不看好的 ${d.bearish} 檔中有 ${d.bearish_agree} 檔一致`)
       + (few.length ? `；${few.join("、")}一致的不到 5 檔，只列一致的。` : "。")
-      + "一致不代表比較準：檢驗過，把燈號加進方向模型，準確度沒有變；這個規則是讓名單和燈號的方向不互相矛盾。";
+      + "一致不代表比較準：這個規則是讓名單和燈號不互相矛盾。";
   }
   const count = (side) => {
     const xs = top.filter((c) => c.side === side && lights.get(c.stock_id));
-    return [xs.filter((c) => (lights.get(c.stock_id).state > 0) === (side === "看多")).length, xs.length];
+    return [xs.filter((c) => LIGHT_SIDE[lights.get(c.stock_id).light] === (side === "看多" ? 1 : -1)).length, xs.length];
   };
   const [ua, un] = count("看多");
   const [da, dn] = count("看空");
   if (!un && !dn) return "";
   return `和個股燈號比：看好的 ${un} 檔中 ${ua} 檔一致、不看好的 ${dn} 檔中 ${da} 檔一致。`
-    + "一致不代表比較準：檢驗過，燈號的資訊已經包含在方向模型裡；不一致代表兩邊意見不同，可以自己多留意。";
+    + "一致不代表比較準；不一致代表兩邊意見不同，可以自己多留意。";
 }
 
 // 可行機率低於 50% 的權證加註不建議，避免看起來像推薦。2026-12-07 起只用在不押方向的跨式：
@@ -296,12 +307,18 @@ const dirChance = (lights, c) => {
   return u == null ? "—" : pct(c.side === "看多" ? u : 1 - u);
 };
 
-// 燈號的顯示（2026-12-07 起，使用者要求和虛線同色、燈號要看得出方向）：資料裡的名稱不變（綠燈、黃燈、紅燈、藍燈），
-// 畫面上紅色系＝上漲趨勢、綠色系＝下跌趨勢，深＝力量強、淺＝轉弱：綠燈→深紅、黃燈→淺紅、紅燈→深綠、藍燈→淺綠。
+// 燈號（2026-12-08 起只說未來的機會，使用者要求「燈號不要表示過去的狀況，要說明未來發生的可能機率」；
+// docs/preregistration/future_lights.md）：七種，由紅到綠。紅色系＝往上的機會比平常高、綠色系＝往下的機會比平常高、
+// 灰＝和平常差不多；深淺是差多少。資料裡就是畫面上的名稱。大盤看之後 5 個交易日漲、跌超過 2% 的機會；
+// 個股看一個月（20 個交易日）後比現在高的機會；跟著大盤的 ETF 照大盤燈號（00632R 反過來）。這是機會，不是買賣建議。
 // 個股一週內確認轉向的機會 50% 以上（有歷史驗證，和今日重點的轉向名單相同）時，改成半紅半綠的轉折燈，加箭頭：↓由上轉下、↑由下轉上
-const LIGHT_SHOW = { 綠燈: "深紅", 黃燈: "淺紅", 紅燈: "深綠", 藍燈: "淺綠" };
-const LIGHT_CODE = { 綠燈: "G", 黃燈: "Y", 紅燈: "R", 藍燈: "B" };
-const lightName = (l) => LIGHT_SHOW[l] ?? l ?? "—";
+const LIGHTS = ["深紅", "紅", "淺紅", "灰", "淺綠", "綠", "深綠"];
+const LIGHT_CODE = Object.fromEntries(LIGHTS.map((l, i) => [l, String(i + 1)]));  // 燈號歷程的代號：1 深紅 … 7 深綠
+const LIGHT_SIDE = { 深紅: 1, 紅: 1, 淺紅: 1, 灰: 0, 淺綠: -1, 綠: -1, 深綠: -1 };
+const SIDE_WORDS = { up: "紅色系燈號（深紅、紅、淺紅：上漲的機會比平常高）", down: "綠色系燈號（淺綠、綠、深綠：上漲的機會比平常低）" };
+const LIGHT_DEGREE = { 深紅: "高很多", 紅: "高不少", 淺紅: "高一些", 淺綠: "高一些", 綠: "高不少", 深綠: "高很多" };
+const LIGHT_NOTE = "燈號只說接下來的機會（和平常比），不說過去的走勢；這是機會，不是買賣建議。";
+const lightName = (l) => l ?? "—";
 const TURN_LIGHT_P = 0.5;
 function lightTurn(x) {
   const p = x?.prob;
@@ -312,16 +329,28 @@ function lightOf(x) {
   const t = lightTurn(x);
   return t === "down" ? "↓由上轉下" : t === "up" ? "↑由下轉上" : lightName(x?.light);
 }
-// 轉折燈：上半淺紅、下半淺綠（燈號和虛線換邊的那天都用這個）
+// 燈號說的是什麼（滑鼠移上去、大腦和卡片都用同樣的說法）：個股是一個月後比現在高的機會和平常比，ETF 跟著大盤
+function lightWhy(x) {
+  const l = x?.light;
+  if (!l) return "沒有燈號：這檔一個月後比現在高的機會沒有歷史驗證（僅供參考），所以不給燈號。";
+  if (x.light_from === "TAIEX") {
+    return `${l}：跟著大盤燈號${x.light_k < 0 ? "反過來" : ""}（大盤之後 5 個交易日漲、跌超過 2% 的機會和平常比，有歷史驗證）。這是機會，不是買賣建議。`;
+  }
+  const up = x.prob?.up, base = x.light_base;
+  const lead = LIGHT_SIDE[l] > 0 ? `上漲的機會比平常${LIGHT_DEGREE[l]}` : LIGHT_SIDE[l] < 0 ? `上漲的機會比平常低（下跌的機會${LIGHT_DEGREE[l]}）`
+    : "上漲的機會和平常差不多";
+  return `${l}：一個月後${lead}——比現在高的機會 ${pct(up)}${base == null ? "" : `（平常 ${pct(base)}）`}，有歷史驗證。這是機會，不是買賣建議。`;
+}
+// 轉折燈：上半淺紅、下半淺綠
 function turnDot() {
   const svg = svgEl("svg", { viewBox: "0 0 12 12", "aria-hidden": "true", class: "lt-dot" });
-  svg.append(svgEl("path", { d: "M1 6 A5 5 0 0 1 11 6 Z", class: "lh-c lh-Y" }), svgEl("path", { d: "M1 6 A5 5 0 0 0 11 6 Z", class: "lh-c lh-B" }));
+  svg.append(svgEl("path", { d: "M1 6 A5 5 0 0 1 11 6 Z", class: "lh-c lv-3" }), svgEl("path", { d: "M1 6 A5 5 0 0 0 11 6 Z", class: "lh-c lv-5" }));
   return svg;
 }
 function lightDot(x) {
   if (lightTurn(x)) return turnDot();
   const svg = svgEl("svg", { viewBox: "0 0 12 12", "aria-hidden": "true", class: "lt-dot" });
-  svg.append(svgEl("circle", { cx: 6, cy: 6, r: 5, class: `lh-c lh-${LIGHT_CODE[x?.light] ?? "N"}` }));
+  svg.append(svgEl("circle", { cx: 6, cy: 6, r: 5, class: `lh-c lv-${LIGHT_CODE[x?.light] ?? "N"}` }));
   return svg;
 }
 function lightEl(x, suffix = "") {
@@ -330,18 +359,17 @@ function lightEl(x, suffix = "") {
   if (x?.light) span.append(lightDot(x));
   span.append(document.createTextNode(`${lightOf(x)}${suffix}`));
   const t = lightTurn(x);
-  if (t) {
-    span.title = `一週內確認轉${t === "down" ? "跌" : "漲"}的機會 ${pct(x.prob.turn5)}（有歷史驗證）；`
-      + `現在這一波還是${x.state > 0 ? "上漲" : "下跌"}（${lightName(x.light)}）`;
-  }
+  span.title = (t ? `一週內確認轉${t === "down" ? "跌" : "漲"}的機會 ${pct(x.prob.turn5)}（有歷史驗證）。燈號 ` : "") + lightWhy(x);
   return span;
 }
 
+// 和名單的方向比：看多要紅色系、看空要綠色系；灰的兩邊都不算
 function lightText(x, side) {
   if (!x) return "—";
-  const trend = x.state > 0 ? "上漲趨勢" : "下跌趨勢";
-  if (!side) return lightEl(x, `（${trend}）`);
-  return lightEl(x, `・${trend}（${(x.state > 0) === (side === "看多") ? "一致" : "不一致"}）`);
+  if (!side) return lightEl(x);
+  const s = LIGHT_SIDE[x.light];
+  const agree = s == null ? "沒有燈號" : s === 0 ? "灰：和平常差不多" : s === (side === "看多" ? 1 : -1) ? "一致" : "不一致";
+  return lightEl(x, `（${agree}）`);
 }
 
 // 三個未來機率的白話說明（docs/preregistration/turn_probability.md）
@@ -699,21 +727,21 @@ const upDownCell = (lights, sid, down) => {
 // ---------------------------------------------------------------- 虛線走勢（使用者 2026-12-04 要求：操作建議的做多、看好、做空、不看好都用虛線走勢顯示）
 // 每檔自己過去最像現在的兩段，之後 30 個交易日怎麼走，換算成從現在的價格出發（和線圖比對的兩條虛線相同：上漲虛線＝之後漲、下跌虛線＝之後跌）。
 // 刻意各挑一段漲、一段跌，只是例子，不是預測；名單怎麼挑、表上的機會都不變。
-// 2026-12-07 起（使用者要求「所有的虛線可以用燈號來畫」）虛線照燈號上色：每一天照「股價照這條線走到這裡時的燈號」（o.lights），
-// 紅＝上漲趨勢、綠＝下跌趨勢，換邊的那天畫半紅半綠的轉折燈；同一條線會換色，所以不再叫紅色、綠色虛線。
-// 燈號跟著大盤的 ETF 沒有 o.lights，照舊整條紅（之後漲）或綠（之後跌）
+// 2026-12-07 到 12-07 虛線曾照「股價照這條線走的話每天的趨勢」上色（o.lights）；2026-12-08 起燈號只說未來的機會，
+// 趨勢不再當燈號，所以不再給 o.lights：上漲虛線整條紅、下跌虛線整條綠（有 o.lights 的舊資料照舊畫）
 const SPARK_W = 120;
 const SPARK_H = 34;
 const SPARK_MIN = 0.1;  // 每格的上下範圍照那一格兩條線最大的漲跌（至少 ±10%，小漲小跌不會被放大）；兩條線同一個範圍，比大小看數字
 const SPARK_NOTE = "虛線走勢：這檔自己過去最像現在的兩段，之後 30 個交易日怎麼走，換算成從現在的價格出發（和線圖比對的兩條虛線相同）："
   + "上漲虛線是之後漲的那段、下跌虛線是之後跌的那段，旁邊的數字是 30 個交易日後的漲跌，上面是上漲虛線、下面是下跌虛線。"
-  + "虛線照燈號上色：股價照這條線走的話，紅色那幾天是上漲趨勢、綠色那幾天是下跌趨勢，半紅半綠的點是燈號換邊的那天。"
+  + "上漲虛線畫紅色、下跌虛線畫綠色（台股習慣）。"
   + "每格的上下範圍照那一格最大的漲跌（至少 ±10%），各檔比大小請看數字。"
   + "兩段是刻意各挑一段漲、一段跌的例子，只是例子，不是預測，也不代表哪一邊機會比較大；機會請看表上的數字。";
 const SPARK_TH = `<th title="${SPARK_NOTE}">虛線走勢（30 天，只是例子）</th>`;
 // 做多、做空名單照虛線排（使用者 2026-12-04 要求「做多與做空的名單請依個股虛線上漲與下跌top 10來顯示」「虛線15天上漲與下跌」，
-// 同一天再要求「改為與燈號一致top 10」）：做多＝上漲趨勢（深紅、淺紅）的股票裡，上漲虛線第 15 天漲最多的 10 檔；
-// 做空＝下跌趨勢（深綠、淺綠）的股票裡，下跌虛線第 15 天跌最多的 10 檔。排法和個股燈號分頁的 15 天排序相同（不含 ETF），只是先篩燈號。
+// 同一天再要求「改為與燈號一致top 10」）：做多＝紅色系燈號的股票裡，上漲虛線第 15 天漲最多的 10 檔；
+// 做空＝綠色系燈號的股票裡，下跌虛線第 15 天跌最多的 10 檔（2026-12-08 起燈號只說未來的機會；灰的兩邊都不挑）。
+// 排法和個股燈號分頁的 15 天排序相同（不含 ETF），只是先篩燈號。
 // 方向型權證（ml/warrants.py）用同樣的挑法，另外跳過沒有符合條件權證的股票（2026-12-07 起權證貴不貴不影響）；同一天使用者要求「操作建議的做多與做空
 // 應與權證的個股一致」，所以操作建議直接用權證名單（directionCard），dashedTop 只在權證名單還沒算好時用
 const DASH_DAYS = 15;
@@ -762,7 +790,7 @@ function turnMark(cx, cy, r, tip) {
   const half = (sweep, cls) => svgEl("path", { class: `lh-c ${cls}`,
     d: `M${(cx - r).toFixed(1)} ${cy.toFixed(1)}A${r} ${r} 0 0 ${sweep} ${(cx + r).toFixed(1)} ${cy.toFixed(1)}Z` });
   if (tip) g.append(svgEl("title", {}, tip));
-  g.append(svgEl("circle", { class: "turn-ring", cx: cx.toFixed(1), cy: cy.toFixed(1), r: r + 1.3 }), half(1, "lh-Y"), half(0, "lh-B"));
+  g.append(svgEl("circle", { class: "turn-ring", cx: cx.toFixed(1), cy: cy.toFixed(1), r: r + 1.3 }), half(1, "lv-3"), half(0, "lv-5"));
   return g;
 }
 
@@ -819,10 +847,10 @@ function drawSparkCell(cc, id, mark) {
   return td;
 }
 
-// 虛線第 DASH_DAYS 天漲（up）或跌最多的前 DASH_N 檔，只取和燈號一致的股票（做多：上漲趨勢；做空：下跌趨勢；沒有燈號的不取；
+// 虛線第 DASH_DAYS 天漲（up）或跌最多的前 DASH_N 檔，只取和燈號一致的股票（做多：紅色系；做空：綠色系；灰、沒有燈號的不取；
 // 讀不到燈號資料時不篩）。排法和個股燈號分頁的排序相同（ownChg，一樣的照代號）
 function dashedTop(cc, ids, up, lights) {
-  const agree = (id) => !lights?.size || (lights.get(id)?.state != null && (lights.get(id).state > 0) === up);
+  const agree = (id) => !lights?.size || LIGHT_SIDE[lights.get(id)?.light] === (up ? 1 : -1);
   return ids.filter(agree).map((id) => ({ id, v: ownChg(cc.stocks[id], up, DASH_DAYS) }))
     .filter((r) => r.v != null)
     .sort((a, b) => (up ? b.v - a.v : a.v - b.v) || a.id.localeCompare(b.id))
@@ -852,16 +880,17 @@ function dashedTable(title, rows, up, cc, lights, other, beatName, src = null) {
   const wrap = document.createElement("div");
   const h = document.createElement("h3");
   const kind = up ? "認購" : "認售";
-  const trend = lights?.size ? `${up ? "上漲" : "下跌"}趨勢的股票裡，` : "";
+  const trend = lights?.size ? `${up ? "紅色系" : "綠色系"}燈號的股票裡，` : "";
   const cond = !src ? "" : src.floor == null ? `、有符合條件${kind}權證` : `、${kind}權證可行機率 ${pct(src.floor)} 以上`;
   const same = src ? `和權證的${up ? "看好" : "不看好"}名單相同` : "";
   if (!rows.length) {
     // 沒有股票時說為什麼：這一邊沒有符合條件的權證，或有但都不建議
-    const tr = lights?.size ? `${up ? "上漲" : "下跌"}趨勢` : "";
+    const tr = lights?.size ? `${up ? "紅色系" : "綠色系"}燈號` : "";
     const pool = src?.pool?.[up ? "看多" : "看空"];
     const floor = pct(src?.floor ?? 0.5);
-    const why = !src ? "今天沒有符合條件的股票。"
+    const why = !src ? `今天沒有符合條件的股票${tr && !up ? "：沒有綠色系燈號的股票（沒有一檔一個月後上漲的機會比平常低）" : ""}。`
       : pool === 0 ? `今天沒有：${tr ? `${tr}的股票` : "股票"}都沒有符合條件的${kind}權證，所以沒有${title}的股票。`
+        + (tr && !up ? "（今天沒有一檔股票是綠色系：一個月後上漲的機會都沒有比平常低。）" : "")
       : pool == null ? `今天沒有：${kind}權證都沒有可行機率 ${floor} 以上的（不建議，不列），所以沒有${title}的股票。`
       : `今天沒有：${tr ? `${tr}、` : ""}有符合條件${kind}權證的 ${pool} 檔股票，最好的一檔${kind}權證可行機率都不到 ${floor}（不建議，不列），`
         + `所以沒有${title}的股票。`;
@@ -878,7 +907,7 @@ function dashedTable(title, rows, up, cc, lights, other, beatName, src = null) {
     + `<th class="num" title="方向機率：接下來 20 個交易日比現在${up ? "高" : "低"}的機會（有歷史驗證）">一個月${up ? "上漲" : "下跌"}（方向機率）</th>`
     + (src ? `<th class="num" title="權證分頁方向型名單上這檔的${kind}權證：放 15 個交易日賺錢的可行機率（不押方向，只看權證貴不貴，只供參考）">${kind}權證可行機率</th>` : "")
     + `<th class="num">${beatName}（一個月）</th>`
-    + `<th title="一致：做多的是上漲趨勢（深紅、淺紅），做空的是下跌趨勢（深綠、淺綠）">現在的燈號</th></tr>`;
+    + `<th title="一致：做多的是紅色系（深紅、紅、淺紅），做空的是綠色系（淺綠、綠、深綠）">燈號（和平常比）</th></tr>`;
   const body = document.createElement("tbody");
   body.replaceChildren(...rows.map((r) => {
     const x = lights?.get(r.id);
@@ -891,7 +920,7 @@ function dashedTable(title, rows, up, cc, lights, other, beatName, src = null) {
     tr.append(cell(r.id), nm, sparkCell(cc, r.id, DASH_DAYS), cell(r.v == null ? "—" : chg1(r.v), "num"), cell(upDownCell(lights, r.id, !up), "num"));
     if (src) tr.append(cell(r.w?.feasibility == null ? "—" : pct(r.w.feasibility), "num"));
     tr.append(cell(beat == null ? "—" : pct(up ? beat : 1 - beat), "num"),
-      cell(!x ? "—" : lightEl(x, `（${(x.state > 0) === up ? "一致" : "不一致"}）`)));
+      cell(lightText(x, up ? "看多" : "看空")));
     return tr;
   }));
   table.append(head, body);
@@ -1037,8 +1066,8 @@ function directionCard(d, lights, cc = null, uni = null, w = null) {
       ? `權證名單是照 ${wd.chart_as_of} 的虛線挑的（表上的虛線第 ${days} 天也是那天的，小圖是最新的）。` : "";
     pairs.push(["做多、做空名單", `和權證（放 ${w.horizon ?? 15} 個交易日）的方向型名單是同一批股票（你要求的，2026-12-04 起）：`
       + "做多＝看好、買認購的股票，做空＝不看好、買認售的股票。"
-      + `挑法：${lit ? "上漲趨勢（深紅、淺紅）的股票裡，" : ""}上漲虛線第 ${days} 天漲最多的做多，`
-      + `${lit ? "下跌趨勢（深綠、淺綠）的股票裡，" : ""}下跌虛線第 ${days} 天跌最多的做空，各前 ${DASH_N} 檔；`
+      + `挑法：${lit ? `${SIDE_WORDS.up}的股票裡，` : ""}上漲虛線第 ${days} 天漲最多的做多，`
+      + `${lit ? `${SIDE_WORDS.down}的股票裡，` : ""}下跌虛線第 ${days} 天跌最多的做空，各前 ${DASH_N} 檔${lit ? "（灰燈兩邊都不挑）" : ""}；`
       + `沒有符合條件權證${floor == null ? "" : `、或最好的權證可行機率不到 ${pct(floor)}（不建議）`}的股票跳過、往下遞補`
       + `${floor == null ? "（權證貴不貴不影響，你要求的，2026-12-07 起：只看方向）" : ""}，`
       + `所以可能不到 ${DASH_N} 檔（今天做多 ${longs.length} 檔、做空 ${shorts.length} 檔）。`
@@ -1047,8 +1076,8 @@ function directionCard(d, lights, cc = null, uni = null, w = null) {
       + "加上燈號和權證條件的挑法還沒有檢驗過；下面是只照虛線排（不看燈號）的檢驗結果。" + dashedCheckText(cc) + strat]);
   } else if (cc) {
     const lit = lights?.size > 0;
-    pairs.push(["做多、做空名單", `權證名單還沒算好，這次照同樣的挑法自己排（沒有看權證）：做多是${lit ? "上漲趨勢（深紅、淺紅）的股票裡，" : ""}上漲虛線第 ${DASH_DAYS} 天漲最多的 ${DASH_N} 檔，`
-      + `做空是${lit ? "下跌趨勢（深綠、淺綠）的股票裡，" : ""}下跌虛線第 ${DASH_DAYS} 天跌最多的 ${DASH_N} 檔，從選股範圍的 ${dashIds.length} 檔股票裡排`
+    pairs.push(["做多、做空名單", `權證名單還沒算好，這次照同樣的挑法自己排（沒有看權證）：做多是${lit ? `${SIDE_WORDS.up}的股票裡，` : ""}上漲虛線第 ${DASH_DAYS} 天漲最多的 ${DASH_N} 檔，`
+      + `做空是${lit ? `${SIDE_WORDS.down}的股票裡，` : ""}下跌虛線第 ${DASH_DAYS} 天跌最多的 ${DASH_N} 檔，從選股範圍的 ${dashIds.length} 檔股票裡排`
       + `（排法和個股燈號分頁「依 ${DASH_DAYS} 天上漲／下跌幅度」相同，${lit ? "只是先篩和燈號一致的，" : ""}不含 ETF；權證組合分頁的方向型權證也是這樣挑）。`
       + (lit ? "" : "今天讀不到個股燈號，所以沒有篩燈號。")
       + "虛線是這檔自己過去最像、之後漲或跌的那一段，照這檔現在平常的漲跌幅度換算，不是預測。"
@@ -1141,9 +1170,10 @@ function reviewCard(r) {
   card.append(Object.assign(document.createElement("p"), {
     className: "small",
     textContent: ml.days
-      ? `大盤燈號（${ml.first} 起）：今天${ml.light_today}、對應 ${ml.holding_today}；記錄 ${ml.days} 天、換了 ${ml.switches} 次；`
-        + `照燈號 ${signedPct(ml.follow)}、一直抱著 0050 ${signedPct(ml.hold_0050)}。${ml.note}`
-      : `大盤燈號：${ml.note ?? "還沒有紀錄"}`,
+      ? `大盤趨勢規則（12-07 以前的大盤燈號：漲跌 10% 轉折；${ml.first} 起）：今天${ml.trend_today ?? ml.light_today}、對應 ${ml.holding_today}；`
+        + `記錄 ${ml.days} 天、換了 ${ml.switches} 次；照這個規則 ${signedPct(ml.follow)}、一直抱著 0050 ${signedPct(ml.hold_0050)}。${ml.note}`
+        + "2026-12-08 起燈號只說之後 5 天的機會，好壞看「大盤 5 日漲 ≥ 2%」「大盤 5 日跌 ≤ −2%」的對帳。"
+      : `大盤趨勢規則：${ml.note ?? "還沒有紀錄"}`,
   }));
   const prog = [
     ...(r.paper ?? []).map((p) => [[`紙上交易 ${p.name}${p.retired ? "（已淘汰）" : ""}`], [`${p.periods} 次（持有中 ${p.holding}）`, "num"],
@@ -1385,7 +1415,8 @@ function directionalCard(d, paper, horizon, lights = new Map()) {
     "權證價格裡的漲跌幅度比模型預估的大，代表權證偏貴。",
     lightAgree(d.top, lights, d),
     dashed
-      ? `今天有符合條件權證的 ${d.stocks} 檔股票中，${d.light_rule ? "上漲趨勢、" : ""}有認購的 ${d.calls_pool} 檔，${d.light_rule ? "下跌趨勢、" : ""}有認售的 ${d.puts_pool} 檔可以排。`
+      ? `今天有符合條件權證的 ${d.stocks} 檔股票中，${d.light_rule ? "紅色系燈號、" : ""}有認購的 ${d.calls_pool} 檔，${d.light_rule ? "綠色系燈號、" : ""}有認售的 ${d.puts_pool} 檔可以排。`
+        + (d.light_rule && d.puts_pool === 0 ? "今天沒有綠色系的股票（一個月後上漲的機會都沒有比平常低），所以不看好那邊是空的。" : "")
         + "認售權證通常比認購貴，所以不看好那邊的可行機率通常比較低。"
       : d.bullish == null ? "" : `今天有權證的 ${d.stocks} 檔股票中，模型看好 ${d.bullish} 檔、不看好 ${d.bearish} 檔（不猜大盤方向）。`
         + "認售權證通常比認購貴，所以不看好那邊的可行機率通常比較低。",
@@ -1501,13 +1532,20 @@ function summaryCard(title, children) {
   return card;
 }
 
-// 大盤燈號：用白話說明今天的判斷，並標出哪些數字有歷史驗證（ml/turning_points.py）
-const LIGHT_MEANING = {
-  綠燈: "接下來一個月沒有大跌警訊；現在這一波是上漲（已經發生的，不是預測）",
-  黃燈: "接下來一個月要小心大跌，機會比平常高很多；現在這一波還算上漲（已經發生的，不是預測）",
-  紅燈: "接下來一個月沒有大漲訊號；現在這一波是下跌（已經發生的，不是預測）",
-  藍燈: "接下來一個月可能大漲，機會比平常高很多；現在這一波還算下跌（已經發生的，不是預測）",
-};
+// 大盤燈號（2026-12-08 起只說未來的機會；docs/preregistration/future_lights.md）：之後 5 個交易日漲、跌超過 2% 的機會
+// 和平常比（有歷史驗證），由 Rust 每晚算（market_next5.json），ml/turning_points.py 照抄。和大腦的大盤回答相同（brain.rs market_light_line）
+function marketLight(t, n) {
+  const l = t.light;
+  if (!l) return "今天沒有燈號：之後 5 個交易日的機會沒有算出來（要等每日更新）。";
+  const c = t.light_chances ?? n ?? {};
+  const both = (p, b) => (p == null ? "—" : `${pct(p)}${b == null ? "" : `（平常 ${pct(b)}）`}`);
+  const s = LIGHT_SIDE[l];
+  const lead = s > 0 ? `往上的機會比平常${LIGHT_DEGREE[l]}` : s < 0 ? `往下的機會比平常${LIGHT_DEGREE[l]}` : "漲跌的機會和平常差不多，方向沒有把握";
+  const when = t.light_as_of && t.light_as_of !== t.as_of ? `（${t.light_as_of} 收盤後的機會）` : "";
+  return `${l}：之後 5 個交易日${lead}${when}——漲超過 2% 的機會 ${both(c.up, c.base_up)}、跌超過 2% ${both(c.down, c.base_down)}（有歷史驗證）。`
+    + "紅色系是漲的機會比平常多出的比跌的多，綠色系相反，灰是差不多；深淺是差多少。"
+    + "這是機會，不是買賣建議：照燈號加減碼的做法檢驗過，沒有比一直持有 0050 好。0050、00631L 的燈號跟著它，00632R 反過來。";
+}
 // 一句話：先講接下來一個月（20 個交易日）大跌、大漲的機會。燈號放在後面的列（也是先講接下來、再講現在這一波），
 // 免得「上漲趨勢」被看成「接下來比較會漲」（2026-12-07 使用者要求）。和大腦的大盤回答相同（brain.rs month_ahead）
 function monthAhead(t) {
@@ -1562,14 +1600,6 @@ function longShort(t, dir) {
   }
   return (sure.length ? `有歷史驗證：${sure.join("；")}。` : "") + (ref.length ? `僅供參考：${ref.join("；")}。` : "") || "—";
 }
-// 大盤（加權指數）和多數個股的趨勢方向不同時補一句：個股的轉向門檻是 max(10%, 2 × 一個月合理波動)，比大盤的 10% 大，轉得比較慢
-function splitNote(light, breadth) {
-  const marketUp = { 綠燈: true, 黃燈: true, 紅燈: false, 藍燈: false }[light];
-  const up = breadth?.equal;
-  if (marketUp == null || up == null || (marketUp ? up >= 0.5 : up <= 0.5)) return "";
-  return `燈號說的是加權指數本身；個股不一樣：${breadth.stocks} 檔裡 ${pct(marketUp ? 1 - up : up)} 還算${marketUp ? "下跌" : "上漲"}趨勢，`
-    + "因為個股的轉向門檻比較大，轉得比較慢。";
-}
 const RULE_PLAIN = {
   R1: "站上 200 日平均價格就算上漲趨勢",
   R2: "站上 120 日平均價格就算上漲趨勢",
@@ -1580,11 +1610,27 @@ const RULE_PLAIN = {
   R6: "價量、漲多跌多、波動三方面綜合判斷",
 };
 
+// 各燈號的股數：一列七種燈號（沒有股票的燈號也列，看得出哪幾種沒有），再加紅色系、綠色系的比例
+function countsTable(c) {
+  const total = Object.values(c ?? {}).reduce((s, x) => s + x, 0) || 1;
+  const side = (k) => LIGHTS.filter((l) => LIGHT_SIDE[l] === k).reduce((s, l) => s + (c?.[l] ?? 0), 0);
+  return simpleTable([...LIGHTS.map((l) => [l, "num"]), ["紅色系", "num"], ["綠色系", "num"]],
+    [[...LIGHTS.map((l) => [String(c?.[l] ?? 0), "num"]), [pct(side(1) / total), "num"], [pct(side(-1) / total), "num"]]]);
+}
+function countsNote(stl) {
+  const base = stl?.light_base;
+  return `燈號是「一個月（20 個交易日）後比現在高」的機會和平常${base == null ? "" : `（${pct(base)}）`}比（有歷史驗證）：`
+    + "紅色系比平常高、綠色系比平常低、灰差不多，深淺是差多少；這是機會，不是買賣建議。"
+    + "這個機會最低約 52%，比平常低不了多少，所以個股幾乎不會出現綠色系。"
+    + "半紅半綠加箭頭的是轉折燈：一週內確認轉向的機會 50% 以上（有歷史驗證）。每檔的燈號和現在的位置在「個股燈號」分頁。";
+}
+
 function turningCard(t, breadth, dir, n5) {
   const card = document.createElement("div");
   card.className = "card advice";
   const h = document.createElement("h2");
   h.append(document.createTextNode(`大盤燈號（${t.as_of}） `), lightEl({ light: t.light }));
+  h.lastChild.title = marketLight(t, n5);
   const chance = (k) => `${pct(t.today[k])}（平常 ${pct(t.bases[k])}）`;
   const high = (k) => t.today[k] >= 2 * t.bases[k];
   const ruleName = (k) => k.replace(/^R\d+v?\s*/, "");
@@ -1598,10 +1644,11 @@ function turningCard(t, breadth, dir, n5) {
   // 現在的位置
   const sw = t.swing ?? {};
   const lp = t.light_position;
-  const prev = sw["上一個 20% 轉折"], ext = sw["之後極值"];
+  const prev = sw["上一個 20% 轉折"], ext = sw["之後極值"], rev = sw["反向極值"];
   const where = prev && ext ? swingSentence({
     fromHigh: prev["型別"] === "高點", pivotDate: prev["日期"], pivotPrice: prev["指數"],
     extDate: ext["日期"], extPrice: ext["指數"], latest: sw["最新"], confirm: sw["確認反轉的價位（20%）"],
+    retDate: rev?.["日期"], retPrice: rev?.["指數"], retDays: rev?.["之後交易日數"],
   }, t.as_of) : "—";
   // 漲太多或跌太多
   const z = t.z20;
@@ -1614,20 +1661,12 @@ function turningCard(t, breadth, dir, n5) {
   const ups = [], downs = [];
   for (const [k, v] of Object.entries(t.rule_states ?? {})) (v > 0 ? ups : downs).push(ruleName(k));
   const rules = `算上漲趨勢 ${ups.length} 種${ups.length ? `（${ups.join("、")}）` : ""}、算下跌趨勢 ${downs.length} 種${downs.length ? `（${downs.join("、")}）` : ""}。`
-    + `燈號用的是「${ruleName(t.rule)}」：${RULE_PLAIN[ruleCode(t.rule)] ?? ""}。`;
+    + `「現在的位置」用的是「${ruleName(t.rule)}」：${RULE_PLAIN[ruleCode(t.rule)] ?? ""}。趨勢是已經發生的事，不是預測；燈號不看趨勢（2026-12-08 起）。`;
   const flags = Object.entries(t.flags ?? {}).filter(([, v]) => v).map(([k]) => k);
   // 過去的成績（收合的表格用；數字直接取自檢驗結果）
   const key = "2012–2022（主要檢驗）";
   const ev = t.evaluation ?? {};
   const bh = ev["一直持有 0050"]?.[key];
-  // 燈號說的是現在的趨勢（不是預測），放在後面；0050、00631L、00632R 的燈號跟著它（2026-12-03 起，使用者選擇）
-  const gap = lp?.confirm ? Math.abs(lp.confirm / lp.latest - 1) : null;
-  const lightNow = `${lightName(t.light)}：${LIGHT_MEANING[t.light] ?? t.light}。`
-    + (lp?.confirm ? `加權指數要${lp.from_high ? "漲" : "跌"}到 ${money(lp.confirm)}（還差 ${pct(gap, gap < 0.01 ? 1 : 0)}），`
-      + `燈號才會轉成${lp.from_high ? "上漲趨勢（深紅或淺紅）" : "下跌趨勢（深綠或淺綠）"}`
-      + (lp.turn != null ? `；一個月內碰到的機會約 ${pct(lp.turn)}（僅供參考：沒有驗證過）` : "") + "。" : "")
-    + splitNote(t.light, breadth)
-    + "0050、00631L 的燈號跟著它，00632R 反過來。";
   const pairs = [
     ["一句話", monthAhead(t)],
     ["之後 5 個交易日", next5Line(t, n5)],
@@ -1637,12 +1676,12 @@ function turningCard(t, breadth, dir, n5) {
       ? `一個月內確認${prev["型別"] === "高點" ? "轉成上漲" : "轉成下跌"}的機會約 ${pct(sw["一個月內確認反轉的機率"])}`
         + (String(sw["機率的驗證"] ?? "").startsWith("有歷史驗證") ? "（有歷史驗證）。" : "（僅供參考：這個算法用在大盤，過去沒有通過驗證）。")
       : "")],
-    ["燈號", lightNow],
+    ["燈號", marketLight(t, n5)],
     ["漲太多或跌太多了嗎", stretched],
     ...(flags.length ? [["今天的價量型態", flags.join("、")]] : []),
     ["短線（10 天內）", shortTerm],
     ["在這一波的位置", `接近高點的機會 ${chance("會議高檔")}；接近低點的機會 ${chance("會議低檔")}（僅供參考：用來抓轉折時機，過去沒有及格）。`],
-    ["7 種判斷方法", rules],
+    ["7 種趨勢判斷方法（已經發生的）", rules],
     ...(breadth?.weighted != null ? [["所有個股加權（參考）", `上漲趨勢的股票按成交金額加權占 ${pct(breadth.weighted)}（每檔相同權重 ${pct(breadth.equal)}，共 ${breadth.stocks} 檔）；`
       + `用「${pct(breadth.up_at)} 以上算大盤上漲趨勢、${pct(breadth.down_at)} 以下算下跌趨勢」來看，現在${breadth.weighted >= breadth.up_at ? "是上漲趨勢" : breadth.weighted <= breadth.down_at ? "是下跌趨勢" : "在中間"}。`
       + "檢驗過（2026-12-02）：用這個比例當大盤燈號，2012–2022 比現在的燈號好一點，2023 年以後稍差，兩個都沒通過你的及格標準，所以只供參考。"]] : []),
@@ -1681,20 +1720,13 @@ async function loadSummary() {
   const lights = lightMap(stl);
   const mine = myHoldingsCard(stl);
   if (mine) cards.push(mine);
-  if (tp?.light) cards.push(turningCard(tp, stl?.breadth, a?.direction, n5));
+  if (tp?.as_of) cards.push(turningCard(tp, stl?.breadth, a?.direction, n5));
   if (stl?.counts) {
     const c = stl.counts;
-    const bull = (c["綠燈"] ?? 0) + (c["黃燈"] ?? 0);
-    const bear = (c["紅燈"] ?? 0) + (c["藍燈"] ?? 0);
     const total = Object.values(c).reduce((s, x) => s + x, 0);
-    cards.push(summaryCard(`個股燈號（${stl.as_of}，${total} 檔）`, [
-      simpleTable([["深紅（上漲）"], ["淺紅（上漲轉弱、近高點）"], ["深綠（下跌）"], ["淺綠（下跌轉弱、近低點）"], ["上漲趨勢的比例", "num"], ["下跌趨勢的比例", "num"]],
-        [[[String(c["綠燈"] ?? 0)], [String(c["黃燈"] ?? 0)], [String(c["紅燈"] ?? 0)], [String(c["藍燈"] ?? 0)], [pct(bull / total), "num"], [pct(bear / total), "num"]]]),
-      Object.assign(document.createElement("p"), {
-        className: "muted small",
-        textContent: "每檔的燈號和現在的位置在「個股燈號」分頁。上漲／下跌趨勢有歷史驗證；淺紅、淺綠的「快轉向」提醒沒有；半紅半綠加箭頭的轉折燈（一週內確認轉向的機會 50% 以上）有。",
-      }),
-    ]));
+    cards.push(summaryCard(`個股燈號（${stl.as_of}，${total} 檔）`, [countsTable(c), Object.assign(document.createElement("p"), {
+      className: "muted small", textContent: countsNote(stl),
+    })]));
     const near = nearTurn(stl.stocks);
     if (near.length) {
       cards.push(summaryCard(`一週內可能確認轉向的股票（機會 ${pct(TURN_P)} 以上：可能${dirCount(near.map((v) => v.x.position))}）`, [
@@ -2003,21 +2035,23 @@ function compareSvg(c, id, x) {
   return svg;
 }
 
-// ---------------------------------------------------------------- 燈號歷程（使用者 2026-12-04 要求；已經發生的事，不是預測）
-// r.light_history（ml/stock_turning.py 的 light_history）：days 由舊到新，recon 是每一天是不是重算的，
-// stocks／watch 每檔一串代號（G 綠燈、Y 黃燈、R 紅燈、B 藍燈、- 沒有資料）；畫面上的名稱是深紅、淺紅、深綠、淺綠（2026-12-07 起）
-const LIGHT_NAME = { G: "深紅", Y: "淺紅", R: "深綠", B: "淺綠" };
-const LIGHT_LEGEND = [["G", "深紅（上漲）"], ["Y", "淺紅（上漲轉弱、近高點）"], ["R", "深綠（下跌）"], ["B", "淺綠（下跌轉弱、近低點）"]];
+// ---------------------------------------------------------------- 燈號歷程（使用者 2026-12-04 要求）
+// r.light_history（ml/stock_turning.py 的 light_history）：days 由舊到新，recon 是每一天是不是重算的（ETF 是 watch_recon），
+// stocks／watch 每檔一串代號（1 深紅 … 7 深綠、- 沒有資料）：每一天是「那一天說的機會」換成的燈號（2026-12-08 起的規則）；
+// trend 是每檔每天的趨勢（U 上漲、D 下跌；預測和實際對照「換邊」用，不是燈號）
+const LIGHT_NAME = Object.fromEntries(LIGHTS.map((l, i) => [String(i + 1), l]));
+const LIGHT_LEGEND = [["1", "深紅"], ["2", "紅"], ["3", "淺紅：上漲的機會比平常高（越深高越多）"], ["4", "灰：和平常差不多"],
+  ["5", "淺綠"], ["6", "綠"], ["7", "深綠：下跌的機會比平常高"]];
 const mdDate = (s) => `${Number(s.slice(5, 7))}/${Number(s.slice(8, 10))}`;
-const lightUp = (c) => c === "G" || c === "Y";
+const codeSide = (c) => LIGHT_SIDE[LIGHT_NAME[c]] ?? 0;
 const LH_W = 10;
 const LH_H = 20;
-// 重算和每天的記錄核對過（2026-12-04：12/1～12/3 重算的 297 個燈號和記錄完全相同）
-const LH_CHECK = "2026-12-04 核對過：12/1～12/3 用重算的方法再算一次，297 個燈號和每天的記錄完全相同";
+// 重算的日子：用當天記錄的機會（預測對帳）換算，和每晚的算法相同
+const LH_CHECK = "用當天記錄的機會換算（個股從 2026-12-02 起有記錄，更早的是空白；跟著大盤的 ETF 用大盤每一天重新訓練的機會）";
 
-// 一格：上漲趨勢（深紅、淺紅）畫在上半，下跌趨勢（深綠、淺綠）畫在下半，不靠顏色也看得出趨勢；重算的淡色
+// 一格：紅色系畫在上半、綠色系畫在下半、灰畫在中間，不靠顏色也看得出偏哪一邊；重算的淡色
 const lhCell = (c, i, recon) => svgEl("rect", {
-  class: `lh-c lh-${c}${recon ? " recon" : ""}`, x: i * LH_W + 1, y: lightUp(c) ? 1 : LH_H / 2 + 1,
+  class: `lh-c lv-${c}${recon ? " recon" : ""}`, x: i * LH_W + 1, y: codeSide(c) > 0 ? 1 : codeSide(c) < 0 ? LH_H / 2 + 1 : LH_H / 4 + 1,
   width: LH_W - 2, height: LH_H / 2 - 2, rx: 1.5,
 });
 
@@ -2034,17 +2068,17 @@ function lightChanges(seq, lh) {
 }
 
 // 色塊：每格一個交易日，由舊到新；開始有每天記錄的那天左邊畫一條虛線；滑過一格會顯示日期和燈號
-function lightStrip(seq, lh, big = false) {
+function lightStrip(seq, lh, big = false, recons = lh.recon) {
   const codes = [...seq];
   const n = codes.length;
   const svg = svgEl("svg", { class: `lh-strip${big ? " big" : ""}`, viewBox: `0 0 ${n * LH_W} ${LH_H}`, role: "img",
     "aria-label": `過去 ${n} 個交易日的燈號，換燈 ${lightChanges(seq, lh).length} 次，最新是${LIGHT_NAME[codes[n - 1]] ?? "沒有資料"}` });
   svg.append(svgEl("line", { class: "lh-mid", x1: 0, x2: n * LH_W, y1: LH_H / 2, y2: LH_H / 2 }));
-  const k = lh.recon.indexOf(false);
+  const k = recons.indexOf(false);
   if (k > 0) svg.append(svgEl("line", { class: "lh-div", x1: k * LH_W, x2: k * LH_W, y1: 0, y2: LH_H }));
   codes.forEach((c, i) => {
     const g = svgEl("g");
-    const recon = lh.recon[i] && c !== "-";
+    const recon = recons[i] && c !== "-";
     g.append(svgEl("title", {}, `${mdDate(lh.days[i])} ${LIGHT_NAME[c] ?? "沒有資料"}${recon ? "（重算）" : ""}`),
       svgEl("rect", { class: "lh-hit", x: i * LH_W, y: 0, width: LH_W, height: LH_H }));
     if (c !== "-") g.append(lhCell(c, i, recon));
@@ -2064,7 +2098,7 @@ function lightLegend(lh, showRecon = true) {
     return s;
   };
   for (const [c, t] of LIGHT_LEGEND) box.append(item(c, false, t));
-  if (showRecon && lh.recon.some(Boolean)) box.append(item("G", true, `淡色：重算的日子（${mdDate(lh.logged_from)} 以前）`));
+  if (showRecon && lh.recon.some(Boolean)) box.append(item("2", true, `淡色：重算的日子（${mdDate(lh.logged_from)} 以前）`));
   return box;
 }
 
@@ -2097,7 +2131,7 @@ function trendStrip(codes, tip, label) {
   [...codes].forEach((c, i) => {
     const g = svgEl("g");
     g.append(svgEl("title", {}, tip(i, c)), svgEl("rect", { class: "lh-hit", x: i * LH_W, y: 0, width: LH_W, height: LH_H }),
-      svgEl("rect", { class: `lh-ex lh-${c === "U" ? "G" : "R"}`, x: i * LH_W + 1.5, y: c === "U" ? 1.5 : LH_H / 2 + 1.5,
+      svgEl("rect", { class: `lh-ex lv-${c === "U" ? "2" : "6"}`, x: i * LH_W + 1.5, y: c === "U" ? 1.5 : LH_H / 2 + 1.5,
         width: LH_W - 3, height: LH_H / 2 - 3, rx: 1 }));
     svg.append(g);
   });
@@ -2127,10 +2161,21 @@ function probLegendItem() {
   return s;
 }
 const checkText = (curve) => CHECK_DAYS.map((k) => `第 ${k} 天 ${pct(pAt(curve, k))}`).join("、");
-// 從 origin 的趨勢起算，實際第幾個交易日第一次換邊（沒有資料的日子跳過）；沒換是 null
-function firstSwitch(codes, up) {
-  const i = [...codes].findIndex((c) => c !== "-" && lightUp(c) !== up);
+// 從 origin 的趨勢起算，實際第幾個交易日第一次換邊（沒有資料的日子跳過）；沒換是 null。trend 是 lh.trend 的一串 U／D
+function firstSwitch(trend, up) {
+  const i = [...(trend ?? "")].findIndex((c) => c !== "-" && (c === "U") !== up);
   return i < 0 ? null : i;
+}
+// 趨勢換了幾次（U／D 一串，沒有資料的日子跳過）
+function trendTurns(trend) {
+  let prev = null;
+  let n = 0;
+  for (const c of trend ?? "") {
+    if (c === "-") continue;
+    if (prev && c !== prev) n += 1;
+    prev = c;
+  }
+  return n;
 }
 
 // 每檔線圖下方：過去 30 個交易日的實際燈號與當時的預測、接下來 30 個交易日（虛線的例子與換邊的機會）
@@ -2141,10 +2186,12 @@ function lightHistoryBlock(lh, id, x, c) {
   const known = codes.filter((v) => v !== "-");
   const follow = x?.light_from === "TAIEX";
   const fc = follow ? null : lh.forecast?.stocks?.[id];
+  const recons = follow ? (lh.watch_recon ?? lh.recon) : lh.recon;
+  const trend = lh.trend?.[id];
   const box = document.createElement("div");
   box.className = "lh-block";
   box.append(Object.assign(document.createElement("p"), {
-    className: "small lh-title", textContent: `燈號：過去 ${codes.length} 個交易日（已經發生的事）和接下來 30 個交易日`,
+    className: "small lh-title", textContent: `燈號：過去 ${codes.length} 個交易日每一天說的機會，和接下來 30 個交易日`,
   }));
   const legend = lightLegend(lh, !follow);
   if (!follow) legend.append(probLegendItem());
@@ -2153,7 +2200,7 @@ function lightHistoryBlock(lh, id, x, c) {
   box.append(Object.assign(document.createElement("p"), { className: "small lh-sub", textContent: `過去 ${codes.length} 個交易日（已經發生的事）` }));
   const past = document.createElement("div");
   past.className = "lh-rows";
-  lhRow(past, "實際燈號", lightStrip(seq, lh, true));
+  lhRow(past, "當天的燈號", lightStrip(seq, lh, true, recons));
   const origin = lh.forecast?.origin;
   if (fc?.curve) {
     const up0 = fc.trend > 0;
@@ -2163,26 +2210,26 @@ function lightHistoryBlock(lh, id, x, c) {
   }
   lhAxis(past, mdDate(lh.days[0]), mdDate(lh.days[lh.days.length - 1]));
   box.append(past);
-  const ch = lightChanges(seq, lh);
-  const turns = ch.filter((v) => lightUp(v.from) !== lightUp(v.to)).length;
+  const ch = lightChanges(seq, { ...lh, recon: recons });
+  const turns = trendTurns(trend);
   let text = ch.length
     ? `這 ${codes.length} 個交易日換燈 ${ch.length} 次：`
-      + ch.map((v) => `${mdDate(v.date)} ${LIGHT_NAME[v.from]}→${LIGHT_NAME[v.to]}${v.recon ? "（重算）" : ""}`).join("、")
-      + (turns ? `；其中上漲／下跌趨勢換了 ${turns} 次。` : "；上漲／下跌趨勢沒有換。")
+      + ch.map((v) => `${mdDate(v.date)} ${LIGHT_NAME[v.from]}→${LIGHT_NAME[v.to]}${v.recon ? "（重算）" : ""}`).join("、") + "。"
     : known.length ? `這 ${known.length} 個交易日都是${LIGHT_NAME[known[0]]}，沒有換燈。` : "還沒有燈號的記錄。";
+  if (!follow && trend) text += turns ? `上漲／下跌趨勢（已經發生的，不是燈號）換了 ${turns} 次。` : "上漲／下跌趨勢（已經發生的，不是燈號）沒有換。";
   if (follow) {
-    text += `${id} 跟著大盤燈號${x.light_k < 0 ? "反過來" : ""}，這裡畫的是大盤燈號的記錄：${mdDate(lh.logged_from)} 起才有每天的記錄，`
-      + "之前的沒有重算，所以是空白。ETF 沒有檢驗過換邊的機會，所以不畫預測和虛線的例子。";
+    text += `${id} 跟著大盤燈號${x.light_k < 0 ? "反過來" : ""}，這裡畫的是大盤每一天之後 5 天的機會換成的燈號：`
+      + `淡色是用那天以前的資料重新算的（${mdDate(lh.logged_from)} 起有每天的記錄）。ETF 沒有檢驗過換邊的機會，所以不畫預測和虛線的例子。`;
   } else {
     if (known.length < codes.length) text += `其中 ${codes.length - known.length} 天沒有資料（空白）。`;
-    if (lh.recon.some(Boolean)) {
-      text += `淡色是 ${mdDate(lh.logged_from)} 以前的日子：那時還沒有每天的記錄，用同樣的規則、只用當天已經知道的資料重算（${LH_CHECK}）。`;
+    if (recons.some(Boolean)) {
+      text += `淡色是 ${mdDate(lh.logged_from)} 以前的日子：那時還沒有新燈號的每天記錄，${LH_CHECK}。`;
     }
   }
   box.append(Object.assign(document.createElement("p"), { className: "small muted", textContent: text }));
   if (fc?.curve) {
     const up0 = fc.trend > 0;
-    const k = firstSwitch(codes, up0);
+    const k = firstSwitch(trend, up0);
     box.append(Object.assign(document.createElement("p"), {
       className: "small",
       textContent: `預測和實際對照：${mdDate(origin)} 那天${lh.forecast.recon ? "（重算：那時還沒有記錄，用同樣方法、只用當天已經知道的資料）" : ""}算，`
@@ -2198,7 +2245,7 @@ function lightHistoryBlock(lh, id, x, c) {
   }
   // 接下來：虛線的例子（使用者要求）與換邊的機會（預測）
   const curve = x?.prob?.turn_curve;
-  const own = follow ? [] : (c?.own ?? []).filter((o) => o.lights);
+  const own = follow ? [] : (c?.own ?? []).filter((o) => o.lights);  // 2026-12-08 起沒有 o.lights（虛線不再照趨勢上色）
   if (!curve && !own.length) return box;
   const up = (x?.state ?? 1) > 0;
   box.append(Object.assign(document.createElement("p"), { className: "small lh-sub", textContent: "接下來 30 個交易日（還沒發生）" }));
@@ -2254,7 +2301,7 @@ function lightHistoryCard(r) {
   const first = mdDate(lh.days[0]);
   const last = mdDate(lh.days[lh.days.length - 1]);
   box.append(Object.assign(document.createElement("summary"), {
-    textContent: `過去 ${lh.days.length} 個交易日的燈號，和當時的預測對照（${first}～${last}；已經發生的事）`,
+    textContent: `過去 ${lh.days.length} 個交易日每一天的燈號，和當時的預測對照（${first}～${last}）`,
   }));
   let built = false;
   const build = () => {
@@ -2263,15 +2310,15 @@ function lightHistoryCard(r) {
     const ch = new Map(rows.map((x) => [x.stock_id, lightChanges(seqOf(x), lh)]));
     const stocks = r.stocks.filter((x) => lh.stocks?.[x.stock_id]);
     const changed = stocks.filter((x) => ch.get(x.stock_id).length).length;
-    const turned = stocks.filter((x) => ch.get(x.stock_id).some((c) => lightUp(c.from) !== lightUp(c.to))).length;
+    const turned = stocks.filter((x) => trendTurns(lh.trend?.[x.stock_id])).length;
     box.append(Object.assign(document.createElement("p"), {
       className: "small",
-      textContent: `這 ${lh.days.length} 個交易日，${stocks.length} 檔裡有 ${changed} 檔換過燈，其中 ${turned} 檔的上漲／下跌趨勢換過。`,
+      textContent: `這 ${lh.days.length} 個交易日，${stocks.length} 檔裡有 ${changed} 檔換過燈；另外 ${turned} 檔的上漲／下跌趨勢（已經發生的，不是燈號）換過。`,
     }));
     // 預測和實際：30 個交易日前那天說的「30 天內換邊」的機會，和實際有沒有換
     const pairs = stocks.filter((x) => fcs[x.stock_id]?.curve).map((x) => {
       const f = fcs[x.stock_id];
-      return { p: pAt(f.curve, 30), hit: firstSwitch(seqOf(x), f.trend > 0) != null };
+      return { p: pAt(f.curve, 30), hit: firstSwitch(lh.trend?.[x.stock_id], f.trend > 0) != null };
     });
     if (pairs.length) {
       const grp = (ok) => {
@@ -2302,12 +2349,12 @@ function lightHistoryCard(r) {
     }
     box.append(lightLegend(lh), Object.assign(document.createElement("p"), {
       className: "muted small",
-      textContent: "每一格是一個交易日，由舊到新，最右邊是最新的一天；格子在上半部是上漲趨勢（深紅、淺紅），在下半部是下跌趨勢（深綠、淺綠）。"
+      textContent: "每一格是一個交易日，由舊到新，最右邊是最新的一天；每一格是那一天說的機會換成的燈號："
+        + "紅色系畫在上半部、綠色系畫在下半部、灰在中間。"
         + "在電腦上滑過一格會顯示日期和燈號；每檔換燈的日期、當時預測的每一天和接下來 30 天，寫在那一檔線圖的下方。"
         + (lh.recon.some(Boolean)
-          ? `淡色是 ${mdDate(lh.logged_from)} 以前的日子：那時還沒有每天的記錄，用同樣的規則、只用當天已經知道的資料重算（${LH_CHECK}）；`
-            + "虛線右邊是每天的記錄。" : "")
-        + "跟著大盤燈號的 ETF 畫的是大盤燈號的記錄，記錄開始以前是空白。這是已經發生的事，不是投資建議。",
+          ? `淡色是 ${mdDate(lh.logged_from)} 以前的日子：那時還沒有新燈號的每天記錄，${LH_CHECK}；虛線右邊是每天的記錄。` : "")
+        + "「換邊」說的是上漲／下跌趨勢（已經發生的），不是燈號。這不是投資建議。",
     }));
     const table = document.createElement("table");
     table.className = "stocks lh-table";
@@ -2323,9 +2370,9 @@ function lightHistoryCard(r) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
       td.className = "lh-cell";
-      td.append(lightStrip(seqOf(x), lh));
+      td.append(lightStrip(seqOf(x), lh, false, lh.watch?.[x.stock_id] && !lh.stocks?.[x.stock_id] ? (lh.watch_recon ?? lh.recon) : lh.recon));
       const f = fcs[x.stock_id];
-      const k = f?.curve ? firstSwitch(seqOf(x), f.trend > 0) : null;
+      const k = f?.curve ? firstSwitch(lh.trend?.[x.stock_id], f.trend > 0) : null;
       tr.append(cell(x.stock_id), cell(x.name), td, cell(String(ch.get(x.stock_id).length), "num lh-n"), cell(lightEl(x)),
         cell(f?.curve ? pct(pAt(f.curve, 30)) : "—", "num lh-p30"),
         cell(!f?.curve ? "—" : k == null ? "沒換" : `換了（${mdDate(lh.days[k])}）`, "lh-act"));
@@ -2573,7 +2620,7 @@ function stockWarrants(wt, id, x) {
       }));
       out.push(legs.length ? table(legs) : para("沒有符合條件的權證。", "small"));
     }
-    const trend = x?.state == null ? "" : x.state > 0 ? "上漲趨勢" : "下跌趨勢";
+    const side = LIGHT_SIDE[x?.light];
     const base = wt.directional.base_beat;
     const days = wt.directional.dash_days ?? 15;
     const inList = (wt.directional.top ?? []).find((c) => c.stock_id === id);
@@ -2586,7 +2633,8 @@ function stockWarrants(wt, id, x) {
       ? "這檔不在方向模型裡：權證的漲跌只照這檔平常的漲跌幅度推算，不猜會漲還是會跌"
       : `方向模型現在${e.side === "看多" ? "看好" : "不看好"}這檔（一個月跑贏大盤的機會 ${pct(e.side === "看多" ? e.p_dir : 1 - e.p_dir)}`
         + `${base == null ? "" : `，平常 ${pct(base)}`}；模型猜方向的能力很弱），權證的漲跌是照這個推算的`;
-    out.push(para(view + (trend ? `；燈號是${lightOf(x)}（${trend}），和燈號同方向的是${x.state > 0 ? "認購" : "認售"}` : "") + "。"
+    out.push(para(view + (side == null ? "" : side === 0 ? `；燈號是${lightOf(x)}（和平常差不多），方向型名單兩邊都不挑灰燈`
+      : `；燈號是${lightOf(x)}（${side > 0 ? "上漲" : "下跌"}的機會比平常高），和燈號同方向的是${side > 0 ? "認購" : "認售"}`) + "。"
       + `模型預估這檔一年的漲跌幅度約 ${pct(e.pred_vol)}：權證價格裡的漲跌幅度比它大，代表偏貴；認售通常比認購貴，可行機率通常比較低。`));
     out.push(para(`可行機率 = 一直這樣買、放 ${horizon} 個交易日後賣掉，長期會賺錢的機率（不押方向，只看權證本身貴不貴，只供參考；權證貴不貴不影響名單，你要求的）。單次賺錢的機會和平均報酬是做一次的結果。`
       + "價格裡的漲跌幅度 = 照權證現在的賣價反推，市場算進去的一年漲跌幅度；買進價是一單位權證的賣價（元；一張是 1,000 單位），成交是報價當天的張數。"
@@ -2729,36 +2777,27 @@ async function loadStockLights() {
   // 今天各燈號股數與過去的表現
   const sum = document.createElement("div");
   sum.className = "card";
-  sum.append(Object.assign(document.createElement("h2"), { textContent: "今天各燈號的股數，以及過去的表現（2021 年起，之後一個月和加權指數比）" }));
-  const each = lv["各燈號"] ?? {};
-  sum.append(simpleTable([["燈號"], ["今天幾檔", "num"], ["過去平均每月幾檔", "num"], ["之後一個月平均比大盤", "num"]],
-    ["綠燈", "黃燈", "紅燈", "藍燈"].map((k) => [[lightName(k)], [String(r.counts?.[k] ?? 0), "num"],
-      [each[k] ? each[k]["股數（每月平均）"].toFixed(0) : "—", "num"], [each[k] ? moreLess(each[k]["平均 20 日超額（月平均）"]) : "—", "num"]])));
-  const lines = [];
+  sum.append(Object.assign(document.createElement("h2"), { textContent: `今天各燈號的股數（${r.as_of}）` }));
+  sum.append(countsTable(r.counts), Object.assign(document.createElement("p"), { className: "muted small", textContent: countsNote(r) }));
+  // 12-07 以前的燈號（趨勢）在 2021 年起的表現：留著當參考，燈號已經不看趨勢
   if (lv["多頭比空頭"]) {
-    lines.push(`上漲／下跌趨勢：2021 年起，上漲趨勢（深紅＋淺紅）的股票之後一個月平均比下跌趨勢（深綠＋淺綠）${moreLess(lv["多頭比空頭"]["平均差"])}`
-      + `（可行機率 ${pct(lv["多頭比空頭"]["P(多頭較好)"])}）；但 2016–2020 年沒有明顯差距，所以這個差距不一定每段時期都有。`);
+    sum.append(Object.assign(document.createElement("p"), {
+      className: "muted small",
+      textContent: `參考（12-07 以前的燈號是看趨勢）：2021 年起，上漲趨勢的股票之後一個月平均比下跌趨勢${moreLess(lv["多頭比空頭"]["平均差"])}`
+        + `（可行機率 ${pct(lv["多頭比空頭"]["P(多頭較好)"])}）；2016–2020 年沒有明顯差距。趨勢是已經發生的事，2026-12-08 起燈號不看它。`,
+    }));
   }
-  if (lv["黃燈比綠燈"]) {
-    lines.push(`淺紅的「快轉跌」提醒${lv["黃燈轉空提醒成立"] ? "有用" : "沒有用"}：淺紅之後一個月比深紅${moreLess(lv["黃燈比綠燈"]["平均差"])}`
-      + `（淺紅比較差的機率 ${pct(lv["黃燈比綠燈"]["P(黃燈較差)"])}）${lv["黃燈轉空提醒成立"] ? "。" : "——接近高點的強勢股，之後通常還是比較強。"}`);
-  }
-  if (lv["藍燈比紅燈"]) {
-    lines.push(`淺綠的「快反彈」提醒${lv["藍燈轉多提醒成立"] ? "有用" : "沒有用"}：淺綠之後一個月比深綠${moreLess(lv["藍燈比紅燈"]["平均差"])}`
-      + `（淺綠比較好的機率 ${pct(lv["藍燈比紅燈"]["P(藍燈較好)"])}）${lv["藍燈轉多提醒成立"] ? "。" : "——接近低點的弱勢股，之後通常還是比較弱。"}`);
-  }
-  for (const t of lines) sum.append(Object.assign(document.createElement("p"), { className: "muted small", textContent: t }));
   cards.push(sum);
   // 一週內可能確認轉向的股票（使用者 2026-12-03 要求從一個月改成一週；docs/preregistration/turn_week.md）
   const near = nearTurn(r.stocks);
   cards.push(summaryCard(`一週內可能確認轉向的股票（機會 ${pct(TURN_P)} 以上：可能${dirCount(near.map((v) => v.x.position))}）`, [
     near.length
-      ? simpleTable([["代號"], ["名稱"], ["接下來：可能的轉向"], ["接下來一週：轉折（確認轉向）", "num"], ["接下來一個月：轉折（確認轉向）", "num"], ["接下來一個月：上漲（比現在高）", "num"], ["接下來一個月：下跌（比現在低）", "num"], ["接下來一個月：跑贏大盤", "num"], ["現在：趨勢（燈號）"],
+      ? simpleTable([["代號"], ["名稱"], ["接下來：可能的轉向"], ["接下來一週：轉折（確認轉向）", "num"], ["接下來一個月：轉折（確認轉向）", "num"], ["接下來一個月：上漲（比現在高）", "num"], ["接下來一個月：下跌（比現在低）", "num"], ["接下來一個月：跑贏大盤", "num"], ["接下來：燈號（和平常比）"],
         ["現在：價格"], ["現在：要到多少才確認"], ["現在：還差", "num"]],
         near.map(({ x, gap }) => [[x.stock_id], [x.name], [comingDir(x.position)], [probCell(x.prob.turn5, x.prob.turn5_label), "num"],
           [probCell(x.prob.turn, x.prob.turn_label), "num"], [upCell(x), "num"], [downCell(x), "num"],
           [probCell(x.prob.beat), "num"],
-          [lightEl(x, `（${x.state > 0 ? "上漲趨勢" : "下跌趨勢"}）`)], [priceFmt(x.position.latest)], [nearTarget(x.position)], [pct(gap, 1), "num"]]))
+          [lightEl(x)], [priceFmt(x.position.latest)], [nearTarget(x.position)], [pct(gap, 1), "num"]]))
       : Object.assign(document.createElement("p"), {
         className: "muted",
         textContent: `今天沒有股票一週內確認轉向的機會達到 ${pct(TURN_P)}（2021 年起平均每天約 2 檔，很多天是 0 檔）。每檔一週、一個月的機會在下面的表裡。`,
@@ -2769,11 +2808,11 @@ async function loadStockLights() {
   const position = (x) => (x.position ? swingSentence({
     fromHigh: x.position.from_high, pivotDate: x.position.pivot_date, pivotPrice: x.position.pivot_price,
     extDate: x.position.ext_date, extPrice: x.position.ext_price, latest: x.position.latest, confirm: x.position.confirm,
+    retDate: x.position.ret_date, retPrice: x.position.ret_price, retDays: x.position.ret_days,
   }, r.as_of) : "—");
-  const trend = (x) => (x.state > 0 ? "上漲趨勢" : "下跌趨勢");
   cards.push(summaryCard("每檔股票：上漲、下跌、轉折的機會與現在的位置", [
-    simpleTable([["代號"], ["名稱"], ["現在：趨勢（燈號）"], ["接下來一個月：轉折（確認轉向）"], ["接下來一週：轉折（確認轉向）", "num"], ["接下來一個月：上漲（比現在高）", "num"], ["接下來一個月：下跌（比現在低）", "num"], ["接下來一個月：跑贏大盤", "num"], ["現在：位置與確認價位"]],
-      r.stocks.map((x) => [[x.stock_id], [x.name], [lightEl(x, `（${trend(x)}）`)], [turnCell(x)], [turn5Cell(x), "num"], [upCell(x), "num"], [downCell(x), "num"], [probCell(x.prob?.beat), "num"],
+    simpleTable([["代號"], ["名稱"], ["接下來：燈號（和平常比）"], ["接下來一個月：轉折（確認轉向）"], ["接下來一週：轉折（確認轉向）", "num"], ["接下來一個月：上漲（比現在高）", "num"], ["接下來一個月：下跌（比現在低）", "num"], ["接下來一個月：跑贏大盤", "num"], ["現在：位置與確認價位"]],
+      r.stocks.map((x) => [[x.stock_id], [x.name], [lightEl(x)], [turnCell(x)], [turn5Cell(x), "num"], [upCell(x), "num"], [downCell(x), "num"], [probCell(x.prob?.beat), "num"],
         [position(x)]])),
     Object.assign(document.createElement("p"), {
       className: "muted small",

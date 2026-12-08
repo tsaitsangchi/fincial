@@ -41,25 +41,19 @@ const REFERENCE: &str = "僅供參考";
 /// 一週內確認轉向的名單：機會 50% 以上（和「今日重點」相同）
 const TURN_P: f64 = 0.5;
 const ADVICE_NOTE: &str = "這是系統數字的整理，不是個人化的投資建議；要不要買賣、買多少，請自己決定。";
-const LIGHT_MEANING: &[(&str, &str)] = &[
-    ("綠燈", "接下來一個月沒有大跌警訊；現在這一波是上漲（已經發生的，不是預測）"),
-    ("黃燈", "接下來一個月要小心大跌，機會比平常高很多；現在這一波還算上漲（已經發生的，不是預測）"),
-    ("紅燈", "接下來一個月沒有大漲訊號；現在這一波是下跌（已經發生的，不是預測）"),
-    ("藍燈", "接下來一個月可能大漲，機會比平常高很多；現在這一波還算下跌（已經發生的，不是預測）"),
-];
-/// 個股的燈號：黃燈、藍燈是「可能已經接近這一波的高點／低點」（快轉向的提醒，沒有通過歷史驗證），
-/// 和大盤的一個月大跌、大漲警訊不同（使用者 2026-12-07 要求先講接下來、再講現在這一波）
-const STOCK_LIGHT_MEANING: &[(&str, &str)] = &[
-    ("綠燈", "沒有快轉跌的提醒；現在這一波是上漲（已經發生的，不是預測）"),
-    ("黃燈", "可能已經接近這一波的高點，要小心轉跌（這個提醒沒有通過歷史驗證）；現在這一波還算上漲（已經發生的，不是預測）"),
-    ("紅燈", "沒有快轉漲的提醒；現在這一波是下跌（已經發生的，不是預測）"),
-    ("藍燈", "可能已經接近這一波的低點，可能轉漲（這個提醒沒有通過歷史驗證）；現在這一波還算下跌（已經發生的，不是預測）"),
-];
-/// 燈號畫面上的名稱（2026-12-07 起，和頁面相同；使用者要求和虛線同色、燈號要看得出方向）：資料裡的名稱不變，
-/// 紅色系＝上漲趨勢、綠色系＝下跌趨勢，深色＝力量還強、淺色＝轉弱。舊名稱照樣聽得懂（[`light_words`]），回答時說一聲。
-const LIGHT_SHOW: &[(&str, &str)] = &[("綠燈", "深紅"), ("黃燈", "淺紅"), ("紅燈", "深綠"), ("藍燈", "淺綠")];
-/// 問題裡也聽得懂的說法：(資料裡的名稱, 說法)
-const LIGHT_ALIAS: &[(&str, &str)] = &[("黃燈", "淡紅"), ("藍燈", "淡綠")];
+/// 燈號（2026-12-08 起只說接下來的機會；使用者要求「燈號不要表示過去的狀況，要說明未來發生的可能機率」，
+/// docs/preregistration/future_lights.md）：七種，由紅到綠，資料裡就是畫面上的名稱（和頁面的 LIGHTS 相同）。
+/// 紅色系＝上漲的機會比平常高、綠色系＝下跌的機會比平常高、灰＝差不多，深淺是差多少。大盤看之後 5 個交易日漲、跌超過 2% 的機會；
+/// 個股看一個月（20 個交易日）後比現在高的機會；跟著大盤的 ETF 照大盤燈號（00632R 反過來）。
+const LIGHTS: &[&str] = &["深紅", "紅", "淺紅", "灰", "淺綠", "綠", "深綠"];
+/// 和平常差多少（和頁面的 LIGHT_DEGREE 相同）
+const LIGHT_DEGREE: &[(&str, &str)] = &[("深紅", "高很多"), ("紅", "高不少"), ("淺紅", "高一些"), ("淺綠", "高一些"), ("綠", "高不少"), ("深綠", "高很多")];
+const CHANCE_NOTE: &str = "這是機會，不是買賣建議";
+/// 問題裡聽得懂的燈號說法；「紅燈」「紅、綠燈」「灰燈」另外看「燈」字前面的字（[`light_words`]）。
+/// 不收「灰色」（「灰色範圍」是比較圖的風險範圍）
+const LIGHT_WORDS: &[(&str, &str)] = &[("深紅", "深紅"), ("淺紅", "淺紅"), ("淡紅", "淺紅"), ("深綠", "深綠"), ("淺綠", "淺綠"), ("淡綠", "淺綠"), ("灰的", "灰")];
+/// 2026-12-07 以前的燈號（說的是過去的趨勢，已經不用了）；問「紅燈」「綠燈」當成現在的「紅」「綠」
+const OLD_LIGHTS: &[&str] = &["綠燈", "黃燈", "紅燈", "藍燈"];
 
 // ---------------------------------------------------------------- 知識（brain.json）
 
@@ -652,7 +646,7 @@ impl Brain {
                 r.sections.insert(0, Section::new("").line(format!("這題的{parts}我還不會一起用，下面的回答沒有照{it}挑。這個問法會記下來，之後拿來加新的問法。")));
             }
         }
-        // 用舊名稱（紅燈）問的：先說現在叫什麼（名詞解釋自己會說）
+        // 用以前的燈號（紅燈、黃燈）問的：先說一聲（名詞解釋自己會說）
         let old = light_words(&q).1;
         if !old.is_empty() && r.kind != "glossary" {
             r.sections.insert(0, Section::new("").line(old_name_note(&old)));
@@ -726,14 +720,9 @@ impl Brain {
                 None => self.chance_rank(up, q),
             };
         }
-        // 「深綠的股票有哪些」：那幾種燈的股票，照一個月後的機會排（深綠、淺綠看下跌，深紅、淺紅看上漲）
-        if !warrant
-            && is_listish(q)
-            && !has_any(q, TURN_WORDS)
-            && !has_any(q, &list_words)
-            && let Some(side) = light_side(&lights_of(q))
-        {
-            return self.chance_rank(side == "看多", q);
+        // 「深綠的股票有哪些」：那幾種燈的股票，照一個月後的機會排（綠色系看下跌，紅色系和灰看上漲）
+        if !warrant && is_listish(q) && !has_any(q, TURN_WORDS) && !has_any(q, &list_words) && !lights_of(q).is_empty() {
+            return self.chance_rank(light_side(&lights_of(q)) != Some("看空"), q);
         }
         if warrant {
             return self.warrants(q);
@@ -826,7 +815,8 @@ impl Brain {
             None => "轉向",
         };
         let as_of = self.st["as_of"].as_str().unwrap_or("");
-        let mut next = Section::new(format!("接下來（{as_of} 收盤後的資料）"));
+        // 燈號只說接下來的機會（2026-12-08 起），放在「接下來」這一段
+        let mut next = Section::new(format!("接下來（{as_of} 收盤後的資料）")).line(format!("燈號：{}。", light_line(x)));
         if let Some(up) = num(&p["up"]) {
             let c = label(&p["up_label"], VERIFIED);
             next = next.fact("一個月（20 個交易日）後上漲的機會", pct(up), c).fact("一個月後下跌的機會", pct(1.0 - up), c);
@@ -863,7 +853,9 @@ impl Brain {
         }
 
         let mut now = Section::new("現在");
-        now = now.line(format!("燈號：{}。", light_line(x)));
+        if let Some(path) = path_line(pos, as_of) {
+            now = now.line(path);
+        }
         if let (Some(fh), Some(latest), Some(confirm)) = (from_high, num(&pos["latest"]), num(&pos["confirm"])) {
             let gap = (confirm / latest - 1.0).abs();
             now = now.line(format!(
@@ -876,13 +868,11 @@ impl Brain {
                 pct1(gap)
             ));
         }
+        // 跟著大盤（或標的）的 ETF：現在的趨勢和確認價位也跟著它；燈號的說法在「接下來」那一段
         if let Some(src) = x["light_from"].as_str() {
-            let inverse = x["light_k"].as_i64() == Some(-1);
-            now = now.line(if src == "TAIEX" {
-                format!("這檔 ETF 的燈號跟著大盤燈號{}。", if inverse { "反過來（大盤是上漲趨勢時，它算下跌趨勢）" } else { "" })
-            } else {
-                format!("這檔 ETF 的燈號跟著 {src}{}。", if inverse { "（反過來）" } else { "" })
-            });
+            let inverse = src != "TAIEX" || x["light_k"].as_i64().is_some_and(|k| k < 0);
+            let whom = if src == "TAIEX" { "大盤" } else { src };
+            now = now.line(format!("這檔 ETF 現在的趨勢和確認價位跟著{whom}{}。", if inverse { "（反過來）" } else { "" }));
         }
 
         let mut scen = Section::new("接下來 30 個交易日的四種走勢");
@@ -962,14 +952,18 @@ impl Brain {
         r
     }
 
-    /// 不在操作建議（權證）名單的原因：燈號那一邊沒有符合條件的權證、最好的權證可行機率不到 50%，或虛線排不進名單
+    /// 不在操作建議（權證）名單的原因：燈號那一邊沒有符合條件的權證，或虛線排不進名單；灰的兩邊都不挑
     fn why_not_listed(&self, id: &str, light: &str) -> String {
         let d = &self.wt["directional"];
         let Some(side) = light_side(&[light]) else {
-            return "不在今天的操作建議（權證）名單。".into();
+            return if light == "灰" {
+                "不在今天的操作建議（權證）名單：燈號是灰（上漲的機會和平常差不多），做多、做空都不挑。".into()
+            } else {
+                "不在今天的操作建議（權證）名單。".into()
+            };
         };
         let (who, kind, dash) = if side == "看多" { ("看好", "認購", "上漲虛線") } else { ("不看好", "認售", "下跌虛線") };
-        let base = format!("不在今天的操作建議（權證）名單：{}算{who}（買{kind}）那一邊", show(light));
+        let base = format!("不在今天的操作建議（權證）名單：{light}算{who}（買{kind}）那一邊");
         // 權證貴不貴不影響名單（使用者 2026-12-07 要求「不考慮權證偏貴，只要方向對就是好的」）
         let best = d["each"][id][if side == "看多" { "calls" } else { "puts" }].as_array().and_then(|a| a.first()).and_then(|w| num(&w["feasibility"]));
         match best {
@@ -1084,13 +1078,12 @@ impl Brain {
         if !t.is_object() {
             return BrainReply::new("market", "還沒有大盤燈號的資料（每晚的每日更新會產生）。");
         }
-        let light = t["light"].as_str().unwrap_or("—");
         const DN: &str = "轉空預警（20 日內跌 ≥ 8%）";
         const UP: &str = "轉多預警（20 日內漲 ≥ 8%）";
         let verified = |k: &str| t["warnings"][k]["通過"].as_bool() == Some(true);
-        // 先講接下來一個月；燈號放在後面的段落（也是先講接下來、再講現在這一波），和頁面的大盤燈號卡相同
+        // 先講接下來一個月；燈號（之後 5 個交易日的機會和平常比）放在後面的段落，和頁面的大盤燈號卡相同
         let ahead = month_ahead(t);
-        let headline = if ahead.is_empty() { format!("大盤：{}，{}。", show(light), light_meaning(light)) } else { format!("大盤：{ahead}") };
+        let headline = if ahead.is_empty() { format!("大盤：{}。", market_light_line(t, &self.n5)) } else { format!("大盤：{ahead}") };
         let chance = |k: &str| match (num(&t["today"][k]), num(&t["bases"][k])) {
             (Some(v), Some(b)) => format!("{}（平常 {}）", pct(v), pct(b)),
             (Some(v), None) => pct(v),
@@ -1143,31 +1136,23 @@ impl Brain {
                 thousands(d20.round() as i64)
             ));
         }
-        // 燈號說的是現在的趨勢（不是預測）；0050、00631L、00632R 的燈號跟著它
-        let lp = &t["light_position"];
-        let mut now = Section::new("燈號").line(format!("{}：{}。", show(light), light_meaning(light)));
-        if let (Some(confirm), Some(latest)) = (num(&lp["confirm"]), num(&lp["latest"])) {
-            let up = lp["from_high"].as_bool() == Some(true);
-            let gap = (confirm / latest - 1.0).abs();
-            let turn = num(&lp["turn"]).map(|p| format!("；一個月內碰到的機會約 {}（僅供參考：沒有驗證過）", pct(p))).unwrap_or_default();
-            now = now.line(format!(
-                "加權指數要{}到 {}（還差 {}），燈號才會轉成{}{turn}。",
-                if up { "漲" } else { "跌" },
-                thousands(confirm.round() as i64),
-                if gap < 0.01 { pct1(gap) } else { pct(gap) },
-                if up { "上漲趨勢（深紅或淺紅）" } else { "下跌趨勢（深綠或淺綠）" }
-            ));
+        // 燈號（2026-12-08 起只說接下來的機會，和頁面的 marketLight 相同）；0050、00631L 的燈號跟著它，00632R 反過來
+        let light = Section::new("燈號")
+            .line(format!("{}。", market_light_line(t, &self.n5)))
+            .line("紅色系是漲的機會比平常多出的比跌的多，綠色系相反，灰是差不多；深淺是差多少。")
+            .line(format!("{CHANCE_NOTE}：照燈號加減碼的做法檢驗過，沒有比一直持有 0050 好。"))
+            .line("0050、00631L 的燈號跟著它，00632R 反過來。");
+        // 現在的位置（和頁面相同，20% 的大波段）：已經發生的，不是預測；燈號不看它
+        let mut pos = Section::new("現在的位置（已經發生的，不是預測）");
+        if let Some(line) = swing_line(t) {
+            pos = pos.line(line).line("燈號不看現在的走勢（2026-12-08 起）。");
         }
-        let split = split_note(light, &self.st["breadth"]);
-        if !split.is_empty() {
-            now = now.line(split);
-        }
-        now = now.line("0050、00631L 的燈號跟著它，00632R 反過來。");
         BrainReply::new("market", headline)
             .section(month)
             .section(two)
             .section(dir)
-            .section(now)
+            .section(light)
+            .section(pos)
             .section(normal)
             .suggest(&["大跌是什麼意思", "做多名單", "一週內可能轉向的股票", "系統準不準"])
     }
@@ -1183,7 +1168,7 @@ impl Brain {
         };
         let lights = lights_of(q);
         let lt = show_all(&lights);
-        // 沒說哪一邊：照問到的燈號（深綠、淺綠在不看好那一邊）或漲跌（「下跌的權證」）
+        // 沒說哪一邊：照問到的燈號（綠色系在不看好那一邊）或漲跌（「下跌的權證」）
         let side = side.or_else(|| light_side(&lights)).or_else(|| trend_of(q).map(|up| if up { "看多" } else { "看空" }));
         let days = d["dash_days"].as_i64().unwrap_or(15);
         let hold = self.wt["horizon"].as_i64().unwrap_or(15);
@@ -1222,21 +1207,46 @@ impl Brain {
                     REFERENCE,
                 );
             }
+            let fam = if s == "看多" { 1 } else { -1 };
             if !lights.is_empty() {
-                let other_side = light_side(&lights).is_some_and(|ls| ls != s);
-                sec = sec.line(if other_side && rows.is_empty() {
-                    format!("這份名單只有{}的股票，沒有{lt}的。", if s == "看多" { "深紅、淺紅" } else { "深綠、淺綠" })
+                // 名單只有那一色系的股票（灰的兩邊都不挑）：問的燈號都不是這一色系時直接說
+                sec = sec.line(if rows.is_empty() && lights.iter().all(|l| family(l) != Some(fam)) {
+                    format!("這份名單只有{}的股票，沒有{lt}的。", if s == "看多" { "紅色系（深紅、紅、淺紅）" } else { "綠色系（淺綠、綠、深綠）" })
                 } else {
                     format!("名單共 {} 檔，{lt}的有 {} 檔。", all.len(), rows.len())
                 });
             }
             // 不到 10 檔只會是有符合條件權證的股票不夠（權證貴不貴不影響，2026-12-07 起）
-            let trend = match (d["light_rule"].as_bool().unwrap_or(true), s == "看多") {
+            let rule = d["light_rule"].as_bool().unwrap_or(true);
+            let trend = match (rule, s == "看多") {
                 (false, _) => "",
-                (true, true) => "上漲趨勢（深紅、淺紅）的",
-                (true, false) => "下跌趨勢（深綠、淺綠）的",
+                (true, true) => "紅色系燈號（上漲的機會比平常高）的",
+                (true, false) => "綠色系燈號（下跌的機會比平常高）的",
             };
-            if all.is_empty() {
+            // 2026-12-08 起個股的燈號看一個月後比現在高的機會（最低約 52%、平常約 54%），幾乎不會是綠色系，不看好那邊常常是空的；
+            // 自選清單跟著大盤燈號的 ETF（00632R 反過來）可能是綠色系，另外說
+            let lit = |key: &str| -> Vec<String> {
+                self.st[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|x| x["light"].as_str().and_then(family) == Some(fam))
+                    .map(|x| format!("{} {}", x["stock_id"].as_str().unwrap_or(""), x["name"].as_str().unwrap_or("")))
+                    .collect()
+            };
+            let (stocks_lit, watch_lit) = (lit("stocks"), lit("watch"));
+            let (color, than) = if s == "看多" { ("紅色系燈號", "高") } else { ("綠色系燈號", "低") };
+            if all.is_empty() && rule && stocks_lit.is_empty() {
+                sec = sec.line(if watch_lit.is_empty() {
+                    format!("今天沒有：沒有一檔股票是{color}（一個月後上漲的機會都沒有比平常{than}）。")
+                } else {
+                    format!(
+                        "今天沒有：個股沒有一檔是{color}（一個月後上漲的機會都沒有比平常{than}）；{color}只有自選清單的 {}（跟著大盤燈號），沒有符合條件的{}權證。",
+                        watch_lit.join("、"),
+                        kind(s)
+                    )
+                });
+            } else if all.is_empty() {
                 sec = sec.line(format!("今天沒有：{trend}股票都沒有符合條件的{}權證。", kind(s)));
             } else {
                 if rows.len() > limit {
@@ -1294,7 +1304,7 @@ impl Brain {
             .section(
                 Section::new("怎麼挑的")
                     .line(format!(
-                        "上漲趨勢（深紅、淺紅）的股票裡，上漲虛線第 {days} 天漲最多的；下跌趨勢（深綠、淺綠）的股票裡，下跌虛線第 {days} 天跌最多的；各最多 10 檔。"
+                        "紅色系燈號（上漲的機會比平常高）的股票裡，上漲虛線第 {days} 天漲最多的；綠色系燈號（下跌的機會比平常高）的股票裡，下跌虛線第 {days} 天跌最多的；各最多 10 檔，灰的兩邊都不挑。"
                     ))
                     .line("每檔列那一邊可行機率最高的權證；權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）。")
                     .line(
@@ -1577,7 +1587,7 @@ impl Brain {
     /// 排行附上權證時的說明：權證怎麼挑、沒有權證的原因、照名單的規則今天有哪幾檔
     fn warrant_lines(&self, how: Section, up: bool, no_warrant: bool) -> Section {
         let d = &self.wt["directional"];
-        let (side, list, trend) = if up { ("看多", "做多名單", "深紅、淺紅") } else { ("看空", "做空名單", "深綠、淺綠") };
+        let (side, list, trend) = if up { ("看多", "做多名單", "紅色系燈號") } else { ("看空", "做空名單", "綠色系燈號") };
         let mut how = how.line(format!(
             "權證是每檔可行機率最高的一檔（和{list}同樣的挑法）；可行機率只看權證本身貴不貴，不押方向，只供參考，不影響{list}（你要求的：只看方向）。"
         ));
@@ -1863,10 +1873,10 @@ impl Brain {
                     .line("大盤：「大盤現在怎樣」「會大跌嗎」")
                     .line("名單：「做多名單」「做空名單」「一週內可能轉向的股票」")
                     .line("權證：「認售權證前 10 名」「認購權證」「權證組合」")
-                    .line("排行：「15 天下跌前 10 名」「30 天上漲前 5 名」「下跌機會最高的股票」；可以加燈號、權證，例如「深綠 15 天下跌前 10 名的權證」")
+                    .line("排行：「15 天下跌前 10 名」「30 天上漲前 5 名」「下跌機會最高的股票」；可以加燈號、權證，例如「紅色系 15 天上漲前 10 名的權證」")
                     .line("系統：「系統準不準」「系統健康嗎」「你學了什麼」")
                     .line("方法：「技術指標有用嗎」「Graham 有用嗎」（查實驗紀錄）")
-                    .line("名詞：「淺紅是什麼意思」「轉折燈是什麼意思」「可行機率是什麼」"),
+                    .line("名詞：「燈號是什麼意思」「轉折燈是什麼意思」「可行機率是什麼」"),
             )
             .section(
                 Section::new("不會做的")
@@ -1893,26 +1903,46 @@ impl Brain {
 // ---------------------------------------------------------------- 名詞解釋
 
 const GLOSSARY: &[(&[&str], &str, &str)] = &[
-    // 燈號：新名稱（2026-12-07 起和虛線同色）在前；「深綠燈」比舊名稱「綠燈」長，所以會對到深綠
+    // 燈號（2026-12-08 起只說接下來的機會）：比對最長的詞，「深綠燈」對到深綠、不會對到「綠燈」
     (
-        &["深紅燈", "深紅", "綠燈"],
-        "深紅（舊名綠燈）",
-        "大盤：接下來一個月沒有大跌警訊；個股：沒有快轉跌的提醒。現在這一波是上漲（已經發生的，不是預測）。紅色系是上漲趨勢（虛線也照這個顏色畫），深色是力量還強。",
+        &["深紅燈", "深紅"],
+        "深紅",
+        "上漲的機會比平常高很多（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。",
     ),
     (
-        &["淺紅燈", "淺紅", "淡紅", "黃燈"],
-        "淺紅（舊名黃燈）",
-        "大盤：接下來一個月要小心大跌，機會比平常高很多（有歷史驗證）；個股：可能已經接近這一波的高點，要小心轉跌（沒有通過歷史驗證）。現在這一波還算上漲（已經發生的，不是預測），淺色是上漲轉弱。",
+        &["紅燈"],
+        "紅",
+        "上漲的機會比平常高不少（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。2026-12-07 以前的「紅燈」說的是下跌趨勢，已經不用了。",
     ),
     (
-        &["深綠燈", "深綠", "紅燈"],
-        "深綠（舊名紅燈）",
-        "大盤：接下來一個月沒有大漲訊號；個股：沒有快轉漲的提醒。現在這一波是下跌（已經發生的，不是預測）。綠色系是下跌趨勢（虛線也照這個顏色畫），深色是力量還強。",
+        &["淺紅燈", "淺紅", "淡紅"],
+        "淺紅",
+        "上漲的機會比平常高一些（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。",
     ),
     (
-        &["淺綠燈", "淺綠", "淡綠", "藍燈"],
-        "淺綠（舊名藍燈）",
-        "大盤：接下來一個月可能大漲，機會比平常高很多（有歷史驗證）；個股：可能已經接近這一波的低點，可能轉漲（沒有通過歷史驗證）。現在這一波還算下跌（已經發生的，不是預測），淺色是下跌轉弱。",
+        &["灰燈", "灰"],
+        "灰",
+        "漲跌的機會和平常差不多，方向沒有把握（大盤看之後 5 個交易日，個股看一個月後）。灰的股票，做多、做空名單都不挑。",
+    ),
+    (
+        &["淺綠燈", "淺綠", "淡綠"],
+        "淺綠",
+        "下跌的機會比平常高一些（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。",
+    ),
+    (
+        &["綠燈"],
+        "綠",
+        "下跌的機會比平常高不少（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。2026-12-07 以前的「綠燈」說的是上漲趨勢，已經不用了。",
+    ),
+    (
+        &["深綠燈", "深綠"],
+        "深綠",
+        "下跌的機會比平常高很多（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。",
+    ),
+    (
+        &["黃燈", "藍燈", "舊燈號", "舊的燈號", "以前的燈號"],
+        "以前的燈號（已經不用了）",
+        "2026-12-07 以前的燈號說的是過去的趨勢：綠燈是上漲趨勢、紅燈是下跌趨勢、黃燈是上漲趨勢但一個月內要小心大跌、藍燈是下跌趨勢但一個月內可能大漲；12-07 那天改叫深紅、淺紅、深綠、淺綠。2026-12-08 起燈號只說接下來的機會（和平常比），不說過去的走勢；問「紅燈」「綠燈」會當成現在的「紅」「綠」。",
     ),
     (
         &["轉折燈", "半紅半綠", "由上轉下", "由下轉上"],
@@ -1922,7 +1952,7 @@ const GLOSSARY: &[(&[&str], &str, &str)] = &[
     (
         &["燈號", "紅色系", "綠色系"],
         "燈號",
-        "先看接下來：淺紅要小心大跌、淺綠可能大漲（大盤是一個月內的機會比平常高很多；個股是可能已經接近這一波的高點或低點）；個股半紅半綠加箭頭的是轉折燈，一週內確認轉向的機會 50% 以上（有歷史驗證）。再看現在這一波：顏色和虛線一樣，紅色系（深紅、淺紅）是上漲趨勢、綠色系（深綠、淺綠）是下跌趨勢，深色力量還強、淺色轉弱，說的是已經發生的，不是預測。舊名稱：綠燈＝深紅、黃燈＝淺紅、紅燈＝深綠、藍燈＝淺綠。",
+        "燈號只說接下來的機會和平常比，不說過去的走勢（2026-12-08 起）：紅色系（深紅、紅、淺紅）是上漲的機會比平常高，綠色系（淺綠、綠、深綠）是下跌的機會比平常高，灰是差不多；深淺是差多少。大盤看之後 5 個交易日漲、跌超過 2% 的機會：漲的機會比平常多出的、減掉跌的機會比平常多出的，25 個百分點以上深紅、15 以上紅、5 以上淺紅，正負 5 以內灰，綠色系反過來。個股看一個月（20 個交易日）後比現在高的機會：比平常（約 54%）高 12.5 個百分點以上深紅、7.5 以上紅、2.5 以上淺紅，正負 2.5 以內灰；這個機會最低約 52%，所以個股幾乎不會出現綠色系。都有歷史驗證；這是機會，不是買賣建議。個股半紅半綠加箭頭的是轉折燈。2026-12-07 以前的燈號（綠燈、黃燈、紅燈、藍燈）說的是過去的趨勢，已經不用了。",
     ),
     (
         &["轉空預警", "轉多預警", "大跌", "大漲"],
@@ -1948,7 +1978,7 @@ const GLOSSARY: &[(&[&str], &str, &str)] = &[
     (
         &["上漲虛線", "下跌虛線", "虛線"],
         "虛線（上漲虛線、下跌虛線）",
-        "比較圖上的兩條虛線：上漲虛線是這檔股票自己過去最像現在、之後漲的那一段，下跌虛線是之後跌的那一段，換算成從現在的價格出發。2026-12-07 起照燈號上色：股價照這條線走的話，紅色那幾天是上漲趨勢、綠色那幾天是下跌趨勢，換邊的那天畫轉折燈加箭頭（以前叫紅色、綠色虛線）。只是例子，不是預測，用來挑做多、做空名單；檢驗過照虛線排猜不出之後的漲跌。",
+        "比較圖上的兩條虛線：上漲虛線是這檔股票自己過去最像現在、之後漲的那一段，下跌虛線是之後跌的那一段，換算成從現在的價格出發。上漲虛線畫紅色、下跌虛線畫綠色（12-07 那天曾照每天的趨勢換色，2026-12-08 起不換了）。只是例子，不是預測，用來挑做多、做空名單；檢驗過照虛線排猜不出之後的漲跌。",
     ),
     (
         &["灰色範圍"],
@@ -2024,8 +2054,11 @@ const TURN_WORDS: &[&str] = &["轉折", "轉向", "轉多", "轉空", "反轉", 
 /// 個股回答的四段（接下來、現在、四種走勢、名單）各自的關鍵字：問題提到哪段就只回哪段。
 /// 「走勢」「現在」太籠統（「它現在怎樣」是問全部），不算。
 const STOCK_FOCUS: [&[&str]; 4] = [
-    &["機會", "機率", "會漲", "會跌", "漲嗎", "跌嗎", "上漲", "下跌", "跑贏", "排名", "轉向", "轉折", "反彈", "轉多", "轉空"],
-    &["燈號", "燈", "趨勢", "確認價", "差多少", "深紅", "淺紅", "深綠", "淺綠"],
+    &[
+        "機會", "機率", "會漲", "會跌", "漲嗎", "跌嗎", "上漲", "下跌", "跑贏", "排名", "轉向", "轉折", "反彈", "轉多", "轉空", "燈號", "燈", "深紅", "淺紅",
+        "深綠", "淺綠", "紅色系", "綠色系",
+    ],
+    &["趨勢", "確認價", "差多少", "位置"],
     &["四種走勢", "情境", "一路漲", "一路跌", "先漲後跌", "先跌後漲"],
     &["名單", "權證", "操作建議", "做多", "做空", "認購", "認售", "賣權", "買權"],
 ];
@@ -2042,13 +2075,11 @@ const SLOT_WARRANT: &str = "權證";
 const SLOT_DAYS: &str = "天數";
 /// 要檢查條件有沒有用上的回答（其他種類是問一檔股票、大盤或名詞，問題裡的燈號就是在問它）
 const CHECKED_KINDS: &[&str] = &["rank", "list", "turn"];
-/// 個股燈號頁的四種燈
-const LIGHTS: &[&str] = &["紅燈", "藍燈", "綠燈", "黃燈"];
 /// 不懂的問題用來找「你可能想問」的例句
 const EXAMPLES: &[&str] = &[
     "台積電怎麼樣", "大盤現在怎樣", "會大跌嗎", "做多名單", "做空名單", "認售權證前 10 名", "認購權證", "權證組合", "一週內可能轉向的股票",
-    "15 天下跌前 10 名", "15 天上漲前 10 名", "下跌機會最高的股票", "上漲機會最高的股票", "深綠 15 天下跌前 10 名的權證", "深綠的股票有哪些",
-    "系統準不準", "系統健康嗎", "你學了什麼", "技術指標有用嗎", "Graham 有用嗎", "淺紅是什麼意思", "轉折燈是什麼意思", "可行機率是什麼",
+    "15 天下跌前 10 名", "15 天上漲前 10 名", "下跌機會最高的股票", "上漲機會最高的股票", "紅色系 15 天上漲前 10 名的權證", "淺紅的股票有哪些",
+    "系統準不準", "系統健康嗎", "你學了什麼", "技術指標有用嗎", "Graham 有用嗎", "燈號是什麼意思", "轉折燈是什麼意思", "可行機率是什麼",
 ];
 const MARKET_WORDS: &[&str] = &[
     "大盤", "加權", "台股", "指數", "TAIEX", "市場", "行情", "大跌", "大漲", "崩盤", "股災", "會跌", "會漲", "漲嗎", "跌嗎", "多空", "明天", "下週",
@@ -2185,61 +2216,78 @@ fn parse_count(s: &str) -> Option<usize> {
     }
 }
 
-/// 問題裡當條件的燈號（資料裡的名稱）；見 [`light_words`]。
+/// 問題裡當條件的燈號；見 [`light_words`]。
 fn lights_of(q: &str) -> Vec<&'static str> {
     light_words(q).0
 }
 
-/// 問題裡當條件的燈號（資料裡的名稱）和其中用舊名稱問的：新名稱「深綠」「深紅、淺紅燈」「淡綠」，
-/// 舊名稱「紅燈」「紅、藍燈」「紅燈或藍燈」，或「下跌趨勢」「綠色系」（深綠、淺綠）；只有「燈號」兩個字不算。
+fn push_new(v: &mut Vec<&'static str>, l: &'static str) {
+    if !v.contains(&l) {
+        v.push(l);
+    }
+}
+
+/// 問題裡當條件的燈號，和其中用以前的燈號（[`OLD_LIGHTS`]）問的：「深綠」「深紅、淺紅燈」「淡綠」「紅色系」，
+/// 「燈」字前面的字「紅燈」「紅、綠燈」「灰燈」「紅色燈號」（紅燈、綠燈當成現在的紅、綠，黃燈、藍燈只記下來）；
+/// 只有「燈號」兩個字不算，「上漲趨勢」也不算（2026-12-08 起燈號不說趨勢）。
 fn light_words(q: &str) -> (Vec<&'static str>, Vec<&'static str>) {
     let (mut out, mut old): (Vec<&'static str>, Vec<&'static str>) = (Vec::new(), Vec::new());
-    // 先找新名稱，找到的換掉，免得「深紅燈」裡的「紅燈」被當成舊名稱
+    // 先找色系和兩個字的名稱，找到的換掉，免得「深紅燈」裡的「紅燈」再算一次
     let mut rest = q.to_string();
-    for &(light, word) in LIGHT_SHOW.iter().chain(LIGHT_ALIAS) {
+    for (word, ls) in [("紅色系", &LIGHTS[..3]), ("綠色系", &LIGHTS[4..])] {
         if rest.contains(word) {
             rest = rest.replace(word, "■");
-            if !out.contains(&light) {
-                out.push(light);
+            for l in ls {
+                push_new(&mut out, l);
             }
+        }
+    }
+    for &(word, light) in LIGHT_WORDS {
+        if rest.contains(word) {
+            rest = rest.replace(word, "■");
+            push_new(&mut out, light);
         }
     }
     let chars: Vec<char> = rest.chars().collect();
     for i in chars.iter().enumerate().filter(|(_, c)| **c == '燈').map(|(i, _)| i) {
         for &p in chars[..i].iter().rev() {
-            if let Some(&l) = LIGHTS.iter().find(|l| l.starts_with(p)) {
-                if !old.contains(&l) {
-                    old.push(l);
+            match p {
+                '紅' => {
+                    push_new(&mut out, "紅");
+                    push_new(&mut old, "紅燈");
                 }
-                if !out.contains(&l) {
-                    out.push(l);
+                '綠' => {
+                    push_new(&mut out, "綠");
+                    push_new(&mut old, "綠燈");
                 }
-            } else if !"、，,和或跟與及/ ".contains(p) {
-                break;
+                '灰' => push_new(&mut out, "灰"),
+                '黃' => push_new(&mut old, "黃燈"),
+                '藍' => push_new(&mut old, "藍燈"),
+                c if "、，,和或跟與及/ 色".contains(c) => {}
+                _ => break,
             }
         }
     }
-    for (words, lights) in [(["下跌趨勢", "空頭趨勢", "綠色系"], ["紅燈", "藍燈"]), (["上漲趨勢", "多頭趨勢", "紅色系"], ["綠燈", "黃燈"])] {
-        if has_any(q, &words) {
-            for l in lights {
-                if !out.contains(&l) {
-                    out.push(l);
-                }
-            }
-        }
-    }
-    let order = |l: &&str| LIGHTS.iter().position(|x| x == l);
-    out.sort_by_key(order);
-    old.sort_by_key(order);
+    out.sort_by_key(|l| LIGHTS.iter().position(|x| x == l));
+    old.sort_by_key(|l| OLD_LIGHTS.iter().position(|x| x == l));
     (out, old)
 }
 
-/// 燈號對應名單的哪一邊：紅、藍燈（下跌趨勢）是不看好，綠、黃燈（上漲趨勢）是看好；兩邊都有或沒問燈號是 None。
+/// 燈號是哪一色系（和頁面的 LIGHT_SIDE 相同）：紅色系 1（上漲的機會比平常高）、灰 0、綠色系 −1；不是燈號是 None
+fn family(light: &str) -> Option<i8> {
+    match LIGHTS.iter().position(|l| *l == light)? {
+        0..=2 => Some(1),
+        3 => Some(0),
+        _ => Some(-1),
+    }
+}
+
+/// 燈號對應名單的哪一邊：紅色系是看好，綠色系是不看好；灰、兩邊都有或沒問燈號是 None。
 fn light_side(lights: &[&str]) -> Option<&'static str> {
-    let down = |l: &&str| matches!(*l, "紅燈" | "藍燈");
-    match (lights.iter().any(down), lights.iter().any(|l| !down(l))) {
-        (true, false) => Some("看空"),
-        (false, true) => Some("看多"),
+    let fams: Vec<i8> = lights.iter().filter_map(|l| family(l)).collect();
+    match (fams.contains(&1), fams.contains(&-1), fams.contains(&0)) {
+        (true, false, false) => Some("看多"),
+        (false, true, false) => Some("看空"),
         _ => None,
     }
 }
@@ -2497,26 +2545,73 @@ fn label<'a>(v: &Value, default: &'a str) -> &'a str {
     }
 }
 
-fn light_meaning(light: &str) -> &'static str {
-    LIGHT_MEANING.iter().find(|(l, _)| *l == light).map_or("沒有燈號", |(_, m)| m)
+/// 和平常差多少（「高很多」）；灰是空的
+fn degree(light: &str) -> &'static str {
+    LIGHT_DEGREE.iter().find(|(l, _)| *l == light).map_or("", |(_, d)| d)
 }
 
-/// 一檔股票的燈號說法：跟著大盤燈號的 ETF（light_from＝TAIEX）用大盤的說法，其他用個股的
-fn stock_light_meaning(x: &Value) -> &'static str {
-    let light = x["light"].as_str().unwrap_or("");
-    if x["light_from"].as_str() == Some("TAIEX") {
-        return light_meaning(light);
-    }
-    STOCK_LIGHT_MEANING.iter().find(|(l, _)| *l == light).map_or("沒有燈號", |(_, m)| m)
-}
-
-/// 燈號畫面上的名稱：綠燈→深紅、黃燈→淺紅、紅燈→深綠、藍燈→淺綠（其他照原樣）
-fn show(light: &str) -> &str {
-    LIGHT_SHOW.iter().find(|(l, _)| *l == light).map_or(light, |&(_, s)| s)
-}
-
+/// 問到的燈號寫成一句：整個色系寫「紅色系」「綠色系」，其他照順序用頓號接起來
 fn show_all(lights: &[&str]) -> String {
-    lights.iter().map(|l| show(l)).collect::<Vec<_>>().join("、")
+    let whole = |r: std::ops::Range<usize>| LIGHTS[r].iter().all(|l| lights.contains(l));
+    let (red, green) = (whole(0..3), whole(4..7));
+    let mut out: Vec<&str> = Vec::new();
+    for &l in lights {
+        let w = match family(l) {
+            Some(1) if red => "紅色系",
+            Some(-1) if green => "綠色系",
+            _ => l,
+        };
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out.join("、")
+}
+
+/// 大盤燈號的說法（和頁面的 marketLight 相同）：之後 5 個交易日漲、跌超過 2% 的機會和平常比（有歷史驗證）。
+/// 機會用 turning_points.json 的 light_chances（燈號那天的），沒有時用 market_next5.json。
+fn market_light_line(t: &Value, n5: &Value) -> String {
+    let Some(l) = t["light"].as_str().filter(|l| family(l).is_some()) else {
+        return "今天沒有燈號：之後 5 個交易日的機會沒有算出來（要等每日更新）".into();
+    };
+    let c = if t["light_chances"].is_object() { &t["light_chances"] } else { n5 };
+    let both = |p: &str, b: &str| match (num(&c[p]), num(&c[b])) {
+        (Some(v), Some(b)) => format!("{}（平常 {}）", pct(v), pct(b)),
+        (Some(v), None) => pct(v),
+        _ => "—".into(),
+    };
+    let lead = match family(l) {
+        Some(1) => format!("往上的機會比平常{}", degree(l)),
+        Some(-1) => format!("往下的機會比平常{}", degree(l)),
+        _ => "漲跌的機會和平常差不多，方向沒有把握".into(),
+    };
+    let when = match (t["light_as_of"].as_str(), t["as_of"].as_str()) {
+        (Some(a), Some(b)) if a != b => format!("（{a} 收盤後的機會）"),
+        _ => String::new(),
+    };
+    format!("{l}：之後 5 個交易日{lead}{when}——漲超過 2% 的機會 {}、跌超過 2% {}（有歷史驗證）", both("up", "base_up"), both("down", "base_down"))
+}
+
+/// 一檔股票的燈號說的是什麼（和頁面的 lightWhy 相同）：個股是一個月後比現在高的機會和平常比，跟著大盤的 ETF 照大盤燈號
+fn light_why(x: &Value) -> String {
+    let Some(l) = x["light"].as_str().filter(|l| family(l).is_some()) else {
+        return "沒有燈號：這檔一個月後比現在高的機會沒有歷史驗證（僅供參考），所以不給燈號".into();
+    };
+    if x["light_from"].as_str() == Some("TAIEX") {
+        let inverse = x["light_k"].as_i64().is_some_and(|k| k < 0);
+        return format!(
+            "{l}：跟著大盤燈號{}（大盤之後 5 個交易日漲、跌超過 2% 的機會和平常比，有歷史驗證）；{CHANCE_NOTE}",
+            if inverse { "反過來" } else { "" }
+        );
+    }
+    let lead = match family(l) {
+        Some(1) => format!("上漲的機會比平常{}", degree(l)),
+        Some(-1) => format!("上漲的機會比平常低（下跌的機會{}）", degree(l)),
+        _ => "上漲的機會和平常差不多".into(),
+    };
+    let up = num(&x["prob"]["up"]).map_or("—".into(), pct);
+    let base = num(&x["light_base"]).map_or(String::new(), |b| format!("（平常 {}）", pct(b)));
+    format!("{l}：一個月後{lead}——比現在高的機會 {up}{base}，有歷史驗證；{CHANCE_NOTE}")
 }
 
 /// 轉折燈（和頁面的 lightTurn 相同）：個股一週內確認轉向的機會 50% 以上、有歷史驗證，而且燈號不是跟著別的（ETF）。
@@ -2526,17 +2621,12 @@ fn turning(x: &Value) -> Option<bool> {
     let ok = x["light_from"].as_str().is_none_or(str::is_empty)
         && label(&p["turn5_label"], REFERENCE) == VERIFIED
         && num(&p["turn5"]).is_some_and(|v| v >= TURN_P);
-    ok.then(|| {
-        num(&x["state"])
-            .map(|s| s > 0.0)
-            .or_else(|| x["position"]["from_high"].as_bool().map(|h| !h))
-            .unwrap_or_else(|| matches!(x["light"].as_str(), Some("綠燈" | "黃燈")))
-    })
+    ok.then(|| num(&x["state"]).map(|s| s > 0.0).or_else(|| x["position"]["from_high"].as_bool().map(|h| !h)).unwrap_or(false))
 }
 
-/// 一檔股票畫面上的燈號（排行、比較用的短說法）：轉折燈是「↓由上轉下（深紅）」，括號是原本的顏色；其他是顏色
+/// 一檔股票畫面上的燈號（排行、比較用的短說法）：轉折燈是「↓由上轉下（淺紅）」，括號是原本的燈號；其他是燈號
 fn light_of(x: &Value) -> String {
-    let color = show(x["light"].as_str().unwrap_or("—"));
+    let color = x["light"].as_str().unwrap_or("—");
     match turning(x) {
         Some(true) => format!("↓由上轉下（{color}）"),
         Some(false) => format!("↑由下轉上（{color}）"),
@@ -2544,29 +2634,38 @@ fn light_of(x: &Value) -> String {
     }
 }
 
-/// 一檔股票的燈號一句話：轉折燈先講一週內確認轉向的機會；其他是顏色加意思（先講接下來、再講現在這一波）
+/// 一檔股票的燈號一句話：轉折燈先講一週內確認轉向的機會，再講燈號；其他是燈號和它說的機會
 fn light_line(x: &Value) -> String {
-    let color = show(x["light"].as_str().unwrap_or("—"));
     match turning(x) {
         Some(down) => format!(
-            "{}（轉折燈，半紅半綠），一週內確認轉{}的機會 {}（有歷史驗證）；現在這一波還是{}（{color}）",
+            "{}（轉折燈，半紅半綠），一週內確認轉{}的機會 {}（有歷史驗證）；燈號{}",
             if down { "↓由上轉下" } else { "↑由下轉上" },
             if down { "跌" } else { "漲" },
             pct(num(&x["prob"]["turn5"]).unwrap_or(f64::NAN)),
-            if down { "上漲" } else { "下跌" }
+            light_why(x)
         ),
-        None => format!("{color}，{}", stock_light_meaning(x)),
+        None => light_why(x),
     }
 }
 
-/// 用舊名稱問的燈號，說一聲現在叫什麼：「紅燈」是舊名稱，現在叫「深綠」
+/// 用以前的燈號問的，說一聲：「紅燈」「綠燈」當成現在的「紅」「綠」；「黃燈」「藍燈」已經不用了
 fn old_name_note(old: &[&str]) -> String {
-    let was: String = old.iter().map(|l| format!("「{l}」")).collect();
-    let now: String = old.iter().map(|l| format!("「{}」", show(l))).collect();
-    format!("{was}是舊名稱，現在叫{now}：2026-12-07 起燈號和虛線同色，紅色系是上漲趨勢、綠色系是下跌趨勢（深色力量還強、淺色轉弱）。")
+    let mut parts = Vec::new();
+    let now: Vec<String> = old
+        .iter()
+        .filter_map(|l| l.strip_suffix('燈').filter(|c| matches!(*c, "紅" | "綠")).map(|c| format!("「{l}」現在指「{c}」")))
+        .collect();
+    if !now.is_empty() {
+        parts.push(now.join("、"));
+    }
+    let gone: String = old.iter().filter(|l| matches!(**l, "黃燈" | "藍燈")).map(|l| format!("「{l}」")).collect();
+    if !gone.is_empty() {
+        parts.push(format!("{gone}是以前的燈號，已經不用了，下面的回答沒有照它挑"));
+    }
+    format!("{}：2026-12-08 起燈號只說接下來的機會（和平常比），不說過去的走勢；以前的綠燈、黃燈、紅燈、藍燈說的是過去的趨勢。", parts.join("；"))
 }
 
-/// 虛線的舊名稱（2026-12-07 起虛線照燈號上色，同一條線會換色，改叫上漲虛線、下跌虛線）；長的在前
+/// 虛線的舊名稱（上漲虛線畫紅色、下跌虛線畫綠色，問「紅色虛線」就是上漲虛線）；長的在前
 const DASH_OLD: &[(&str, &str)] = &[
     ("紅色的虛線", "上漲虛線"),
     ("綠色的虛線", "下跌虛線"),
@@ -2589,17 +2688,14 @@ fn dash_words(q: &str) -> (String, Vec<(&'static str, &'static str)>) {
     (q, old)
 }
 
-/// 用舊名稱問的虛線，說一聲現在叫什麼：「綠色虛線」現在叫「下跌虛線」
+/// 用顏色問的虛線，說一聲是哪一條：「綠色虛線」就是「下跌虛線」
 fn old_dash_note(old: &[(&str, &str)]) -> String {
-    let names: Vec<String> = old.iter().map(|(was, now)| format!("「{was}」現在叫「{now}」")).collect();
-    format!(
-        "{}：2026-12-07 起虛線照燈號上色（股價照這條線走的話，紅色那幾天是上漲趨勢、綠色那幾天是下跌趨勢），同一條線會換色，所以改用漲跌來叫。",
-        names.join("、")
-    )
+    let names: Vec<String> = old.iter().map(|(was, now)| format!("「{was}」就是「{now}」")).collect();
+    format!("{}（上漲虛線畫紅色、下跌虛線畫綠色）。", names.join("、"))
 }
 
 /// 大盤的第一句：先講接下來一個月（20 個交易日）大跌、大漲的機會，和頁面大盤燈號卡的「一句話」相同（app.js monthAhead）。
-/// 燈號（現在的趨勢）放在後面，免得「上漲趨勢」被看成「接下來比較會漲」（2026-12-07 使用者要求）。
+/// 燈號（之後 5 個交易日的機會）放在後面的段落（2026-12-07 使用者要求先講接下來一個月）。
 fn month_ahead(t: &Value) -> String {
     let (Some(d), Some(u)) = (num(&t["today"]["轉空預警"]), num(&t["today"]["轉多預警"])) else {
         return String::new();
@@ -2630,8 +2726,6 @@ fn month_ahead(t: &Value) -> String {
     format!("接下來一個月{lead}：跌超過 8% 的機會 {}、漲超過 8% 的機會 {}{usual}{check}。一個月後是漲還是跌，沒有把握。", pct(d), pct(u))
 }
 
-/// 大盤（加權指數）和多數個股的趨勢方向不同時補一句（和頁面的大盤燈號卡相同）：
-/// 個股的轉向門檻是 max(10%, 2 × 一個月合理波動)，比大盤的 10% 大，轉得比較慢。
 /// 之後 5 個交易日：平常的上漲比例（ml/turning_points.py 的 next5）。測過 7 種方法都沒有比這個比例準
 /// （docs/preregistration/market_direction_5d.md、market_rebound_5d.md），所以只講平常的比例；和頁面的 next5Line 相同
 fn next5_line(t: &Value) -> Option<String> {
@@ -2672,22 +2766,6 @@ fn next5_parts(n: &Value) -> Option<FactsAndLines> {
     Some((facts, lines))
 }
 
-fn split_note(light: &str, breadth: &Value) -> String {
-    let market_up = match light {
-        "綠燈" | "黃燈" => true,
-        "紅燈" | "藍燈" => false,
-        _ => return String::new(),
-    };
-    let (Some(up), Some(n)) = (num(&breadth["equal"]), breadth["stocks"].as_u64()) else {
-        return String::new();
-    };
-    if (market_up && up >= 0.5) || (!market_up && up <= 0.5) {
-        return String::new();
-    }
-    let (share, side) = if market_up { (1.0 - up, "下跌") } else { (up, "上漲") };
-    format!("燈號說的是加權指數本身；個股不一樣：{n} 檔裡 {} 還算{side}趨勢，因為個股的轉向門檻比較大，轉得比較慢。", pct(share))
-}
-
 fn verdict_text(v: &str) -> &'static str {
     match v {
         "通過" => "✅ 通過",
@@ -2717,6 +2795,93 @@ fn signed_pct1(p: f64) -> String {
 
 fn price(p: f64) -> String {
     if p >= 100.0 { format!("{p:.0}") } else { format!("{p:.2}") }
+}
+
+/// 日期：和資料同一年只寫「月/日」，否則加上年份（和頁面的 dateShort 相同）。
+fn short_date(d: &str, as_of: &str) -> String {
+    let parts: Vec<&str> = d.split('-').collect();
+    let [y, m, day] = parts[..] else { return d.to_string() };
+    let (Ok(m), Ok(day)) = (m.parse::<u32>(), day.parse::<u32>()) else { return d.to_string() };
+    if as_of.starts_with(y) { format!("{m}/{day}") } else { format!("{y}/{m}/{day}") }
+}
+
+/// 極值之後先反彈（拉回）又回頭 1% 以上時，說明現在的價格是怎麼來的（和頁面「現在的位置」相同，使用者 2026-12-08 要求）。
+fn path_line(pos: &Value, as_of: &str) -> Option<String> {
+    let fh = pos["from_high"].as_bool()?;
+    let (ext, ret, latest) = (num(&pos["ext_price"])?, num(&pos["ret_price"])?, num(&pos["latest"])?);
+    let (ext_d, ret_d) = (pos["ext_date"].as_str()?, pos["ret_date"].as_str()?);
+    let back = (latest / ret - 1.0).abs();
+    if back < 0.01 {
+        return None;
+    }
+    let days = pos["ret_days"].as_u64().filter(|n| *n > 0).map(|n| format!(" {n} 個交易日")).unwrap_or_default();
+    Some(if fh {
+        format!("{} 最低 {} 之後反彈到 {} 的 {}（漲了 {}），接著{days}又跌了 {}。",
+                short_date(ext_d, as_of), price(ext), short_date(ret_d, as_of), price(ret), pct(ret / ext - 1.0), pct(back))
+    } else {
+        format!("{} 最高 {} 之後拉回到 {} 的 {}（跌了 {}），接著{days}又漲了 {}。",
+                short_date(ext_d, as_of), price(ext), short_date(ret_d, as_of), price(ret), pct(1.0 - ret / ext), pct(back))
+    })
+}
+
+/// 大盤現在的位置（和頁面「現在的位置」的 swingSentence 相同，20% 的大波段）：已經發生的，不是預測，燈號不看它。
+/// 反彈到高點又跌回來時說明現在的價格是怎麼來的（使用者 2026-12-08 要求）。
+fn swing_line(t: &Value) -> Option<String> {
+    let sw = &t["swing"];
+    let (prev, ext, rev) = (&sw["上一個 20% 轉折"], &sw["之後極值"], &sw["反向極值"]);
+    let as_of = t["as_of"].as_str().unwrap_or("");
+    let from_high = prev["型別"].as_str()? == "高點";
+    let (pivot, ext_p, latest, confirm) = (num(&prev["指數"])?, num(&ext["指數"])?, num(&sw["最新"])?, num(&sw["確認反轉的價位（20%）"])?);
+    let (pivot_d, ext_d) = (prev["日期"].as_str()?, ext["日期"].as_str()?);
+    let d = |x: &str| short_date(x, as_of);
+    let p = |x: f64| if x >= 1000.0 { thousands(x.round() as i64) } else { price(x) };
+    let back = (latest / ext_p - 1.0).abs();
+    let gap = (confirm / latest - 1.0).abs();
+    let need = if gap < 0.01 { pct1(gap) } else { pct(gap) };
+    let days = rev["之後交易日數"].as_u64().filter(|n| *n > 0).map(|n| format!(" {n} 個交易日")).unwrap_or_default();
+    let ret = num(&rev["指數"]).filter(|r| *r > 0.0).zip(rev["日期"].as_str()).filter(|(r, _)| (latest / r - 1.0).abs() >= 0.01);
+    let (hi_lo, lo_hi) = if from_high { ("最高", "最低") } else { ("最低", "最高") };
+    let near = |x: &str| if back < 0.005 { format!("{x}{lo_hi}點附近") } else { String::new() };
+    let now = match ret {
+        Some((r, rd)) => {
+            let (turn, again, first) = if from_high { ("反彈", "跌", r / ext_p - 1.0) } else { ("拉回", "漲", 1.0 - r / ext_p) };
+            let rel = if back < 0.005 { near("回到") } else { format!("比{lo_hi}點{} {}", if from_high { "高" } else { "低" }, pct(back)) };
+            format!(
+                "之後{turn}到 {} 的 {}（從{lo_hi}點{} {}），接著{days}又{again}了 {}，所以現在是 {}，{rel}。",
+                d(rd),
+                p(r),
+                if from_high { "漲了" } else { "跌了" },
+                pct(first),
+                pct((latest / r - 1.0).abs()),
+                p(latest)
+            )
+        }
+        None => {
+            let rel = if back < 0.005 { near("就在") } else { format!("已從{lo_hi}點{} {}", if from_high { "反彈" } else { "拉回" }, pct(back)) };
+            format!("現在 {}，{rel}。", p(latest))
+        }
+    };
+    let chance = num(&sw["一個月內確認反轉的機率"]).map_or(String::new(), |v| {
+        let check = if sw["機率的驗證"].as_str().is_some_and(|s| s.starts_with(VERIFIED)) {
+            "（有歷史驗證）。"
+        } else {
+            "（僅供參考：這個算法用在大盤，過去沒有通過驗證）。"
+        };
+        format!("一個月內確認{}的機會約 {}{check}", if from_high { "轉成上漲" } else { "轉成下跌" }, pct(v))
+    });
+    Some(format!(
+        "{} {hi_lo} {}，{}到 {} {lo_hi} {}，{}了 {}；{now}要{}到 {}（還差 {need}），才算確認轉成{}的大波段。{chance}",
+        d(pivot_d),
+        p(pivot),
+        if from_high { "跌" } else { "漲" },
+        d(ext_d),
+        p(ext_p),
+        if from_high { "跌" } else { "漲" },
+        pct((ext_p / pivot - 1.0).abs()),
+        if from_high { "漲" } else { "跌" },
+        p(confirm),
+        if from_high { "上漲" } else { "下跌" }
+    ))
 }
 
 fn thousands(n: i64) -> String {
@@ -2756,22 +2921,27 @@ mod tests {
         let st = json!({
             "as_of": "2026-12-03",
             "stocks": [
-                {"stock_id": "2330", "name": "台積電", "light": "紅燈",
-                 "position": {"from_high": true, "latest": 2315.0, "confirm": 2432.6},
-                 "prob": {"up": 0.64, "up_label": "有歷史驗證", "turn5": 0.23, "turn5_label": "有歷史驗證", "turn": 0.59,
+                {"stock_id": "2330", "name": "台積電", "light": "深綠", "light_base": 0.54,
+                 "position": {"from_high": true, "latest": 2315.0, "confirm": 2432.6, "ext_date": "2026-11-20", "ext_price": 2100.0,
+                              "ret_date": "2026-12-01", "ret_price": 2450.0, "ret_days": 2},
+                 "prob": {"up": 0.36, "up_label": "有歷史驗證", "turn5": 0.23, "turn5_label": "有歷史驗證", "turn": 0.59,
                           "turn_label": "有歷史驗證", "beat": 0.51, "up30": 0.6, "up30_label": "有歷史驗證"}},
-                {"stock_id": "2454", "name": "聯發科", "light": "綠燈",
+                {"stock_id": "2454", "name": "聯發科", "light": "淺紅", "light_base": 0.54,
                  "position": {"from_high": false, "latest": 1400.0, "confirm": 1300.0},
-                 "prob": {"up": 0.55, "turn5": 0.62, "turn5_label": "有歷史驗證", "turn": 0.7, "turn_label": "有歷史驗證"}},
-                {"stock_id": "3661", "name": "世芯-KY", "light": "黃燈", "prob": {"up": 0.5}}
+                 "prob": {"up": 0.57, "turn5": 0.62, "turn5_label": "有歷史驗證", "turn": 0.7, "turn_label": "有歷史驗證"}},
+                {"stock_id": "3661", "name": "世芯-KY", "light": "淺綠", "light_base": 0.54, "prob": {"up": 0.5}}
             ],
-            "watch": [{"stock_id": "00632R", "name": "元大台灣50反1", "light": "紅燈", "light_from": "TAIEX", "light_k": -1,
+            "watch": [{"stock_id": "00632R", "name": "元大台灣50反1", "light": "深綠", "light_from": "TAIEX", "light_k": -1,
                        "prob": {"up": 0.31, "up_label": "僅供參考"}}]
         });
-        let tp = json!({"as_of": "2026-12-03", "light": "黃燈",
+        let tp = json!({"as_of": "2026-12-03", "light": "深紅", "light_as_of": "2026-12-03",
+            "light_chances": {"up": 0.5917, "down": 0.1931, "base_up": 0.2196, "base_down": 0.1589},
             "today": {"轉空預警": 0.42, "轉多預警": 0.31}, "bases": {"轉空預警": 0.09, "轉多預警": 0.08},
             "warnings": {"轉空預警（20 日內跌 ≥ 8%）": {"通過": true}, "轉多預警（20 日內漲 ≥ 8%）": {"通過": true}},
-            "reasonable_move": {"1 日": 300.0, "20 日": 1800.0}, "swing": {"最新": 28000.0},
+            "reasonable_move": {"1 日": 300.0, "20 日": 1800.0},
+            "swing": {"上一個 20% 轉折": {"型別": "高點", "日期": "2026-10-06", "指數": 49822.55}, "之後極值": {"日期": "2026-11-20", "指數": 36033.29},
+                      "最新": 38886.28, "反向極值": {"日期": "2026-12-01", "指數": 42043.09, "之後交易日數": 2},
+                      "確認反轉的價位（20%）": 43239.948, "一個月內確認反轉的機率": 0.5366, "機率的驗證": "僅供參考"},
             "next5": {"up_rate": 0.5754, "since": "2010-01-04", "days": 4089}});
         let pt = json!({"direction": {"market": {"10": {"up": 0.66, "base": 0.61, "feasibility": [0.15, 0.28]}},
             "big_down": {"p": 0.14, "base": 0.047, "calib_max": 0.12}, "big_up": {"p": 0.58, "base": 0.21}}});
@@ -2836,11 +3006,11 @@ mod tests {
     fn stock_by_code_name_and_pronoun() {
         let r = ask("2330 怎麼樣");
         assert_eq!(r.kind, "stock");
-        assert!(r.headline.starts_with("2330 台積電：深綠"), "{}", r.headline);
+        assert!(r.headline.starts_with("2330 台積電：深綠：一個月後上漲的機會比平常低（下跌的機會高很多）——比現在高的機會 36%（平常 54%）"), "{}", r.headline);
         assert_eq!(r.ctx.stock.as_deref(), Some("2330"));
         let facts: Vec<&Fact> = r.sections.iter().flat_map(|s| &s.facts).collect();
-        assert!(facts.iter().any(|f| f.label.contains("上漲的機會") && f.value == "64%" && f.check == VERIFIED));
-        assert!(facts.iter().any(|f| f.label.contains("下跌的機會") && f.value == "36%"));
+        assert!(facts.iter().any(|f| f.label.contains("上漲的機會") && f.value == "36%" && f.check == VERIFIED));
+        assert!(facts.iter().any(|f| f.label.contains("下跌的機會") && f.value == "64%"));
         assert!(facts.iter().any(|f| f.label.contains("確認由跌轉漲")));
         assert_eq!(ask("台積電呢").ctx.stock.as_deref(), Some("2330"));
         assert_eq!(ask("世芯怎樣").ctx.stock.as_deref(), Some("3661"));
@@ -2864,8 +3034,11 @@ mod tests {
         let r = b.ask("它會漲嗎", &ctx);
         assert_eq!(r.sections.len(), 1);
         assert!(r.sections[0].title.starts_with("接下來"), "{:?}", titles(&r));
+        // 燈號說的是接下來的機會，在「接下來」那一段；現在的位置在「現在」
         let r = b.ask("它的燈號和名單", &ctx);
-        assert_eq!(titles(&r), vec!["現在", "名單"]);
+        assert_eq!(titles(&r), vec!["接下來（2026-12-03 收盤後的資料）", "名單"]);
+        assert!(r.sections[0].lines[0].starts_with("燈號：↓由上轉下（轉折燈，半紅半綠）"), "{:?}", r.sections[0].lines);
+        assert_eq!(titles(&b.ask("它現在的位置", &ctx)), vec!["現在"]);
         // 測試資料沒有四種走勢：問了也回全部
         assert!(ask("2330 的四種走勢").sections.len() > 2);
         assert!(ask("台積電現在怎樣").sections.len() > 2);
@@ -2891,17 +3064,35 @@ mod tests {
     }
 
     #[test]
-    fn market_light_and_most_stocks_split() {
-        let b = json!({"equal": 1.0 / 3.0, "stocks": 99});
+    fn market_light_says_future_chances() {
+        let t = brain().tp.clone();
         assert_eq!(
-            split_note("黃燈", &b),
-            "燈號說的是加權指數本身；個股不一樣：99 檔裡 67% 還算下跌趨勢，因為個股的轉向門檻比較大，轉得比較慢。"
+            market_light_line(&t, &Value::Null),
+            "深紅：之後 5 個交易日往上的機會比平常高很多——漲超過 2% 的機會 59%（平常 22%）、跌超過 2% 19%（平常 16%）（有歷史驗證）"
         );
-        assert!(split_note("紅燈", &b).is_empty());
-        assert!(split_note("藍燈", &json!({"equal": 0.6, "stocks": 99})).contains("99 檔裡 60% 還算上漲趨勢"));
-        assert!(split_note("綠燈", &json!({"equal": 0.5, "stocks": 99})).is_empty());
-        assert!(split_note("—", &b).is_empty());
-        assert!(split_note("黃燈", &Value::Null).is_empty());
+        // 沒有 light_chances 時用 market_next5.json；燈號是別天算的要說
+        let other = json!({"as_of": "2026-12-04", "light": "灰", "light_as_of": "2026-12-03"});
+        assert_eq!(
+            market_light_line(&other, &json!({"up": 0.25, "down": 0.18, "base_up": 0.22, "base_down": 0.16})),
+            "灰：之後 5 個交易日漲跌的機會和平常差不多，方向沒有把握（2026-12-03 收盤後的機會）——漲超過 2% 的機會 25%（平常 22%）、跌超過 2% 18%（平常 16%）（有歷史驗證）"
+        );
+        assert!(market_light_line(&json!({"light": "淺綠"}), &json!({"up": 0.1, "down": 0.3})).starts_with("淺綠：之後 5 個交易日往下的機會比平常高一些——"));
+        // 以前的燈號名稱不算
+        assert!(market_light_line(&json!({"light": "綠燈"}), &Value::Null).starts_with("今天沒有燈號"));
+        // 現在的位置：和頁面相同的句子（反彈到高點又跌回來要說）
+        assert_eq!(
+            swing_line(&t).unwrap(),
+            "10/6 最高 49,823，跌到 11/20 最低 36,033，跌了 28%；之後反彈到 12/1 的 42,043（從最低點漲了 17%），接著 2 個交易日又跌了 8%，\
+             所以現在是 38,886，比最低點高 8%。要漲到 43,240（還差 11%），才算確認轉成上漲的大波段。\
+             一個月內確認轉成上漲的機會約 54%（僅供參考：這個算法用在大盤，過去沒有通過驗證）。"
+        );
+        let up = json!({"as_of": "2026-12-03", "swing": {"上一個 20% 轉折": {"型別": "低點", "日期": "2026-04-09", "指數": 18000.0},
+            "之後極值": {"日期": "2026-12-01", "指數": 24000.0}, "最新": 23990.0, "確認反轉的價位（20%）": 19200.0}});
+        assert_eq!(
+            swing_line(&up).unwrap(),
+            "4/9 最低 18,000，漲到 12/1 最高 24,000，漲了 33%；現在 23,990，就在最高點附近。要跌到 19,200（還差 20%），才算確認轉成下跌的大波段。"
+        );
+        assert_eq!(swing_line(&json!({})), None);
     }
 
     #[test]
@@ -2926,7 +3117,7 @@ mod tests {
         let drop = json!({"today": {"轉空預警": 0.3, "轉多預警": 0.1}, "bases": {"轉空預警": 0.1, "轉多預警": 0.1}});
         assert!(month_ahead(&drop).starts_with("接下來一個月要小心大跌："));
         assert!(month_ahead(&Value::Null).is_empty());
-        // 大盤的回答：第一句講接下來一個月，燈號放在後面的段落；燈號也先講接下來、再講現在這一波
+        // 大盤的回答：第一句講接下來一個月，燈號（之後 5 個交易日的機會）放在後面的段落，再後面是現在的位置
         let m = ask("大盤現在怎樣");
         assert!(m.headline.starts_with("大盤：接下來一個月大漲、大跌都比平常容易發生，大跌的機會比較高"), "{}", m.headline);
         let titles: Vec<&str> = m.sections.iter().map(|s| s.title.as_str()).collect();
@@ -2935,7 +3126,12 @@ mod tests {
             panic!("{titles:?}");
         };
         assert!(month < light, "{titles:?}");
-        assert!(m.sections[light].lines[0].starts_with("淺紅：接下來一個月要小心大跌，機會比平常高很多；現在這一波還算上漲"), "{:?}", m.sections[light].lines);
+        assert!(m.sections[light].lines[0].starts_with("深紅：之後 5 個交易日往上的機會比平常高很多——漲超過 2% 的機會 59%"), "{:?}", m.sections[light].lines);
+        assert!(m.sections[light].lines.iter().any(|l| l.starts_with("這是機會，不是買賣建議")), "{:?}", m.sections[light].lines);
+        let pos = titles.iter().position(|s| s.starts_with("現在的位置")).expect("現在的位置");
+        assert!(pos > light, "{titles:?}");
+        assert!(m.sections[pos].lines[0].contains("之後反彈到 12/1 的 42,043"), "{:?}", m.sections[pos].lines);
+        assert!(!m.sections.iter().flat_map(|s| &s.lines).any(|l| l.contains("燈號才會轉成")), "燈號不看趨勢");
         // 之後 5 個交易日：漲超過 2%、盤整、跌超過 2% 的機會（有歷史驗證），和頁面相同；一個月後漲或跌的方向模型不列
         let dir = m.sections.iter().find(|s| s.title == "接下來 5 個交易日（2026-12-03 收盤後）").expect("5 個交易日");
         let facts: Vec<(&str, &str)> = dir.facts.iter().map(|f| (f.label.as_str(), f.value.as_str())).collect();
@@ -2953,9 +3149,22 @@ mod tests {
         // 沒有 market_next5.json：退回平常的上漲比例
         assert!(next5_line(&json!({"next5": {"up_rate": 0.5754, "since": "2010-01-04"}})).unwrap().starts_with("平常約 6 成會漲"));
         assert_eq!(next5_line(&json!({})), None);
-        // 個股的黃燈、藍燈是「可能接近這一波的高點／低點」，和大盤不同；跟著大盤的 ETF 用大盤的說法
-        assert!(ask("2330").headline.starts_with("2330 台積電：深綠，沒有快轉漲的提醒；現在這一波是下跌"), "{}", ask("2330").headline);
-        assert!(ask("00632R").headline.contains("深綠，接下來一個月沒有大漲訊號"), "{}", ask("00632R").headline);
+        // 個股的燈號：一個月後比現在高的機會和平常比；跟著大盤的 ETF 用大盤的說法；沒有驗證過的不給燈號
+        assert!(ask("2330").headline.starts_with("2330 台積電：深綠：一個月後上漲的機會比平常低（下跌的機會高很多）"), "{}", ask("2330").headline);
+        assert!(ask("3661").headline.starts_with("3661 世芯-KY：淺綠：一個月後上漲的機會比平常低（下跌的機會高一些）——比現在高的機會 50%（平常 54%）"));
+        assert!(ask("00632R").headline.contains("深綠：跟著大盤燈號反過來（大盤之後 5 個交易日"), "{}", ask("00632R").headline);
+        assert!(light_why(&json!({"prob": {"up": 0.6}})).starts_with("沒有燈號"));
+        assert!(light_why(&json!({"light": "灰", "light_base": 0.54, "prob": {"up": 0.55}})).starts_with("灰：一個月後上漲的機會和平常差不多——比現在高的機會 55%（平常 54%）"));
+        // 反彈到高點又跌回來：和頁面「現在的位置」相同的說明
+        let lines: Vec<String> = ask("2330").sections.iter().flat_map(|s| s.lines.clone()).collect();
+        assert!(lines.contains(&"11/20 最低 2100 之後反彈到 12/1 的 2450（漲了 17%），接著 2 個交易日又跌了 6%。".to_string()), "{lines:?}");
+        // 離反彈高點不到 1%、或沒有資料時不寫
+        assert_eq!(path_line(&json!({"from_high": true, "ext_date": "2026-11-20", "ext_price": 100.0, "ret_date": "2026-12-01",
+                                     "ret_price": 110.0, "ret_days": 1, "latest": 109.5}), "2026-12-03"), None);
+        assert_eq!(path_line(&json!({"from_high": false, "latest": 1400.0}), "2026-12-03"), None);
+        let up = path_line(&json!({"from_high": false, "ext_date": "2025-12-30", "ext_price": 200.0, "ret_date": "2026-01-05",
+                                   "ret_price": 180.0, "ret_days": 3, "latest": 190.0}), "2026-01-08").unwrap();
+        assert_eq!(up, "2025/12/30 最高 200 之後拉回到 1/5 的 180（跌了 10%），接著 3 個交易日又漲了 6%。");
     }
 
     #[test]
@@ -2971,14 +3180,18 @@ mod tests {
         let l = ask("今天的做多做空名單");
         assert_eq!(l.kind, "list");
         assert!(l.note.is_some());
-        assert!(l.sections.iter().flat_map(|s| &s.lines).any(|x| x == "今天沒有：下跌趨勢（深綠、淺綠）的股票都沒有符合條件的認售權證。"));
+        assert!(l.sections.iter().flat_map(|s| &s.lines).any(|x| x == "今天沒有：綠色系燈號（下跌的機會比平常高）的股票都沒有符合條件的認售權證。"));
         assert_eq!(ask("一週內可能轉向的股票").kind, "turn");
         assert_eq!(ask("黃燈是什麼意思").kind, "glossary");
-        // 新名稱（2026-12-07 起和虛線同色）；「深綠燈」不能被當成舊名稱「綠燈」
-        assert!(ask("深綠燈是什麼意思").headline.starts_with("深綠（舊名紅燈）："), "{}", ask("深綠燈是什麼意思").headline);
-        assert!(ask("淺紅燈是什麼意思").headline.starts_with("淺紅（舊名黃燈）："));
-        assert!(ask("浅绿是什么意思").headline.starts_with("淺綠（舊名藍燈）："));
-        assert!(ask("藍燈是什麼意思").headline.starts_with("淺綠（舊名藍燈）："));
+        assert!(ask("藍燈是什麼意思").headline.starts_with("以前的燈號（已經不用了）："));
+        // 「深綠燈」不能被當成「綠燈」
+        assert!(ask("深綠燈是什麼意思").headline.starts_with("深綠：下跌的機會比平常高很多"), "{}", ask("深綠燈是什麼意思").headline);
+        assert!(ask("淺紅燈是什麼意思").headline.starts_with("淺紅：上漲的機會比平常高一些"));
+        assert!(ask("浅绿是什么意思").headline.starts_with("淺綠："));
+        assert!(ask("紅燈是什麼意思").headline.starts_with("紅：上漲的機會比平常高不少"));
+        assert!(ask("灰是什麼意思").headline.starts_with("灰："));
+        assert!(ask("灰色範圍是什麼意思").headline.starts_with("灰色範圍："));
+        assert!(ask("燈號是什麼意思").headline.contains("不說過去的走勢"));
         assert!(ask("轉折燈是什麼意思").headline.starts_with("轉折燈（半紅半綠加箭頭）："));
         assert!(ask("由下轉上是什麼意思").headline.starts_with("轉折燈"));
         assert_eq!(ask("可行機率").kind, "glossary");
@@ -3007,15 +3220,15 @@ mod tests {
         assert!(r.headline.starts_with("不看好（買認售權證）名單：今天 0 檔"), "{}", r.headline);
         assert!(!titles(&r).iter().any(|t| t.starts_with("看好")), "{:?}", titles(&r));
         assert!(r.sections[0].lines[0].contains("賣權"));
-        assert!(r.sections.iter().flat_map(|s| &s.lines).any(|l| l == "今天沒有：下跌趨勢（深綠、淺綠）的股票都沒有符合條件的認售權證。"));
+        assert!(r.sections.iter().flat_map(|s| &s.lines).any(|l| l == "今天沒有：綠色系燈號（下跌的機會比平常高）的股票都沒有符合條件的認售權證。"));
         assert!(r.note.is_some());
         let r = ask("看好的認購權證前 1 名");
         assert!(r.headline.starts_with("看好（買認購權證）名單：今天 1 檔"), "{}", r.headline);
         let f: Vec<&Fact> = r.sections.iter().flat_map(|s| &s.facts).collect();
         assert_eq!(f.len(), 1);
-        assert!(f[0].value.contains("；一個月後比現在高的機會 55%（有歷史驗證）；權證 聯發科購01（代號 070001、到期 2027-03-01），可行機率 66%"), "{}", f[0].value);
-        assert!(r.sections.iter().flat_map(|s| &s.lines).any(|l| l.contains("今天只有 1 檔：上漲趨勢（深紅、淺紅）的股票裡，有符合條件認購權證的只有這幾檔")));
-        assert!(r.sections.iter().flat_map(|s| &s.lines).any(|l| l == "方向機率（有歷史驗證）：這幾檔一個月後比現在高的機會 55%，都超過一半。"));
+        assert!(f[0].value.contains("；一個月後比現在高的機會 57%（有歷史驗證）；權證 聯發科購01（代號 070001、到期 2027-03-01），可行機率 66%"), "{}", f[0].value);
+        assert!(r.sections.iter().flat_map(|s| &s.lines).any(|l| l.contains("今天只有 1 檔：紅色系燈號（上漲的機會比平常高）的股票裡，有符合條件認購權證的只有這幾檔")));
+        assert!(r.sections.iter().flat_map(|s| &s.lines).any(|l| l == "方向機率（有歷史驗證）：這幾檔一個月後比現在高的機會 57%，都超過一半。"));
         assert_eq!(ask("做空名單").sections.iter().filter(|s| s.title.starts_with("看好")).count(), 0);
         assert_eq!(ask("不看好的股票").headline.chars().take(3).collect::<String>(), "不看好");
         assert!(ask("PUT").headline.starts_with("不看好"));
@@ -3034,6 +3247,27 @@ mod tests {
     }
 
     #[test]
+    fn short_list_is_empty_when_no_stock_is_green() {
+        let mut b = brain();
+        for x in b.st["stocks"].as_array_mut().unwrap() {
+            x["light"] = json!("紅");
+        }
+        b.st["watch"][0]["light"] = json!("灰");
+        let lines = |b: &Brain| -> Vec<String> { b.ask("做空名單", &BrainCtx::default()).sections.iter().flat_map(|s| s.lines.clone()).collect() };
+        assert!(lines(&b).iter().any(|l| l == "今天沒有：沒有一檔股票是綠色系燈號（一個月後上漲的機會都沒有比平常低）。"), "{:?}", lines(&b));
+        // 綠色系只有跟著大盤反過來的 ETF（2026-12-08 的情形）：另外說
+        b.st["watch"][0]["light"] = json!("深綠");
+        assert!(
+            lines(&b).iter().any(|l| l
+                == "今天沒有：個股沒有一檔是綠色系燈號（一個月後上漲的機會都沒有比平常低）；綠色系燈號只有自選清單的 00632R 元大台灣50反1（跟著大盤燈號），沒有符合條件的認售權證。"),
+            "{:?}",
+            lines(&b)
+        );
+        // 灰的不在名單：說兩邊都不挑
+        assert!(b.why_not_listed("3661", "灰").contains("做多、做空都不挑"));
+    }
+
+    #[test]
     fn ranking_questions() {
         // 使用者問過的：「15 天內下跌」是下跌虛線第 15 天跌最多的（個股燈號頁的排序），不是做空名單
         let r = ask("15天內下跌top 10個股");
@@ -3041,19 +3275,19 @@ mod tests {
         assert!(r.headline.contains("檢驗過不能用來找會跌的股票"), "{}", r.headline);
         let f: Vec<&Fact> = r.sections.iter().flat_map(|s| &s.facts).collect();
         assert_eq!(f.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), vec!["2454 聯發科", "2330 台積電", "3661 世芯-KY", "00632R 元大台灣50反1"]);
-        assert!(f[0].value.starts_with("−30.0%；燈號 ↓由上轉下（深紅）") && f[0].check == REFERENCE, "{}", f[0].value);
+        assert!(f[0].value.starts_with("−30.0%；燈號 ↓由上轉下（淺紅）") && f[0].check == REFERENCE, "{}", f[0].value);
         let lines: Vec<&String> = r.sections.iter().flat_map(|s| &s.lines).collect();
         assert!(lines.iter().any(|l| l.contains("之後 15 天反而比全部股票平均多漲 0.4%，真的跌的有 48%（全部股票 49%），比隨便挑還差")));
-        assert!(lines.iter().any(|l| l.contains("一個月後下跌的機會（有歷史驗證）是 36%–69%")));
+        assert!(lines.iter().any(|l| l.contains("一個月後下跌的機會（有歷史驗證）是 43%–69%")), "{lines:?}");
         let r = ask("30 天上漲前 2 名");
         assert_eq!(r.sections[0].facts.len(), 2);
         assert!(r.sections[0].facts[0].value.starts_with("+30.0%"), "{}", r.sections[0].facts[0].value);
         assert!(r.headline.contains("虛線是過去的例子，不是預測"), "{}", r.headline);
         // 反向 ETF 排第一但只是僅供參考：標題另外說有歷史驗證的最高值
         let r = ask("下跌機會最高的股票");
-        assert!(r.headline.contains("第一名 00632R 元大台灣50反1 69%（僅供參考）；有歷史驗證的最高 50%，沒有一檔下跌的機會超過一半"), "{}", r.headline);
-        assert_eq!((r.sections[0].facts[1].label.as_str(), r.sections[0].facts[1].check.as_str()), ("3661 世芯-KY", VERIFIED));
-        assert!(ask("上漲機會最高的前 2 檔").headline.contains("：最高 64%。"));
+        assert!(r.headline.contains("第一名 00632R 元大台灣50反1 69%（僅供參考）；有歷史驗證的最高 64%。"), "{}", r.headline);
+        assert_eq!((r.sections[0].facts[1].label.as_str(), r.sections[0].facts[1].check.as_str()), ("2330 台積電", VERIFIED));
+        assert!(ask("上漲機會最高的前 2 檔").headline.contains("：最高 57%。"));
         assert_eq!(ask("哪些股票會跌").kind, "rank");
         assert_eq!(ask("做空名單").kind, "list");
         assert_eq!(ask("大盤會跌嗎").kind, "market");
@@ -3061,17 +3295,17 @@ mod tests {
         // 名單說明怎麼挑，也說只看虛線的排行去哪裡問
         assert!(ask("做多名單").sections.iter().flat_map(|s| &s.lines).any(|l| l.contains("排行，請問「15 天上漲前 10 名」")));
         assert_eq!((days_of("15天內"), days_of("三十 個交易日"), days_of("10 天")), (Some(15), Some(30), None));
-        // 2026-12-07 起虛線照燈號上色，改叫上漲虛線、下跌虛線；舊名稱照樣聽得懂（沒說漲跌也行），第一段說現在叫什麼
+        // 用顏色問虛線也聽得懂（沒說漲跌也行），第一段說是哪一條
         let r = ask("綠色虛線第15天前10名");
         assert_eq!(r.kind, "rank");
         assert!(r.headline.starts_with("照下跌虛線第 15 天排的下跌前 4 名"), "{}", r.headline);
-        assert!(r.sections[0].lines[0].starts_with("「綠色虛線」現在叫「下跌虛線」：2026-12-07 起虛線照燈號上色"), "{}", r.sections[0].lines[0]);
+        assert_eq!(r.sections[0].lines[0], "「綠色虛線」就是「下跌虛線」（上漲虛線畫紅色、下跌虛線畫綠色）。");
         assert_eq!(ask("上漲虛線第 30 天前 2 名").sections[0].facts.len(), 2);
         assert_eq!(dash_words("红色的虚线和綠虛線").0, "红色的虚线和下跌虛線");
         assert_eq!(dash_words(&normalize("红色的虚线")).0, "上漲虛線");
         let g = ask("紅色虛線是什麼意思");
         assert_eq!(g.kind, "glossary");
-        assert!(g.headline.contains("以前叫紅色、綠色虛線"), "{}", g.headline);
+        assert!(g.headline.contains("上漲虛線畫紅色、下跌虛線畫綠色"), "{}", g.headline);
         assert_eq!((chg1(-0.124), chg1(0.0)), ("−12.4%".to_string(), "+0.0%".to_string()));
     }
 
@@ -3095,7 +3329,7 @@ mod tests {
         let facts = |r: &BrainReply| r.sections.iter().flat_map(|s| s.facts.clone()).collect::<Vec<_>>();
         let lines = |r: &BrainReply| r.sections.iter().flat_map(|s| s.lines.clone()).collect::<Vec<_>>();
         // 使用者問過、原本只回了虛線排行的問題：「権証」是異體字；燈號、權證要和排行一起用
-        let r = ask("15天內下跌top 10個股 又是紅燈對應的権証?");
+        let r = ask("15天內下跌top 10個股 又是深綠對應的権証?");
         assert_eq!(r.kind, "rank");
         assert!(r.missed.is_empty(), "{:?}", r.missed);
         assert!(r.headline.starts_with("深綠的股票裡，照下跌虛線第 15 天排的下跌前 2 名和認售權證"), "{}", r.headline);
@@ -3105,41 +3339,52 @@ mod tests {
         assert!(f[1].value.ends_with("沒有符合條件的認售權證"), "{}", f[1].value);
         let l = lines(&r);
         assert!(l.iter().any(|x| x == "不分燈號的前 10 名裡，深綠的有 2 檔：2330 台積電、00632R 元大台灣50反1。"), "{l:?}");
-        assert!(l.iter().any(|x| x == "照做空名單的規則（深綠、淺綠、有符合條件的權證、虛線排前 10），今天沒有股票。"), "{l:?}");
-        // 用舊名稱問的：第一段先說現在叫什麼
-        assert!(r.sections[0].lines[0].starts_with("「紅燈」是舊名稱，現在叫「深綠」：2026-12-07 起燈號和虛線同色"), "{}", r.sections[0].lines[0]);
+        assert!(l.iter().any(|x| x == "照做空名單的規則（綠色系燈號、有符合條件的權證、虛線排前 10），今天沒有股票。"), "{l:?}");
         assert!(l.iter().any(|x| x.starts_with("「沒有符合條件的權證」")));
+        assert!(!l.iter().any(|x| x.contains("以前的燈號")), "{l:?}");
         assert!(r.note.is_some());
         // 簡體字也一樣
-        assert_eq!(ask("15天内下跌前10名 红灯 权证").headline, r.headline);
+        assert_eq!(ask("15天内下跌前10名 深绿 权证").headline, r.headline);
+        // 用以前的燈號問的：第一段先說一聲；「紅燈」當成現在的「紅」
+        let r = ask("15天內下跌top 10個股 又是紅燈對應的権証?");
+        assert!(r.sections[0].lines[0].starts_with("「紅燈」現在指「紅」：2026-12-08 起燈號只說接下來的機會"), "{}", r.sections[0].lines[0]);
+        assert!(r.headline.starts_with("今天沒有紅的股票有下跌虛線"), "{}", r.headline);
         // 下跌機會排行加燈號、附權證：權證另一段、標僅供參考
-        let r = ask("紅燈裡下跌機會最高的股票和權證");
+        let r = ask("深綠裡下跌機會最高的股票和權證");
         assert!(r.headline.starts_with("深綠的股票有 2 檔；一個月後下跌機會最高的 2 檔"), "{}", r.headline);
         let w = r.sections.iter().find(|s| s.title.starts_with("對應的認售權證")).expect("權證那一段");
         assert_eq!((w.facts[1].label.as_str(), w.facts[1].check.as_str()), ("2330 台積電", REFERENCE));
-        // 「紅燈的股票有哪些」：紅燈的股票照下跌機會排
+        // 「深綠的股票有哪些」：那幾種燈的股票照下跌機會排；整個色系寫「綠色系」
+        for q in ["深綠的股票有哪些", "深綠燈的股票有哪些"] {
+            let n = ask(q);
+            assert_eq!(n.kind, "rank", "{q}");
+            assert!(n.headline.starts_with("深綠的股票有 2 檔"), "{q}: {}", n.headline);
+            assert!(!lines(&n).iter().any(|x| x.contains("以前的燈號")), "{q}");
+        }
+        assert!(ask("綠色系的股票有哪些").headline.starts_with("綠色系的股票有 3 檔"), "{}", ask("綠色系的股票有哪些").headline);
+        assert!(ask("灰燈的股票有哪些").headline.starts_with("今天沒有灰的股票"), "{}", ask("灰燈的股票有哪些").headline);
+        // 「紅燈的股票有哪些」：當成「紅」，先說一聲
         let r = ask("紅燈的股票有哪些");
         assert_eq!(r.kind, "rank");
-        assert!(r.headline.starts_with("深綠的股票有 2 檔"), "{}", r.headline);
-        // 新名稱一樣；新名稱不加舊名稱的說明
-        for q in ["深綠的股票有哪些", "深綠燈的股票有哪些", "綠色系的股票有哪些"] {
-            let n = ask(q);
-            assert!(n.headline.starts_with(if q.starts_with("綠色系") { "深綠、淺綠的股票有 2 檔" } else { "深綠的股票有 2 檔" }), "{q}: {}", n.headline);
-            assert!(!lines(&n).iter().any(|x| x.contains("舊名稱")), "{q}");
-        }
+        assert!(r.headline.starts_with("今天沒有紅的股票"), "{}", r.headline);
+        assert!(r.sections[0].lines[0].starts_with("「紅燈」現在指「紅」"), "{:?}", r.sections);
         assert_eq!(ask("紅燈是什麼意思").kind, "glossary");
-        // 名單也能加燈號；沒說哪一邊時照燈號、漲跌猜
-        assert!(ask("綠燈的權證").headline.starts_with("看好（買認購權證）名單裡深紅的股票：今天 1 檔"));
-        assert!(ask("深紅的權證").headline.starts_with("看好（買認購權證）名單裡深紅的股票：今天 1 檔"));
-        assert!(ask("黃燈的認購權證").headline.contains("今天 0 檔"));
-        assert!(lines(&ask("紅燈的做多名單")).iter().any(|x| x == "這份名單只有深紅、淺紅的股票，沒有深綠的。"));
+        // 名單也能加燈號；沒說哪一邊時照燈號（色系）、漲跌猜
+        assert!(ask("淺紅的權證").headline.starts_with("看好（買認購權證）名單裡淺紅的股票：今天 1 檔"), "{}", ask("淺紅的權證").headline);
+        assert!(ask("紅色系的權證").headline.starts_with("看好（買認購權證）名單裡紅色系的股票：今天 1 檔"));
+        assert!(ask("綠燈的權證").headline.starts_with("不看好（買認售權證）名單裡綠的股票：今天 0 檔"), "{}", ask("綠燈的權證").headline);
+        let r = ask("黃燈的認購權證");
+        assert!(r.headline.starts_with("看好（買認購權證）名單：今天 1 檔"), "{}", r.headline);
+        assert!(r.sections[0].lines[0].starts_with("「黃燈」是以前的燈號，已經不用了，下面的回答沒有照它挑"), "{}", r.sections[0].lines[0]);
+        assert!(lines(&ask("綠燈的做多名單")).iter().any(|x| x == "這份名單只有紅色系（深紅、紅、淺紅）的股票，沒有綠的。"));
+        assert!(lines(&ask("灰的做多名單")).iter().any(|x| x == "這份名單只有紅色系（深紅、紅、淺紅）的股票，沒有灰的。"));
         assert!(ask("下跌的權證").headline.starts_with("不看好"));
         assert!(ask("認售權證前 10 名").headline.starts_with("不看好"));
         // 用不上的條件要說出來，並讓網頁版記下來
         let r = ask("一週內可能轉向的紅燈股票");
-        assert_eq!((r.kind.as_str(), r.missed.clone()), ("turn", vec!["深綠".to_string()]));
-        assert!(r.sections[0].lines[0].starts_with("「紅燈」是舊名稱，現在叫「深綠」"), "{}", r.sections[0].lines[0]);
-        assert!(r.sections[1].lines[0].starts_with("這題的「深綠」我還不會一起用，下面的回答沒有照這個條件挑"), "{}", r.sections[1].lines[0]);
+        assert_eq!((r.kind.as_str(), r.missed.clone()), ("turn", vec!["紅".to_string()]));
+        assert!(r.sections[0].lines[0].starts_with("「紅燈」現在指「紅」"), "{}", r.sections[0].lines[0]);
+        assert!(r.sections[1].lines[0].starts_with("這題的「紅」我還不會一起用，下面的回答沒有照這個條件挑"), "{}", r.sections[1].lines[0]);
         assert_eq!(ask("10 天內下跌機會最高的股票").missed, vec!["10 天"]);
         for q in ["下跌機會最高的股票", "2330 是紅燈嗎", "大盤會跌嗎", "做空名單", "15 天下跌前 10 名"] {
             assert!(ask(q).missed.is_empty(), "{q}");
@@ -3179,40 +3424,58 @@ mod tests {
         let days = ["15天內", "三十 個交易日", "十五日", "第 15 天", "二十個交易日", "兩天"].map(day_count);
         assert_eq!(days, [Some(15), Some(30), Some(15), Some(15), Some(20), Some(2)]);
         assert_eq!(["12月15日", "今天", "前一天", "每天", "一週內"].map(day_count), [None; 5]);
-        assert_eq!(lights_of("紅、藍燈"), vec!["紅燈", "藍燈"]);
-        assert_eq!(lights_of("藍燈或紅燈"), vec!["紅燈", "藍燈"]);
-        assert_eq!(lights_of("下跌趨勢"), vec!["紅燈", "藍燈"]);
+        assert_eq!(lights_of("紅、綠燈"), vec!["紅", "綠"]);
+        assert_eq!(lights_of("綠燈或紅燈"), vec!["紅", "綠"]);
+        assert_eq!(lights_of("紅色燈號"), vec!["紅"]);
+        assert!(lights_of("下跌趨勢").is_empty());
         assert!(lights_of("燈號和綠色虛線").is_empty());
-        // 新名稱（2026-12-07 起）：「深紅燈」裡的「紅燈」不是舊名稱
-        assert_eq!(lights_of("深綠"), vec!["紅燈"]);
-        assert_eq!(lights_of("深紅、淺紅燈"), vec!["綠燈", "黃燈"]);
-        assert_eq!(lights_of("深綠燈或淺綠燈"), vec!["紅燈", "藍燈"]);
-        assert_eq!((lights_of("淡綠"), lights_of("綠色系")), (vec!["藍燈"], vec!["紅燈", "藍燈"]));
+        assert!(lights_of("灰色範圍最寬的股票").is_empty());
+        // 「深紅燈」裡的「紅燈」不再算一次
+        assert_eq!(lights_of("深綠"), vec!["深綠"]);
+        assert_eq!(lights_of("深紅、淺紅燈"), vec!["深紅", "淺紅"]);
+        assert_eq!(lights_of("深綠燈或淺綠燈"), vec!["淺綠", "深綠"]);
+        assert_eq!((lights_of("淡綠"), lights_of("綠色系")), (vec!["淺綠"], vec!["淺綠", "綠", "深綠"]));
+        assert_eq!(lights_of("紅色系和灰燈"), vec!["深紅", "紅", "淺紅", "灰"]);
         assert!(light_words("深紅燈和淺綠").1.is_empty());
-        assert_eq!(light_words("紅燈和深紅").1, vec!["紅燈"]);
-        assert_eq!(show_all(&["紅燈", "藍燈", "綠燈", "黃燈"]), "深綠、淺綠、深紅、淺紅");
-        assert_eq!((light_side(&["紅燈"]), light_side(&["綠燈", "黃燈"]), light_side(&["紅燈", "綠燈"])), (Some("看空"), Some("看多"), None));
+        assert_eq!(light_words("紅燈和深紅"), (vec!["深紅", "紅"], vec!["紅燈"]));
+        assert_eq!(light_words("黃燈或藍燈"), (vec![], vec!["黃燈", "藍燈"]));
+        assert_eq!((show_all(&["深紅", "紅", "淺紅"]), show_all(&["紅", "灰"]), show_all(&["淺紅", "淺綠", "綠", "深綠"])), (
+            "紅色系".to_string(),
+            "紅、灰".to_string(),
+            "淺紅、綠色系".to_string()
+        ));
+        assert_eq!((light_side(&["紅"]), light_side(&["淺綠", "深綠"]), light_side(&["紅", "綠"]), light_side(&["灰"])), (Some("看多"), Some("看空"), None, None));
+        assert_eq!((family("深紅"), family("灰"), family("深綠"), family("綠燈")), (Some(1), Some(0), Some(-1), None));
+        assert_eq!(
+            old_name_note(&["紅燈", "黃燈"]),
+            "「紅燈」現在指「紅」；「黃燈」是以前的燈號，已經不用了，下面的回答沒有照它挑：\
+             2026-12-08 起燈號只說接下來的機會（和平常比），不說過去的走勢；以前的綠燈、黃燈、紅燈、藍燈說的是過去的趨勢。"
+        );
     }
 
     #[test]
     fn turning_lights() {
         // 轉折燈（和頁面相同）：一週內確認轉向的機會 50% 以上、有歷史驗證、燈號不是跟著別的
         let x = |extra: Value| {
-            let mut v = json!({"light": "紅燈", "state": -1, "prob": {"turn5": 0.51, "turn5_label": "有歷史驗證"}});
+            let mut v = json!({"light": "深綠", "state": -1, "prob": {"turn5": 0.51, "turn5_label": "有歷史驗證"}});
             for (k, val) in extra.as_object().unwrap() {
                 v[k] = val.clone();
             }
             v
         };
         assert_eq!(light_of(&x(json!({}))), "↑由下轉上（深綠）");
-        assert_eq!(light_of(&x(json!({"light": "黃燈", "state": 1}))), "↓由上轉下（淺紅）");
+        assert_eq!(light_of(&x(json!({"light": "淺紅", "state": 1}))), "↓由上轉下（淺紅）");
         assert_eq!(light_of(&x(json!({"light_from": "TAIEX"}))), "深綠");
         assert_eq!(light_of(&x(json!({"prob": {"turn5": 0.51, "turn5_label": "僅供參考"}}))), "深綠");
         assert_eq!(light_of(&x(json!({"prob": {"turn5": 0.49, "turn5_label": "有歷史驗證"}}))), "深綠");
-        // 測試資料的聯發科：上漲趨勢（深紅）、一週內確認轉跌 62%
-        assert_eq!(ask("2454").headline, "2454 聯發科：↓由上轉下（轉折燈，半紅半綠），一週內確認轉跌的機會 62%（有歷史驗證）；現在這一波還是上漲（深紅）。");
+        // 測試資料的聯發科：現在是上漲趨勢、一週內確認轉跌 62%；燈號淺紅（一個月後上漲的機會比平常高一些）
+        assert_eq!(
+            ask("2454").headline,
+            "2454 聯發科：↓由上轉下（轉折燈，半紅半綠），一週內確認轉跌的機會 62%（有歷史驗證）；\
+             燈號淺紅：一個月後上漲的機會比平常高一些——比現在高的機會 57%（平常 54%），有歷史驗證；這是機會，不是買賣建議。"
+        );
         let titles: Vec<String> = ask("台積電和聯發科比較").sections.iter().map(|s| s.title.clone()).collect();
-        assert_eq!(titles, vec!["2330 台積電：深綠", "2454 聯發科：↓由上轉下（深紅）"]);
+        assert_eq!(titles, vec!["2330 台積電：深綠", "2454 聯發科：↓由上轉下（淺紅）"]);
         let t = ask("一週內可能轉向的股票");
         assert!(t.sections[0].lines.iter().any(|l| l.starts_with("這幾檔在頁面上的燈號是半紅半綠加箭頭的轉折燈")), "{:?}", t.sections[0].lines);
         assert_eq!(ask("哪些股票由上轉下").kind, "turn");

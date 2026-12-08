@@ -156,12 +156,14 @@ def ledger_items(con, cal: list[str], pos: dict[str, int]) -> list[dict]:
 
 
 def stock_light_item(con, cal: list[str], pos: dict[str, int]) -> dict:
-    """個股燈號：多頭（綠、黃燈）比空頭（紅、藍燈）之後 20 個交易日的報酬差（含息還原、t+1 開盤進出；基準相同所以相減後抵銷）。"""
+    """個股趨勢（2026-12-07 以前的燈號）：上漲趨勢比下跌趨勢之後 20 個交易日的報酬差（含息還原、t+1 開盤進出；基準相同所以相減後抵銷）。
+    light_log 的 state 一直是趨勢（1 上漲、−1 下跌）；2026-12-08 起燈號改成只說未來的機會（docs/preregistration/future_lights.md），
+    新燈號的好壞看換算用的機會的對帳（個股 20 日後上漲），這一項照原本的方法繼續量趨勢。"""
     expected = None
     if STOCK_TURNING_FILE.exists():
         lv = json.loads(STOCK_TURNING_FILE.read_text()).get("light_validation", {}).get("多頭比空頭", {})
         expected = lv.get("平均差")
-    item = {"group": "燈號", "name": "個股燈號：上漲趨勢比下跌趨勢（之後一個月）", "type": "light", "horizon": LIGHT_H,
+    item = {"group": "燈號", "name": "個股趨勢（12-07 以前的燈號）：上漲趨勢比下跌趨勢（之後一個月）", "type": "light", "horizon": LIGHT_H,
             "expected_backtest": expected, **judge(np.array([]), 0.0)}
     lg = pd.read_sql("SELECT date, id, state FROM light_log WHERE id != 'TAIEX'", con)
     lg = lg[lg["date"].isin(pos)]
@@ -193,7 +195,8 @@ def stock_light_item(con, cal: list[str], pos: dict[str, int]) -> dict:
 
 
 def market_light(con, cal: list[str], pos: dict[str, int]) -> dict:
-    """大盤拐點燈號：依燈號持有 0050／00632R／空手（t 日收盤後決定、t+1 開盤換），和一直持有 0050 比較。只描述。"""
+    """大盤趨勢規則（2026-12-07 以前的大盤燈號，R3 漲跌 10% 轉折）：依規則持有 0050／00632R／空手（t 日收盤後決定、t+1 開盤換），
+    和一直持有 0050 比較。只描述。light_log 的 holding 一直是這個規則的持有；燈號 2026-12-08 起改成只說未來 5 天的機會。"""
     lg = pd.read_sql("SELECT date, light, state, holding FROM light_log WHERE id = 'TAIEX' ORDER BY date", con)
     lg = lg[lg["date"].isin(pos)]
     if lg.empty:
@@ -211,8 +214,10 @@ def market_light(con, cal: list[str], pos: dict[str, int]) -> dict:
             follow.append(f)
             bench.append(b)
     switches = sum(1 for a, b in zip(hist, hist[1:]) if a != b)
+    st_today = int(lg["state"].iloc[-1])
     out = {"days": len(follow), "first": lg["date"].iloc[0], "light_today": lg["light"].iloc[-1], "holding_today": lg["holding"].iloc[-1],
-           "switches": switches, "note": "燈號一年只換幾次，要好幾年才看得出好壞，這裡只記錄。"}
+           "trend_today": {1: "上漲趨勢", -1: "下跌趨勢"}.get(st_today, "空手"),
+           "switches": switches, "note": "這個規則一年只換幾次，要好幾年才看得出好壞，這裡只記錄。"}
     if follow:
         out.update({"follow": float(np.prod(1 + np.array(follow)) - 1), "hold_0050": float(np.prod(1 + np.array(bench)) - 1)})
     return out

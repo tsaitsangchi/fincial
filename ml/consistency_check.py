@@ -35,8 +35,13 @@ SAME = 0.005  # 同一個模型的同一個數字：頁面顯示到整數百分�
 DIFF = 0.05  # 不同算法回答同一個問題：差 5 個百分點以上，就是同一件事兩個數字
 OK, NOTE, BAD = "一致", "提醒", "不一致"
 RANK = {OK: 0, NOTE: 1, BAD: 2}
-# 燈號畫面上的名稱（2026-12-07 起和虛線同色，和 ui/app.js 的 LIGHT_SHOW 相同）；資料裡的名稱不變
-LIGHT_SHOW = {"綠燈": "深紅", "黃燈": "淺紅", "紅燈": "深綠", "藍燈": "淺綠"}
+# 燈號（2026-12-08 起只說未來的機會，docs/preregistration/future_lights.md）：資料裡就是畫面上的名稱，七種。
+# 色系：紅色系 1（往上的機會比平常高）、綠色系 −1、灰 0
+LIGHT_SIDE = {"深紅": 1, "紅": 1, "淺紅": 1, "灰": 0, "淺綠": -1, "綠": -1, "深綠": -1}
+
+
+def lname(light: str | None) -> str:
+    return light or "沒有燈號"
 SHOW = 8  # 每一項最多列幾個例子
 # 同一個模型卻不同時可能的原因：有一步用了舊資料；或是 2026-12-02 以前的資料——那時操作建議的股票期貨名單（做多／做空）
 # 只在有股票期貨的股票裡排名後算機率，和全部股票一起排名的差一點（12-03 起統一，ml/paper_trade.py）
@@ -246,17 +251,19 @@ def warrant_lights(st: dict, w: dict) -> dict:
         return result(name, NOTE, "今天沒有方向型權證名單，沒有檢查。")
     if not dd.get("light_rule"):
         return result(name, NOTE, "權證名單這次沒有照燈號篩（當時讀不到個股燈號）。")
+    if dd.get("light_kind") != "future":
+        return result(name, NOTE, "權證名單還是 2026-12-08 以前的挑法（照趨勢），等今晚的每日更新，沒有檢查。")
     if dd.get("light_as_of") != st.get("as_of"):
         return result(name, BAD, f"權證用的燈號是 {dd.get('light_as_of')} 的，個股燈號頁是 {st.get('as_of')} 的。")
     lights = {x["stock_id"]: x for x in all_stocks(st)}
     bad = []
     for c in top:
         x = lights.get(c["stock_id"])
-        if x is None or x.get("state") is None or (x["state"] > 0) != (c["side"] == "看多"):
-            bad.append(f"{c['stock_id']} {c.get('stock_name', '')}：權證{c['side']}、燈號{LIGHT_SHOW.get((x or {}).get('light'), '沒有')}")
+        if LIGHT_SIDE.get((x or {}).get("light")) != (1 if c["side"] == "看多" else -1):
+            bad.append(f"{c['stock_id']} {c.get('stock_name', '')}：權證{c['side']}、燈號{lname((x or {}).get('light'))}")
     if bad:
-        return result(name, BAD, "權證名單有和燈號方向相反的股票。", bad)
-    return result(name, OK, f"權證名單 {len(top)} 檔：看多的都是上漲趨勢（深紅、淺紅），看空的都是下跌趨勢（深綠、淺綠）。")
+        return result(name, BAD, "權證名單有和燈號色系不合的股票（看多要紅色系、看空要綠色系，灰的兩邊都不挑）。", bad)
+    return result(name, OK, f"權證名單 {len(top)} 檔：看多的都是紅色系（深紅、紅、淺紅），看空的都是綠色系（淺綠、綠、深綠）。")
 
 
 def warrant_dashed(st: dict, cc: dict, w: dict) -> dict:
@@ -271,7 +278,14 @@ def warrant_dashed(st: dict, cc: dict, w: dict) -> dict:
     if dd.get("chart_as_of") != cc.get("as_of"):
         return result(name, BAD, f"權證用的虛線是 {dd.get('chart_as_of')} 的，線圖比對是 {cc.get('as_of')} 的。")
     days = dd.get("dash_days") or 15
-    state = {x["stock_id"]: x.get("state") for x in all_stocks(st)}
+    # 2026-12-08 起照燈號色系（future_lights.md）；之前的檔案照趨勢（state）
+    future = dd.get("light_kind") == "future"
+    side_of = {x["stock_id"]: (LIGHT_SIDE.get(x.get("light")) if future else x.get("state")) for x in all_stocks(st)}
+
+    def agrees(sid: str, up: bool) -> bool:
+        v = side_of.get(sid)
+        return v is not None and (v > 0 if up else v < 0)
+
     stocks = cc.get("stocks") or {}
 
     def move(sid: str, up: bool) -> float | None:  # 和頁面的 ownChg 相同
@@ -287,7 +301,7 @@ def warrant_dashed(st: dict, cc: dict, w: dict) -> dict:
     bad = []
     for up, side, key in ((True, "看多", "calls"), (False, "看空", "puts")):
         ok = [sid for sid, e in each.items() if e.get(key) and e[key][0]["feasibility"] >= floor and move(sid, up) is not None
-              and (not dd.get("light_rule") or (state.get(sid) is not None and (state[sid] > 0) == up))]
+              and (not dd.get("light_rule") or agrees(sid, up))]
         want = sorted(ok, key=lambda sid: ((-1 if up else 1) * move(sid, up), sid))[:10]
         got = [c["stock_id"] for c in dd.get("top") or [] if c["side"] == side]
         if got != want:
@@ -324,9 +338,53 @@ def warrant_coverage(st: dict, w: dict) -> dict:
                             f"{n - len(has)} 檔目前沒有。")
 
 
+def future_lights(st: dict, tpj: dict, n5: dict) -> dict:
+    """燈號只說未來的機會（使用者 2026-12-08 要求；docs/preregistration/future_lights.md）：大盤燈號照 5 天的兩個機會和平常比，
+    個股燈號照一個月後比現在高的機會和平常比（沒有歷史驗證的機會不給燈號）；跟著大盤的 ETF 照大盤（00632R 反過來）。"""
+    name = "燈號和機會一致"
+    bad = []
+    keys = ("up", "down", "base_up", "base_down")
+    if n5.get("light") and all(n5.get(k) is not None for k in keys):
+        e = (n5["up"] - n5["base_up"]) - (n5["down"] - n5["base_down"])
+        if stt.LIGHTS[level(e)] != n5["light"]:
+            bad.append(f"大盤：5 天的機會換算是{stt.LIGHTS[level(e)]}（e = {e:+.3f}），檔案是{n5['light']}")
+        if tpj.get("light") != n5["light"] and tpj.get("as_of") == n5.get("as_of"):
+            bad.append(f"大盤燈號卡是{lname(tpj.get('light'))}，5 天的機會是{n5['light']}")
+    elif tpj.get("as_of"):
+        bad.append("大盤沒有燈號（5 天的機會沒有算出來）")
+    base = st.get("light_base")
+    n = 0
+    for x in all_stocks(st):
+        p = x.get("prob") or {}
+        if x.get("light_from") == "TAIEX":
+            want = tpj.get("light") if x.get("light_k", 1) > 0 else stt.FLIP.get(tpj.get("light"))
+        elif x.get("light_from"):
+            continue  # 反向 ETF 照標的反過來（備案）：在「連動的 ETF」檢查
+        else:
+            want = stt.stock_light(p.get("up"), base) if p.get("up_label") == "有歷史驗證" else None
+        n += 1
+        if x.get("light") != want:
+            bad.append(f"{x['stock_id']} {x.get('name', '')}：燈號{lname(x.get('light'))}，照機會應該是{lname(want)}")
+    if bad:
+        return result(name, BAD, "燈號和換算用的機會對不上。", bad)
+    return result(name, OK, f"大盤燈號{lname(n5.get('light'))}和 5 天的機會一致；個股和 ETF 共 {n} 檔的燈號都和一個月後上漲的機會（平常 {pc(base)}）"
+                            "一致。燈號只說未來的機會，不說過去的走勢。")
+
+
+def level(e: float) -> int:
+    """e → 燈號的位置（和 Rust 的 next5::light_level、ml/stock_turning.py 的 stock_light 相同）。"""
+    for cut, k in ((0.25, 0), (0.15, 1), (0.05, 2)):
+        if e >= cut:
+            return k
+    for cut, k in ((-0.05, 3), (-0.15, 4), (-0.25, 5)):
+        if e > cut:
+            return k
+    return 6
+
+
 def light_history(con, st: dict) -> dict:
-    """燈號歷程（使用者 2026-12-04 要求）：最後一天就是今天的燈號；有每天記錄（light_log）的日子和記錄相同；
-    標「重算」的日子真的沒有每天的記錄（重算的只存在 data/light_backfill.json，不寫進 light_log）。"""
+    """燈號歷程（使用者 2026-12-04 要求）：最後一天就是今天的燈號；有每天記錄（light_log，新規則的名稱）的日子和記錄相同；
+    標「重算」的日子真的沒有新規則的每天記錄（重算的是用當天記錄的機會換算，不寫進 light_log）。"""
     name = "燈號歷程"
     lh = st.get("light_history") or {}
     days, recon = lh.get("days") or [], lh.get("recon") or []
@@ -342,10 +400,11 @@ def light_history(con, st: dict) -> dict:
         s = seqs.get(x["stock_id"])
         if s is None and x["stock_id"] in universe:
             bad.append(f"{x['stock_id']} {x.get('name', '')}：沒有燈號歷程")
-        elif s is not None and s[-1] != code.get(x["light"]):
-            bad.append(f"{x['stock_id']} {x.get('name', '')}：歷程最後一天是{LIGHT_SHOW.get(back.get(s[-1]), '沒有')}，今天是{LIGHT_SHOW.get(x['light'], x['light'])}")
+        elif s is not None and s[-1] != code.get(x.get("light"), "-"):
+            bad.append(f"{x['stock_id']} {x.get('name', '')}：歷程最後一天是{lname(back.get(s[-1]))}，今天是{lname(x.get('light'))}")
     q = ",".join("?" * len(days))
-    log = {(d, i): v for d, i, v in con.execute(f"SELECT date, id, light FROM light_log WHERE id != 'TAIEX' AND date IN ({q})", days)}
+    log = {(d, i): v for d, i, v in con.execute(f"SELECT date, id, light FROM light_log WHERE id != 'TAIEX' AND date IN ({q})", days)
+           if v in code}  # 2026-12-07 以前的記錄是舊規則的名稱，不比
     same = 0
     for sid, s in (lh.get("stocks") or {}).items():
         for k, d in enumerate(days):
@@ -362,7 +421,7 @@ def light_history(con, st: dict) -> dict:
     if bad:
         return result(name, BAD, "燈號歷程和今天的燈號或每天的記錄不同。", bad)
     return result(name, OK, f"過去 {len(days)} 個交易日（{days[0]}～{days[-1]}）：最後一天和今天的燈號相同；"
-                            f"有每天記錄的 {same:,} 個燈號和記錄相同；{len(recon_days)} 天是重算的（只存在 data/light_backfill.json，不寫進每天的記錄）。")
+                            f"有每天記錄的 {same:,} 個燈號和記錄相同；{len(recon_days)} 天是重算的（用當天記錄的機會換算，不寫進每天的記錄）。")
 
 
 def turn_curve(st: dict) -> dict:
@@ -400,7 +459,7 @@ def light_pair(x: dict, u: dict, sid: str, base: str, sign: int, pair: str, flag
     mirrored = sign < 0 and x.get("light_from") == base
     sx, su = x.get("state"), u.get("state")
     if sx and su and (sx > 0) != ((su > 0) if sign > 0 else (su < 0)):
-        flag(BAD if mirrored else NOTE, f"{pair} 的燈號{'不同方向' if sign > 0 else '同方向'}：{LIGHT_SHOW.get(x.get('light'))}、{LIGHT_SHOW.get(u.get('light'))}"
+        flag(BAD if mirrored else NOTE, f"{pair} 的趨勢{'不同方向' if sign > 0 else '同方向'}：{lname(x.get('light'))}、{lname(u.get('light'))}"
              + (f"（{sid} 的燈號應該是 {base} 反過來）" if mirrored else "（各自用自己的價格算多少才算轉向，可能一檔先轉）"))
     tx, tu = px.get("turn"), pu.get("turn")
     if mirrored:
@@ -445,7 +504,7 @@ def linked(st: dict, cc: dict, pt: dict, tpj: dict) -> dict:
         rev = "反過來的" if k < 0 else ""
         want = tpj.get("light") if k > 0 else stt.FLIP.get(tpj.get("light"))
         if x.get("light") != want or x.get("state") != (1 if k > 0 else -1) * (tpj.get("base_state") or 0):
-            flag(BAD, f"{sid} 的燈號應該是大盤燈號{rev}{LIGHT_SHOW.get(want) or '（大盤燈號沒有資料）'}，頁面是 {LIGHT_SHOW.get(x.get('light'))}")
+            flag(BAD, f"{sid} 的燈號應該是大盤燈號{rev}{want or '（大盤燈號沒有資料）'}，頁面是 {lname(x.get('light'))}")
         t, tm = (x.get("prob") or {}).get("turn"), lp.get("turn")
         if t is not None and tm is not None and abs(t - tm) > SAME:
             flag(BAD, f"{sid} 轉向的機會應該和大盤燈號相同（{pc(tm)}），頁面是 {pc(t)}")
@@ -571,7 +630,7 @@ def main() -> None:
         ext = dict(con.execute("SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'p_extreme_20' AND date = ? "
                                "ORDER BY model_version", (risk_date["stock"],)).fetchall())
         checks = [dates(st, cc, pt, w, risk_date, tpj, n5), market(pt, mk), stock_up(st, pt), stock_beat(st, pt, w), stock_extreme(st, ext),
-                  ledger(con, st, cc, pt, n5), calibration(con, st), warrant_lights(st, w), warrant_dashed(st, cc, w), warrant_coverage(st, w), light_history(con, st), turn_curve(st),
+                  ledger(con, st, cc, pt, n5), calibration(con, st), warrant_lights(st, w), warrant_dashed(st, cc, w), warrant_coverage(st, w), future_lights(st, tpj, n5), light_history(con, st), turn_curve(st),
                   linked(st, cc, pt, tpj), ranges(st, cc, pt, w)]
     finally:
         con.close()

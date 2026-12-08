@@ -52,7 +52,11 @@ INVERSE = {"00632R": "0050"}
 # 跟著大盤燈號走的自選清單 ETF → 每天大約是加權指數的幾倍（使用者 2026-12-03 選擇，見 follow_market）
 TURNING = Path("data/turning_points.json")  # 大盤燈號（ml/turning_points.py；每晚在這個程式之前跑）
 MARKET_LINKED = {"0050": 1, "00631L": 2, "00632R": -1}
-FLIP = {"綠燈": "紅燈", "紅燈": "綠燈", "黃燈": "藍燈", "藍燈": "黃燈"}  # 反向 ETF 的燈號：上漲↔下跌、要小心大跌↔可能大漲
+# 燈號只說未來的機會（使用者 2026-12-08 要求；docs/preregistration/future_lights.md）：七種，由紅到綠。
+# 個股：一個月（20 個交易日）後比現在高的機會（線圖比對，有歷史驗證）和平常比；跟著大盤的 ETF 用大盤燈號，00632R 反過來
+LIGHTS = ("深紅", "紅", "淺紅", "灰", "淺綠", "綠", "深綠")
+FLIP = dict(zip(LIGHTS, reversed(LIGHTS)))  # 反向 ETF：深紅↔深綠、紅↔綠、淺紅↔淺綠、灰不變
+NEXT5 = Path("data/market_next5.json")  # 大盤燈號過去 30 個交易日（Rust 的 market-next5，每一天用那天以前的資料重算）
 # 預測對帳：頁面上每檔股票的三種機會（docs/preregistration/live_review.md 2026-12-03 補充），由這個程式自己對帳（resolve_chart）
 KIND_TURN = "個股 20 日內確認轉向（全部股票）"
 KIND_UP = "個股 20 日後上漲（線圖比對，全部股票）"
@@ -67,13 +71,10 @@ CURVE_DAYS = 30
 CURVE_BACKFILL = Path("data/turn_curve_backfill.json")
 CURVE_RULE = "turn_30.md 的 B：第 k 天 =（k 天的隨機漫步，最像的 200 個例子 k 天內確認轉向的比例）的平均；圖庫只用那天以前 60 天的例子"
 SCEN_NAMES = ("一路漲", "先漲後跌", "先跌後漲", "一路跌")  # 同 ml/shape_analog.SCEN
-# 燈號歷程（使用者 2026-12-04 要求；已經發生的事，不是預測）：過去 30 個交易日每檔的燈號。
-# 每天的燈號記錄（light_log）從 2026-12-01 開始；之前的日子用同樣規則重算，存在 LIGHT_BACKFILL，算過就不再算。
-# 規則改了要改 LIGHT_RULE，重算的會全部重來
+# 燈號歷程（使用者 2026-12-04 要求）：過去 30 個交易日每檔的燈號，代號 1 深紅 … 7 深綠、- 沒有。
+# 新規則的每天記錄（light_log）從 2026-12-08 開始；之前的記錄是舊規則的名稱（綠燈、黃燈、紅燈、藍燈），不用
 LIGHT_DAYS = 30
-LIGHT_BACKFILL = Path("data/light_backfill.json")
-LIGHT_RULE = "趨勢（門檻 max(10%, 2 × 20 日合理波動)）＋高低檔模型（當天已確認的資料訓練，第 90 百分位）"
-LIGHT_CODE = {"綠燈": "G", "黃燈": "Y", "紅燈": "R", "藍燈": "B"}
+LIGHT_CODE = {name: str(i + 1) for i, name in enumerate(LIGHTS)}
 SCEN_H, HALF = 30, 15
 
 
@@ -177,6 +178,8 @@ def mirror_light(con, sid: str, x: dict, base: str, u: dict) -> None:
            "confirmed_date": pu["confirmed_date"], "confirmed_price": at(pu["confirmed_date"]),
            "ext_date": pu["ext_date"], "ext_price": at(pu["ext_date"]), "latest": latest,
            "confirm": latest * pu["latest"] / pu["confirm"]}
+    if pu.get("ret_date"):  # 標的的反彈高點（拉回低點）那天，這檔的價格
+        pos.update({"ret_date": pu["ret_date"], "ret_price": at(pu["ret_date"]), "ret_days": pu["ret_days"]})
     state = -u["state"]
     d = tp.indicators(b)
     th = (2 * d["sig"] * np.sqrt(20)).clip(lower=0.10).fillna(0.10)
@@ -192,7 +195,7 @@ def mirror_light(con, sid: str, x: dict, base: str, u: dict) -> None:
 def follow_market(con, sid: str, x: dict, k: int, mk: dict) -> bool:
     """自選清單的 ETF 跟著大盤燈號走（使用者 2026-12-03 選擇）。以前各自用自己的價格和門檻（至少 10%，依漲跌幅度放大）算，
     會和大盤燈號互相矛盾（12-02：大盤黃燈上漲趨勢，0050、00631L 卻是紅燈）。改成：
-    - 趨勢 = 大盤燈號的趨勢，燈號顏色照大盤；k < 0（00632R）反過來：綠↔紅、黃（要小心大跌）↔藍（可能大漲）。
+    - 趨勢 = 大盤的趨勢；燈號照大盤燈號（2026-12-08 起是之後 5 天的機會），k < 0（00632R）反過來：深紅↔深綠、紅↔綠、淺紅↔淺綠。
     - 轉折點的日期照大盤，價格是這檔那天的價格；確認價位 = 加權指數漲（跌）到燈號轉向的價位時，這檔對應的價格
       （這檔每天約是加權指數的 k 倍：0050 追蹤台灣 50 指數，和加權指數很接近；忽略追蹤差異和每天重新平衡的小損耗）。
     - 轉折機會在 future_probs 改用大盤的。
@@ -200,7 +203,7 @@ def follow_market(con, sid: str, x: dict, k: int, mk: dict) -> bool:
       圖庫裡每個過去的例子都是用各自的門檻算的，換成大盤的趨勢去找會不一致（試跑時 0050 上漲的機會從 65% 變 52%）。
     算不出來（大盤燈號沒有轉向價位、這檔沒有價格）時回傳 False，維持原本的算法。"""
     lp, b = mk.get("light_position"), stc.stock_frame(con, sid)
-    if not lp or b is None or mk.get("light") not in FLIP:
+    if not lp or b is None:
         return False
     c = b["close"]
     raw = con.execute("SELECT close FROM daily_bars WHERE stock_id = ? AND date = ?", (sid, str(c.index[-1].date()))).fetchone()
@@ -219,7 +222,10 @@ def follow_market(con, sid: str, x: dict, k: int, mk: dict) -> bool:
            "ext_date": lp["ext_date"], "ext_price": at(lp["ext_date"]), "latest": latest,
            # 以大盤資料那天這檔的價格為準（兩邊資料日期相同時就是現在的價格）
            "confirm": at(mk["as_of"]) * (lp["confirm"] / lp["latest"]) ** k}
-    x.update({"state": int(np.sign(k)) * int(mk["base_state"]), "light": mk["light"] if k > 0 else FLIP[mk["light"]],
+    if lp.get("ret_date"):  # 加權指數的反彈高點（拉回低點）那天，這檔的價格
+        pos.update({"ret_date": lp["ret_date"], "ret_price": at(lp["ret_date"]), "ret_days": lp["ret_days"]})
+    ml = mk.get("light") if mk.get("light") in FLIP else None  # 大盤燈號算不出來時沒有燈號
+    x.update({"state": int(np.sign(k)) * int(mk["base_state"]), "light": (ml if k > 0 else FLIP[ml]) if ml else None,
               "position": pos, "light_from": "TAIEX", "light_k": k, "turn_market": lp.get("turn"),
               "turn5_market": lp.get("turn5"),
               # 要漲跌多少才算轉向（這檔的價格）：加權指數從低點漲 10% 或從高點跌 10%，換算成這檔的漲跌
@@ -299,11 +305,8 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
                 charts[x["stock_id"]] = {"name": x.get("name", ""), "confirm": pos["confirm"], "from_high": pos["from_high"],
                                          **sa.chart(pos["latest"], x["move20"], x["chart_close"], x["chart_start"], near, names or {},
                                                     scen_curves, sid=x["stock_id"], own=x.get("own"), shape=x["shape"])}
-                # 股價照兩條虛線走的話，接下來 30 天每天的上漲／下跌趨勢（使用者 2026-12-04 要求「未來的燈號以虛線的走勢來顯示」；
-                # 只是例子，不是預測）。燈號跟著別的股票或大盤的 ETF 不算
-                if not x.get("light_from") and x.get("threshold") and pos.get("ext_price"):
-                    for o in charts[x["stock_id"]]["own"]:
-                        o["lights"] = path_trend(x.get("state", 1) > 0, pos["ext_price"], x["threshold"], o["fwd"])
+                # 2026-12-08 起虛線不再照「股價照虛線走的話每天的趨勢」上色（那是過去趨勢的規則；燈號只說未來的機會，
+                # docs/preregistration/future_lights.md）：上漲虛線整條紅、下跌虛線整條綠
             x["prob"]["turn_walk"], x["prob"]["turn_shape"] = x["prob"]["turn"], float(q)
             x["prob"]["turn"] = float((x["prob"]["turn"] + q) / 2)
             # 一週內確認轉向（turn_week.md 通過的 B）：5 天的隨機漫步和同樣 200 個例子 5 天內確認轉向的比例平均。
@@ -378,24 +381,6 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
         for k in ("shape", "own", "chart_close", "chart_start", "turn_market", "turn5_market"):  # 只在計算時用，不放進頁面的資料（比較圖另外存）
             x.pop(k, None)
     return charts
-
-
-def path_trend(up: bool, ext: float, th: float, path: list[float]) -> str:
-    """股價照 path 走的話，之後每天是上漲（U）還是下跌（D）趨勢：規則和燈號相同（zigzag_var），
-    從現在這一段的最高（上漲趨勢）或最低（下跌趨勢）點起算，回落或漲回門檻就確認轉向；門檻固定用今天的。"""
-    out = []
-    for v in path:
-        if up:
-            if v > ext:
-                ext = v
-            elif v <= ext * (1 - th):
-                up, ext = False, v
-        elif v < ext:
-            ext = v
-        elif v >= ext * (1 + th):
-            up, ext = True, v
-        out.append("U" if up else "D")
-    return "".join(out)
 
 
 def forecast_at(day: pd.Timestamp, ids: list[str]) -> dict:
@@ -476,70 +461,75 @@ def origin_forecast(origin: pd.Timestamp, ids: list[str]) -> dict:
     return {"origin": ostr, "recon": True, "stocks": {s_: got[s_] for s_ in ids if got.get(s_)}}
 
 
-def light_history(allx: pd.DataFrame, labeled: pd.DataFrame, stocks: list[dict], watch: list[dict], last: pd.Timestamp) -> dict:
-    """過去 30 個交易日每檔的燈號（使用者 2026-12-04 要求，個股燈號頁的歷程卡與每檔線圖下方；已經發生的事，不是預測）。
-    - 有每天記錄（light_log，2026-12-01 起）的日子用記錄；今天用剛算好的燈號。
-    - 沒有記錄的日子用同樣規則重算：當天的趨勢 ＋ 只用當天已確認的資料訓練的高低檔模型（和每天的算法相同；
-      2026-12-04 核對，12-01～12-03 重算的 297 筆和記錄完全相同）。重算的存在 LIGHT_BACKFILL，之後不用再算。
-    - 跟著大盤燈號走的 ETF（12-03 起）用大盤燈號的記錄（00632R 反過來）；大盤燈號 12-01 以前沒有記錄，不重算，那幾天不畫。
-    每檔是一串代號（G 綠燈、Y 黃燈、R 紅燈、B 藍燈、- 沒有），由舊到新；recon 是每一天是不是重算的。
+def stock_light(up: float | None, base: float | None) -> str | None:
+    """個股的燈號（future_lights.md）：e = 2 ×（一個月後比現在高的機會 − 平常的比例），分界和大盤相同。"""
+    if up is None or base is None:
+        return None
+    e = 2 * (up - base)
+    cuts = ((0.25, 0), (0.15, 1), (0.05, 2))  # 剛好在分界上：正的算比較紅、負的算比較綠（和 Rust 的 next5::light_level 相同）
+    for cut, k in cuts:
+        if e >= cut:
+            return LIGHTS[k]
+    for cut, k in ((-0.05, 3), (-0.15, 4), (-0.25, 5)):
+        if e > cut:
+            return LIGHTS[k]
+    return LIGHTS[6]
+
+
+def light_history(allx: pd.DataFrame, stocks: list[dict], watch: list[dict], last: pd.Timestamp) -> dict:
+    """過去 30 個交易日每檔的燈號（使用者 2026-12-04 要求，個股燈號頁的歷程卡與每檔線圖下方）。燈號只說未來的機會
+    （future_lights.md），每一天是「那一天說的機會」換成的燈號：
+    - 新規則有每天記錄（light_log，2026-12-08 起）的日子用記錄；今天用剛算好的燈號。
+    - 之前的日子用當天記錄的「一個月後比現在高」的機會換算（prediction_log，2026-12-02 起），標重算；更早的沒有資料。
+    - 跟著大盤燈號走的 ETF：大盤燈號的記錄，沒有記錄的日子用 market_next5.json 每一天重新訓練的燈號（標重算）；00632R 反過來。
+    每檔是一串代號（1 深紅 … 7 深綠、- 沒有），由舊到新；recon 是每一天是不是重算的（ETF 是 watch_recon）；
+    trend 是每檔每天的趨勢（U／D，預測和實際對照用）。
     forecast：這 30 天開始前一天（origin）算的接下來 30 天每一天確認轉向的機會（origin_forecast；預測與實際對照）。"""
     window = sorted(d for d in allx.index.unique() if d <= last)[-(LIGHT_DAYS + 1):]
     origin, days = window[0], window[1:]
     dstr = [str(d.date()) for d in days]
     today = str(last.date())
+    q = ",".join("?" * len(dstr))
     con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
-    has = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'light_log'").fetchone()
-    log = {} if not has else {(d, i): v for d, i, v in con.execute(
-        f"SELECT date, id, light FROM light_log WHERE date IN ({','.join('?' * len(dstr))})", dstr)}
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    log = {} if "light_log" not in tables else {
+        (d, i): v for d, i, v in con.execute(f"SELECT date, id, light FROM light_log WHERE date IN ({q})", dstr) if v in LIGHT_CODE}
+    told = {} if "prediction_log" not in tables else {
+        (d, i): stock_light(p, b) for d, i, p, b in con.execute(
+            f"SELECT date, id, p, base FROM prediction_log WHERE kind = ? AND date IN ({q})", [KIND_UP, *dstr])}
     con.close()
     logged = {d for d, i in log if i != "TAIEX"}
-    ids = [x["stock_id"] for x in stocks]
-    cache = json.loads(LIGHT_BACKFILL.read_text()) if LIGHT_BACKFILL.exists() else {}
-    dirty = cache.get("rule") != LIGHT_RULE
-    if dirty:
-        cache = {"rule": LIGHT_RULE, "days": {}}
-    recon = {}
-    for d, ds in zip(days, dstr):
-        if ds == today or ds in logged:
-            continue
-        got = cache["days"].get(ds, {})
-        need = [s_ for s_ in ids if s_ not in got]
-        if need:
-            m = fit(labeled[labeled["conf"] <= d])
-            day = allx[allx.index == d].set_index("stock_id")
-            day = day[day.index.isin(need)]
-            pt = predict(m, day)
-            got.update({s_: LIGHT_CODE[color(day.loc[s_, "state"], pt.loc[s_, "p_low"] >= m["q90_low"], pt.loc[s_, "p_high"] >= m["q90_high"])]
-                        for s_ in pt.index})
-            got.update({s_: "-" for s_ in need if s_ not in got})  # 那天沒有資料
-            cache["days"][ds] = dict(sorted(got.items()))
-            dirty = True
-            print(f"  燈號歷程：重算 {ds}（{len(need)} 檔）", flush=True)
-        recon[ds] = got
-    if dirty and recon:
-        LIGHT_BACKFILL.write_text(json.dumps({"rule": cache["rule"], "days": dict(sorted(cache["days"].items()))}, ensure_ascii=False, indent=0))
-    now = {x["stock_id"]: LIGHT_CODE[x["light"]] for x in stocks + watch}
+    now = {x["stock_id"]: LIGHT_CODE.get(x.get("light"), "-") for x in stocks + watch}
 
     def code(ds: str, sid: str) -> str:
         if ds == today:
             return now.get(sid, "-")
         if ds in logged:
             return LIGHT_CODE.get(log.get((ds, sid)), "-")
-        return recon.get(ds, {}).get(sid, "-")
+        return LIGHT_CODE.get(told.get((ds, sid)), "-")
 
+    ids = [x["stock_id"] for x in stocks]
     out = {"days": dstr, "recon": [ds != today and ds not in logged for ds in dstr], "logged_from": min(logged | {today}),
            "stocks": {sid: "".join(code(ds, sid) for ds in dstr) for sid in ids}, "watch": {}}
-    for x in watch:  # 跟著大盤燈號走的 ETF：大盤燈號的記錄（00632R 反過來）
+    n5 = json.loads(NEXT5.read_text()) if NEXT5.exists() else {}
+    market = {d["date"]: d["light"] for d in n5.get("history", [])}
+    for x in watch:  # 跟著大盤燈號走的 ETF：大盤燈號（00632R 反過來）
         if x.get("light_from") != "TAIEX":
             continue
         flip = x.get("light_k", 1) < 0
         seq = []
         for ds in dstr:
-            v = x["light"] if ds == today else log.get((ds, "TAIEX"))
-            v = FLIP.get(v, v) if flip and ds != today else v
-            seq.append(LIGHT_CODE.get(v, "-"))
+            if ds == today:
+                seq.append(now.get(x["stock_id"], "-"))
+                continue
+            v = log.get((ds, "TAIEX")) or market.get(ds)
+            seq.append(LIGHT_CODE.get(FLIP.get(v) if flip else v, "-"))
         out["watch"][x["stock_id"]] = "".join(seq)
+    out["watch_recon"] = [ds != today and (ds, "TAIEX") not in log for ds in dstr]
+    # 每檔每天的趨勢（U 上漲、D 下跌；已經發生的，不是燈號）：預測和實際對照「30 天內換邊」用。和 light_log 的 state 同一個規則
+    sub = allx[allx.index.isin(days)]
+    tmap = {(str(d.date()), s_): ("U" if v > 0 else "D") for d, s_, v in zip(sub.index, sub["stock_id"], sub["state"]) if pd.notna(v)}
+    out["trend"] = {sid: "".join(tmap.get((ds, sid), "-") for ds in dstr) for sid in ids}
     out["forecast"] = origin_forecast(origin, ids)
     if TURN30_CHECK.exists():  # 每週全部股票一起看的描述（turn_30.md）：頁面在預測和實際差很多的時候引用
         out["forecast"]["weekly"] = json.loads(TURN30_CHECK.read_text()).get("每週全部股票一起看 30 天（描述）")
@@ -672,6 +662,13 @@ def frames(con, ids: list[str]) -> tuple[pd.DataFrame, dict]:
                         "confirmed_date": str(lastp[3].date()), "confirmed_price": float(c.loc[lastp[3]] * scale),
                         "ext_date": str(ext_d.date()), "ext_price": float(ext_v * scale), "latest": float(raw_close[0]),
                         "confirm": float(confirm * scale)}
+            # 極值之後的反向極值：下跌波段是最低點之後的最高收盤（反彈高點），上漲波段是最高點之後的最低收盤（拉回低點）。
+            # 頁面用來說明現在的價格是怎麼來的，例如反彈到高點之後又跌回來（使用者 2026-12-08 要求，和大盤燈號卡相同）
+            after_e = after[after.index > ext_d]
+            if len(after_e):
+                rd = after_e.idxmax() if lastp[0] == "H" else after_e.idxmin()
+                position.update({"ret_date": str(rd.date()), "ret_price": float(after_e[rd] * scale),
+                                 "ret_days": int((after_e.index > rd).sum())})
         # 今天的走勢形狀（形狀比對用；ml/shape_analog.py，docs/preregistration/shape_analog.md）
         shape, own = None, []
         if position is not None:  # confirm 只在算出現在的位置時才有
@@ -694,6 +691,7 @@ def frames(con, ids: list[str]) -> tuple[pd.DataFrame, dict]:
 
 
 def color(state: float, low: bool, high: bool) -> str:
+    """2026-12-07 以前的燈號（趨勢＋高低檔）：只給「趨勢（舊燈號）的檢驗」用，頁面的燈號見 stock_light。"""
     if state > 0:
         return "黃燈" if high else "綠燈"
     return "藍燈" if low else "紅燈"
@@ -870,18 +868,26 @@ def main() -> None:
     stocks = []
     for s_ in pt.index:
         info = latest.get(s_, {})
-        col = color(info.get("state", 1), pt.loc[s_, "p_low"] >= live["q90_low"], pt.loc[s_, "p_high"] >= live["q90_high"])
-        stocks.append({"stock_id": s_, "name": names.get(s_, ""), "light": col, "p_low": float(pt.loc[s_, "p_low"]),
-                       "p_high": float(pt.loc[s_, "p_high"]), **info})
+        stocks.append({"stock_id": s_, "name": names.get(s_, ""), "p_low": float(pt.loc[s_, "p_low"]),
+                       "p_high": float(pt.loc[s_, "p_high"]), **info, "light": None})
     rebound = short_rebound(latest, pt.index, names, last)
-    order = {"藍燈": 0, "黃燈": 1, "紅燈": 2, "綠燈": 3}
-    stocks.sort(key=lambda x: (order[x["light"]], -max(x["p_low"], x["p_high"])))
-    counts = {k: sum(x["light"] == k for x in stocks) for k in order}
     dm_file = Path("data/stock_direction_model.json")
     dm_check = json.loads(dm_file.read_text()).get("檢驗", {}) if dm_file.exists() else {}
-    watch = [{"stock_id": s_, "name": names.get(s_, ""), "light": info.get("light") or ("綠燈" if info["state"] > 0 else "紅燈"),
+    watch = [{"stock_id": s_, "name": names.get(s_, ""), "light": info.get("light"),
               **{k: v for k, v in info.items() if k not in ("short", "light")}} for s_, info in latest_watch.items()]
     charts = future_probs(stocks + watch, names)
+    # 燈號（使用者 2026-12-08 要求只說未來的機會；docs/preregistration/future_lights.md）：一個月後比現在高的機會和平常比。
+    # 機會沒有歷史驗證（僅供參考）的不給燈號；跟著大盤燈號的 ETF 已經照大盤燈號（follow_market）
+    light_base = json.loads(UD_CHECK.read_text()).get("平常上漲比例（2016–2020）") if UD_CHECK.exists() else None
+    for x in stocks + watch:
+        if x.get("light_from") == "TAIEX":
+            continue
+        p = x.get("prob") or {}
+        x["light"] = stock_light(p.get("up"), light_base) if p.get("up_label") == "有歷史驗證" else None
+        x["light_base"] = light_base if x["light"] else None
+    order = {k: i for i, k in enumerate(LIGHTS)}
+    stocks.sort(key=lambda x: (order.get(x["light"], len(LIGHTS)), -((x.get("prob") or {}).get("up") or 0)))
+    counts = {k: sum(x["light"] == k for x in stocks) for k in LIGHTS}
     for x in watch:  # 自選清單的 ETF：四種走勢只在一般股票上驗證過
         if x["stock_id"] in charts:
             charts[x["stock_id"]]["scenario_label"] = "僅供參考"
@@ -903,8 +909,10 @@ def main() -> None:
            "threshold": {"低檔": live["q90_low"], "高檔": live["q90_high"]},
            "low": [item(s, "p_low") for s in low], "high": [item(s, "p_high") for s in high], "validation": val,
            "stocks": stocks, "counts": counts, "light_validation": lv, "rebound": rebound,
-           # 過去 30 個交易日的燈號（已經發生的事；歷程卡與每檔線圖下方）
-           "light_history": light_history(allx, labeled, stocks, watch, last),
+           # 燈號的算法：一個月後比現在高的機會和平常比（平常的比例 light_base；future_lights.md）
+           "light_rule": "future_up20", "light_base": light_base,
+           # 過去 30 個交易日的燈號（每一天是那天說的機會換成的燈號；歷程卡與每檔線圖下方）
+           "light_history": light_history(allx, stocks, watch, last),
            "breadth": breadth,
            # 平常的比例（個股方向模型的訓練期）：跑贏加權指數、一個月後比現在高
            "base": {"beat": dm_check.get("相對（跑贏大盤）", {}).get("訓練期比例"), "up": dm_check.get("絕對（會漲）", {}).get("訓練期比例")},
@@ -948,8 +956,10 @@ def main() -> None:
     if rows:
         pl.record_rows(w, rows)
     resolved = resolve_chart(w)
-    # 實際結果檢討：記下每檔今天的燈號（綠、黃燈 = 多頭；紅、藍燈 = 空頭；docs/preregistration/live_review.md）
-    pl.record_lights(w, [(str(last.date()), x["stock_id"], x["light"], 1 if x["light"] in ("綠燈", "黃燈") else -1, None) for x in stocks])
+    # 每天的燈號記錄（docs/preregistration/live_review.md）：燈號是新規則的名稱（2026-12-08 起），state 照舊是趨勢
+    # （1 上漲、−1 下跌；實際結果檢討的「趨勢（舊燈號）」和預測與實際對照用），沒有燈號的不記
+    pl.record_lights(w, [(str(last.date()), x["stock_id"], x["light"], 1 if x.get("state", 1) > 0 else -1, None)
+                         for x in stocks if x.get("light")])
     # 接下來 30 天每一天的機會（整條；之後「預測與實際對照」用，docs/preregistration/turn_30.md），從 12-04 的資料開始記
     if str(last.date()) >= TURN30_FROM:
         pl.record_curves(w, [(str(last.date()), x["stock_id"], json.dumps(x["prob"]["turn_curve"]))
@@ -961,7 +971,7 @@ def main() -> None:
         r = val[nm]
         print(f"  {nm}：{r['筆數']} 筆（每月 {r['平均每月檔數']:.1f} 檔）、20 日超額 月平均 {r['平均 20 日超額（月平均）']:+.2%}"
               f"（每筆 {r['平均 20 日超額（每筆平均）']:+.2%}）、命中 {r['命中率']:.0%}、可行機率 {r['可行機率']:.0%}｜{'成立' if r['成立'] else '不成立'}")
-    print("個股燈號：" + json.dumps(lv, ensure_ascii=False))
+    print("趨勢（舊燈號）的檢驗：" + json.dumps(lv, ensure_ascii=False))
     print("今天各燈號股數：" + json.dumps(counts, ensure_ascii=False))
     print(f"今天（{last.date()}，{len(pt)} 檔）低檔區：" + "、".join(f"{x['stock_id']} {x['name']} {x['p']:.0%}" for x in out["low"]))
     print(f"高檔區：" + "、".join(f"{x['stock_id']} {x['name']} {x['p']:.0%}" for x in out["high"]))
