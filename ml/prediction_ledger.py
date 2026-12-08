@@ -151,9 +151,11 @@ def record_curves(con, rows: list[tuple]) -> int:
     return len(rows)
 
 
-# 由 ml/stock_turning.py 的 resolve_chart 自己對帳的種類：轉折、線圖比對的上漲與四種走勢
-# （各股票自己的交易日、收盤對收盤，和各自檢驗的標籤相同；docs/preregistration/live_review.md 2026-12-03 補充）
-SELF_RESOLVED = ("確認轉向", "線圖比對")
+# 自己對帳的種類：
+# - ml/stock_turning.py 的 resolve_chart：轉折、線圖比對的上漲與四種走勢
+#   （各股票自己的交易日、收盤對收盤，和各自檢驗的標籤相同；docs/preregistration/live_review.md 2026-12-03 補充）
+# - Rust 的 `fincial market-next5`：大盤 5 日漲 ≥ 2%、跌 ≤ −2%（docs/preregistration/market_3way_5d.md）
+SELF_RESOLVED = ("確認轉向", "線圖比對", "5 日漲 ≥ 2%", "5 日跌 ≤ −2%")
 
 
 def due_index(kind_id: str, i: int, horizon: int) -> int:

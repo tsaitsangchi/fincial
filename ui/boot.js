@@ -3,7 +3,7 @@
 // 桌面版直接呼叫 Rust，不用先抓。
 if (!window.__TAURI__) {
   window.__early = {};
-  for (const cmd of ["risk", "advice", "health", "warrants", "turning", "stock_turning", "live_review"]) {
+  for (const cmd of ["risk", "advice", "health", "warrants", "turning", "stock_turning", "live_review", "next5"]) {
     window.__early[cmd] = fetch(`api/${cmd}`);
   }
 }

@@ -59,6 +59,7 @@ fincial universe                    # 建立候選池
 fincial sync universe --wait        # 候選池的除權息、法人、融資融券、本益比、營收、財報、籌碼等
 fincial universe                    # 資料補齊後重建選股範圍
 fincial market-features             # 大盤特徵與標籤
+fincial market-next5                # 大盤之後 5 個交易日漲 ≥ 2%、盤整、跌 ≤ −2% 的機會
 fincial stock-features              # 個股面板
 fincial train                       # 訓練風險模型，寫入 risk_models
 fincial risk                        # 第一次風險報告
@@ -72,7 +73,7 @@ fincial daily --skip-sync           # 不連 FinMind，只用已有資料重算
 scripts/install_cron.sh             # Linux／WSL：平日 22:30 執行 scripts/daily.sh（準備環境後呼叫 fincial daily）
 ```
 
-`fincial daily` 依序：同步大盤 → 同步選股範圍 → 更新選股範圍 → 特徵 → 面板 →（模型超過 30 天時以 Rust 重新訓練；有 Python 時另外與 scikit-learn 比對）→ 風險報告（補上漏掉的交易日）→ 決策建議 →（週一）紙上交易評估 → 備份。
+`fincial daily` 依序：同步大盤 → 同步選股範圍 → 更新選股範圍 → 特徵 → 5 天漲跌機會 → 面板 →（模型超過 30 天時以 Rust 重新訓練；有 Python 時另外與 scikit-learn 比對）→ 風險報告（補上漏掉的交易日）→ 決策建議 →（週一）紙上交易評估 → 備份。
 
 - 每一步是獨立的子程序：某步失敗（例如額度用完）會繼續，用已有資料產生報告，下次自動補齊
 - 同一時間只會跑一個（`data/logs/daily.lock` 檔案鎖，最多等 4 小時）

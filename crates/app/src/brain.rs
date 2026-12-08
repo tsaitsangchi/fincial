@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::health::CONSISTENCY_FILE;
+use crate::next5::NEXT5_FILE;
 use crate::{ADVICE_FILE, CHART_COMPARE_FILE, STATUS_FILE, STOCK_TURNING_FILE, TURNING_FILE, WARRANTS_FILE};
 
 /// 大腦學到的知識（資料庫旁）。
@@ -340,13 +341,14 @@ fn report(k: &Knowledge) -> Vec<String> {
 }
 
 /// 頁面直接用的檔案（看資料是不是最新的）
-const PAGE_FILES: &[&str] = &[STOCK_TURNING_FILE, CHART_COMPARE_FILE, TURNING_FILE, ADVICE_FILE, WARRANTS_FILE, CONSISTENCY_FILE];
+const PAGE_FILES: &[&str] = &[STOCK_TURNING_FILE, CHART_COMPARE_FILE, TURNING_FILE, NEXT5_FILE, ADVICE_FILE, WARRANTS_FILE, CONSISTENCY_FILE];
 
 fn page_name(file: &str) -> &'static str {
     match file {
         STOCK_TURNING_FILE => "個股燈號",
         CHART_COMPARE_FILE => "比較圖",
         TURNING_FILE => "大盤燈號",
+        NEXT5_FILE => "大盤 5 天機會",
         ADVICE_FILE => "操作建議",
         WARRANTS_FILE => "權證",
         CONSISTENCY_FILE => "一致性檢查",
@@ -585,6 +587,8 @@ pub struct Brain {
     cs: Value,
     ds: Value,
     lc: Value,
+    /// 大盤之後 5 個交易日的三個機會（Rust 每晚算的 market_next5.json）
+    n5: Value,
     /// (名稱, 代號, 是否在頁面上)，長的名稱在前
     names: Vec<(String, String, bool)>,
     ids: HashSet<String>,
@@ -605,11 +609,12 @@ impl Brain {
             read(CONSISTENCY_FILE),
             read(STATUS_FILE),
             read(LIVE_CALIBRATION_FILE),
+            read(NEXT5_FILE),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn from_parts(k: Knowledge, st: Value, cc: Value, tp: Value, pt: Value, wt: Value, cs: Value, ds: Value, lc: Value) -> Self {
+    fn from_parts(k: Knowledge, st: Value, cc: Value, tp: Value, pt: Value, wt: Value, cs: Value, ds: Value, lc: Value, n5: Value) -> Self {
         let mut names = Vec::new();
         let mut ids = HashSet::new();
         for x in page_stocks(&st) {
@@ -627,7 +632,7 @@ impl Brain {
             }
         }
         names.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()).then(b.2.cmp(&a.2)));
-        Self { k, st, cc, tp, pt, wt, cs, ds, lc, names, ids }
+        Self { k, st, cc, tp, pt, wt, cs, ds, lc, n5, names, ids }
     }
 
     pub fn knowledge(&self) -> &Knowledge {
@@ -1109,27 +1114,22 @@ impl Brain {
             two = two.fact("大漲超過 3% 的機會", format!("{}（平常 {}）", pct(p), num(&d["big_up"]["base"]).map_or("—".into(), pct)), VERIFIED);
         }
 
-        let mut dir = Section::new("漲或跌");
-        // 之後 5 個交易日：只講平常的上漲比例（測過 7 種方法都沒有比它準）；和頁面的大盤燈號卡相同（2026-12-07 使用者要求）
-        if let Some(line) = next5_line(t) {
+        // 之後 5 個交易日：漲超過 2%、盤整、跌超過 2% 的機會（有歷史驗證；docs/preregistration/market_3way_5d.md），和頁面的大盤燈號卡相同。
+        // 一個月後漲或跌的方向模型沒有通過驗證，2026-12-08 起不列（使用者擔心大家照著做多而虧損）
+        let mut dir = Section::new(match self.n5["as_of"].as_str() {
+            Some(day) => format!("接下來 5 個交易日（{day} 收盤後）"),
+            None => "接下來 5 個交易日".into(),
+        });
+        if let Some((facts, lines)) = next5_parts(&self.n5) {
+            for (label, value) in facts {
+                dir = dir.fact(label, value, VERIFIED);
+            }
+            for l in lines {
+                dir = dir.line(l);
+            }
+        } else if let Some(line) = next5_line(t) {
+            // 還沒有 market_next5.json（例如舊的資料夾）：只講平常的上漲比例
             dir = dir.fact("5 個交易日後會漲", line, VERIFIED);
-        }
-        let (mut unsure, mut models) = (true, false);
-        for (days, m) in d["market"].as_object().into_iter().flatten() {
-            if let Some(up) = num(&m["up"]) {
-                let base = num(&m["base"]).map(|b| format!("（平常 {}）", pct(b))).unwrap_or_default();
-                // 和頁面相同：每個天數各自的可行機率（照這個機率進出，過去賺錢的機率）
-                let f = m["feasibility"].as_array().and_then(|f| Some((num(f.first()?)?, num(f.get(1)?)?)));
-                let feas = f.map(|(lo, hi)| format!("；照這個機率進出的可行機率 {}–{}", pct(lo), pct(hi))).unwrap_or_default();
-                unsure &= f.is_some_and(|(_, hi)| hi < 0.5);
-                models = true;
-                dir = dir.fact(format!("{days} 個交易日後會漲"), format!("{}{base}{feas}", pct(up)), REFERENCE);
-            }
-        }
-        if !dir.facts.is_empty() {
-            if models && unsure {
-                dir = dir.line("方向沒有把握：可行機率都不到 50%。");
-            }
             dir = dir.line("系統檢驗過：大盤漲或跌，沒有方法比「歷史上漲的比例」準；比較有把握的是大漲、大跌的機會。");
         }
 
@@ -2644,6 +2644,34 @@ fn next5_line(t: &Value) -> Option<String> {
     ))
 }
 
+/// (標籤, 數字) 的事實清單與補充說明
+type FactsAndLines = (Vec<(String, String)>, Vec<String>);
+
+/// 之後 5 個交易日的三個機會（market_next5.json）→ (事實, 補充說明)；和頁面的 next5Line 相同。
+/// 三個數字先四捨五入到整數百分比，盤整 = 100 − 漲 − 跌，加起來剛好 100%。
+fn next5_parts(n: &Value) -> Option<FactsAndLines> {
+    let (up, down) = (num(&n["up"])?, num(&n["down"])?);
+    let (u, d) = ((up * 100.0).round(), (down * 100.0).round());
+    let f = (100.0 - u - d).max(0.0);
+    let base = |k: &str| num(&n[k]).map_or(String::new(), |b| format!("（平常 {}）", pct(b)));
+    let facts = vec![
+        ("漲超過 2% 的機會".to_string(), format!("{u:.0}%{}", base("base_up"))),
+        ("在 ±2% 以內（盤整）的機會".to_string(), format!("{f:.0}%{}", base("base_flat"))),
+        ("跌超過 2% 的機會".to_string(), format!("{d:.0}%{}", base("base_down"))),
+    ];
+    let mut lines = vec!["做多看漲的機會，做空看跌的機會，空手看盤整的機會。".to_string()];
+    for (v, top, name) in [(up, num(&n["up_top"]), "漲"), (down, num(&n["down_top"]), "跌")] {
+        if top.is_some_and(|t| v > t) {
+            lines.push(format!("{name}的機會比 2023 年起 95% 的日子都高，這麼高的數字很少見，驗證的依據比較少。"));
+        }
+    }
+    if let Some(c) = n["carried"].as_array().filter(|c| !c.is_empty()) {
+        lines.push(format!("今天有 {} 項資料還沒更新，用最近一天的值算。", c.len()));
+    }
+    lines.push("這兩個模型最會看的是「會不會大動」；只問 5 天後比今天高還是低，過去只比丟銅板好一點。".into());
+    Some((facts, lines))
+}
+
 fn split_note(light: &str, breadth: &Value) -> String {
     let market_up = match light {
         "綠燈" | "黃燈" => true,
@@ -2782,7 +2810,9 @@ mod tests {
         for (id, name) in [("2330", "台積電"), ("2454", "聯發科"), ("3661", "世芯-KY"), ("00632R", "元大台灣50反1")] {
             cc["stocks"][id]["name"] = json!(name);
         }
-        Brain::from_parts(k, st, cc, tp, pt, wt, json!({}), json!({}), json!({}))
+        let n5 = json!({"as_of": "2026-12-03", "up": 0.5917, "flat": 0.2152, "down": 0.1931, "base_up": 0.2196, "base_flat": 0.6215,
+            "base_down": 0.1589, "up_top": 0.549, "down_top": 0.312, "carried": []});
+        Brain::from_parts(k, st, cc, tp, pt, wt, json!({}), json!({}), json!({}), n5)
     }
 
     fn ask(q: &str) -> BrainReply {
@@ -2906,11 +2936,22 @@ mod tests {
         };
         assert!(month < light, "{titles:?}");
         assert!(m.sections[light].lines[0].starts_with("淺紅：接下來一個月要小心大跌，機會比平常高很多；現在這一波還算上漲"), "{:?}", m.sections[light].lines);
-        // 之後 5 個交易日：只講平常的比例（有歷史驗證），和頁面相同
-        let dir = m.sections.iter().find(|s| s.title == "漲或跌").expect("漲或跌");
-        assert_eq!(dir.facts[0].label, "5 個交易日後會漲");
-        assert!(dir.facts[0].value.starts_with("平常約 6 成會漲（2010 年起 5 個交易日後比當天高的比例 58%）。測過 7 種方法"), "{}", dir.facts[0].value);
-        assert_eq!(dir.facts[0].check, VERIFIED);
+        // 之後 5 個交易日：漲超過 2%、盤整、跌超過 2% 的機會（有歷史驗證），和頁面相同；一個月後漲或跌的方向模型不列
+        let dir = m.sections.iter().find(|s| s.title == "接下來 5 個交易日（2026-12-03 收盤後）").expect("5 個交易日");
+        let facts: Vec<(&str, &str)> = dir.facts.iter().map(|f| (f.label.as_str(), f.value.as_str())).collect();
+        assert_eq!(facts, vec![("漲超過 2% 的機會", "59%（平常 22%）"), ("在 ±2% 以內（盤整）的機會", "22%（平常 62%）"), ("跌超過 2% 的機會", "19%（平常 16%）")]);
+        assert!(dir.facts.iter().all(|f| f.check == VERIFIED));
+        assert_eq!(dir.lines[0], "做多看漲的機會，做空看跌的機會，空手看盤整的機會。");
+        assert!(dir.lines[1].starts_with("漲的機會比 2023 年起 95% 的日子都高"), "{:?}", dir.lines);
+        assert!(dir.lines.last().unwrap().contains("只比丟銅板好一點"));
+        assert!(!m.sections.iter().flat_map(|s| &s.facts).any(|f| f.label.contains("10 個交易日後會漲")), "方向模型不列");
+        let calm = json!({"up": 0.2, "down": 0.1, "up_top": 0.549, "down_top": 0.312, "carried": ["foreign_net_20"]});
+        let (f, l) = next5_parts(&calm).unwrap();
+        assert_eq!(f[1].1, "70%");
+        assert_eq!(l[1], "今天有 1 項資料還沒更新，用最近一天的值算。");
+        assert_eq!(next5_parts(&json!({})), None);
+        // 沒有 market_next5.json：退回平常的上漲比例
+        assert!(next5_line(&json!({"next5": {"up_rate": 0.5754, "since": "2010-01-04"}})).unwrap().starts_with("平常約 6 成會漲"));
         assert_eq!(next5_line(&json!({})), None);
         // 個股的黃燈、藍燈是「可能接近這一波的高點／低點」，和大盤不同；跟著大盤的 ETF 用大盤的說法
         assert!(ask("2330").headline.starts_with("2330 台積電：深綠，沒有快轉漲的提醒；現在這一波是下跌"), "{}", ask("2330").headline);
@@ -2925,7 +2966,7 @@ mod tests {
         assert_eq!(m.kind, "market");
         assert!(m.headline.contains("大漲、大跌都比平常容易發生"), "{}", m.headline);
         let lines: Vec<&String> = m.sections.iter().flat_map(|s| &s.lines).collect();
-        assert!(lines.iter().any(|l| l.contains("方向沒有把握")));
+        assert!(lines.iter().any(|l| l.contains("只比丟銅板好一點")));
         assert!(m.sections.iter().flat_map(|s| &s.facts).any(|f| f.value.contains("比驗證過的都高")));
         let l = ask("今天的做多做空名單");
         assert_eq!(l.kind, "list");

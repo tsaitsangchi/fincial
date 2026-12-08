@@ -269,6 +269,38 @@ pub struct PredictionKind {
     pub last: String,
 }
 
+/// 預測對帳的一筆預測（`prediction_log`；表格和 `ml/prediction_ledger.py` 共用）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PredictionRow {
+    /// 預測日（資料日期）
+    pub date: NaiveDate,
+    pub kind: String,
+    /// 大盤為 TAIEX，個股為代號
+    pub id: String,
+    /// 交易日數
+    pub horizon: i64,
+    /// 頁面上的機率
+    pub p: f64,
+    /// 平常的比例
+    pub base: Option<f64>,
+    /// 模型原本的數字（和 `p` 相同時為 None）
+    pub p_raw: Option<f64>,
+}
+
+/// 和 `ml/prediction_ledger.py` 的 SCHEMA 相同。
+const PREDICTION_LOG: &str = "CREATE TABLE IF NOT EXISTS prediction_log (
+    date     TEXT    NOT NULL,
+    kind     TEXT    NOT NULL,
+    id       TEXT    NOT NULL,
+    horizon  INTEGER NOT NULL,
+    p        REAL    NOT NULL,
+    base     REAL,
+    outcome  REAL,
+    resolved TEXT,
+    p_raw    REAL,
+    PRIMARY KEY (date, kind, id)
+) WITHOUT ROWID;";
+
 impl SqliteStorage {
     /// 開啟（或建立）資料庫檔案，並套用尚未執行的 migration。
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -429,6 +461,60 @@ impl SqliteStorage {
             })
             .map_err(backend)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(backend)
+    }
+
+    /// 建立預測對帳表；舊的表（2026-12-04 以前）補上 p_raw 欄。
+    fn ensure_prediction_log(&self) -> Result<()> {
+        self.conn.execute_batch(PREDICTION_LOG).map_err(backend)?;
+        if !self.columns("prediction_log")?.iter().any(|c| c == "p_raw") {
+            self.conn.execute_batch("ALTER TABLE prediction_log ADD COLUMN p_raw REAL").map_err(backend)?;
+        }
+        Ok(())
+    }
+
+    /// 記錄預測；同一天、同一種、同一檔已經有記錄就不動（只留第一次，和 Python 的對帳相同）。回傳新記的筆數。
+    pub fn record_predictions(&mut self, rows: &[PredictionRow]) -> Result<usize> {
+        self.ensure_prediction_log()?;
+        let tx = self.conn.transaction().map_err(backend)?;
+        let mut added = 0;
+        {
+            let mut stmt = tx
+                .prepare("INSERT OR IGNORE INTO prediction_log (date, kind, id, horizon, p, base, p_raw) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+                .map_err(backend)?;
+            for r in rows {
+                added += stmt.execute(params![date_str(r.date), r.kind, r.id, r.horizon, r.p, r.base, r.p_raw]).map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)?;
+        Ok(added)
+    }
+
+    /// 還沒有結果的預測：(預測日, 代號)，依日期排序。表格不存在時回傳空的。
+    pub fn open_predictions(&self, kind: &str) -> Result<Vec<(NaiveDate, String)>> {
+        if self.columns("prediction_log")?.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT date, id FROM prediction_log WHERE kind = ?1 AND outcome IS NULL ORDER BY date, id")
+            .map_err(backend)?;
+        let rows = stmt.query_map([kind], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(backend)?;
+        rows.map(|row| {
+            let (d, id) = row.map_err(backend)?;
+            Ok((parse_date(&d)?, id))
+        })
+        .collect()
+    }
+
+    /// 補上一筆預測的結果（1 = 發生、0 = 沒發生）與對帳日。
+    pub fn resolve_prediction(&mut self, date: NaiveDate, kind: &str, id: &str, outcome: bool, resolved: NaiveDate) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE prediction_log SET outcome = ?1, resolved = ?2 WHERE date = ?3 AND kind = ?4 AND id = ?5",
+                params![f64::from(u8::from(outcome)), date_str(resolved), date_str(date), kind, id],
+            )
+            .map_err(backend)?;
+        Ok(())
     }
 
     /// 資料表的欄位名稱；表格不存在時回傳空的。
@@ -1234,6 +1320,20 @@ mod tests {
         assert_eq!(s.feature_values("market", Some(d("2026-11-26")), None).unwrap(), vec![]);
         assert_eq!(s.feature_set_info("other").unwrap(), None);
         assert!(s.replace_feature_set(&info(3, &["x,y"]), &[]).is_err());
+    }
+
+    #[test]
+    fn predictions_keep_the_first_record_and_resolve() {
+        let mut s = SqliteStorage::open_in_memory().unwrap();
+        assert!(s.open_predictions("k").unwrap().is_empty());
+        let row = |p: f64| PredictionRow { date: d("2026-12-07"), kind: "k".into(), id: "TAIEX".into(), horizon: 5, p, base: Some(0.2), p_raw: None };
+        assert_eq!(s.record_predictions(&[row(0.6)]).unwrap(), 1);
+        assert_eq!(s.record_predictions(&[row(0.7)]).unwrap(), 0);
+        assert_eq!(s.open_predictions("k").unwrap(), vec![(d("2026-12-07"), "TAIEX".to_string())]);
+        s.resolve_prediction(d("2026-12-07"), "k", "TAIEX", true, d("2026-12-14")).unwrap();
+        assert!(s.open_predictions("k").unwrap().is_empty());
+        let kinds = s.prediction_overview().unwrap();
+        assert_eq!((kinds[0].resolved, kinds[0].resolved_p, kinds[0].resolved_hit), (1, Some(0.6), Some(1.0)));
     }
 
     #[test]

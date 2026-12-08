@@ -62,6 +62,25 @@ pub fn next_range(
     (start <= today).then_some((start, today))
 }
 
+/// 指數日 K 的成交量偶爾在第一次同步時還是 0，FinMind 之後才補上（例如 2026-11-26 的加權指數）。
+/// 增量同步不會再抓已同步過的日子，所以 `zero_days`（最近一段期間成交量 0 的日子）不是空的時候，
+/// 把同步進度退回最早那天的前一天，讓下一次同步重新抓。不需要退回時回傳 None。
+pub fn refetch_from(last_synced: Option<NaiveDate>, zero_days: &[NaiveDate]) -> Option<NaiveDate> {
+    let back = zero_days.iter().min()?.pred_opt()?;
+    (last_synced? > back).then_some(back)
+}
+
+/// 最近 `days` 天內有成交量 0 的日 K 時，退回同步進度（見 [`refetch_from`]）。回傳退回到的日期。
+/// FinMind 一直沒補的日子（例如 2026-02 的幾天）每次都會重抓，直到超過 `days` 天。
+pub fn recheck_zero_volume(store: &mut impl Storage, stock_id: &str, today: NaiveDate, days: u64) -> Result<Option<NaiveDate>> {
+    let dataset = finmind::DATASET_PRICE;
+    let from = today.checked_sub_days(Days::new(days)).unwrap_or(today);
+    let zero: Vec<NaiveDate> = store.daily_bars(stock_id, Some(from), None)?.iter().filter(|b| b.volume == 0).map(|b| b.date).collect();
+    let Some(back) = refetch_from(store.last_synced(dataset, stock_id)?, &zero) else { return Ok(None) };
+    store.set_last_synced(dataset, stock_id, back)?;
+    Ok(Some(back))
+}
+
 /// 同步單一股票的日 K。
 pub async fn sync_daily_bars(
     client: &FinMindClient,
@@ -382,6 +401,16 @@ mod tests {
     #[test]
     fn already_up_to_date_makes_no_request() {
         assert_eq!(next_range(Some(d("2026-11-26")), d("2000-01-01"), d("2026-11-26")), None);
+    }
+
+    #[test]
+    fn zero_volume_days_are_fetched_again() {
+        let last = Some(d("2026-12-07"));
+        assert_eq!(refetch_from(last, &[]), None);
+        assert_eq!(refetch_from(last, &[d("2026-12-01"), d("2026-11-26")]), Some(d("2026-11-25")));
+        // 已經退回過（或還沒同步到那天）就不再動
+        assert_eq!(refetch_from(Some(d("2026-11-25")), &[d("2026-11-26")]), None);
+        assert_eq!(refetch_from(None, &[d("2026-11-26")]), None);
     }
 
     #[test]

@@ -30,7 +30,7 @@ function take(cmd) {
 }
 // 每晚更新一次的大份資料：同一次開頁時各分頁共用，切換分頁不再重新下載（10 分鐘後或重新整理頁面就重抓）。
 // 同時要同一份資料只抓一次；抓失敗的不留，下次再試。畫面只讀這些資料、不改動它們。
-const SHARED = new Set(["risk", "advice", "live_review", "stock_turning", "chart_compare", "warrants", "turning"]);
+const SHARED = new Set(["risk", "advice", "live_review", "stock_turning", "chart_compare", "warrants", "turning", "next5"]);
 const SHARED_TTL = 10 * 60 * 1000;
 const shared = new Map();
 function load(cmd) {
@@ -1522,17 +1522,31 @@ function monthAhead(t) {
   const check = ok("轉空預警（20 日內跌 ≥ 8%）") && ok("轉多預警（20 日內漲 ≥ 8%）") ? "（有歷史驗證）" : "（僅供參考：沒有通過歷史驗證）";
   return `接下來一個月${lead}：跌超過 8% 的機會 ${pct(d)}、漲超過 8% 的機會 ${pct(u)}${usual}${check}。一個月後是漲還是跌，沒有把握。`;
 }
-// 之後 5 個交易日：只講平常的上漲比例（ml/turning_points.py 的 next5）。2026-12-07 使用者要求；
-// 測過 7 種方法都沒有比這個比例準（docs/preregistration/market_direction_5d.md、market_rebound_5d.md）。和大腦的 next5_line 相同
-function next5Line(t) {
-  const n = t.next5;
-  if (n?.up_rate == null) return "—";
-  return `平常約 ${Math.round(n.up_rate * 10)} 成會漲：${String(n.since ?? "").slice(0, 4)} 年起，5 個交易日後比當天高的比例 ${pct(n.up_rate)}（有歷史驗證）。`
+// 之後 5 個交易日：漲超過 2%、盤整、跌超過 2% 的機會（有歷史驗證；docs/preregistration/market_3way_5d.md，
+// Rust 每晚算的 market_next5.json）。和大腦的 next5_parts 相同：先四捨五入到整數，盤整 = 100 − 漲 − 跌。
+// 沒有這份資料時退回平常的上漲比例（ml/turning_points.py 的 next5；測過 7 種方法都沒有比這個比例準）
+function next5Line(t, n) {
+  if (n?.up != null && n?.down != null) {
+    const up = Math.round(n.up * 100), down = Math.round(n.down * 100), flat = Math.max(0, 100 - up - down);
+    const base = (b) => (b == null ? "" : `（平常 ${pct(b)}）`);
+    const notes = [];
+    if (n.up_top != null && n.up > n.up_top) notes.push("漲的機會比 2023 年起 95% 的日子都高，這麼高的數字很少見，驗證的依據比較少。");
+    if (n.down_top != null && n.down > n.down_top) notes.push("跌的機會比 2023 年起 95% 的日子都高，這麼高的數字很少見，驗證的依據比較少。");
+    if (n.carried?.length) notes.push(`今天有 ${n.carried.length} 項資料還沒更新，用最近一天的值算。`);
+    const when = n.as_of && n.as_of !== t.as_of ? `${n.as_of} 收盤後：` : "";
+    return `${when}漲超過 2% 的機會 ${up}%${base(n.base_up)}、在 ±2% 以內（盤整）${flat}%${base(n.base_flat)}、`
+      + `跌超過 2% ${down}%${base(n.base_down)}（有歷史驗證）。做多看漲的機會，做空看跌的機會，空手看盤整的機會。`
+      + notes.join("") + "這兩個模型最會看的是「會不會大動」；只問 5 天後比今天高還是低，過去只比丟銅板好一點。";
+  }
+  const o = t.next5;
+  if (o?.up_rate == null) return "—";
+  return `平常約 ${Math.round(o.up_rate * 10)} 成會漲：${String(o.since ?? "").slice(0, 4)} 年起，5 個交易日後比當天高的比例 ${pct(o.up_rate)}（有歷史驗證）。`
     + "2026-12-07 測過 7 種方法（線圖比對、個股燈號的多數和深淺、下跌趨勢的股票多時會不會反彈等），都沒有比這個比例準，"
     + "所以這次會漲還是會跌，看不出和平常有什麼不同。";
 }
-// 做多／做空（接下來）：先列有歷史驗證的大跌、大漲機會，再列方向模型的漲跌機會（僅供參考）。
-// 2026-12-07 使用者要求，取代「照燈號操作」的過去成績。dir 是 paper_trading.json 的 direction
+// 做多／做空（接下來）：有歷史驗證的大跌、大漲機會。2026-12-07 使用者要求，取代「照燈號操作」的過去成績。
+// 一個月後漲或跌的方向模型（paper_trading.json 的 direction.market）沒有通過驗證，2026-12-08 起不列：
+// 使用者擔心大家照著「做多 8 成」進場而虧損；5 天的漲、盤整、跌機會在上一列。dir 是 paper_trading.json 的 direction
 function longShort(t, dir) {
   const ok = (k) => Boolean(t.warnings?.[k]?.["通過"]);
   const sure = [], ref = [];
@@ -1545,14 +1559,6 @@ function longShort(t, dir) {
   if (bd?.p != null && bu?.p != null) {
     const out = bd.calib_max != null && bd.p > bd.calib_max ? "（比驗證過的都高）" : "";
     sure.push(`兩週內大跌超過 5% ${pct(bd.p)}${out}、大漲超過 3% ${pct(bu.p)}`);
-  }
-  const m = dir?.market?.["20"];
-  if (m?.up != null) {
-    const f = m.feasibility ?? [];
-    const how = f.length !== 2 ? ""
-      : Math.max(...f) < 0.5 ? `；照這個機率進出，過去賺錢的機會只有 ${pct(f[0])}–${pct(f[1])}，方向沒有把握`
-      : `；照這個機率進出的可行機率 ${pct(f[0])}–${pct(f[1])}`;
-    ref.push(`一個月後比現在高（做多）${pct(m.up)}${m.base == null ? "" : `（平常 ${pct(m.base)}）`}、比現在低（做空）${pct(1 - m.up)}${how}`);
   }
   return (sure.length ? `有歷史驗證：${sure.join("；")}。` : "") + (ref.length ? `僅供參考：${ref.join("；")}。` : "") || "—";
 }
@@ -1574,7 +1580,7 @@ const RULE_PLAIN = {
   R6: "價量、漲多跌多、波動三方面綜合判斷",
 };
 
-function turningCard(t, breadth, dir) {
+function turningCard(t, breadth, dir, n5) {
   const card = document.createElement("div");
   card.className = "card advice";
   const h = document.createElement("h2");
@@ -1624,7 +1630,7 @@ function turningCard(t, breadth, dir) {
     + "0050、00631L 的燈號跟著它，00632R 反過來。";
   const pairs = [
     ["一句話", monthAhead(t)],
-    ["之後 5 個交易日", next5Line(t)],
+    ["之後 5 個交易日", next5Line(t, n5)],
     ["做多／做空（接下來）", longShort(t, dir)],
     ["正常的漲跌幅度（照最近三個月算）", normal],
     ["現在的位置", where + (sw["一個月內確認反轉的機率"] != null && prev
@@ -1666,16 +1672,16 @@ function turningCard(t, breadth, dir) {
 }
 
 async function loadSummary() {
-  const [a, w, tp, stl, rv] = await Promise.all([load("advice"), load("warrants").catch(() => ({})), load("turning").catch(() => ({})),
-    load("stock_turning").catch(() => ({})), load("live_review").catch(() => ({}))]);
-  const key = changed("summary", [a, w, tp, stl, rv]);
+  const [a, w, tp, stl, rv, n5] = await Promise.all([load("advice"), load("warrants").catch(() => ({})), load("turning").catch(() => ({})),
+    load("stock_turning").catch(() => ({})), load("live_review").catch(() => ({})), load("next5").catch(() => ({}))]);
+  const key = changed("summary", [a, w, tp, stl, rv, n5]);
   if (!key) return;
   $("summary-asof").textContent = a.as_of ? `資料到 ${a.as_of}${w.as_of ? `；權證報價 ${w.as_of}` : ""}` : "";
   const cards = [];
   const lights = lightMap(stl);
   const mine = myHoldingsCard(stl);
   if (mine) cards.push(mine);
-  if (tp?.light) cards.push(turningCard(tp, stl?.breadth, a?.direction));
+  if (tp?.light) cards.push(turningCard(tp, stl?.breadth, a?.direction, n5));
   if (stl?.counts) {
     const c = stl.counts;
     const bull = (c["綠燈"] ?? 0) + (c["黃燈"] ?? 0);

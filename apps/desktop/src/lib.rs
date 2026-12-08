@@ -175,6 +175,17 @@ async fn live_review() -> Result<serde_json::Value, String> {
     .await
 }
 
+/// 大盤之後 5 個交易日的三個機會：讀取資料庫旁的 `market_next5.json`（由 `fincial daily` 的「5 天漲跌機會」步驟產生）。
+#[tauri::command]
+async fn next5() -> Result<serde_json::Value, String> {
+    blocking(|| {
+        let db = find_db()?;
+        let file = db.parent().unwrap_or(Path::new(".")).join(fincial_app::next5::NEXT5_FILE);
+        fincial_app::turning(&file).map_err(|e| format!("{e:#}"))
+    })
+    .await
+}
+
 /// 每日更新的健康狀態（各步驟是否成功、資料是否過期）。
 #[tauri::command]
 async fn health() -> Result<fincial_app::Health, String> {
@@ -201,7 +212,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, brain, ui_log])
+        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, next5, brain, ui_log])
         .run(tauri::generate_context!())
         .expect("無法啟動 fincial");
 }

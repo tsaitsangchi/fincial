@@ -27,6 +27,8 @@ OUT = Path("data/consistency.json")
 PT_FILE, W_FILE = Path("data/paper_trading.json"), Path("data/warrants_top.json")
 TP_FILE = stt.TURNING  # 大盤燈號（ml/turning_points.py）
 CAL_FILE = Path("data/live_calibration.json")  # 照上線結果自動校正（ml/live_calibration.py）
+N5_FILE = Path("data/market_next5.json")  # 大盤之後 5 個交易日的三個機會（Rust 的 fincial market-next5）
+N5_KINDS = ("大盤 5 日漲 ≥ 2%", "大盤 5 日跌 ≤ −2%")  # 和 crates/features/src/next5.rs 的 KIND_UP、KIND_DOWN 相同
 # 連動的 ETF：代號 → (標的, 1 = 同方向（兩倍槓桿）、−1 = 反方向)
 LINKED = {"00631L": ("0050", 1), "00632R": ("0050", -1)}
 SAME = 0.005  # 同一個模型的同一個數字：頁面顯示到整數百分比，差半個百分點以內算相同
@@ -64,9 +66,9 @@ def all_stocks(st: dict) -> list[dict]:
     return st.get("stocks", []) + st.get("watch", [])
 
 
-def dates(st: dict, cc: dict, pt: dict, w: dict, risk_date: dict, tpj: dict) -> dict:
+def dates(st: dict, cc: dict, pt: dict, w: dict, risk_date: dict, tpj: dict, n5: dict) -> dict:
     name = "各分頁的資料日期"
-    ds = {"大盤燈號": tpj.get("as_of"), "個股燈號": st.get("as_of"), "線圖比對": cc.get("as_of"), "今日重點與操作建議": (pt.get("direction") or {}).get("date"),
+    ds = {"大盤燈號": tpj.get("as_of"), "大盤 5 天機會": n5.get("as_of"), "個股燈號": st.get("as_of"), "線圖比對": cc.get("as_of"), "今日重點與操作建議": (pt.get("direction") or {}).get("date"),
           "權證": w.get("as_of"), "權證用的燈號": (w.get("directional") or {}).get("light_as_of"),
           "今日風險（大盤）": risk_date.get("market"), "今日風險（個股）": risk_date.get("stock")}
     have = {k: v for k, v in ds.items() if v}
@@ -170,13 +172,16 @@ def stock_extreme(st: dict, ext: dict) -> dict:
     return result(name, OK, f"個股燈號和今日風險相同（{len(both)} 檔）。")
 
 
-def ledger(con, st: dict, cc: dict, pt: dict) -> dict:
-    """預測對帳（prediction_log）記下的，就是頁面上的數字：個股燈號每檔的轉折、上漲、四種走勢，與今日重點、操作建議的方向機率。"""
+def ledger(con, st: dict, cc: dict, pt: dict, n5: dict) -> dict:
+    """預測對帳（prediction_log）記下的，就是頁面上的數字：個股燈號每檔的轉折、上漲、四種走勢，與今日重點、操作建議的方向機率，
+    以及大盤卡片的 5 天漲超過 2%、跌超過 2%（Rust 記的）。"""
     name = "預測對帳記下的數字"
     exp = []
     if st.get("as_of") and cc.get("stocks"):
         exp += stt.chart_rows(st["as_of"], st.get("stocks", []), cc["stocks"])
     exp += pl.rows_for(pt.get("direction") or {})
+    if n5.get("as_of") and n5.get("up") is not None and n5.get("down") is not None:
+        exp += [(n5["as_of"], N5_KINDS[0], "TAIEX", 5, n5["up"]), (n5["as_of"], N5_KINDS[1], "TAIEX", 5, n5["down"])]
     if not exp:
         return result(name, NOTE, "沒有資料，沒有檢查。")
     got = {}
@@ -555,7 +560,7 @@ def ranges(st: dict, cc: dict, pt: dict, w: dict) -> dict:
 
 
 def main() -> None:
-    st, cc, pt, w, tpj = load(stt.OUT), load(stt.CHART_OUT), load(PT_FILE), load(W_FILE), load(TP_FILE)
+    st, cc, pt, w, tpj, n5 = load(stt.OUT), load(stt.CHART_OUT), load(PT_FILE), load(W_FILE), load(TP_FILE), load(N5_FILE)
     con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
     try:
         risk_date = {sc: con.execute("SELECT MAX(date) FROM risk_predictions WHERE scope = ?", (sc,)).fetchone()[0]
@@ -565,8 +570,8 @@ def main() -> None:
                               (risk_date["market"],)).fetchall())
         ext = dict(con.execute("SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'p_extreme_20' AND date = ? "
                                "ORDER BY model_version", (risk_date["stock"],)).fetchall())
-        checks = [dates(st, cc, pt, w, risk_date, tpj), market(pt, mk), stock_up(st, pt), stock_beat(st, pt, w), stock_extreme(st, ext),
-                  ledger(con, st, cc, pt), calibration(con, st), warrant_lights(st, w), warrant_dashed(st, cc, w), warrant_coverage(st, w), light_history(con, st), turn_curve(st),
+        checks = [dates(st, cc, pt, w, risk_date, tpj, n5), market(pt, mk), stock_up(st, pt), stock_beat(st, pt, w), stock_extreme(st, ext),
+                  ledger(con, st, cc, pt, n5), calibration(con, st), warrant_lights(st, w), warrant_dashed(st, cc, w), warrant_coverage(st, w), light_history(con, st), turn_curve(st),
                   linked(st, cc, pt, tpj), ranges(st, cc, pt, w)]
     finally:
         con.close()

@@ -52,6 +52,16 @@ enum Command {
         #[arg(long)]
         csv: Option<PathBuf>,
     },
+    /// 大盤之後 5 個交易日漲 ≥ 2%、盤整、跌 ≤ −2% 的機會（docs/preregistration/market_3way_5d.md）：
+    /// 寫到資料庫旁的 market_next5.json、記進預測對帳，並對帳到期的預測
+    MarketNext5 {
+        /// 只印出結果，不寫檔、不記帳
+        #[arg(long)]
+        dry_run: bool,
+        /// 輸出 JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// 建立每月的選股範圍：依過去成交金額選出候選池，資料完整的取前 N 名
     /// （需要先執行 sync all-prices；明細資料用 sync universe 補齊後再執行一次）
     Universe {
@@ -298,6 +308,7 @@ async fn main() -> Result<()> {
         Command::Risk { model_version, date, catch_up, json } => risk::report(&mut store, model_version.as_deref(), date, catch_up, json)?,
         Command::Decide { target_vol, holdings, json } => decide::report(&store, target_vol, &holdings, json)?,
         Command::MarketFeatures { horizons, csv } => market_features(&mut store, &horizons, csv.as_deref())?,
+        Command::MarketNext5 { dry_run, json } => market_next5(&mut store, &cli.db, dry_run, json)?,
         Command::Series { filter } => {
             let catalog = store.series_catalog()?;
             let shown: Vec<_> = catalog
@@ -382,6 +393,12 @@ async fn sync_market(
     let today = taiwan_today();
     let mut failed = Vec::new();
     for id in market::MARKET_INDEX_IDS {
+        // 最近 30 天成交量 0 的日子重新抓（FinMind 有時晚一點才補上成交量）
+        match sync::recheck_zero_volume(store, id, today, 30) {
+            Ok(Some(back)) => println!("{id} 指數日 K：{back} 之後有成交量 0 的日子，重新抓"),
+            Ok(None) => {}
+            Err(e) => eprintln!("{id} 指數日 K 檢查成交量失敗：{e}"),
+        }
         match sync::sync_daily_bars(client, store, id, start, today).await {
             Ok(r) => print_report("指數日 K", &r),
             Err(e) => {
@@ -415,6 +432,36 @@ async fn sync_market(
         }
     }
     anyhow::ensure!(failed.is_empty(), "{} 個資料集同步失敗：{}", failed.len(), failed.join("、"));
+    Ok(())
+}
+
+fn market_next5(store: &mut SqliteStorage, db: &std::path::Path, dry_run: bool, json: bool) -> Result<()> {
+    use fincial_app::next5;
+    let r = next5::compute(store)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+    } else {
+        let pct = |v: f64| format!("{:.1}%", v * 100.0);
+        println!("大盤之後 {} 個交易日（資料日期 {}）", r.horizon, r.as_of);
+        println!("  漲 ≥ +2%：{:>6}（平常 {}）", pct(r.up), pct(r.base_up));
+        println!("  盤整    ：{:>6}（平常 {}）", pct(r.flat), pct(r.base_flat));
+        println!("  跌 ≤ −2%：{:>6}（平常 {}）", pct(r.down), pct(r.base_down));
+        if r.up != r.up_raw || r.down != r.down_raw {
+            println!("  兩個模型加起來超過 100%，已等比例縮小（原本 漲 {}、跌 {}）", pct(r.up_raw), pct(r.down_raw));
+        }
+        if !r.carried.is_empty() {
+            println!("  今天缺值、沿用最近一天：{}", r.carried.join("、"));
+        }
+        println!("  訓練 {} 天（{} 到 {}）", r.train_rows, r.train_from, r.train_to);
+    }
+    if dry_run {
+        return Ok(());
+    }
+    let dir = daily::data_dir(db);
+    next5::write(&dir, &r)?;
+    let resolved = next5::resolve(store)?;
+    let added = next5::record(store, &r)?;
+    eprintln!("已寫入 {}；預測對帳新記 {added} 筆、補上結果 {resolved} 筆", dir.join(next5::NEXT5_FILE).display());
     Ok(())
 }
 

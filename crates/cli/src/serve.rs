@@ -127,7 +127,7 @@ fn authorized(header: Option<&str>, password: &str) -> bool {
 }
 
 /// 不用參數、只讀取的資料：也可以用 GET 取得，瀏覽器會記住內容和版本標記，下次資料沒變只回「沒變」（304），不重傳。
-const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants"];
+const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants", "next5"];
 /// 要帶參數（或會記錄）的功能只能用 POST。
 const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain"];
 
@@ -173,6 +173,8 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
         "advice" => fincial_app::advice(&open()?, &dir.join(fincial_app::ADVICE_FILE)).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}")),
         "health" => fincial_app::health(&open()?, dir).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}")),
         "turning" => file_reply(&dir.join(fincial_app::TURNING_FILE), fincial_app::turning),
+        // 大盤之後 5 個交易日的三個機會（Rust 每晚算；沒有檔案時是 {}）
+        "next5" => file_reply(&dir.join(fincial_app::next5::NEXT5_FILE), fincial_app::turning),
         "stock_turning" => file_reply(&dir.join(fincial_app::STOCK_TURNING_FILE), fincial_app::turning),
         "live_review" => file_reply(&dir.join(fincial_app::LIVE_REVIEW_FILE), fincial_app::turning),
         "chart_compare" => file_reply(&dir.join(fincial_app::CHART_COMPARE_FILE), fincial_app::turning),

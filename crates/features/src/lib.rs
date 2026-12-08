@@ -8,10 +8,12 @@ use std::io::{self, Write};
 use chrono::NaiveDate;
 use fincial_core::{FeatureSetInfo, FeatureValue};
 
+pub mod backtest;
 pub mod decision;
 pub mod fundamentals;
 pub mod indicators;
 pub mod market;
+pub mod next5;
 pub mod ops;
 pub mod panel;
 pub mod risk;
