@@ -15,11 +15,14 @@ async function readJson(res) {
 
 // 桌面版（Tauri）直接呼叫 Rust；網頁版（fincial serve）改用 HTTP，同一套畫面。
 // 網頁版不用參數的資料用 GET：瀏覽器會記住，資料沒變時伺服器只回「沒變」，不重新下載。
+// 會改資料的功能（書庫、回饋）帶寫入標頭：別的網站帶不了自訂標頭，伺服器不收沒有標頭的
+const WRITE_CMDS = new Set(["library_delete", "library_requeue", "brain_feedback"]);
+const postHeaders = (cmd) => ({ "Content-Type": "application/json", ...(WRITE_CMDS.has(cmd) ? { "X-Fincial-Write": "1" } : {}) });
 const invoke = window.__TAURI__
   ? (cmd, args) => window.__TAURI__.core.invoke(cmd, args)
   : async (cmd, args) => readJson(await (args === undefined
     ? fetch(`api/${cmd}`)
-    : fetch(`api/${cmd}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args) })));
+    : fetch(`api/${cmd}`, { method: "POST", headers: postHeaders(cmd), body: JSON.stringify(args) })));
 
 // boot.js 在開頁時先開始抓的資料（只有網頁版）；每份只用一次，之後照常抓
 const early = (!window.__TAURI__ && window.__early) || {};
@@ -260,33 +263,22 @@ function myHoldingsCard(stl) {
 
 // 個股燈號對照（觀察的股票＋自選清單）：代號 → 燈號資料；side（看多／看空）有給時，另外標出和模型一不一致
 const lightMap = (stl) => new Map([...(stl?.stocks ?? []), ...(stl?.watch ?? [])].map((x) => [x.stock_id, x]));
-// 方向型權證和燈號一不一致的白話說明；名單已經只列一致的股票時（d.light_rule，2026-12-03 起），改說明這個規則
+// 方向型權證怎麼挑的白話說明（2026-12-09 起照方向機率挑，使用者要求「改照方向機率」）；
+// 舊的檔案（照虛線、照方向模型挑的）等今晚的每日更新就會換掉，只說一句
 function lightAgree(top, lights, d = null) {
-  // 2026-12-04 起（使用者要求）：照虛線、和燈號一致的前 10 檔；操作建議的做多、做空名單直接用這份（同一天使用者要求兩邊個股一致）
-  if (d?.rule === "虛線") {
+  if (d?.rule === "方向機率") {
     const n = (s) => (d.top ?? []).filter((c) => c.side === s).length;
     const few = [["看多", "看好"], ["看空", "不看好"]].filter(([s]) => n(s) < 10).map(([s, t]) => (n(s) ? `${t}只有 ${n(s)} 檔` : `${t}沒有`));
-    const days = d.dash_days ?? 15;
-    const floor = d.min_feasibility;
-    const skipped = floor == null ? "" : [["看多", "看好"], ["看空", "不看好"]].filter(([s]) => d.skipped_low?.[s])
-      .map(([s, t]) => `${t}跳過 ${d.skipped_low[s]} 檔不建議的`).join("、");
-    return `操作建議的做多、做空就是這份名單的看好、不看好（你要求的，2026-12-04 起）。挑法：${d.light_rule ? `${SIDE_WORDS.up}的股票裡，` : ""}`
-      + `上漲虛線第 ${days} 天漲最多的買認購；${d.light_rule ? `${SIDE_WORDS.down}的股票裡，` : ""}下跌虛線第 ${days} 天跌最多的買認售；`
-      + (d.light_rule ? "灰燈兩邊都不挑；" : "")
-      + `各前 10 檔，沒有符合條件權證的股票跳過${floor == null ? "；權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）" : `，最好的權證可行機率不到 ${pct(floor)}（不建議）的也跳過（你要求的）`}`
-      + `${few.length || skipped ? `（今天${[skipped, few.join("、")].filter(Boolean).join("；")}）` : ""}。`
-      + (d.light_rule ? "" : "這次讀不到個股燈號，所以沒有篩燈號。")
-      + "虛線的方向沒有通過歷史檢驗（照虛線排猜不出之後的漲跌），有歷史驗證的方向機率是「一個月後比現在高／低的機會」；"
-      + "可行機率不押方向，只看權證本身貴不貴，只供參考。";
+    const ties = Object.entries(d.ties ?? {}).filter(([, k]) => k > 1)
+      .map(([s, k]) => `${s === "看多" ? "看好" : "不看好"}那邊有 ${k} 檔和第一名的機會一樣`);
+    return `操作建議的做多、做空就是這份名單的看好、不看好（你要求的，2026-12-04 起）。挑法（2026-12-09 起）：${SIDE_WORDS.up}的股票裡，`
+      + `一個月後上漲的機會最高的買認購；${SIDE_WORDS.down}的股票裡，一個月後下跌的機會最高的買認售；灰的兩邊都不挑；`
+      + "各前 10 檔，沒有符合條件權證的股票跳過；權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）"
+      + `${few.length ? `（今天${few.join("、")}）` : ""}。`
+      + (ties.length ? `${ties.join("、")}（校正後最高就到這裡），一樣的照校正前的原始比例排，這個排法沒有驗證過。` : "")
+      + "方向機率有歷史驗證，但分辨力很弱；你要的一週機會檢驗沒有通過，所以用一個月的。可行機率不押方向，只看權證本身貴不貴，只供參考。";
   }
-  if (d?.light_rule) {
-    const few = [["看多", "看好"], ["看空", "不看好"]].filter(([s]) => (d.top ?? []).filter((c) => c.side === s).length < 5).map(([, t]) => t);
-    return `名單只列和個股燈號一致的股票（你要求的規則，2026-12-03 起；紙上交易也照這個名單）：看好的只列${SIDE_WORDS.up}，`
-      + `不看好的只列${SIDE_WORDS.down}。`
-      + (d.bullish_agree == null ? "" : `今天模型看好的 ${d.bullish} 檔中有 ${d.bullish_agree} 檔一致，不看好的 ${d.bearish} 檔中有 ${d.bearish_agree} 檔一致`)
-      + (few.length ? `；${few.join("、")}一致的不到 5 檔，只列一致的。` : "。")
-      + "一致不代表比較準：這個規則是讓名單和燈號不互相矛盾。";
-  }
+  if (d?.rule) return "這份名單是舊的挑法，等今晚的每日更新就會換成照方向機率挑的。";
   const count = (side) => {
     const xs = top.filter((c) => c.side === side && lights.get(c.stock_id));
     return [xs.filter((c) => LIGHT_SIDE[lights.get(c.stock_id).light] === (side === "看多" ? 1 : -1)).length, xs.length];
@@ -404,7 +396,7 @@ const nearNote = () => PROB_NOTE + "就算轉向了，也不代表會繼續往�
 // ---------------------------------------------------------------- 今日風險
 
 async function loadRisk() {
-  const [r, adv] = await Promise.all([load("risk"), load("advice").catch(() => null)]);
+  const [r, adv, n5] = await Promise.all([load("risk"), load("advice").catch(() => null), load("next5").catch(() => ({}))]);
   riskReport = r;
   $("meta").textContent = `大盤資料到 ${r.market_date}・個股資料到 ${r.panel_date}`;
   const m = r.market;
@@ -413,10 +405,10 @@ async function loadRisk() {
   state.className = `badge ${m.state}`;
   $("m-vol").textContent = monthly(m.pred_vol);
   $("m-past").textContent = `最近一個月實際約上下 ${monthly(m.past_vol)}；平常約上下 4–6%`;
-  // 大漲超過 3%：和今日重點、操作建議同一個數字（照上線結果自動校正過的話是調整後的）；日期不同或讀不到時用風險模型的紀錄
+  // 兩週後漲超過 3%：和今日重點、操作建議同一個數字（照上線結果自動校正過的話是調整後的）；日期不同或讀不到時用風險模型的紀錄
   const bu = adv?.direction?.big_up;
   $("m-up").textContent = pct(bu?.p != null && bu.date === r.market_date ? bu.p : m.p_up);
-  // 大跌超過 5%：和今日重點、操作建議同一個數字（大跌模型，有歷史驗證）；風險模型自己的大跌機率沒有通過驗證，
+  // 大跌預警（兩週後跌超過 5%）：和今日重點、操作建議同一個數字（大跌模型，有歷史驗證）；風險模型自己的大跌機率沒有通過驗證，
   // 只留在紀錄裡（風險預測對帳）。大跌模型沒有資料時才退回風險模型的數字（一致性檢查發現兩個數字，使用者 2026-12-03 決定統一）
   const bd = adv?.direction?.big_down;
   if (bd?.p != null) {
@@ -427,6 +419,8 @@ async function loadRisk() {
     $("m-down").textContent = pct(m.p_down);
     $("m-down-hint").textContent = "大跌模型今天沒有資料，暫時顯示風險模型的數字（沒有通過驗證，僅供參考）";
   }
+  // 兩週後跌超過 3%（和漲超過 3% 同一個門檻）：模型沒有通過檢驗，只寫平常的比例
+  $("m-down3-hint").textContent = `${n5?.two_week?.down != null ? `平常約 ${pct(n5.two_week.down)}；` : ""}${TWO_WEEK_DOWN3_WHY}`;
   $("m-exp").textContent = pct(m.exposure);
 
   const sorted = [...r.stocks].sort((a, b) => b.pred_vol - a.pred_vol);
@@ -631,7 +625,7 @@ async function loadEvaluation() {
 
 const money = (x) => (x == null ? "—" : `${fmtNum(Math.round(x))}`);
 
-function pickTable(title, picks, asOf, cc = null) {
+function pickTable(title, picks, asOf) {
   const wrap = document.createElement("div");
   const h = document.createElement("h3");
   h.textContent = `${title}（${picks.length} 檔）`;
@@ -639,14 +633,12 @@ function pickTable(title, picks, asOf, cc = null) {
   table.className = "stocks";
   const head = document.createElement("thead");
   const withLots = picks.some((p) => p.lots != null);
-  head.innerHTML = `<tr><th>代號</th><th>名稱</th>${cc ? SPARK_TH : ""}<th class="num">收盤價</th><th class="num" title="收盤價 × 2,000 股">1 口合約價值</th>`
+  head.innerHTML = `<tr><th>代號</th><th>名稱</th><th class="num">收盤價</th><th class="num" title="收盤價 × 2,000 股">1 口合約價值</th>`
     + (withLots ? '<th class="num">口數</th><th class="num">合約價值</th>' : "") + "</tr>";
   const body = document.createElement("tbody");
   body.replaceChildren(...picks.map((p) => {
     const tr = document.createElement("tr");
-    tr.append(cell(p.stock_id), cell(p.name));
-    if (cc) tr.append(sparkCell(cc, p.stock_id));
-    tr.append(closeCell(p.close, asOf), cell(money(p.lot_value), "num"));
+    tr.append(cell(p.stock_id), cell(p.name), closeCell(p.close, asOf), cell(money(p.lot_value), "num"));
     if (withLots) tr.append(cell(p.lots ?? "—", "num"), cell(money(p.lot_value == null ? null : p.lot_value * (p.lots ?? 0)), "num"));
     return tr;
   }));
@@ -724,219 +716,80 @@ const upDownCell = (lights, sid, down) => {
   return x?.prob?.up == null ? "—" : down ? downCell(x) : upCell(x);
 };
 
-// ---------------------------------------------------------------- 虛線走勢（使用者 2026-12-04 要求：操作建議的做多、看好、做空、不看好都用虛線走勢顯示）
-// 每檔自己過去最像現在的兩段，之後 30 個交易日怎麼走，換算成從現在的價格出發（和線圖比對的兩條虛線相同：上漲虛線＝之後漲、下跌虛線＝之後跌）。
-// 刻意各挑一段漲、一段跌，只是例子，不是預測；名單怎麼挑、表上的機會都不變。
-// 2026-12-07 到 12-07 虛線曾照「股價照這條線走的話每天的趨勢」上色（o.lights）；2026-12-08 起燈號只說未來的機會，
-// 趨勢不再當燈號，所以不再給 o.lights：上漲虛線整條紅、下跌虛線整條綠（有 o.lights 的舊資料照舊畫）
-const SPARK_W = 120;
-const SPARK_H = 34;
-const SPARK_MIN = 0.1;  // 每格的上下範圍照那一格兩條線最大的漲跌（至少 ±10%，小漲小跌不會被放大）；兩條線同一個範圍，比大小看數字
-const SPARK_NOTE = "虛線走勢：這檔自己過去最像現在的兩段，之後 30 個交易日怎麼走，換算成從現在的價格出發（和線圖比對的兩條虛線相同）："
-  + "上漲虛線是之後漲的那段、下跌虛線是之後跌的那段，旁邊的數字是 30 個交易日後的漲跌，上面是上漲虛線、下面是下跌虛線。"
-  + "上漲虛線畫紅色、下跌虛線畫綠色（台股習慣）。"
-  + "每格的上下範圍照那一格最大的漲跌（至少 ±10%），各檔比大小請看數字。"
-  + "兩段是刻意各挑一段漲、一段跌的例子，只是例子，不是預測，也不代表哪一邊機會比較大；機會請看表上的數字。";
-const SPARK_TH = `<th title="${SPARK_NOTE}">虛線走勢（30 天，只是例子）</th>`;
-// 做多、做空名單照虛線排（使用者 2026-12-04 要求「做多與做空的名單請依個股虛線上漲與下跌top 10來顯示」「虛線15天上漲與下跌」，
-// 同一天再要求「改為與燈號一致top 10」）：做多＝紅色系燈號的股票裡，上漲虛線第 15 天漲最多的 10 檔；
-// 做空＝綠色系燈號的股票裡，下跌虛線第 15 天跌最多的 10 檔（2026-12-08 起燈號只說未來的機會；灰的兩邊都不挑）。
-// 排法和個股燈號分頁的 15 天排序相同（不含 ETF），只是先篩燈號。
-// 方向型權證（ml/warrants.py）用同樣的挑法，另外跳過沒有符合條件權證的股票（2026-12-07 起權證貴不貴不影響）；同一天使用者要求「操作建議的做多與做空
-// 應與權證的個股一致」，所以操作建議直接用權證名單（directionCard），dashedTop 只在權證名單還沒算好時用
-const DASH_DAYS = 15;
-const DASH_N = 10;
-
-function ownPaths(cc, id) {
-  const c = cc?.stocks?.[id];
-  const own = (c?.own ?? []).filter((o) => o.fwd?.length);
-  if (!own.length || !c.close?.length) return null;
-  const now = c.close[c.close.length - 1];
-  return own.map((o) => ({ up: o.up, date: o.date, end: o.fwd[o.fwd.length - 1], rel: o.fwd.map((v) => v / now - 1), lights: o.lights }))
-    .sort((a, b) => b.up - a.up);  // 上漲虛線在前
+// ---------------------------------------------------------------- 做多、做空名單（方向機率）
+// 2026-12-09 起（使用者要求「改照方向機率」，同一天要求「未來資訊裡面不要包含過去資訊」）：
+// 做多＝紅色系燈號的股票裡，一個月後上漲的機會最高的 10 檔；做空＝綠色系燈號的股票裡，一個月後下跌的機會最高的 10 檔；灰的兩邊都不挑。
+// 只用有歷史驗證的機會；同分（校正後最高 65%，常常很多檔同分）照校正前的原始比例，再照代號（docs/preregistration/chart_up_down.md 2026-12-09 補充）。
+// 方向型權證（ml/warrants.py）用同樣的挑法，另外跳過沒有符合條件權證的股票；使用者 2026-12-04 要求「操作建議的做多與做空
+// 應與權證的個股一致」，所以操作建議直接用權證名單（directionCard），directionTop 只在權證名單還沒算好時用。
+// 12-04 到 12-08 照虛線（這檔自己過去最像的一段，過去的例子）第 15 天排，小圖畫兩條虛線；虛線檢驗猜不出方向，12-09 起拿掉。
+const DIR_N = 10;
+const upChance = (x) => (x?.prob?.up_label === "有歷史驗證" ? x.prob.up : null);
+const sideChance = (x, up, raw = false) => {
+  const u = raw ? (x?.prob?.up_raw ?? upChance(x)) : upChance(x);
+  return u == null ? null : up ? u : 1 - u;
+};
+function directionTop(lights, ids, up) {
+  return ids.map((id) => lights.get(id)).filter((x) => x && LIGHT_SIDE[x.light] === (up ? 1 : -1) && upChance(x) != null)
+    .map((x) => ({ id: x.stock_id, v: sideChance(x, up), raw: sideChance(x, up, true) }))
+    .sort((a, b) => (Math.round(b.v * 1e4) - Math.round(a.v * 1e4)) || (b.raw - a.raw) || a.id.localeCompare(b.id))
+    .slice(0, DIR_N);
 }
 
-// 虛線的名稱（2026-12-07 起照燈號上色，同一條線會換色，不再叫紅色、綠色虛線）
-const dashName = (up) => (up ? "上漲虛線" : "下跌虛線");
-const flipArrow = (up) => (up ? "↑由下轉上" : "↓由上轉下");
-// 今天的趨勢：線圖資料沒有燈號，from_high 是下跌趨勢（等著從低點漲回確認價位），和個股燈號的 state 一致（2026-12-07 核對 102 檔）
-const trendNow = (c, x) => (x?.state != null ? x.state > 0 : !c?.from_high);
-// 照虛線走的燈號（一天一個 U／D）哪幾天換邊：[{ day, up }]，up 是換成上漲趨勢；up0 是今天的趨勢
-function lightFlips(codes, up0) {
-  const out = [];
-  let prev = up0;
-  [...codes].forEach((v, i) => {
-    const u = v === "U";
-    if (u !== prev) out.push({ day: i + 1, up: u });
-    prev = u;
-  });
-  return out;
-}
-const flipText = (flips, up0) => (flips.length ? flips.map((f) => `第 ${f.day} 天 ${flipArrow(f.up)}`).join("、")
-  : `30 個交易日都還是${up0 ? "上漲" : "下跌"}趨勢`);
-// 同一個燈號連續的幾天：[起, 迄, 代號]，畫第「起－1」天到第「迄」天的線段（第 k 天的線段照第 k 天的燈號上色）
-function lightRuns(codes) {
-  const out = [];
-  [...codes].forEach((v, i) => {
-    const last = out[out.length - 1];
-    if (last && last[2] === v) last[1] = i + 1;
-    else out.push([i + 1, i + 1, v]);
-  });
-  return out;
-}
-// 轉折燈（和燈號的轉折燈同樣上半淺紅、下半淺綠）；外面一圈底色，壓在線上也看得清楚
-function turnMark(cx, cy, r, tip) {
-  const g = svgEl("g", { class: "turn-mark" });
-  const half = (sweep, cls) => svgEl("path", { class: `lh-c ${cls}`,
-    d: `M${(cx - r).toFixed(1)} ${cy.toFixed(1)}A${r} ${r} 0 0 ${sweep} ${(cx + r).toFixed(1)} ${cy.toFixed(1)}Z` });
-  if (tip) g.append(svgEl("title", {}, tip));
-  g.append(svgEl("circle", { class: "turn-ring", cx: cx.toFixed(1), cy: cy.toFixed(1), r: r + 1.3 }), half(1, "lv-3"), half(0, "lv-5"));
-  return g;
-}
-
-// mark：在第幾天畫一條直線（做多、做空名單照第 15 天排，畫出來對照）
-// 同一份線圖資料裡，同一檔股票的小圖只畫一次，之後直接複製（操作建議約 300 格，只有約 80 檔不同的股票）
-const sparkMemo = new WeakMap();
-function sparkCell(cc, id, mark = null) {
-  let memo = sparkMemo.get(cc);
-  if (!memo) sparkMemo.set(cc, (memo = new Map()));
-  const key = `${id}|${mark ?? ""}`;
-  let td = memo.get(key);
-  if (!td) memo.set(key, (td = drawSparkCell(cc, id, mark)));
-  return td.cloneNode(true);
-}
-
-function drawSparkCell(cc, id, mark) {
-  const td = document.createElement("td");
-  td.className = "spark-cell";
-  const own = ownPaths(cc, id);
-  if (!own) {
-    td.textContent = "—";
-    td.title = "不在線圖比對的範圍，沒有虛線";
-    return td;
-  }
-  const top = Math.max(SPARK_MIN, ...own.flatMap((o) => o.rel.map(Math.abs)));
-  const x = (i) => 3 + (i * (SPARK_W - 6)) / 30;
-  const y = (r) => SPARK_H / 2 - (r / top) * (SPARK_H / 2 - 2);
-  const up0 = trendNow(cc.stocks[id]);
-  const tip = `${id} 的虛線走勢（只是例子，不是預測）：`
-    + own.map((o) => `照${dashName(o.up)}（自己 ${ymd(o.date)} 那段之後${o.up ? "漲" : "跌"}）走，`
-      + (mark ? `第 ${mark} 天 ${chg1(o.rel[mark - 1])}、` : "")
-      + `30 個交易日後 ${priceFmt(o.end)}（${chg1(o.rel[o.rel.length - 1])}）`
-      + (o.lights ? `，燈號${flipText(lightFlips(o.lights, up0), up0)}` : "")).join("；");
-  const svg = svgEl("svg", { class: "spark", viewBox: `0 0 ${SPARK_W} ${SPARK_H}`, width: SPARK_W, height: SPARK_H, role: "img", "aria-label": tip });
-  svg.append(svgEl("title", {}, tip), svgEl("line", { class: "spark-base", x1: x(0), x2: x(30), y1: y(0), y2: y(0) }));
-  if (mark) svg.append(svgEl("line", { class: "spark-mark", x1: x(mark), x2: x(mark), y1: 1, y2: SPARK_H - 1 }));
-  const marks = [];
-  for (const o of own) {
-    const pts = [0, ...o.rel].map((r, i) => [x(i), y(r)]);
-    const path = (a, b, cls) => svgEl("path", { class: `spark-line ${cls}`,
-      d: pts.slice(a, b + 1).map(([px, py], i) => `${i ? "L" : "M"}${px.toFixed(1)} ${py.toFixed(1)}`).join("") });
-    if (!o.lights) {
-      svg.append(path(0, 30, o.up ? "own-up" : "own-down"));
-      continue;
-    }
-    for (const [a, b, v] of lightRuns(o.lights)) svg.append(path(a - 1, b, `t-${v}`));
-    for (const f of lightFlips(o.lights, up0)) marks.push(turnMark(...pts[f.day], 3));
-  }
-  svg.append(...marks, svgEl("circle", { class: "spark-dot", cx: x(0), cy: y(0), r: 2 }));
-  const val = document.createElement("span");
-  val.className = "spark-val";
-  val.append(...own.map((o) => Object.assign(document.createElement("span"), { textContent: chg1(o.rel[o.rel.length - 1]) })));
-  td.append(svg, val);
-  return td;
-}
-
-// 虛線第 DASH_DAYS 天漲（up）或跌最多的前 DASH_N 檔，只取和燈號一致的股票（做多：紅色系；做空：綠色系；灰、沒有燈號的不取；
-// 讀不到燈號資料時不篩）。排法和個股燈號分頁的排序相同（ownChg，一樣的照代號）
-function dashedTop(cc, ids, up, lights) {
-  const agree = (id) => !lights?.size || LIGHT_SIDE[lights.get(id)?.light] === (up ? 1 : -1);
-  return ids.filter(agree).map((id) => ({ id, v: ownChg(cc.stocks[id], up, DASH_DAYS) }))
-    .filter((r) => r.v != null)
-    .sort((a, b) => (up ? b.v - a.v : a.v - b.v) || a.id.localeCompare(b.id))
-    .slice(0, DASH_N);
-}
-
-// 照虛線排的歷史檢驗（ml/chart_sort_compare.py，2021 年起每天的前 10 名；和個股燈號分頁排序的說明同一份結果）
-function dashedCheckText(cc) {
-  const side = (up) => {
-    const r = cc.sort_check?.[`${DASH_DAYS} 天${up ? "上漲" : "下跌"}`];
-    if (!r || r.ex == null || r.hit == null || r.hit_all == null || r.p_rand == null) return null;
-    const ex = Math.abs(r.ex) < 0.001 ? "和全部股票平均差不多"
-      : `${!up && r.ex > 0 ? "反而" : ""}比全部股票平均${r.ex > 0 ? "多漲" : "少漲"} ${(Math.abs(r.ex) * 100).toFixed(1)}%`;
-    const verdict = r.p_rand >= 0.8 ? "比隨便挑好一點" : r.p_rand <= 0.2 ? "比隨便挑還差" : "和隨便挑差不多";
-    return { good: r.p_rand >= 0.8,
-      text: `${up ? "做多" : "做空"}的 10 檔之後 ${DASH_DAYS} 天${ex}，真的${up ? "漲" : "跌"}的 ${pct(r.hit)}（全部股票 ${pct(r.hit_all)}），${verdict}` };
-  };
-  const a = side(true);
-  const b = side(false);
-  if (!a || !b) return "";
-  return `檢驗（2021 年起，每天照這個排法挑前 10 名）：${a.text}；${b.text}。`
-    + (a.good && b.good ? "" : "所以這兩張名單只是照虛線排的，不能用來找會漲或會跌的股票。");
-}
-
-// src：名單來自權證的方向型名單時是 { floor, pool }（可行機率下限、各邊有符合條件權證的檔數），自己照虛線排時是 null
-function dashedTable(title, rows, up, cc, lights, other, beatName, src = null) {
+// src：名單來自權證的方向型名單時是 { pool }（各邊有符合條件權證的檔數），自己排時是 null
+function directionTable(title, rows, up, lights, beatName, base, src = null) {
   const wrap = document.createElement("div");
   const h = document.createElement("h3");
   const kind = up ? "認購" : "認售";
-  const trend = lights?.size ? `${up ? "紅色系" : "綠色系"}燈號的股票裡，` : "";
-  const cond = !src ? "" : src.floor == null ? `、有符合條件${kind}權證` : `、${kind}權證可行機率 ${pct(src.floor)} 以上`;
+  const fam = up ? "紅色系" : "綠色系";
   const same = src ? `和權證的${up ? "看好" : "不看好"}名單相同` : "";
   if (!rows.length) {
-    // 沒有股票時說為什麼：這一邊沒有符合條件的權證，或有但都不建議
-    const tr = lights?.size ? `${up ? "紅色系" : "綠色系"}燈號` : "";
     const pool = src?.pool?.[up ? "看多" : "看空"];
-    const floor = pct(src?.floor ?? 0.5);
-    const why = !src ? `今天沒有符合條件的股票${tr && !up ? "：沒有綠色系燈號的股票（沒有一檔一個月後上漲的機會比平常低）" : ""}。`
-      : pool === 0 ? `今天沒有：${tr ? `${tr}的股票` : "股票"}都沒有符合條件的${kind}權證，所以沒有${title}的股票。`
-        + (tr && !up ? "（今天沒有一檔股票是綠色系：一個月後上漲的機會都沒有比平常低。）" : "")
-      : pool == null ? `今天沒有：${kind}權證都沒有可行機率 ${floor} 以上的（不建議，不列），所以沒有${title}的股票。`
-      : `今天沒有：${tr ? `${tr}、` : ""}有符合條件${kind}權證的 ${pool} 檔股票，最好的一檔${kind}權證可行機率都不到 ${floor}（不建議，不列），`
-        + `所以沒有${title}的股票。`;
+    const why = !up && !(lights && [...lights.values()].some((x) => LIGHT_SIDE[x.light] === -1))
+      ? "今天沒有：沒有綠色系燈號的股票（每檔一個月後下跌的機會都沒有比平常高多少），所以沒有做空的股票。"
+      : pool === 0 ? `今天沒有：${fam}燈號的股票都沒有符合條件的${kind}權證，所以沒有${title}的股票。`
+      : `今天沒有符合條件的股票。`;
     h.textContent = same ? `${title}（${same}）` : title;
     wrap.append(h, Object.assign(document.createElement("p"), { className: "muted", textContent: why }));
     return wrap;
   }
-  h.textContent = `${title}（${same ? `${same}：` : ""}${trend}`
-    + `${dashName(up)}第 ${DASH_DAYS} 天${up ? "漲" : "跌"}最多${cond}的 ${rows.length} 檔）`;
+  h.textContent = `${title}（${same ? `${same}：` : ""}${fam}燈號的股票裡，一個月後${up ? "上漲" : "下跌"}的機會最高的 ${rows.length} 檔）`;
   const table = document.createElement("table");
   table.className = "stocks";
   const head = document.createElement("thead");
-  head.innerHTML = `<tr><th>代號</th><th>名稱</th>${SPARK_TH}<th class="num">${dashName(up)}第 ${DASH_DAYS} 天</th>`
-    + `<th class="num" title="方向機率：接下來 20 個交易日比現在${up ? "高" : "低"}的機會（有歷史驗證）">一個月${up ? "上漲" : "下跌"}（方向機率）</th>`
+  head.innerHTML = `<tr><th>代號</th><th>名稱</th>`
+    + `<th class="num" title="方向機率：接下來 20 個交易日後比現在${up ? "高" : "低"}的機會（有歷史驗證）">一個月後${up ? "上漲" : "下跌"}的機會</th>`
     + (src ? `<th class="num" title="權證分頁方向型名單上這檔的${kind}權證：放 15 個交易日賺錢的可行機率（不押方向，只看權證貴不貴，只供參考）">${kind}權證可行機率</th>` : "")
     + `<th class="num">${beatName}（一個月）</th>`
-    + `<th title="一致：做多的是紅色系（深紅、紅、淺紅），做空的是綠色系（淺綠、綠、深綠）">燈號（和平常比）</th></tr>`;
+    + `<th title="燈號：一個月後上漲的機會和平常比（紅色系比平常高、綠色系比平常低）">燈號</th></tr>`;
   const body = document.createElement("tbody");
   body.replaceChildren(...rows.map((r) => {
     const x = lights?.get(r.id);
     const tr = document.createElement("tr");
-    const nm = cell(cc.stocks[r.id]?.name ?? x?.name ?? "");
-    if (other.has(r.id)) {
-      nm.append(Object.assign(document.createElement("span"), { className: "muted small", textContent: `（也在${up ? "做空" : "做多"}）` }));
-    }
     const beat = x?.prob?.beat;
-    tr.append(cell(r.id), nm, sparkCell(cc, r.id, DASH_DAYS), cell(r.v == null ? "—" : chg1(r.v), "num"), cell(upDownCell(lights, r.id, !up), "num"));
+    tr.append(cell(r.id), cell(x?.name ?? r.w?.stock_name ?? ""), cell(r.v == null ? "—" : pct(r.v), "num"));
     if (src) tr.append(cell(r.w?.feasibility == null ? "—" : pct(r.w.feasibility), "num"));
-    tr.append(cell(beat == null ? "—" : pct(up ? beat : 1 - beat), "num"),
-      cell(lightText(x, up ? "看多" : "看空")));
+    tr.append(cell(beat == null ? "—" : pct(up ? beat : 1 - beat), "num"), cell(lightText(x, up ? "看多" : "看空")));
     return tr;
   }));
   table.append(head, body);
   wrap.append(h, table);
-  // 2026-12-07 起權證貴不貴不影響名單：不到 10 檔只會是有符合條件權證的股票不夠
-  if (src && src.floor == null && rows.length < DASH_N) {
-    wrap.append(Object.assign(document.createElement("p"), {
-      className: "muted small",
-      textContent: `名單最多 ${DASH_N} 檔，今天只有 ${rows.length} 檔：${lights?.size ? `${up ? "上漲" : "下跌"}趨勢的` : ""}股票裡，`
-        + `有符合條件${kind}權證的只有這幾檔（其他的${kind}權證都到期太近、履約價離現價太遠、成交或掛單太少，或買賣價差太大）。`,
-    }));
+  const notes = [];
+  const ties = rows.filter((r) => r.v != null && Math.round(r.v * 1e4) === Math.round(rows[0].v * 1e4)).length;
+  if (ties > 1) {
+    notes.push(`${ties === rows.length ? "這幾檔" : `前 ${ties} 檔`}的機會一樣（${pct(rows[0].v)}，校正後最高就到這裡）；`
+      + "一樣的照校正前的原始比例排，這個排法能不能分出高低沒有驗證過，把它們當成機會差不多。");
   }
+  if (base != null) notes.push(`平常一檔股票一個月後${up ? "上漲" : "下跌"}的機會約 ${pct(up ? base : 1 - base)}。`);
+  if (src && rows.length < DIR_N) {
+    notes.push(`名單最多 ${DIR_N} 檔，今天只有 ${rows.length} 檔：${fam}燈號的股票裡，有符合條件${kind}權證的只有這幾檔`
+      + `（其他的${kind}權證都到期太近、履約價離現價太遠、成交或掛單太少，或買賣價差太大）。`);
+  }
+  if (notes.length) wrap.append(Object.assign(document.createElement("p"), { className: "muted small", textContent: notes.join("") }));
   return wrap;
 }
 
-function probTable(title, label, list, upLabel, flipUp, withExcess, shortLabel, lights, cc = null) {
+function probTable(title, label, list, upLabel, flipUp, withExcess, shortLabel, lights) {
   const wrap = document.createElement("div");
   const h = document.createElement("h3");
   h.textContent = title;
@@ -945,16 +798,14 @@ function probTable(title, label, list, upLabel, flipUp, withExcess, shortLabel, 
   const head = document.createElement("thead");
   const hasUp = upLabel && list.some((x) => lights?.get(x.stock_id)?.prob?.up != null);
   const shorts = ["5", "10"].filter((h) => list.some((x) => x[`p${h}`] != null));
-  head.innerHTML = `<tr><th>代號</th><th>名稱</th>${cc ? SPARK_TH : ""}<th class="num">${label}</th>`
+  head.innerHTML = `<tr><th>代號</th><th>名稱</th><th class="num">${label}</th>`
     + shorts.map((h) => `<th class="num">${h} 天${shortLabel ?? ""}</th>`).join("")
     + `${hasUp ? `<th class="num">${upLabel}</th>` : ""}`
     + `${withExcess ? "<th class=\"num\" title=\"2023 年起，同樣機率的股票一個月平均比大盤多賺（正）或少賺（負）多少\">預期比大盤（一個月）</th>" : ""}</tr>`;
   const body = document.createElement("tbody");
   body.replaceChildren(...list.map((x) => {
     const tr = document.createElement("tr");
-    tr.append(cell(x.stock_id), cell(x.name));
-    if (cc) tr.append(sparkCell(cc, x.stock_id));
-    tr.append(cell(pct(x.p), "num"));
+    tr.append(cell(x.stock_id), cell(x.name), cell(pct(x.p), "num"));
     for (const h of shorts) tr.append(cell(pct(x[`p${h}`]), "num"));
     if (hasUp) tr.append(cell(upDownCell(lights, x.stock_id, flipUp), "num"));
     if (withExcess) tr.append(cell(x.excess == null ? "—" : signedPct(x.excess), "num"));
@@ -1016,7 +867,7 @@ function calShort(c) {
   return "還沒有紀錄";
 }
 
-function directionCard(d, lights, cc = null, uni = null, w = null) {
+function directionCard(d, lights, uni = null, w = null, n5 = null, stl = null) {
   const card = document.createElement("div");
   card.className = "card advice";
   const h = document.createElement("h2");
@@ -1034,7 +885,8 @@ function directionCard(d, lights, cc = null, uni = null, w = null) {
   if (d.big_up) {
     const b = d.big_up;
     const f = b.feasibility == null ? "" : `；可靠度 ${pct(b.feasibility)}（比只看平常的比例準的機率）`;
-    pairs.push(["兩週內大漲超過 3%", `機會 ${pct(b.p)}（平常 ${pct(b.base)}）${f}`]);
+    pairs.push(["兩週後漲超過 3%", `機會 ${pct(b.p)}（平常 ${pct(b.base)}）${f}`]);
+    pairs.push(["兩週後跌超過 3%", `${twoWeekDown3(n5)}。${TWO_WEEK_DOWN3_WHY}`]);
   }
   if (d.big_down) {
     const b = d.big_down;
@@ -1042,59 +894,47 @@ function directionCard(d, lights, cc = null, uni = null, w = null) {
       + (b.feasibility_alt == null ? "" : `，但機率高的時候常常偏高`);
     const out = b.calib_max != null && b.p > b.calib_max
       ? `。今天的數字比過去驗證過的都高（過去最高的一組平均說 ${pct(b.calib_max)}、實際只發生 ${pct(b.calib_max_actual)}），實際機會可能比較低。` : "";
-    pairs.push(["兩週內大跌超過 5%", `機會 ${pct(b.p)}（平常 ${pct(b.base)}）${f}${out}`]);
+    pairs.push(["大跌預警（兩週後跌超過 5%）", `機會 ${pct(b.p)}（平常 ${pct(b.base)}）${f}${out}`]);
   }
-  // 做多、做空名單（讀得到線圖比對的資料時；讀不到時照舊列策略的名單）：
+  // 做多、做空名單（讀得到個股燈號時；讀不到時照舊列策略的名單）：
   // 直接用權證的方向型名單（使用者 2026-12-04 要求「操作建議的做多與做空應與權證（放 15 個交易日）的個股一致」）：
-  // 看好（買認購）＝做多、不看好（買認售）＝做空（2026-12-07 起權證貴不貴不影響，使用者要求「只要方向對就是好的」）。權證名單還沒算好（或還是舊的挑法）時，照虛線、燈號自己排
-  const dashIds = cc ? (uni?.size ? [...uni].filter((id) => cc.stocks[id]) : Object.keys(cc.stocks)) : [];
+  // 看好（買認購）＝做多、不看好（買認售）＝做空。2026-12-09 起照方向機率挑（使用者要求「改照方向機率」）；
+  // 權證名單還沒算好（或還是舊的挑法）時，照同樣的挑法自己排（directionTop）
+  const lit = lights?.size > 0;
+  const ids = lit ? (uni?.size ? [...uni] : [...lights.keys()]) : [];
   const wd = w?.directional;
-  const fromW = !!cc && wd?.rule === "虛線" && Array.isArray(wd.top);
-  // 虛線第 15 天用權證挑股票時的數字（和權證分頁相同）；權證名單沒有時才用最新的線圖算
-  const wSide = (up) => wd.top.filter((c) => c.side === (up ? "看多" : "看空"))
-    .map((c) => ({ id: c.stock_id, v: c.dash ?? ownChg(cc.stocks[c.stock_id], up, DASH_DAYS), w: c }));
-  const longs = !cc ? [] : fromW ? wSide(true) : dashedTop(cc, dashIds, true, lights);
-  const shorts = !cc ? [] : fromW ? wSide(false) : dashedTop(cc, dashIds, false, lights);
+  const fromW = lit && wd?.rule === "方向機率" && Array.isArray(wd.top);
+  const wSide = (up) => wd.top.filter((c) => c.side === (up ? "看多" : "看空")).map((c) => ({ id: c.stock_id, v: c.chance, w: c }));
+  const longs = !lit ? [] : fromW ? wSide(true) : directionTop(lights, ids, true);
+  const shorts = !lit ? [] : fromW ? wSide(false) : directionTop(lights, ids, false);
   const f = d.stock_feasibility;
   const fr = !f ? "—" : f[0] === f[1] ? pct(f[0]) : `${pct(f[0])}–${pct(f[1])}`;
   const strat = d.long.length && d.stock_strategy ? `${d.stock_strategy} 策略原本的做多、做空名單（整組可行機率 ${fr}）在下面的策略卡，紙上交易照舊。` : "";
+  const how = `挑法：${SIDE_WORDS.up}的股票裡，一個月後上漲的機會最高的做多；${SIDE_WORDS.down}的股票裡，一個月後下跌的機會最高的做空，`
+    + `各前 ${DIR_N} 檔（灰的兩邊都不挑）。機會是一個月（20 個交易日）後比現在高或低的機會，有歷史驗證，但分辨力很弱（大多在 52%–65% 之間）。`
+    + "你要的是一週內的紅色系、綠色系；一週的機會 2026-12-09 檢驗沒有通過（沒有比只看平常的比例準），所以用一個月的。";
   if (fromW) {
-    const days = wd.dash_days ?? DASH_DAYS;
-    const floor = wd.min_feasibility;
-    const lit = !!wd.light_rule;
-    const stale = wd.chart_as_of && cc.as_of && wd.chart_as_of !== cc.as_of
-      ? `權證名單是照 ${wd.chart_as_of} 的虛線挑的（表上的虛線第 ${days} 天也是那天的，小圖是最新的）。` : "";
+    const stale = wd.light_as_of && stl?.as_of && wd.light_as_of !== stl.as_of ? `權證名單是照 ${wd.light_as_of} 的燈號挑的（個股燈號已經是 ${stl.as_of} 的）。` : "";
     pairs.push(["做多、做空名單", `和權證（放 ${w.horizon ?? 15} 個交易日）的方向型名單是同一批股票（你要求的，2026-12-04 起）：`
-      + "做多＝看好、買認購的股票，做空＝不看好、買認售的股票。"
-      + `挑法：${lit ? `${SIDE_WORDS.up}的股票裡，` : ""}上漲虛線第 ${days} 天漲最多的做多，`
-      + `${lit ? `${SIDE_WORDS.down}的股票裡，` : ""}下跌虛線第 ${days} 天跌最多的做空，各前 ${DASH_N} 檔${lit ? "（灰燈兩邊都不挑）" : ""}；`
-      + `沒有符合條件權證${floor == null ? "" : `、或最好的權證可行機率不到 ${pct(floor)}（不建議）`}的股票跳過、往下遞補`
-      + `${floor == null ? "（權證貴不貴不影響，你要求的，2026-12-07 起：只看方向）" : ""}，`
-      + `所以可能不到 ${DASH_N} 檔（今天做多 ${longs.length} 檔、做空 ${shorts.length} 檔）。`
-      + (lit ? "" : "這次讀不到個股燈號，所以沒有篩燈號。") + stale
-      + "虛線是這檔自己過去最像、之後漲或跌的那一段，照這檔現在平常的漲跌幅度換算，不是預測。"
-      + "加上燈號和權證條件的挑法還沒有檢驗過；下面是只照虛線排（不看燈號）的檢驗結果。" + dashedCheckText(cc) + strat]);
-  } else if (cc) {
-    const lit = lights?.size > 0;
-    pairs.push(["做多、做空名單", `權證名單還沒算好，這次照同樣的挑法自己排（沒有看權證）：做多是${lit ? `${SIDE_WORDS.up}的股票裡，` : ""}上漲虛線第 ${DASH_DAYS} 天漲最多的 ${DASH_N} 檔，`
-      + `做空是${lit ? `${SIDE_WORDS.down}的股票裡，` : ""}下跌虛線第 ${DASH_DAYS} 天跌最多的 ${DASH_N} 檔，從選股範圍的 ${dashIds.length} 檔股票裡排`
-      + `（排法和個股燈號分頁「依 ${DASH_DAYS} 天上漲／下跌幅度」相同，${lit ? "只是先篩和燈號一致的，" : ""}不含 ETF；權證組合分頁的方向型權證也是這樣挑）。`
-      + (lit ? "" : "今天讀不到個股燈號，所以沒有篩燈號。")
-      + "虛線是這檔自己過去最像、之後漲或跌的那一段，照這檔現在平常的漲跌幅度換算，不是預測。"
-      + (lit ? "加上燈號的排法還沒有檢驗過；下面是只照虛線排（不看燈號）的檢驗結果。" : "") + dashedCheckText(cc) + strat]);
+      + "做多＝看好、買認購的股票，做空＝不看好、買認售的股票。" + how
+      + `沒有符合條件權證的股票跳過、往下遞補（權證貴不貴不影響，你要求的，2026-12-07 起：只看方向），`
+      + `所以可能不到 ${DIR_N} 檔（今天做多 ${longs.length} 檔、做空 ${shorts.length} 檔）。` + stale + strat]);
+  } else if (lit) {
+    pairs.push(["做多、做空名單", `權證名單還沒算好，這次照同樣的挑法自己排（沒有看權證），從選股範圍的 ${ids.length} 檔股票裡排（不含 ETF）。`
+      + how + strat]);
   }
   if (d.long.length) {
     const who = d.stock_strategy ? `${d.stock_strategy} 策略挑出的股票` : "挑出的股票";
     const how = d.stock_method === "model" ? "每檔的機率是個別算的（2023 年起驗證過，誤差在 5 個百分點內）" : "每檔的機率是過去同一名次的命中率";
-    if (!cc) pairs.push(["個股名單（到下次換股）", `${who}，和大盤比；整組做多加做空的可行機率 ${fr}。${how}`]);
+    if (!lit) pairs.push(["個股名單（到下次換股）", `${who}，和大盤比；整組做多加做空的可行機率 ${fr}。${how}`]);
     if (d.stock_base_beat != null) {
       const nm = d.stock_relative_name?.includes("加權指數") ? "跑贏加權指數（含股利）" : "跑贏大盤（所有股票平均）";
       const sb = Object.entries(d.stock_short_base ?? {}).map(([h, b]) => `${h} 天 ${pct(b)}`).join("、");
       pairs.push(["平常的比例", `平常一檔股票${nm}的機會約 ${pct(d.stock_base_beat)}${sb ? `（${sb}）` : ""}。`
         + "名單上的機率大多接近這個平常比例。"]);
     }
-    pairs.push(["一個月上漲／下跌", "和個股燈號分頁同一個數字：接下來 20 個交易日比現在高或低的機會，照過去走勢比對（有歷史驗證）。"
-      + (cc ? "跑贏、跑輸加權指數的機會是方向模型算的一個月機會（和個股燈號分頁相同），方向模型沒有算的股票是「—」。"
+    pairs.push(["一個月上漲／下跌", "和個股燈號分頁同一個數字：接下來 20 個交易日比現在高或低的機會，用模型算（有歷史驗證）。"
+      + (lights?.size ? "跑贏、跑輸加權指數的機會是方向模型算的一個月機會（和個股燈號分頁相同），方向模型沒有算的股票是「—」。"
         + "不看好是說可能跑輸加權指數，不一定會跌：大盤偏漲時，跑輸的股票也可能上漲。"
         : "期間和名單（到下次換股）不同。做空、不看好是說可能跑輸加權指數，不一定會跌：大盤偏漲時，跑輸的股票也可能上漲。")]);
   }
@@ -1104,20 +944,13 @@ function directionCard(d, lights, cc = null, uni = null, w = null) {
   card.append(h, dl(pairs));
   const win = d.stock_relative_name?.includes("加權指數") ? "跑贏加權指數" : "跑贏大盤";
   const lose = win.replace("跑贏", "跑輸");
-  if (cc) {
-    const inL = new Set(longs.map((r) => r.id));
-    const inS = new Set(shorts.map((r) => r.id));
+  if (lit) {
     const tables = document.createElement("div");
-    tables.className = "grid2 one-col";  // 加了虛線走勢，兩張並排放不下，改成上下
-    const src = fromW ? { floor: wd.min_feasibility, pool: { 看多: wd.calls_pool, 看空: wd.puts_pool } } : null;
-    tables.append(dashedTable("做多", longs, true, cc, lights, inS, win, src), dashedTable("做空", shorts, false, cc, lights, inL, lose, src));
-    const both = longs.filter((r) => inS.has(r.id)).map((r) => `${r.id} ${cc.stocks[r.id]?.name ?? ""}`);
-    card.append(tables, Object.assign(document.createElement("p"), {
-      className: "muted small",
-      textContent: `${SPARK_NOTE}小圖裡的直線是第 ${DASH_DAYS} 天。`
-        + (both.length ? `${both.join("、")} 兩邊都排進前 ${DASH_N} 名（表上標「也在做空／也在做多」）：`
-          + "這幾檔自己過去之後漲、之後跌的那一段都很大，是漲跌幅度大，不是方向；同一檔不能同時做多和做空。" : ""),
-    }));
+    tables.className = "grid2 one-col";
+    const src = fromW ? { pool: { 看多: wd.calls_pool, 看空: wd.puts_pool } } : null;
+    const b = fromW ? wd.base ?? stl?.light_base : stl?.light_base;
+    tables.append(directionTable("做多", longs, true, lights, win, b, src), directionTable("做空", shorts, false, lights, lose, b, src));
+    card.append(tables);
   } else if (d.long.length) {
     const tables = document.createElement("div");
     tables.className = "grid2";
@@ -1129,10 +962,10 @@ function directionCard(d, lights, cc = null, uni = null, w = null) {
     const h3 = document.createElement("h3");
     h3.textContent = `方向型名單：觀察的 ${d.model_pool ?? ""} 檔中，模型最看好／最不看好的 10 檔（到下次換股）`;
     const tables = document.createElement("div");
-    tables.className = cc ? "grid2 one-col" : "grid2";
+    tables.className = "grid2";
     const win2 = d.stock_relative_name?.includes("加權指數") ? "跑贏加權指數" : "跑贏大盤";
-    tables.append(probTable("看好", `${win2}的機會`, d.model_long, "一個月上漲", false, true, "跑贏", lights, cc),
-      probTable("不看好", `${win2.replace("跑贏", "跑輸")}的機會`, d.model_short, "一個月下跌", true, true, "跑輸", lights, cc));
+    tables.append(probTable("看好", `${win2}的機會`, d.model_long, "一個月上漲", false, true, "跑贏", lights),
+      probTable("不看好", `${win2.replace("跑贏", "跑輸")}的機會`, d.model_short, "一個月下跌", true, true, "跑輸", lights));
     card.append(h3, tables, Object.assign(document.createElement("p"), {
       className: "muted small",
       textContent: "不限有股票期貨的股票。「預期比大盤」是 2023 年起同樣機率的股票，一個月平均比大盤多賺（正）或少賺（負）多少（最好的一組 +1.1%、最差的一組 −0.9%）；"
@@ -1192,7 +1025,7 @@ function reviewCard(r) {
   card.append(Object.assign(document.createElement("p"), {
     className: "muted small",
     textContent: "時間重疊的預測算同一次；累積 5 次後開始顯示實際可行機率，滿 10 次才下結論。"
-      + "實際可行機率的意思：大盤是「比只看平常的比例準」的機會；名單是「看好的那一半真的表現比較好」的機會；燈號是「上漲趨勢的股票真的比下跌趨勢的好」的機會。"
+      + "實際可行機率的意思：大盤是「比只看平常的比例準」的機會；名單是「看好的那一半真的表現比較好」的機會；個股趨勢（12-07 以前的燈號）是「上漲趨勢的股票之後真的比下跌趨勢的好」的機會。"
       + "判斷標準在看到結果前就寫好了；結果不好時要不要暫停使用，由你決定。這是模型的判斷與機率，不是投資建議。",
   }));
   return card;
@@ -1200,11 +1033,10 @@ function reviewCard(r) {
 
 async function loadAdvice() {
   // 權證：做多、做空名單直接用權證的方向型名單（使用者 2026-12-04 要求「操作建議的做多與做空應與權證的個股一致」）
-  const [r, review, stl, chartData, w] = await Promise.all([load("advice"), load("live_review").catch(() => ({})),
-    load("stock_turning").catch(() => ({})), load("chart_compare").catch(() => ({})), load("warrants").catch(() => ({}))]);
-  const key = changed("advice", [r, review, stl, chartData, w]);
+  const [r, review, stl, w, n5] = await Promise.all([load("advice"), load("live_review").catch(() => ({})),
+    load("stock_turning").catch(() => ({})), load("warrants").catch(() => ({})), load("next5").catch(() => ({}))]);
+  const key = changed("advice", [r, review, stl, w, n5]);
   if (!key) return;
-  const cc = chartData?.stocks ? chartData : null;  // 虛線走勢用；讀不到就不畫那一欄
   $("advice-asof").textContent = r.as_of ? `資料到 ${r.as_of}` : "";
   if (!r.strategies.length) {
     $("advice-list").replaceChildren(Object.assign(document.createElement("p"), {
@@ -1213,12 +1045,12 @@ async function loadAdvice() {
     return;
   }
   const uni = new Set((stl?.stocks ?? []).map((x) => x.stock_id));  // 選股範圍的股票（不含自選清單的 ETF）
-  const top = r.direction ? [directionCard(r.direction, lightMap(stl), cc, uni, w)] : [];
+  const top = r.direction ? [directionCard(r.direction, lightMap(stl), uni, w, n5, stl)] : [];
   if (r.ledger?.kinds?.length) top.push(ledgerCard(r.ledger));
   if (review?.items?.length) top.push(reviewCard(review));
   const main = r.strategies.filter((s) => !isLow(s));
   const low = r.strategies.filter(isLow);
-  const card = (s) => strategyCard(s, r.as_of, cc);
+  const card = (s) => strategyCard(s, r.as_of);
   const rest = [];
   if (low.length) {
     const box = document.createElement("details");
@@ -1250,7 +1082,7 @@ async function loadAdvice() {
   drawn.set("advice", key);
 }
 
-function strategyCard(s, asOf, cc = null) {
+function strategyCard(s, asOf) {
   const card = document.createElement("div");
   card.className = "card advice";
   card.id = `advice-${s.strategy}`;
@@ -1285,9 +1117,9 @@ function strategyCard(s, asOf, cc = null) {
     pairs.push(["每檔各 1 口", `合約價值合計約 ${money(s.notional)} 元`]);
   }
   const tables = document.createElement("div");
-  tables.className = cc ? "grid2 one-col" : "grid2";
-  tables.append(pickTable("做多", s.long, asOf, cc));
-  if (s.short.length) tables.append(pickTable("做空", s.short, asOf, cc));
+  tables.className = "grid2";
+  tables.append(pickTable("做多", s.long, asOf));
+  if (s.short.length) tables.append(pickTable("做空", s.short, asOf));
   const more = document.createElement("details");
   const sum = document.createElement("summary");
   sum.textContent = "完整規則與回測說明";
@@ -1381,22 +1213,17 @@ function warrantPaperCard(p, horizon) {
   return card;
 }
 
-// 方向型權證：依個股方向模型看多買認購、看空買認售（每檔標的一檔權證）
+// 方向型權證：看好的買認購、不看好的買認售（每檔標的一檔權證）；2026-12-09 起照方向機率挑（d.rule === "方向機率"）
 function directionalCard(d, paper, horizon, lights = new Map()) {
   const card = document.createElement("div");
   card.className = "card";
   const h = document.createElement("h2");
-  const dashed = d.rule === "虛線";  // 2026-12-04 起照虛線挑（使用者要求）；之前照方向模型
-  h.textContent = dashed
-    ? `方向型權證：照虛線挑（和操作建議的做多、做空名單相同），看好的買認購、不看好的買認售（各最多 10 名${d.light_rule ? "，只列和燈號一致的" : ""}`
-      + `${d.min_feasibility != null ? "，不列不建議的" : ""}；放 ${horizon} 個交易日）`
-    : `方向型權證：看好的買認購、不看好的買認售（各前 5 名${d.light_rule ? "，只列和燈號一致的" : ""}；放 ${horizon} 個交易日）`;
-  const days = d.dash_days ?? 15;
+  const cur = d.rule === "方向機率";
+  h.textContent = `方向型權證：照方向機率挑（和操作建議的做多、做空名單相同），看好的買認購、不看好的買認售（各最多 10 名；放 ${horizon} 個交易日）`;
   const rows = d.top.map((c, k) => [
-    [String(k + 1), "num"], [`${c.stock_id} ${c.stock_name}`], [`${c.side === "看多" ? "看好" : c.side === "看空" ? "不看好" : c.side}${dashed ? "" : lowF(c)}`],
+    [String(k + 1), "num"], [`${c.stock_id} ${c.stock_name}`], [c.side === "看多" ? "看好" : c.side === "看空" ? "不看好" : c.side],
     [lightText(lights.get(c.stock_id), c.side)],
-    ...(dashed ? [[c.dash == null ? "—" : `${dashName(c.side === "看多")} ${chg1(c.dash)}`, "num"], [dirChance(lights, c), "num"]]
-      : [[pct(c.p_dir), "num"], [c.excess == null ? "—" : signedPct(c.excess), "num"]]),
+    [cur && c.chance != null ? pct(c.chance) : dirChance(lights, c), "num"],
     [`${c.leg.code} ${c.leg.name}`], [c.leg.ask.toFixed(2), "num"], [pct(c.leg.iv_ask), "num"], [pct(c.pred_vol), "num"],
     [fmtNum(Math.round(c.leg.volume)), "num"],
     [c.leg.bid_size == null ? "—" : `${Math.round(c.leg.bid_size)}／${Math.round(c.leg.ask_size)}`, "num"],
@@ -1404,8 +1231,8 @@ function directionalCard(d, paper, horizon, lights = new Map()) {
     [c.expiry ? String(c.expiry.days) : "—", "num"], [c.expiry ? pct(c.expiry.vol) : "—", "num"],
     [c.expiry ? `${pct(c.expiry.feasibility)}／${signedPct(c.expiry.mean)}／${signedPct(c.expiry.median)}／${pct(c.expiry.p_win)}` : "—", "num"],
   ]);
-  card.append(h, simpleTable([["#", "num"], ["股票"], ["方向"], [dashed ? "燈號" : "燈號（和模型比）"],
-    ...(dashed ? [[`虛線第 ${days} 天（只是例子）`, "num"], ["一個月往這個方向的機會（方向機率，有歷史驗證）", "num"]] : [["方向猜對的機會", "num"], ["預期比大盤（一個月）", "num"]]), ["權證"], ["買進價（賣價）", "num"],
+  card.append(h, simpleTable([["#", "num"], ["股票"], ["方向"], ["燈號"],
+    ["一個月往這個方向的機會（方向機率，有歷史驗證）", "num"], ["權證"], ["買進價（賣價）", "num"],
     ["價格裡的漲跌幅度（一年）", "num"], ["模型預估的漲跌幅度（一年）", "num"], ["當天成交（張）", "num"], ["掛買／掛賣（張）", "num"], ["可行機率", "num"],
     ["單次賺錢的機會", "num"], ["平均報酬", "num"], ["離到期還有幾個交易日", "num"], ["到期前預估的漲跌幅度（一年）", "num"],
     ["放到到期：可行機率／平均／中間值／賺錢機會", "num"]], rows));
@@ -1414,25 +1241,22 @@ function directionalCard(d, paper, horizon, lights = new Map()) {
       + "平均報酬靠少數大漲撐起來，數字很不穩定。",
     "權證價格裡的漲跌幅度比模型預估的大，代表權證偏貴。",
     lightAgree(d.top, lights, d),
-    dashed
-      ? `今天有符合條件權證的 ${d.stocks} 檔股票中，${d.light_rule ? "紅色系燈號、" : ""}有認購的 ${d.calls_pool} 檔，${d.light_rule ? "綠色系燈號、" : ""}有認售的 ${d.puts_pool} 檔可以排。`
-        + (d.light_rule && d.puts_pool === 0 ? "今天沒有綠色系的股票（一個月後上漲的機會都沒有比平常低），所以不看好那邊是空的。" : "")
-        + "認售權證通常比認購貴，所以不看好那邊的可行機率通常比較低。"
-      : d.bullish == null ? "" : `今天有權證的 ${d.stocks} 檔股票中，模型看好 ${d.bullish} 檔、不看好 ${d.bearish} 檔（不猜大盤方向）。`
-        + "認售權證通常比認購貴，所以不看好那邊的可行機率通常比較低。",
-    d.note ?? "",
-    dashed ? "虛線是這檔自己過去最像、之後漲或跌的那一段，照現在平常的漲跌幅度換算，只是例子；這些可行機率是推算的數字，紙上交易會驗證。"
-      : "方向猜對的機會 = 看好的股票跑贏大盤、或不看好的股票跑輸大盤的機會；平常約 46%／54%。模型猜方向的能力很弱，這些是推算的數字，紙上交易會驗證。",
+    cur ? `今天有符合條件權證的 ${d.stocks} 檔股票中，紅色系燈號、有認購的 ${d.calls_pool} 檔，綠色系燈號、有認售的 ${d.puts_pool} 檔可以排。`
+      + (d.puts_pool === 0 ? "今天沒有綠色系的股票（每檔一個月後下跌的機會都沒有比平常高多少），所以不看好那邊是空的。" : "")
+      + "認售權證通常比認購貴，所以不看好那邊的可行機率通常比較低。" : "",
+    "這些可行機率是推算的數字，紙上交易會驗證。",
   ];
   if (paper?.first_signal) {
     lines.push(paper.settled
-      ? `紙上交易（${paper.first_signal} 起）：已結算 ${paper.settled} 筆，實際平均 ${signedPct(paper.mean)}（模型說 ${signedPct(paper.pred_mean)}）、`
+      ? `紙上交易（${paper.first_signal} 起，照方向機率挑）：已結算 ${paper.settled} 筆，實際平均 ${signedPct(paper.mean)}（模型說 ${signedPct(paper.pred_mean)}）、`
         + `賺錢的比例 ${pct(paper.win)}（模型說 ${pct(paper.pred_p_win)}）、方向猜對 ${pct(paper.dir_ok)}`
-      : `紙上交易（${paper.first_signal} 起）：等進場 ${paper.pending}、持有中 ${paper.holding}，第一批 ${horizon} 個交易日後結算。`);
+      : `紙上交易（${paper.first_signal} 起，照方向機率挑）：等進場 ${paper.pending}、持有中 ${paper.holding}，第一批 ${horizon} 個交易日後結算。`);
   }
-  const old = paper?.old;  // 12-03 以前照方向模型挑、放 20 天的：照舊結算，另外算
-  if (old?.first_signal) {
-    lines.push(`之前的名單（${old.first_signal} 起，${old.rule ?? "照方向模型挑"}、放 ${old.hold_days} 個交易日）照舊結算，不和現在的混在一起算：`
+  // 之前的挑法（照虛線 12-04 到 12-08、照方向模型 12-03 以前）照舊結算，各自算，不和現在的混在一起
+  for (const old of paper?.olds ?? (paper?.old ? [paper.old] : [])) {
+    if (!old?.first_signal) continue;
+    const span = old.last_signal && old.last_signal !== old.first_signal ? `${old.first_signal} 到 ${old.last_signal}` : `${old.first_signal} 起`;
+    lines.push(`之前的名單（${span}，${old.rule ?? "照方向模型挑"}、放 ${old.hold_days} 個交易日）照舊結算，不和現在的混在一起算：`
       + (old.settled ? `已結算 ${old.settled} 筆，實際平均 ${signedPct(old.mean)}（模型說 ${signedPct(old.pred_mean)}）、賺錢的比例 ${pct(old.win)}、方向猜對 ${pct(old.dir_ok)}`
         : `等進場 ${old.pending}、持有中 ${old.holding}`) + "。");
   }
@@ -1544,22 +1368,41 @@ function marketLight(t, n) {
   const when = t.light_as_of && t.light_as_of !== t.as_of ? `（${t.light_as_of} 收盤後的機會）` : "";
   return `${l}：之後 5 個交易日${lead}${when}——漲超過 2% 的機會 ${both(c.up, c.base_up)}、跌超過 2% ${both(c.down, c.base_down)}（有歷史驗證）。`
     + "紅色系是漲的機會比平常多出的比跌的多，綠色系相反，灰是差不多；深淺是差多少。"
+    + "燈號說的是第 5 個交易日收盤和今天比的機會，不是說這 5 天每天都漲，也不是說燈號會一直是這個顏色（每晚重算）。"
     + "這是機會，不是買賣建議：照燈號加減碼的做法檢驗過，沒有比一直持有 0050 好。0050、00631L 的燈號跟著它，00632R 反過來。";
 }
-// 一句話：先講接下來一個月（20 個交易日）大跌、大漲的機會。燈號放在後面的列（也是先講接下來、再講現在這一波），
-// 免得「上漲趨勢」被看成「接下來比較會漲」（2026-12-07 使用者要求）。和大腦的大盤回答相同（brain.rs month_ahead）
-function monthAhead(t) {
-  const d = t.today?.["轉空預警"], u = t.today?.["轉多預警"], bd = t.bases?.["轉空預警"], bu = t.bases?.["轉多預警"];
-  if (d == null || u == null) return "—";
-  const dHigh = bd != null && d >= 2 * bd, uHigh = bu != null && u >= 2 * bu;
-  const tilt = Math.abs(d - u) < 0.05 ? "" : d > u ? "，大跌的機會比較高" : "，大漲的機會比較高";
-  const lead = dHigh && uHigh ? `大漲、大跌都比平常容易發生${tilt}`
-    : dHigh ? "要小心大跌" : uHigh ? "大漲的機會比平常高" : "大漲、大跌的機會都和平常差不多";
-  const usual = bd == null || bu == null ? "" : pct(bd) === pct(bu) ? `，平常都約 ${pct(bd)}` : `，平常分別約 ${pct(bd)}、${pct(bu)}`;
-  const ok = (k) => Boolean(t.warnings?.[k]?.["通過"]);
-  const check = ok("轉空預警（20 日內跌 ≥ 8%）") && ok("轉多預警（20 日內漲 ≥ 8%）") ? "（有歷史驗證）" : "（僅供參考：沒有通過歷史驗證）";
-  return `接下來一個月${lead}：跌超過 8% 的機會 ${pct(d)}、漲超過 8% 的機會 ${pct(u)}${usual}${check}。一個月後是漲還是跌，沒有把握。`;
+// 一句話＝方向機率（2026-12-08 使用者「方向機率都不能清楚」）：一個月內 ±8%、5 個交易日後 ±2%，每段漲、跌用同一個門檻
+// 和平常比，再說兩段各往哪邊。燈號放在後面的列。和大腦的大盤回答相同（brain.rs direction_headline、tilt）
+function tiltText(up, down, bu, bd) {
+  const e = (up - bu) - (down - bd);
+  return e >= 0.05 ? "漲的機會比平常多出得比較多" : e <= -0.05 ? "跌的機會比平常多出得比較多" : "漲跌的機會和平常差不多";
 }
+function directionHeadline(t, n) {
+  const parts = [], tilts = [];
+  const ok = (k) => Boolean(t.warnings?.[k]?.["通過"]);
+  let verified = true;  // 5 個交易日的一定有歷史驗證；一個月的要兩個預警都通過
+  const d = t.today?.["轉空預警"], u = t.today?.["轉多預警"], bd = t.bases?.["轉空預警"], bu = t.bases?.["轉多預警"];
+  if (d != null && u != null) {
+    const usual = bu == null || bd == null ? "" : pct(bu) === pct(bd) ? `（平常都約 ${pct(bu)}）` : `（平常 ${pct(bu)}、${pct(bd)}）`;
+    verified = ok("轉空預警（20 日內跌 ≥ 8%）") && ok("轉多預警（20 日內漲 ≥ 8%）");
+    parts.push(`一個月內漲超過 8% 的機會 ${pct(u)}、跌超過 8% ${pct(d)}${usual}${verified ? "" : "（僅供參考：沒有通過歷史驗證）"}`);
+    if (bu != null && bd != null) tilts.push(["一個月", tiltText(u, d, bu, bd)]);
+  }
+  if (n?.up != null && n?.down != null) {
+    const usual = n.base_up == null || n.base_down == null ? "" : `（平常 ${pct(n.base_up)}、${pct(n.base_down)}）`;
+    parts.push(`5 個交易日後漲超過 2% ${pct(n.up)}、跌超過 2% ${pct(n.down)}${usual}`);
+    if (n.base_up != null && n.base_down != null) tilts.push(["5 個交易日", tiltText(n.up, n.down, n.base_up, n.base_down)]);
+  }
+  if (!parts.length) return "—";
+  const end = !tilts.length ? "" : tilts.length === 1 ? `${tilts[0][1]}。`
+    : tilts.every(([, w]) => w === tilts[0][1]) ? `兩段都是${tilts[0][1]}。`
+    : `${tilts.map(([k, w]) => `${k}${w}`).join("，")}（兩段不一樣）。`;
+  return `方向機率${verified ? "（有歷史驗證）" : ""}：${parts.join("；")}。${end}`;
+}
+// 兩週（10 個交易日）後跌超過 3%：和漲超過 3% 同一個門檻（使用者 2026-12-08「應該都以 3% 來比較」），但模型檢驗沒有通過
+// （docs/preregistration/market_3way_10d.md），只寫平常的比例（market_next5.json 的 two_week）。和大腦的方向機率相同
+const twoWeekDown3 = (n) => `算不準${n?.two_week?.down == null ? "" : `（平常 ${pct(n.two_week.down)}）`}`;
+const TWO_WEEK_DOWN3_WHY = "模型 2026-12-08 檢驗沒有通過（2023 年起沒有比只看平常的比例準），所以只寫平常的比例。";
 // 之後 5 個交易日：漲超過 2%、盤整、跌超過 2% 的機會（有歷史驗證；docs/preregistration/market_3way_5d.md，
 // Rust 每晚算的 market_next5.json）。和大腦的 next5_parts 相同：先四捨五入到整數，盤整 = 100 − 漲 − 跌。
 // 沒有這份資料時退回平常的上漲比例（ml/turning_points.py 的 next5；測過 7 種方法都沒有比這個比例準）
@@ -1568,7 +1411,15 @@ function next5Line(t, n) {
     const up = Math.round(n.up * 100), down = Math.round(n.down * 100), flat = Math.max(0, 100 - up - down);
     const base = (b) => (b == null ? "" : `（平常 ${pct(b)}）`);
     const notes = [];
-    if (n.up_top != null && n.up > n.up_top) notes.push("漲的機會比 2023 年起 95% 的日子都高，這麼高的數字很少見，驗證的依據比較少。");
+    if (n.up_top != null && n.up > n.up_top) {
+      notes.push("漲的機會比 2023 年起 95% 的日子都高，這麼高的數字很少見，驗證的依據比較少。");
+      // 像 2008 年那樣的長空頭裡實際怎麼走（docs/preregistration/crisis_check_5d.md；使用者 2026-12-08 同意加上）。和大腦的 bear_line 相同
+      const b = n.bear_2008;
+      if (b?.days) {
+        notes.push(`像 2008 年那樣的長空頭裡，模型說漲的機會 ${pct(n.up_top)} 以上的 ${b.days} 天，`
+          + `實際漲超過 2% 只有 ${pct(b.up_days / b.days)}、跌超過 2% 有 ${pct(b.down_days / b.days)}（僅供參考）。`);
+      }
+    }
     if (n.down_top != null && n.down > n.down_top) notes.push("跌的機會比 2023 年起 95% 的日子都高，這麼高的數字很少見，驗證的依據比較少。");
     if (n.carried?.length) notes.push(`今天有 ${n.carried.length} 項資料還沒更新，用最近一天的值算。`);
     const when = n.as_of && n.as_of !== t.as_of ? `${n.as_of} 收盤後：` : "";
@@ -1585,62 +1436,62 @@ function next5Line(t, n) {
 // 做多／做空（接下來）：有歷史驗證的大跌、大漲機會。2026-12-07 使用者要求，取代「照燈號操作」的過去成績。
 // 一個月後漲或跌的方向模型（paper_trading.json 的 direction.market）沒有通過驗證，2026-12-08 起不列：
 // 使用者擔心大家照著「做多 8 成」進場而虧損；5 天的漲、盤整、跌機會在上一列。dir 是 paper_trading.json 的 direction
-function longShort(t, dir) {
+function longShort(t, dir, n) {
   const ok = (k) => Boolean(t.warnings?.[k]?.["通過"]);
   const sure = [], ref = [];
   const dn = t.today?.["轉空預警"], up = t.today?.["轉多預警"];
   if (dn != null && up != null) {
     (ok("轉空預警（20 日內跌 ≥ 8%）") && ok("轉多預警（20 日內漲 ≥ 8%）") ? sure : ref)
-      .push(`一個月內跌超過 8% 的機會 ${pct(dn)}、漲超過 8% ${pct(up)}`);
+      .push(`一個月內漲超過 8% 的機會 ${pct(up)}、跌超過 8% ${pct(dn)}`);
   }
+  // 兩週：漲、跌都用 3%（使用者 2026-12-08）；跌超過 3% 算不準，跌超過 5% 是另一個有歷史驗證的模型，叫大跌預警
   const bd = dir?.big_down, bu = dir?.big_up;
-  if (bd?.p != null && bu?.p != null) {
-    const out = bd.calib_max != null && bd.p > bd.calib_max ? "（比驗證過的都高）" : "";
-    sure.push(`兩週內大跌超過 5% ${pct(bd.p)}${out}、大漲超過 3% ${pct(bu.p)}`);
-  }
-  return (sure.length ? `有歷史驗證：${sure.join("；")}。` : "") + (ref.length ? `僅供參考：${ref.join("；")}。` : "") || "—";
+  if (bu?.p != null) sure.push(`兩週後漲超過 3% ${pct(bu.p)}`);
+  if (bd?.p != null) sure.push(`大跌預警（兩週後跌超過 5%）${pct(bd.p)}${bd.calib_max != null && bd.p > bd.calib_max ? "（比驗證過的都高）" : ""}`);
+  const miss = bu?.p != null ? `兩週後跌超過 3%：${twoWeekDown3(n)}，模型沒有通過檢驗。` : "";
+  return (sure.length ? `有歷史驗證：${sure.join("；")}。` : "") + miss + (ref.length ? `僅供參考：${ref.join("；")}。` : "") || "—";
 }
-const RULE_PLAIN = {
-  R1: "站上 200 日平均價格就算上漲趨勢",
-  R2: "站上 120 日平均價格就算上漲趨勢",
-  R3: "從最低點反彈超過 10% 就算轉成上漲趨勢，從最高點拉回超過 10% 就算轉成下跌趨勢",
-  R4: "看價格和成交量的變化",
-  R4v: "看價格和成交量的變化，並扣掉正常的波動",
-  R5: "電腦學過去的價量型態",
-  R6: "價量、漲多跌多、波動三方面綜合判斷",
-};
-
-// 各燈號的股數：一列七種燈號（沒有股票的燈號也列，看得出哪幾種沒有），再加紅色系、綠色系的比例
+// 各燈號的股數：一列七種燈號（沒有股票的燈號也列，看得出哪幾種沒有），再加紅色系、綠色系各幾檔、占幾成
+// （使用者 2026-12-09 把「綠色系 0%」看成「做空的機會 0%」：寫成「0 檔（0%）」、欄名寫「占全部股票」，說明另外寫今天每檔的機會範圍）
 function countsTable(c) {
   const total = Object.values(c ?? {}).reduce((s, x) => s + x, 0) || 1;
   const side = (k) => LIGHTS.filter((l) => LIGHT_SIDE[l] === k).reduce((s, l) => s + (c?.[l] ?? 0), 0);
-  return simpleTable([...LIGHTS.map((l) => [l, "num"]), ["紅色系", "num"], ["綠色系", "num"]],
-    [[...LIGHTS.map((l) => [String(c?.[l] ?? 0), "num"]), [pct(side(1) / total), "num"], [pct(side(-1) / total), "num"]]]);
+  const share = (k) => `${side(k)} 檔（${pct(side(k) / total)}）`;
+  return simpleTable([...LIGHTS.map((l) => [l, "num"]), ["紅色系（占全部股票）", "num"], ["綠色系（占全部股票）", "num"]],
+    [[...LIGHTS.map((l) => [String(c?.[l] ?? 0), "num"]), [share(1), "num"], [share(-1), "num"]]]);
 }
 function countsNote(stl) {
   const base = stl?.light_base;
-  return `燈號是「一個月（20 個交易日）後比現在高」的機會和平常${base == null ? "" : `（${pct(base)}）`}比（有歷史驗證）：`
+  const ups = (stl?.stocks ?? []).map(upChance).filter((u) => u != null);
+  const lo = ups.length ? Math.min(...ups) : null, hi = ups.length ? Math.max(...ups) : null;
+  return "上面的數字是每種燈號有幾檔股票；紅色系、綠色系後面的百分比是占全部股票的幾成，不是機會。"
+    + `燈號是「一個月（20 個交易日）後比現在高」的機會和平常${base == null ? "" : `（${pct(base)}）`}比（有歷史驗證）：`
     + "紅色系比平常高、綠色系比平常低、灰差不多，深淺是差多少；這是機會，不是買賣建議。"
-    + "這個機會最低約 52%，比平常低不了多少，所以個股幾乎不會出現綠色系。"
+    + (lo == null ? "" : `今天 ${ups.length} 檔一個月後上漲的機會在 ${pct(lo)}–${pct(hi)} 之間，也就是下跌的機會在 ${pct(1 - hi)}–${pct(1 - lo)} 之間`
+      + `${base == null ? "" : `（平常下跌 ${pct(1 - base)}）`}。`)
+    + "模型算出的上漲機會最低約 52%，比平常低不了多少，所以個股幾乎不會出現綠色系；綠色系 0 檔不是說下跌的機會是 0。"
     + "半紅半綠加箭頭的是轉折燈：一週內確認轉向的機會 50% 以上（有歷史驗證）。每檔的燈號和現在的位置在「個股燈號」分頁。";
 }
 
-function turningCard(t, breadth, dir, n5) {
+// 大盤燈號卡（今日重點最上面）。2026-12-09 起（使用者要求「未來資訊裡面不要包含過去資訊」）只放接下來的機會和現在的狀態：
+// 拿掉「7 種趨勢判斷方法」「所有個股加權（趨勢）」和「過去的成績」（12-07 以前照趨勢的燈號的成績）；
+// 正常的漲跌幅度改用風險模型的預估（有歷史驗證），不再照最近三個月算
+function turningCard(t, risk, dir, n5) {
   const card = document.createElement("div");
   card.className = "card advice";
   const h = document.createElement("h2");
-  h.append(document.createTextNode(`大盤燈號（${t.as_of}） `), lightEl({ light: t.light }));
+  // 標題寫出看多久以後（使用者 2026-12-09 問「深紅是指未來一週是深紅嗎」）：燈號是那天收盤後算的「之後 5 個交易日」的機會，每晚重算
+  h.append(document.createTextNode(`大盤燈號（${t.light_as_of ?? t.as_of} 收盤後算，看之後 5 個交易日） `), lightEl({ light: t.light }));
   h.lastChild.title = marketLight(t, n5);
   const chance = (k) => `${pct(t.today[k])}（平常 ${pct(t.bases[k])}）`;
   const high = (k) => t.today[k] >= 2 * t.bases[k];
-  const ruleName = (k) => k.replace(/^R\d+v?\s*/, "");
-  const ruleCode = (k) => k.split(" ")[0];
 
-  // 正常的漲跌幅度
-  const rm = t.reasonable_move ?? {};
+  // 接下來一個月正常的漲跌幅度：風險模型（有歷史驗證，和「今日風險」分頁相同）
   const level = t.swing?.["最新"];
-  const normal = `一天上下約 ${money(rm["1 日"])} 點；一個月上下約 ${money(rm["20 日"])} 點`
-    + (level ? `（約 ${pct(rm["20 日"] / level)}）` : "") + "。在這個範圍內的漲跌都算正常，不代表轉向。";
+  const mv = risk?.market?.pred_vol;
+  const normal = mv == null ? null : `一個月上下約 ${monthly(mv)}`
+    + (level ? `（約 ${money(level * mv * Math.sqrt(20 / 252))} 點）` : "")
+    + "（風險模型，有歷史驗證，和「今日風險」分頁相同）。在這個範圍內的漲跌都算正常，不代表轉向；這是幅度，不是方向。";
   // 現在的位置
   const sw = t.swing ?? {};
   const lp = t.light_position;
@@ -1657,21 +1508,12 @@ function turningCard(t, breadth, dir, n5) {
   // 短線
   const shortTerm = `10 天內回檔 3% 以上的機會 ${chance("回檔壓力")}；反彈 3% 以上的機會 ${chance("反彈壓力")}`
     + (high("回檔壓力") && high("反彈壓力") ? "。兩個都高，代表短線容易上下震盪" : "") + "（僅供參考）。";
-  // 各種判斷方法
-  const ups = [], downs = [];
-  for (const [k, v] of Object.entries(t.rule_states ?? {})) (v > 0 ? ups : downs).push(ruleName(k));
-  const rules = `算上漲趨勢 ${ups.length} 種${ups.length ? `（${ups.join("、")}）` : ""}、算下跌趨勢 ${downs.length} 種${downs.length ? `（${downs.join("、")}）` : ""}。`
-    + `「現在的位置」用的是「${ruleName(t.rule)}」：${RULE_PLAIN[ruleCode(t.rule)] ?? ""}。趨勢是已經發生的事，不是預測；燈號不看趨勢（2026-12-08 起）。`;
   const flags = Object.entries(t.flags ?? {}).filter(([, v]) => v).map(([k]) => k);
-  // 過去的成績（收合的表格用；數字直接取自檢驗結果）
-  const key = "2012–2022（主要檢驗）";
-  const ev = t.evaluation ?? {};
-  const bh = ev["一直持有 0050"]?.[key];
   const pairs = [
-    ["一句話", monthAhead(t)],
+    ["一句話", directionHeadline(t, n5)],
     ["之後 5 個交易日", next5Line(t, n5)],
-    ["做多／做空（接下來）", longShort(t, dir)],
-    ["正常的漲跌幅度（照最近三個月算）", normal],
+    ["做多／做空（接下來）", longShort(t, dir, n5)],
+    ...(normal ? [["接下來一個月正常的漲跌幅度", normal]] : []),
     ["現在的位置", where + (sw["一個月內確認反轉的機率"] != null && prev
       ? `一個月內確認${prev["型別"] === "高點" ? "轉成上漲" : "轉成下跌"}的機會約 ${pct(sw["一個月內確認反轉的機率"])}`
         + (String(sw["機率的驗證"] ?? "").startsWith("有歷史驗證") ? "（有歷史驗證）。" : "（僅供參考：這個算法用在大盤，過去沒有通過驗證）。")
@@ -1681,46 +1523,22 @@ function turningCard(t, breadth, dir, n5) {
     ...(flags.length ? [["今天的價量型態", flags.join("、")]] : []),
     ["短線（10 天內）", shortTerm],
     ["在這一波的位置", `接近高點的機會 ${chance("會議高檔")}；接近低點的機會 ${chance("會議低檔")}（僅供參考：用來抓轉折時機，過去沒有及格）。`],
-    ["7 種趨勢判斷方法（已經發生的）", rules],
-    ...(breadth?.weighted != null ? [["所有個股加權（參考）", `上漲趨勢的股票按成交金額加權占 ${pct(breadth.weighted)}（每檔相同權重 ${pct(breadth.equal)}，共 ${breadth.stocks} 檔）；`
-      + `用「${pct(breadth.up_at)} 以上算大盤上漲趨勢、${pct(breadth.down_at)} 以下算下跌趨勢」來看，現在${breadth.weighted >= breadth.up_at ? "是上漲趨勢" : breadth.weighted <= breadth.down_at ? "是下跌趨勢" : "在中間"}。`
-      + "檢驗過（2026-12-02）：用這個比例當大盤燈號，2012–2022 比現在的燈號好一點，2023 年以後稍差，兩個都沒通過你的及格標準，所以只供參考。"]] : []),
   ];
   card.append(h, dl(pairs));
-  // 過去的成績
-  const box = document.createElement("details");
-  box.append(Object.assign(document.createElement("summary"), { textContent: "過去的成績（2012–2022，照你的及格標準）" }));
-  const g = (x) => (x?.["及格率"] == null ? "—" : `${pct(x["及格率"])}（共 ${x["段數"]} 段；買點 ${pct(x["進場及格率"])}、賣點 ${pct(x["出場及格率"])}）`);
-  const rows = Object.entries(ev).filter(([k]) => k !== "一直持有 0050").map(([k, v]) => {
-    const r = v[key];
-    return [[ruleName(k) || k], [g(r["及格（20% 波段）"])], [g(r["及格（10% 波段）"])],
-      [`${signedPct(r["0050／00632R"]["年化"])}／${pct(r["0050／00632R"]["最大回撤"])}`, "num"],
-      [`${signedPct(r["空方空手"]["年化"])}／${pct(r["空方空手"]["最大回撤"])}`, "num"]];
-  });
-  if (bh) rows.unshift([["一直抱著 0050"], ["—"], ["—"], [`${signedPct(bh["年化"])}／${pct(bh["最大回撤"])}`, "num"], ["—", "num"]]);
-  box.append(simpleTable([["判斷方法"], ["及格率（大波段 20%）"], ["及格率（小波段 10%）"], ["多買 0050、空買 00632R：每年平均／最大虧損", "num"],
-    ["多買 0050、空時空手：每年平均／最大虧損", "num"]], rows),
-  Object.assign(document.createElement("p"), {
-    className: "muted small",
-    textContent: "及格 = 上漲時在離谷底 20% 以內買進、在離山頂 20% 以內賣出（下跌時反過來），而且要在下一段結束前出場。"
-      + "7 種方法在大波段都沒有及格；不論空時買 00632R 或改成空手，每年平均都比一直抱著 0050 少；空時空手的好處是最大虧損多半比較小。"
-      + "比較可靠的是「一個月內漲或跌超過 8%」的機率。這是模型的判斷與機率，不是投資建議。",
-  }));
-  card.append(box);
   return card;
 }
 
 async function loadSummary() {
-  const [a, w, tp, stl, rv, n5] = await Promise.all([load("advice"), load("warrants").catch(() => ({})), load("turning").catch(() => ({})),
-    load("stock_turning").catch(() => ({})), load("live_review").catch(() => ({})), load("next5").catch(() => ({}))]);
-  const key = changed("summary", [a, w, tp, stl, rv, n5]);
+  const [a, w, tp, stl, rv, n5, risk] = await Promise.all([load("advice"), load("warrants").catch(() => ({})), load("turning").catch(() => ({})),
+    load("stock_turning").catch(() => ({})), load("live_review").catch(() => ({})), load("next5").catch(() => ({})), load("risk").catch(() => null)]);
+  const key = changed("summary", [a, w, tp, stl, rv, n5, risk]);
   if (!key) return;
   $("summary-asof").textContent = a.as_of ? `資料到 ${a.as_of}${w.as_of ? `；權證報價 ${w.as_of}` : ""}` : "";
   const cards = [];
   const lights = lightMap(stl);
   const mine = myHoldingsCard(stl);
   if (mine) cards.push(mine);
-  if (tp?.as_of) cards.push(turningCard(tp, stl?.breadth, a?.direction, n5));
+  if (tp?.as_of) cards.push(turningCard(tp, risk, a?.direction, n5));
   if (stl?.counts) {
     const c = stl.counts;
     const total = Object.values(c).reduce((s, x) => s + x, 0);
@@ -1746,10 +1564,13 @@ async function loadSummary() {
   if (d) {
     const rows = Object.entries(d.market).map(([days, m]) => [[`${days} 個交易日後會漲`], [pct(m.up), "num"], [pct(m.base), "num"],
       [`${pct(m.feasibility[0])}–${pct(m.feasibility[1])}`, "num"]]);
-    if (d.big_up) rows.push([["兩週內大漲超過 3%"], [pct(d.big_up.p), "num"], [pct(d.big_up.base), "num"], [pct(d.big_up.feasibility), "num"]]);
+    if (d.big_up) {
+      rows.push([["兩週後漲超過 3%"], [pct(d.big_up.p), "num"], [pct(d.big_up.base), "num"], [pct(d.big_up.feasibility), "num"]]);
+      rows.push([["兩週後跌超過 3%"], ["算不準", "num"], [pct(n5?.two_week?.down), "num"], ["沒有通過檢驗", "num"]]);
+    }
     if (d.big_down) {
       const out = d.big_down.calib_max != null && d.big_down.p > d.big_down.calib_max ? "（比驗證過的都高）" : "";
-      rows.push([["兩週內大跌超過 5%"], [`${pct(d.big_down.p)}${out}`, "num"], [pct(d.big_down.base), "num"],
+      rows.push([["大跌預警（兩週後跌超過 5%）"], [`${pct(d.big_down.p)}${out}`, "num"], [pct(d.big_down.base), "num"],
         [`${pct(d.big_down.feasibility_alt)}–${pct(d.big_down.feasibility)}`, "num"]]);
     }
     cards.push(summaryCard("大盤", [simpleTable([["預測"], ["機會", "num"], ["平常", "num"], ["可靠度（可行機率）", "num"]], rows)]));
@@ -1778,18 +1599,17 @@ async function loadSummary() {
   }
   const dir = w.directional?.top ?? [];
   if (dir.length || w.top?.length) {
-    // 方向型各前 10 名（使用者 2026-12-04 要求；照虛線挑，和操作建議的做多、做空名單相同）；跨式前 3 名
-    // 跨式（不押方向）可行機率不到 50%（不建議）的不列；方向型 2026-12-07 起不看權證貴不貴（使用者要求「只要方向對就是好的」），附上方向機率
-    const nDir = w.directional?.rule === "虛線" ? 10 : 3;
+    // 方向型各前 10 名（使用者 2026-12-04 要求，和操作建議的做多、做空名單相同；2026-12-09 起照方向機率挑）；跨式前 3 名
+    // 跨式（不押方向）可行機率不到 50%（不建議）的不列；方向型 2026-12-07 起不看權證貴不貴（使用者要求「只要方向對就是好的」）
+    const nDir = w.directional?.rule ? 10 : 3;
     const ok = (c) => !lowF(c);
-    const dashOf = (c) => (c.dash == null ? "—" : `${c.side === "看多" ? "上漲" : "下跌"} ${chg1(c.dash)}`);
     const dirRows = (side, label) => dir.filter((c) => c.side === side).slice(0, nDir).map((c) => [[`方向型・${label}`],
-      [`${c.stock_id} ${c.stock_name}`], [lightText(lights.get(c.stock_id), c.side)], [dashOf(c), "num"], [dirChance(lights, c), "num"], [`${c.leg.code} ${c.leg.name}`],
-      [pct(c.feasibility), "num"], [signedPct(c.mean), "num"]]);
+      [`${c.stock_id} ${c.stock_name}`], [lightText(lights.get(c.stock_id), c.side)], [c.chance != null ? pct(c.chance) : dirChance(lights, c), "num"],
+      [`${c.leg.code} ${c.leg.name}`], [pct(c.feasibility), "num"], [signedPct(c.mean), "num"]]);
     const rows = [
       ...dirRows("看多", "看好"),
       ...dirRows("看空", "不看好"),
-      ...(w.top ?? []).filter(ok).slice(0, 3).map((c) => [["跨式"], [`${c.stock_id} ${c.stock_name}`], [lightText(lights.get(c.stock_id))], ["—", "num"], ["—", "num"],
+      ...(w.top ?? []).filter(ok).slice(0, 3).map((c) => [["跨式"], [`${c.stock_id} ${c.stock_name}`], [lightText(lights.get(c.stock_id))], ["—", "num"],
         [c.legs.map((x) => x.code).join("＋")], [pct(c.feasibility), "num"], [signedPct(c.mean), "num"]]),
     ];
     const has = (label) => rows.some((r) => r[0][0] === label);
@@ -1797,7 +1617,7 @@ async function loadSummary() {
     const gone = (noDir.length ? `今天${noDir.join("、")}沒有符合條件的權證。` : "")
       + (has("跨式") ? "" : "今天跨式沒有可行機率 50% 以上的（跨式不押方向，只看貴不貴，不建議的不列）。");
     cards.push(summaryCard(`權證（放 ${w.horizon ?? 15} 個交易日；跨式不列不建議的；方向型只看方向，權證貴不貴不影響）`, [
-      rows.length ? simpleTable([["類型"], ["股票"], ["燈號"], [`虛線第 ${w.directional?.dash_days ?? 15} 天`, "num"], ["方向機率（一個月，有歷史驗證）", "num"], ["權證"],
+      rows.length ? simpleTable([["類型"], ["股票"], ["燈號"], ["一個月往這個方向的機會（有歷史驗證）", "num"], ["權證"],
         ["可行機率", "num"], ["平均報酬", "num"]], rows)
         : Object.assign(document.createElement("p"), { className: "muted", textContent: "今天沒有符合條件的權證。" }),
       Object.assign(document.createElement("p"), { className: "muted small", textContent: gone + lightAgree(dir, lights, w.directional) })]));
@@ -1832,44 +1652,21 @@ async function loadSummary() {
 const SVG_NS = "http://www.w3.org/2000/svg";
 const CHART_KEY = "fincial.chart";
 const CHART_SORT_KEY = "fincial.chart.sort";
-// 比較圖股票清單的排序（使用者要求）；上漲／下跌機會和其他分頁相同（接下來一個月，照過去走勢比對）。
-// 15 天、30 天上漲／下跌幅度：看圖上的虛線（使用者 2026-12-03 說明「是綠色虛線與紅色虛線」；同一天顏色改成台股習慣，
-// 2026-12-07 起虛線照燈號上色，改叫上漲虛線、下跌虛線）。上漲看上漲虛線、下跌看下跌虛線（這檔自己過去最像、之後漲／之後跌的那一段），
-// 第 15、30 天換算成現在價格的漲跌幅。
-// 是過去的例子，不是預測
+// 比較圖股票清單的排序（使用者要求）；上漲／下跌機會和其他分頁相同（接下來一個月）。
+// 2026-12-03 到 12-08 另有「依 15／30 天上漲／下跌幅度（虛線）」：照過去的例子排，檢驗過猜不出方向；
+// 12-09 起拿掉（使用者要求未來的資訊不放過去的資訊），換成 30 個交易日後上漲／下跌的機會（有歷史驗證）
 const CHART_SORTS = {
-  code: "依股票代號", up: "依上漲機會（高到低）", down: "依下跌機會（高到低）",
-  up15: "依 15 天上漲幅度（上漲虛線）", down15: "依 15 天下跌幅度（下跌虛線）",
-  up30: "依 30 天上漲幅度（上漲虛線）", down30: "依 30 天下跌幅度（下跌虛線）",
+  code: "依股票代號", up: "依一個月後上漲的機會（高到低）", down: "依一個月後下跌的機會（高到低）",
+  up30: "依 30 天後上漲的機會（高到低）", down30: "依 30 天後下跌的機會（高到低）",
 };
 // 漲跌幅：小數一位，帶正負號（例如 +3.3%、−0.4%）
 const chg1 = (v) => (v == null ? "—" : `${v >= 0 ? "+" : "−"}${(Math.abs(v) * 100).toFixed(1)}%`);
-// 上漲虛線（up = true，之後漲）或下跌虛線（之後跌）第 t 天，換算成現在價格的漲跌幅；和圖上畫的、表格「換算成現在」的算法相同
-const ownChg = (c, up, t) => {
-  const o = (c?.own ?? []).find((x) => x.up === up);
-  const now = c?.close?.[c.close.length - 1];
-  return o?.fwd?.[t - 1] != null && now ? o.fwd[t - 1] / now - 1 : null;
-};
-// 虛線排序的歷史檢驗（ml/chart_sort_compare.py，2021 年起每天的前 10 名）；使用者 2026-12-03 決定維持虛線排序並加註
-const sortCheckText = (cc, days, up) => {
-  const r = cc.sort_check?.[`${days} 天${up ? "上漲" : "下跌"}`];
-  if (!r || r.ex == null || r.hit == null || r.hit_all == null || r.p_rand == null) return "";
-  const ex = Math.abs(r.ex) < 0.001 ? "和全部股票平均差不多"
-    : `${!up && r.ex > 0 ? "反而" : ""}比全部股票平均${r.ex > 0 ? "多漲" : "少漲"} ${(Math.abs(r.ex) * 100).toFixed(1)}%`;
-  const verdict = r.p_rand >= 0.8 ? "比隨便挑好一點"
-    : `${r.p_rand <= 0.2 ? "比隨便挑還差" : "和隨便挑差不多"}，不能用來找會${up ? "漲" : "跌"}的股票`;
-  return `檢驗（2021 年起）：照這個排序挑前 10 名，之後 ${days} 天${ex}，真的${up ? "漲" : "跌"}的有 ${pct(r.hit)}`
-    + `（全部股票 ${pct(r.hit_all)}），${verdict}。`;
-};
 const SCEN_PLAIN = {
   一路漲: "前 15 個交易日漲，後 15 個交易日也漲",
   先漲後跌: "前 15 個交易日漲，後 15 個交易日跌",
   先跌後漲: "前 15 個交易日跌，後 15 個交易日漲",
   一路跌: "前 15 個交易日跌，後 15 個交易日也跌",
 };
-const SCEN_DIR = { 一路漲: ["up", "up"], 先漲後跌: ["up", "down"], 先跌後漲: ["down", "up"], 一路跌: ["down", "down"] };
-const ymd = (d) => d.replaceAll("-", "/");
-const chg = (r) => `${r >= 0 ? "+" : "−"}${pct(Math.abs(r), 1)}`;
 
 function svgEl(tag, attrs, text) {
   const el = document.createElementNS(SVG_NS, tag);
@@ -1891,10 +1688,9 @@ function niceTicks(lo, hi, n = 4) {
 function compareSvg(c, id, x) {
   const W = 760, H = 330, L = 58, R = 128, T = 22, B = 30;
   const sx = (d) => L + ((d + 60) / 90) * (W - L - R);
-  // 價格範圍：現在的線圖、八成範圍、四種走勢、這檔自己過去最像的兩段；最像的例子超出時截掉，不讓少數極端的例子把圖壓扁
-  const own = c.own ?? [];
-  const ys = [...c.close, ...c.band.q10, ...c.band.q90, ...c.scenarios.flatMap((s) => s.path ?? []),
-    ...own.flatMap((o) => [...o.back, ...o.fwd])];
+  // 2026-12-09 起（使用者要求「未來資訊裡面不要包含過去資訊」）：圖上只畫現在的位置（最近 60 個交易日、確認轉向的價位）
+  // 和接下來的機會、範圍（灰色範圍、第 20 天漲跌的機會）。過去最像的線圖、兩條虛線、四種走勢的中間走法（都是過去的例子）不畫。
+  const ys = [...c.close, ...c.band.q10, ...c.band.q90];
   let lo = Math.min(...ys), hi = Math.max(...ys);
   const span = hi - lo || hi * 0.1;
   const showConfirm = c.confirm >= lo - 0.25 * span && c.confirm <= hi + 0.25 * span;
@@ -1907,13 +1703,8 @@ function compareSvg(c, id, x) {
   const days = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
 
   const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img",
-    "aria-label": `${id} 最近 60 個交易日的線圖、過去最像的線圖、這檔自己過去最像的兩段，以及接下來 30 個交易日的模擬走勢` });
-  const clipId = `cc-clip-${id}`;
-  const clip = svgEl("clipPath", { id: clipId });
-  clip.append(svgEl("rect", { x: L, y: T, width: W - L - R, height: H - T - B }));
-  const defs = svgEl("defs");
-  defs.append(clip);
-  svg.append(defs, svgEl("rect", { x: sx(0), y: T, width: sx(30) - sx(0), height: H - T - B, class: "future" }));
+    "aria-label": `${id} 最近 60 個交易日的線圖，以及接下來 30 個交易日的範圍和第 20 天漲跌的機會` });
+  svg.append(svgEl("rect", { x: sx(0), y: T, width: sx(30) - sx(0), height: H - T - B, class: "future" }));
   for (const v of niceTicks(lo, hi)) {
     svg.append(svgEl("line", { x1: L, x2: W - R, y1: sy(v), y2: sy(v), class: "grid" }),
       svgEl("text", { x: L - 6, y: sy(v) + 4, "text-anchor": "end", class: "axis" }, priceFmt(v)));
@@ -1923,114 +1714,39 @@ function compareSvg(c, id, x) {
   }
   svg.append(svgEl("text", { x: W - R + 6, y: H - 10, class: "axis" }, "（交易日）"),
     svgEl("text", { x: (sx(-60) + sx(0)) / 2, y: T - 8, "text-anchor": "middle", class: "axis" }, "最近 60 個交易日"),
-    svgEl("text", { x: (sx(0) + sx(15)) / 2, y: T - 8, "text-anchor": "middle", class: "axis" }, "前 15 天"),
-    svgEl("text", { x: (sx(15) + sx(30)) / 2, y: T - 8, "text-anchor": "middle", class: "axis" }, "後 15 天"),
-    svgEl("line", { x1: sx(0), x2: sx(0), y1: T, y2: H - B, class: "mark" }),
-    svgEl("line", { x1: sx(15), x2: sx(15), y1: T, y2: H - B, class: "mark" }));
-  // 200 種走法的範圍：淺色八成、深色一半
+    svgEl("text", { x: (sx(0) + sx(30)) / 2, y: T - 8, "text-anchor": "middle", class: "axis" }, "接下來 30 個交易日"),
+    svgEl("line", { x1: sx(0), x2: sx(0), y1: T, y2: H - B, class: "mark" }));
+  // 接下來的範圍：淺色八成、深色一半
   const area = (a, b, cls) => svgEl("polygon", { class: cls, points: [...days(0, 30).map((d) => [d, c.band[a][d]]),
     ...days(0, 30).reverse().map((d) => [d, c.band[b][d]])].map(([d, v]) => `${sx(d).toFixed(1)},${sy(v).toFixed(1)}`).join(" ") });
   svg.append(area("q90", "q10", "band80"), area("q75", "q25", "band50"));
-  // 過去最像的線圖（換算成這檔股票的價格）
-  const g = svgEl("g", { "clip-path": `url(#${clipId})` });
-  for (const m of c.matches) {
-    const pl = line([...m.back.map((_, j) => -60 + 3 * j), ...days(1, 30)], [...m.back, ...m.fwd], "match");
-    pl.append(svgEl("title", {}, `${m.name || m.stock_id} ${m.date}`));
-    g.append(pl);
-  }
-  // 這檔自己過去最像的兩段（上漲虛線＝之後漲、下跌虛線＝之後跌；使用者要求）：只是讓人對照的例子，不是預測，也不參與算機率。
-  // 2026-12-07 起照燈號上色（使用者要求「所有的虛線可以用燈號來畫」）：今天以後每一天照「股價照這條線走到這裡時的燈號」
-  // （o.lights，ml/stock_turning.py 的 path_trend），紅＝上漲趨勢、綠＝下跌趨勢，換邊的那天畫轉折燈加箭頭；
-  // 今天以前是例子自己的過去，畫灰色。燈號跟著大盤的 ETF 沒有 o.lights，照舊整條紅（之後漲）或綠（之後跌）
-  const labels = [];
-  const flipMarks = [];
-  const up0 = trendNow(c, x);
-  for (const o of own) {
-    const back = o.back.map((_, j) => -60 + 3 * j);
-    const pts = [[...back, ...days(1, 30)], [...o.back, ...o.fwd]];
-    const flips = o.lights ? lightFlips(o.lights, up0) : [];
-    const og = svgEl("g", { class: o.up ? "own-up" : "own-down" });
-    og.append(svgEl("title", {}, `${dashName(o.up)}：${id} 自己 ${ymd(o.date)} 那段，之後 30 個交易日實際 ${chg(o.ret)}（${o.scenario}）`
-      + (o.lights ? `；照這條線走，燈號${flipText(flips, up0)}（只是例子）` : "")), line(...pts, "hit"));
-    if (o.lights) {
-      og.append(line(back, o.back, "own-line own-past"));
-      for (const [a, b, v] of lightRuns(o.lights)) {
-        og.append(line(days(a - 1, b), [a > 1 ? o.fwd[a - 2] : o.back[o.back.length - 1], ...o.fwd.slice(a - 1, b)], `own-line t-${v}`));
-      }
-      for (const f of flips) {
-        flipMarks.push({ cx: sx(f.day), cy: sy(o.fwd[f.day - 1]), up: f.up, text: `第 ${f.day} 天 ${flipArrow(f.up)}`,
-          tip: `${dashName(o.up)}第 ${f.day} 天 ${flipArrow(f.up)}：股價照這條虛線走的話，這天${f.up ? "漲過" : "跌破"}確認價位，`
-            + `燈號換成${f.up ? "上漲" : "下跌"}趨勢（只是例子，不是預測）` });
-      }
-    } else {
-      og.append(line(...pts, "own-line"));
-    }
-    g.append(og);
-    labels.push({ y: sy(o.fwd[29]), y0: sy(o.fwd[29]), text: `${dashName(o.up)} ${ymd(o.date).slice(0, 7)}`, cls: "own-label" });
-  }
-  svg.append(g);
   if (showConfirm) {
     svg.append(svgEl("line", { x1: L, x2: W - R, y1: sy(c.confirm), y2: sy(c.confirm), class: "confirm" }),
       svgEl("text", { x: L + 4, y: sy(c.confirm) - 4, class: "confirm-label" }, `確認${c.from_high ? "轉成上漲" : "轉成下跌"} ${priceFmt(c.confirm)}`));
   }
   svg.append(line(days(-60, 0), c.close, "now"));
-  // 四種走勢：每種走勢的例子每天取中間值；前 15、後 15 天依那一段漲或跌上色
-  for (const s of c.scenarios) {
-    if (!s.path) continue;
-    const [first, second] = SCEN_DIR[s.name];
-    svg.append(line(days(0, 15), s.path.slice(0, 16), first), line(days(15, 30), s.path.slice(15), second));
-    labels.push({ y: sy(s.path[30]), y0: sy(s.path[30]), text: `${s.name} 機會 ${pct(s.p)}` });
-  }
-  // 第 20 天：頁面上的上漲／下跌機會（和其他分頁相同）。不再把四種走勢加起來當「前 15 天漲的機會」：
-  // 它們各自校正、偏向平均（台積電 54% vs 上漲 65%，使用者發現）；對齊的兩段式沒通過檢驗，依事先設定改標這裡
-  // （docs/preregistration/chart_compare.md 2026-12-03 補充）
+  // 第 20 天：頁面上的上漲／下跌機會（和其他分頁相同）
   const up = x?.prob?.up;
-  // 字佔的範圍（估的：中文一個字寬、英數字六成），轉折燈的字用來避開別的字和燈
-  const textW = (s, size) => [...s].reduce((w, ch) => w + (ch.codePointAt(0) > 0x2000 ? size : 0.6 * size), 0);
-  const boxOf = (tx, ty, w, anchor) => {
-    const x0 = anchor === "end" ? tx - w : anchor === "middle" ? tx - w / 2 : tx;
-    return [x0, ty - 10, x0 + w, ty + 3];
-  };
-  const boxes = flipMarks.map((m) => [m.cx - 8, m.cy - 8, m.cx + 8, m.cy + 8]);
   if (up != null) {
     const note = String(x.prob.up_label ?? "有歷史驗證").startsWith("有歷史驗證") ? "" : "（僅供參考）";
     const top = sy(c.band.q90[20]), bottom = sy(c.band.q10[20]);
-    const t1 = `第 20 天漲的機會 ${pct(up)}${note}`, t2 = `跌的機會 ${pct(1 - up)}${note}`;
     const y1 = Math.max(T + 12, top - 8), y2 = Math.min(H - B - 6, bottom + 16);
-    boxes.push(boxOf(sx(20) - 4, y1, textW(t1, 12), "end"), boxOf(sx(20) - 4, y2, textW(t2, 12), "end"));
     svg.append(svgEl("line", { x1: sx(20), x2: sx(20), y1: top, y2: bottom, class: "mark" }),
-      svgEl("text", { x: sx(20) - 4, y: y1, "text-anchor": "end", class: "branch-label up-text" }, t1),
-      svgEl("text", { x: sx(20) - 4, y: y2, "text-anchor": "end", class: "branch-label down-text" }, t2));
+      svgEl("text", { x: sx(20) - 4, y: y1, "text-anchor": "end", class: "branch-label up-text" }, `第 20 天漲的機會 ${pct(up)}${note}`),
+      svgEl("text", { x: sx(20) - 4, y: y2, "text-anchor": "end", class: "branch-label down-text" }, `跌的機會 ${pct(1 - up)}${note}`));
   }
-  // 轉折燈畫在最上層（四種走勢的實線也不會蓋住），超出圖的範圍就截掉，和虛線一樣
-  if (flipMarks.length) {
-    const mg = svgEl("g", { "clip-path": `url(#${clipId})` });
-    mg.append(...flipMarks.map((m) => turnMark(m.cx, m.cy, 6, m.tip)));
-    svg.append(mg);
-  }
-  // 轉折燈旁邊寫第幾天、往哪邊轉：放在線比較空的那一側（往上轉的線從左下來、往右上去，字放左上或右下；往下轉的相反），
-  // 和別的字、別的燈重疊就換一邊，都擠不下只留燈（滑過去看得到）
-  for (const m of flipMarks) {
-    if (m.cy < T || m.cy > H - B) continue;
-    const w = textW(m.text, 11.5);
-    const tries = m.up ? [["end", -8, -8], ["start", 8, 17], ["middle", 0, -10], ["middle", 0, 20]]
-      : [["end", -8, 17], ["start", 8, -8], ["middle", 0, 20], ["middle", 0, -10]];
-    for (const [anchor, dx, dy] of tries) {
-      const b = boxOf(m.cx + dx, m.cy + dy, w, anchor);
-      if (b[0] < L + 2 || b[2] > sx(30) - 2 || b[1] < T + 2 || b[3] > H - B - 2) continue;
-      if (boxes.some((o) => b[0] < o[2] && o[0] < b[2] && b[1] < o[3] && o[1] < b[3])) continue;
-      boxes.push(b);
-      svg.append(svgEl("text", { x: m.cx + dx, y: m.cy + dy, "text-anchor": anchor, class: "flip-label" }, m.text));
-      break;
-    }
-  }
+  // 第 30 天範圍的上下緣（八成）寫在右邊
+  const labels = [
+    { y: sy(c.band.q90[30]), y0: sy(c.band.q90[30]), text: `八成範圍上緣 ${priceFmt(c.band.q90[30])}` },
+    { y: sy(c.band.q10[30]), y0: sy(c.band.q10[30]), text: `八成範圍下緣 ${priceFmt(c.band.q10[30])}` },
+  ];
   labels.sort((a, b) => a.y - b.y);
   for (let i = 1; i < labels.length; i++) labels[i].y = Math.max(labels[i].y, labels[i - 1].y + 15);
-  const over = labels.length ? labels[labels.length - 1].y - (H - B) : 0;
+  const over = labels[labels.length - 1].y - (H - B);
   if (over > 0) for (const l of labels) l.y -= over;
   for (const l of labels) {
     svg.append(svgEl("line", { x1: sx(30) + 2, x2: sx(30) + 8, y1: l.y0, y2: l.y - 4, class: "leader" }),
-      svgEl("text", { x: sx(30) + 10, y: l.y, class: l.cls ? `scen-label ${l.cls}` : "scen-label" }, l.text));
+      svgEl("text", { x: sx(30) + 10, y: l.y, class: "scen-label" }, l.text));
   }
   return svg;
 }
@@ -2102,10 +1818,9 @@ function lightLegend(lh, showRecon = true) {
   return box;
 }
 
-// ---------------------------------------------------------------- 換邊的機會與虛線的例子（docs/preregistration/turn_30.md）
+// ---------------------------------------------------------------- 換邊的機會（docs/preregistration/turn_30.md）
 // 預測：到第 k 個交易日為止，上漲／下跌趨勢換過的機會（第 5、10、20、30 天有歷史驗證）；顏色越深越可能已經換了。
-// 虛線的例子：股價照比較圖的上漲、下跌虛線走的話，每天是上漲（U）還是下跌（D）趨勢（使用者 2026-12-04 要求；只是例子，不是預測）；
-// 2026-12-07 起比較圖和小圖的虛線也照這個上色
+// 2026-12-04 到 12-08 另外畫「照虛線走」的例子（過去的走勢），12-09 起拿掉（使用者要求未來的資訊不放過去的資訊）
 const CHECK_DAYS = [5, 10, 20, 30];
 const otherWay = (up) => (up ? "下跌" : "上漲");
 const pAt = (curve, k) => curve?.[k - 1];
@@ -2118,21 +1833,6 @@ function probStrip(curve, tip, label) {
     g.append(svgEl("title", {}, tip(i, p)), svgEl("rect", { class: "lh-hit", x: i * LH_W, y: 0, width: LH_W, height: LH_H }),
       svgEl("rect", { class: "lh-p", x: i * LH_W + 1, y: 1, width: LH_W - 2, height: LH_H - 2, rx: 1.5, "fill-opacity": (0.06 + 0.94 * p).toFixed(3) }));
     if (CHECK_DAYS.includes(i + 1)) g.append(svgEl("rect", { class: "lh-chk", x: i * LH_W + 0.5, y: 0.5, width: LH_W - 1, height: LH_H - 1, rx: 1.5 }));
-    svg.append(g);
-  });
-  return svg;
-}
-
-// 虛線的例子：一格一天，上漲趨勢畫在上半（紅）、下跌趨勢畫在下半（綠），和虛線同色；外框是虛線，表示只是例子
-function trendStrip(codes, tip, label) {
-  const n = codes.length;
-  const svg = svgEl("svg", { class: "lh-strip big", viewBox: `0 0 ${n * LH_W} ${LH_H}`, role: "img", "aria-label": label });
-  svg.append(svgEl("line", { class: "lh-mid", x1: 0, x2: n * LH_W, y1: LH_H / 2, y2: LH_H / 2 }));
-  [...codes].forEach((c, i) => {
-    const g = svgEl("g");
-    g.append(svgEl("title", {}, tip(i, c)), svgEl("rect", { class: "lh-hit", x: i * LH_W, y: 0, width: LH_W, height: LH_H }),
-      svgEl("rect", { class: `lh-ex lv-${c === "U" ? "2" : "6"}`, x: i * LH_W + 1.5, y: c === "U" ? 1.5 : LH_H / 2 + 1.5,
-        width: LH_W - 3, height: LH_H / 2 - 3, rx: 1 }));
     svg.append(g);
   });
   return svg;
@@ -2178,8 +1878,8 @@ function trendTurns(trend) {
   return n;
 }
 
-// 每檔線圖下方：過去 30 個交易日的實際燈號與當時的預測、接下來 30 個交易日（虛線的例子與換邊的機會）
-function lightHistoryBlock(lh, id, x, c) {
+// 每檔線圖下方：過去 30 個交易日的實際燈號與當時的預測（使用者 2026-12-04 要求保留）、接下來 30 個交易日換邊的機會
+function lightHistoryBlock(lh, id, x) {
   const seq = lh?.stocks?.[id] ?? lh?.watch?.[id];
   if (!seq) return null;
   const codes = [...seq];
@@ -2219,7 +1919,7 @@ function lightHistoryBlock(lh, id, x, c) {
   if (!follow && trend) text += turns ? `上漲／下跌趨勢（已經發生的，不是燈號）換了 ${turns} 次。` : "上漲／下跌趨勢（已經發生的，不是燈號）沒有換。";
   if (follow) {
     text += `${id} 跟著大盤燈號${x.light_k < 0 ? "反過來" : ""}，這裡畫的是大盤每一天之後 5 天的機會換成的燈號：`
-      + `淡色是用那天以前的資料重新算的（${mdDate(lh.logged_from)} 起有每天的記錄）。ETF 沒有檢驗過換邊的機會，所以不畫預測和虛線的例子。`;
+      + `淡色是用那天以前的資料重新算的（${mdDate(lh.logged_from)} 起有每天的記錄）。ETF 沒有檢驗過換邊的機會，所以不畫預測。`;
   } else {
     if (known.length < codes.length) text += `其中 ${codes.length - known.length} 天沒有資料（空白）。`;
     if (recons.some(Boolean)) {
@@ -2243,40 +1943,18 @@ function lightHistoryBlock(lh, id, x, c) {
       textContent: `${mdDate(origin)} 那天這檔不在選股範圍，那時沒有算換邊的機會，所以沒有當時的預測可以對照。`,
     }));
   }
-  // 接下來：虛線的例子（使用者要求）與換邊的機會（預測）
-  const curve = x?.prob?.turn_curve;
-  const own = follow ? [] : (c?.own ?? []).filter((o) => o.lights);  // 2026-12-08 起沒有 o.lights（虛線不再照趨勢上色）
-  if (!curve && !own.length) return box;
+  // 接下來：換邊的機會（預測）
+  const curve = follow ? null : x?.prob?.turn_curve;
+  if (!curve) return box;
   const up = (x?.state ?? 1) > 0;
   box.append(Object.assign(document.createElement("p"), { className: "small lh-sub", textContent: "接下來 30 個交易日（還沒發生）" }));
   const fut = document.createElement("div");
   fut.className = "lh-rows";
-  for (const o of own) {
-    lhRow(fut, `照${dashName(o.up)}走`, trendStrip(o.lights,
-      (i, v) => `第 ${i + 1} 個交易日：照${dashName(o.up)}走的話是${v === "U" ? "上漲趨勢（深紅或淺紅）" : "下跌趨勢（深綠或淺綠）"}（只是例子）`,
-      `照${dashName(o.up)}走的燈號`), "own-any");
-  }
-  if (curve) {
-    lhRow(fut, "換邊的機會", probStrip(curve,
-      (i, p) => `第 ${i + 1} 個交易日：到這天為止換成${otherWay(up)}趨勢的機會 ${pct(p)}${CHECK_DAYS.includes(i + 1) ? "（有歷史驗證）" : ""}`,
-      `接下來換邊的機會，30 天 ${pct(pAt(curve, 30))}`));
-  }
+  lhRow(fut, "換邊的機會", probStrip(curve,
+    (i, p) => `第 ${i + 1} 個交易日：到這天為止換成${otherWay(up)}趨勢的機會 ${pct(p)}${CHECK_DAYS.includes(i + 1) ? "（有歷史驗證）" : ""}`,
+    `接下來換邊的機會，30 天 ${pct(pAt(curve, 30))}`));
   lhAxis(fut, "第 1 天", "第 30 個交易日");
   box.append(fut);
-  const lines = [];
-  for (const o of own) {
-    const i = [...o.lights].findIndex((v) => (v === "U") !== up);
-    lines.push(`照${dashName(o.up)}（${ymd(o.date)} 那段之後${o.up ? "漲" : "跌"}）走：`
-      + (i < 0 ? `30 個交易日都還是${up ? "上漲" : "下跌"}趨勢` : `第 ${i + 1} 個交易日${up ? "跌破" : "漲過"}確認價位，轉成${otherWay(up)}趨勢`));
-  }
-  if (own.length) {
-    box.append(Object.assign(document.createElement("p"), {
-      className: "small",
-      textContent: lines.join("；") + "。兩條虛線是刻意各挑一段之後漲、之後跌的過去例子，只是例子，不是預測。"
-        + "照虛線走的燈號只分上漲（深紅、淺紅）和下跌（深綠、淺綠）趨勢：淺紅、淺綠要看成交量等資料，虛線沒有；"
-        + "確認轉向的價位會跟著新高、新低移動，門檻用今天的。",
-    }));
-  }
   if (curve) {
     box.append(Object.assign(document.createElement("p"), {
       className: "small",
@@ -2389,8 +2067,7 @@ function chartBody(cc, id, stl) {
   const c = cc.stocks[id];
   const x = lightMap(stl).get(id);
   const now = c.close[c.close.length - 1];
-  const sc = c.scenarios.filter((s) => s.path);
-  const own = c.own ?? [];
+  const sc = c.scenarios.filter((s) => s.p != null);
   // 自選清單的 ETF 有自己的標示（四種走勢只在一般股票上驗證過）
   const verified = String(c.scenario_label ?? cc.scenario_label ?? "").startsWith("有歷史驗證");
   // 灰色範圍是哪一種：風險模型（一般股票）或 200 種模擬走法（ETF）；各自的檢驗結果
@@ -2415,90 +2092,50 @@ function chartBody(cc, id, stl) {
     out.push(Object.assign(document.createElement("p"), {
       className: "small",
       textContent: `${id} 每天和 ${m.stock_id} ${m.name} 反方向走，一個月後兩檔幾乎不會一起漲（2016 年起約 1%）。`
-        + `所以未來走勢的範圍、彩色線、四種走勢和漲跌的機會，都是用 ${m.stock_id} 的模擬反過來算的；灰色細線（過去最像的 8 張線圖）和兩條虛線仍是 ${id} 自己的例子。`
+        + `所以未來的範圍、四種走勢和漲跌的機會，都是用 ${m.stock_id} 的模型反過來算的。`
         + (x?.light_from && x.light_from !== "TAIEX"
           ? `燈號、確認轉向的價位和轉折的機會也照 ${x.light_from} 反過來：${x.light_from} 確認轉向時，${id} 就確認反方向的轉向。` : ""),
     }));
   }
-  // 跟著大盤燈號走的 ETF（2026-12-03 起）：確認價位的虛線和轉折的機會是大盤燈號換算的，線圖比對仍是這檔自己的
+  // 跟著大盤燈號走的 ETF（2026-12-03 起）：確認價位和轉折的機會是大盤燈號換算的，漲跌的機會仍是這檔自己的
   if (x?.light_from === "TAIEX") {
     out.push(Object.assign(document.createElement("p"), {
       className: "small",
       textContent: `${id} 的燈號、確認轉向的價位和轉折的機會跟著大盤燈號${x.light_k < 0 ? "反過來" : ""}：`
         + `加權指數漲（跌）到大盤燈號轉向的價位時，${id} 大約會在這個價格，燈號就跟著轉向；轉折的機會用大盤的（僅供參考）。`
-        + (c.mirror_of ? "" : `過去最像的線圖、四種走勢和漲跌的機會仍是用 ${id} 自己的走勢找的例子。`),
+        + (c.mirror_of ? "" : `四種走勢和漲跌的機會仍是用 ${id} 自己的走勢算的。`),
     }));
   }
   out.push(compareSvg(c, id, x));
   out.push(Object.assign(document.createElement("p"), {
     className: "small",
-    textContent: `30 個交易日後的價格（${riskBand ? "風險模型的範圍" : "200 種模擬走法"}，${bandVerified ? "有歷史驗證" : "僅供參考"}）：`
+    textContent: `30 個交易日後的價格（${riskBand ? "風險模型的範圍" : "模型的範圍"}，${bandVerified ? "有歷史驗證" : "僅供參考"}）：`
       + `一半的機會在 ${priceFmt(c.band.q25[30])}–${priceFmt(c.band.q75[30])} 之間（深色），`
       + `八成的機會在 ${priceFmt(c.band.q10[30])}–${priceFmt(c.band.q90[30])} 之間（淺色）；現在 ${priceFmt(now)}。`
       + (riskBand ? "範圍以現在價格為中心、上下對稱，不猜漲跌；漲跌請看上面的上漲機會。" : ""),
   }));
   const legend = document.createElement("div");
   legend.className = "cc-legend";
-  const litOwn = own.some((o) => o.lights);
-  for (const [cls, t] of [["now", "這檔股票最近 60 個交易日"], ["match", "過去最像的 8 張線圖"], ["band", riskBand ? "灰色範圍（風險模型）：深色是一半的機會，淺色是八成" : "200 種模擬走法：深色是中間一半，淺色是八成"],
-    ["up", "那一段漲"], ["down", "那一段跌"],
-    // 虛線照燈號上色（2026-12-07 起）；燈號跟著大盤的 ETF 照舊用顏色分上漲、下跌虛線
-    ...(litOwn ? [["own-up", "虛線紅色：照這條虛線走是上漲趨勢"], ["own-down", "虛線綠色：下跌趨勢"], ["own-past", "虛線灰色：例子自己的過去"],
-      ...(own.some((o) => lightFlips(o.lights ?? "", trendNow(c, x)).length) ? [["turn", "轉折燈：照虛線走、燈號換邊的那天"]] : [])]
-      : [...(own.some((o) => o.up) ? [["own-up", "上漲虛線：自己過去最像、之後漲的例子"]] : []),
-        ...(own.some((o) => !o.up) ? [["own-down", "下跌虛線：自己過去最像、之後跌的例子"]] : [])]),
+  for (const [cls, t] of [["now", "這檔股票最近 60 個交易日"],
+    ["band", riskBand ? "灰色範圍（風險模型）：深色是一半的機會，淺色是八成" : "灰色範圍（模型）：深色是一半的機會，淺色是八成"],
     ...(c.confirm ? [["confirm", "確認轉向的價位"]] : [])]) {
     const item = document.createElement("span");
-    item.append(cls === "turn" ? turnDot() : Object.assign(document.createElement("i"), { className: `sw ${cls}` }), document.createTextNode(t));
+    item.append(Object.assign(document.createElement("i"), { className: `sw ${cls}` }), document.createTextNode(t));
     legend.append(item);
   }
   out.push(legend);
   // 這一檔過去 30 個交易日的燈號（使用者要求放在線圖下方；已經發生的事）
-  const lhb = lightHistoryBlock(stl?.light_history, id, x, c);
+  const lhb = lightHistoryBlock(stl?.light_history, id, x);
   if (lhb) out.push(lhb);
-  out.push(simpleTable([["走勢"], ["怎麼走"], ["接下來 30 個交易日的機率", "num"], ["平常一檔股票", "num"], ["中間的例子 30 天後", "num"]],
-    sc.map((s) => {
-      const end = s.path[30];
-      return [[s.name], [SCEN_PLAIN[s.name]], [`${pct(s.p)}${verified ? "" : "（僅供參考）"}`, "num"], [pct(base[s.name]), "num"],
-        [`${priceFmt(end)}（${end >= now ? "+" : "−"}${pct(Math.abs(end / now - 1))}）`, "num"]];
-    })));
-  if (own.length) {
-    const n = c.own_in_examples;
-    out.push(Object.assign(document.createElement("p"), {
-      className: "small",
-      // 使用者看到「之後跌」的虛線和偏漲的機會方向相反而困惑：寫明是刻意一漲一跌各挑一段
-      textContent: `兩條虛線是刻意各挑一段「之後漲」（上漲虛線）、一段「之後跌」（下跌虛線）的例子，都是 ${id} 自己過去最像現在的：`
-        + `${own.map((o) => `${ymd(o.date)} 那段之後${o.up ? "漲" : "跌"}`).join("、")}。`
-        + "它們讓你看兩種結果的樣子，不是預測，也不代表哪一邊機會比較大；"
-        + (c.mirror_of ? `機會是用 ${c.mirror_of.stock_id} 的 200 張反過來算的。`
-          : `機會是用全部股票裡最像的 200 張算的${n != null ? `（其中 ${n} 張是 ${id} 自己的過去）` : ""}。`)
-        + (litOwn ? "虛線照燈號上色：股價照這條線走的話，紅色那幾天是上漲趨勢、綠色那幾天是下跌趨勢，換邊的那天畫轉折燈加箭頭；"
-          + "所以上漲虛線也可能先是綠色（還沒漲過確認價位），下跌虛線也可能先是紅色（還沒跌破）。" : ""),
-    }));
-    out.push(simpleTable([["虛線"], ["那時候（對應今天）"], ["之後 30 個交易日實際", "num"], ["走勢"], ["換算成現在，30 天後", "num"], ["像的程度"]],
-      own.map((o) => {
-        const end = o.fwd[29];
-        return [[dashName(o.up)], [ymd(o.date)], [chg(o.ret), "num"], [o.scenario],
-          [`${priceFmt(end)}（${chg(end / now - 1)}）`, "num"], [o.as_close == null ? "—" : o.as_close ? "很像" : "沒那麼像"]];
-      })));
-    out.push(Object.assign(document.createElement("p"), {
-      className: "muted small",
-      textContent: "「很像」是說它和現在的差距，在全部股票裡最像的 200 張的範圍內。"
-        + "換算成現在價格的方式和其他線相同（照這檔現在平常的漲跌幅度放大或縮小），所以和當時的實際漲跌不完全一樣。",
-    }));
-  }
+  out.push(simpleTable([["走勢"], ["怎麼走"], ["接下來 30 個交易日的機率", "num"], ["平常一檔股票", "num"]],
+    sc.map((s) => [[s.name], [SCEN_PLAIN[s.name]], [`${pct(s.p)}${verified ? "" : "（僅供參考）"}`, "num"], [pct(base[s.name]), "num"]])));
   const bc = cc.band_check ?? {};
   const scc = cc.scenario_check ?? {};
   out.push(Object.assign(document.createElement("p"), {
     className: "muted small",
-    textContent: `最像的 8 張：${c.matches.map((m) => `${m.date.replaceAll("-", "/")} ${m.name || m.stock_id}`).join("、")}。`
-      + "這些是過去真的發生的走勢，只是例子，不是預測。",
-  }));
-  out.push(Object.assign(document.createElement("p"), {
-    className: "muted small",
-    textContent: `怎麼模擬：把這檔股票最近 60 個交易日的走勢，和 ${lib.from ? lib.from.slice(0, 4) : "2012"} 年以來 ${fmtNum(lib.stocks ?? 0)} 檔股票、`
-      + `${fmtNum(lib.count ?? 0)} 張過去的線圖比，找最像的 200 張（離確認轉向的價位也要差不多遠）。`
-      + "它們之後 30 個交易日的走勢，照這檔股票平常的漲跌幅度換算成它的價格，就是 200 種可能的走法。"
+    textContent: `機會怎麼算：模型把這檔股票最近 60 個交易日的走勢，和 ${lib.from ? lib.from.slice(0, 4) : "2012"} 年以來 ${fmtNum(lib.stocks ?? 0)} 檔股票、`
+      + `${fmtNum(lib.count ?? 0)} 張過去的線圖比，找最像的 200 張（離確認轉向的價位也要差不多遠），數它們之後漲、跌的比例，再用 2016–2020 年校正成機會。`
+      + "頁面只放算出來的機會和範圍，不畫那些過去的走勢（2026-12-09 起，你要求未來的資訊不放過去的資訊）。"
       + `四種走勢的機率${verified ? `有歷史驗證：2021 年起，預測和實際的差距都在 ${Math.ceil((scc.max_gap ?? 0.05) * 100)} 個百分點以內，比只用平常的比例準一點`
         : c.scenario_label ? "只在一般股票上驗證過，這檔僅供參考" : "沒有通過歷史驗證，僅供參考"}`
       + (scc.ranges ? `；但每檔差別不大：${Object.entries(scc.ranges).map(([k, [a, b]]) => `${k} ${pct(a)}–${pct(b)}`).join("、")}。` : "。")
@@ -2508,7 +2145,7 @@ function chartBody(cc, id, stl) {
         ? `灰色範圍${bandVerified ? "有歷史驗證" : "僅供參考"}：用風險模型預測這檔接下來的漲跌幅度，以現在價格為中心上下對稱畫出，不猜方向。`
           + `2021 年起，第 30 天實際有 ${pct(bc["30"]?.["中間一半"])} 落在深色範圍內（應該是 50%）、${pct(bc["30"]?.["八成"])} 落在淺色範圍內（應該是 80%），`
           + "第 10、20 天也差不多；超出範圍時，往上超出的比往下多一點（這幾年股票多半上漲）。"
-        : "灰色範圍僅供參考：這檔沒有風險模型，用 200 種模擬走法的範圍（只在一般股票上檢驗過，大小大致對，但沒有通過分組的檢驗）。"
+        : "灰色範圍僅供參考：這檔沒有風險模型，用最像的 200 張之後的漲跌換算的範圍（只在一般股票上檢驗過，大小大致對，但沒有通過分組的檢驗）。"
           // ml/etf_band_check.py（docs/preregistration/chart_compare.md 2026-12-03 補充）：3 檔都沒通過
           + "也試過用大盤的風險模型換算 ETF 的範圍，但範圍太窄：該涵蓋八成的，2021 年起只涵蓋約七成，沒有通過檢驗。")
       + "價格是還原除權息後的價格。這是模型的判斷與機率，不是投資建議。",
@@ -2622,12 +2259,10 @@ function stockWarrants(wt, id, x) {
     }
     const side = LIGHT_SIDE[x?.light];
     const base = wt.directional.base_beat;
-    const days = wt.directional.dash_days ?? 15;
     const inList = (wt.directional.top ?? []).find((c) => c.stock_id === id);
-    const view = wt.directional.rule === "虛線"
-      ? "權證的漲跌只照這檔平常的漲跌幅度推算，不猜會漲還是會跌（虛線檢驗過猜不出方向）"
-        + (e.dash_up == null && e.dash_down == null ? ""
-          : `；比較圖的上漲虛線第 ${days} 天 ${chg1(e.dash_up)}、下跌虛線 ${chg1(e.dash_down)}（只是例子）`)
+    const view = wt.directional.rule === "方向機率" || wt.directional.rule === "虛線"
+      ? "權證的漲跌只照這檔平常的漲跌幅度推算，不押會漲還是會跌"
+        + (e.p_up == null ? "" : `；一個月後比現在高的機會 ${pct(e.p_up)}、比現在低 ${pct(1 - e.p_up)}（方向機率，有歷史驗證）`)
         + (inList ? `；這檔在方向型名單上（${inList.side === "看多" ? "看好，買認購；也是操作建議的做多" : "不看好，買認售；也是操作建議的做空"}）` : "")
       : e.side == null
       ? "這檔不在方向模型裡：權證的漲跌只照這檔平常的漲跌幅度推算，不猜會漲還是會跌"
@@ -2668,7 +2303,7 @@ function chartCard(cc, stl, wt = null) {
   card.className = "card cc";
   const head = document.createElement("div");
   head.className = "row-between";
-  head.append(Object.assign(document.createElement("h2"), { textContent: `線圖比對與接下來 30 個交易日的模擬走勢（資料到 ${cc.as_of}）` }));
+  head.append(Object.assign(document.createElement("h2"), { textContent: `接下來 30 個交易日的機會與範圍（資料到 ${cc.as_of}）` }));
   const sortSel = document.createElement("select");
   sortSel.setAttribute("aria-label", "股票清單的排序");
   for (const [k, t] of Object.entries(CHART_SORTS)) sortSel.append(Object.assign(document.createElement("option"), { value: k, textContent: t }));
@@ -2680,34 +2315,26 @@ function chartCard(cc, stl, wt = null) {
   const fill = () => {
     const by = sortSel.value;
     // 校正後的機會只有幾個等級（很多檔一樣），一樣的照代號排；不用校正前的比例細分，因為驗證時那些差別不成立
-    // 15 天、30 天上漲／下跌幅度：[天數, 上漲虛線還是下跌虛線]
-    const span = { up15: [15, true], down15: [15, false], up30: [30, true], down30: [30, false] }[by];
-    const own = (id) => (span ? ownChg(cc.stocks[id], span[1], span[0]) : null);
+    const d30 = by === "up30" || by === "down30";
+    const downSide = by === "down" || by === "down30";
     hint.hidden = by === "code";
     hint.textContent = by === "code" ? ""
-      : span ? `排在前面的：${dashName(span[1])}第 ${span[0]} 天${span[1] ? "漲" : "跌"}最多的股票。`
-        + `${dashName(span[1])}是這檔自己過去最像、之後${span[1] ? "漲" : "跌"}的那一段；是過去真的發生過的例子，不是預測。`
-        + "它照這檔現在平常的漲跌幅度放大或縮小（和圖上相同），所以可能比當時實際的漲跌大很多。"
-        + (span[0] === 15 ? `這一段是照 30 天後的結果挑的，第 15 天有可能還比現在${span[1] ? "低" : "高"}。` : "")
-        + sortCheckText(cc, span[0], span[1])
-        + `接下來${span[1] ? "漲" : "跌"}的機會請看「依${span[1] ? "上漲" : "下跌"}機會」排序。`
-      : `${by === "up" ? "上漲" : "下跌"}機會和其他分頁相同（接下來一個月，照過去走勢比對）；只分幾個等級，很多檔一樣，一樣的照股票代號排。`;
+      : `${d30 ? "30 個交易日" : "一個月（20 個交易日）"}後比現在${downSide ? "低" : "高"}的機會，和其他分頁相同（有歷史驗證）；`
+        + "只分幾個等級，很多檔一樣，一樣的照股票代號排。";
     const p = (id) => {
-      if (span) {
-        const v = own(id);
-        return v == null ? null : span[1] ? v : -v;
-      }
-      const v = lights.get(id)?.prob?.up;
-      return v == null ? null : by === "down" ? 1 - v : v;
+      const pr = lights.get(id)?.prob;
+      const v = d30 ? pr?.up30 : pr?.up;
+      return v == null ? null : downSide ? 1 - v : v;
     };
     // 沒有數字的排最後；一樣的照股票代號排
     const sorted = (list) => (by === "code" ? [...list]
       : [...list].sort((a, b) => (p(b) ?? -Infinity) - (p(a) ?? -Infinity) || a.localeCompare(b)));
     const opt = (id) => {
       const x = lights.get(id);
-      const extra = by === "code" ? ""
-        : span ? `　${span[0]} 天 ${chg1(own(id))}`
-        : !x ? "" : `　${by === "up" ? `上漲 ${upCell(x)}` : `下跌 ${downCell(x)}`}`;
+      const v = p(id);
+      const extra = by === "code" || !x ? ""
+        : d30 ? (v == null ? "" : `　30 天後${downSide ? "下跌" : "上漲"} ${pct(v)}`)
+        : `　${by === "up" ? `上漲 ${upCell(x)}` : `下跌 ${downCell(x)}`}`;
       return Object.assign(document.createElement("option"), { value: id, textContent: `${id} ${cc.stocks[id].name}${extra}` });
     };
     const group = (label, list) => {
@@ -2769,24 +2396,15 @@ async function loadStockLights() {
     return;
   }
   $("stocklights-asof").textContent = `資料到 ${r.as_of}；共 ${r.universe} 檔`;
-  const lv = r.light_validation ?? {};
   const cards = [];
-  // 線圖比對與接下來 30 個交易日的模擬走勢（選一檔股票看）
+  // 接下來 30 個交易日的機會與範圍（選一檔股票看）
   const chart = chartCard(cc, r, wt);
   if (chart) cards.push(...chart);
-  // 今天各燈號股數與過去的表現
+  // 今天各燈號的股數
   const sum = document.createElement("div");
   sum.className = "card";
   sum.append(Object.assign(document.createElement("h2"), { textContent: `今天各燈號的股數（${r.as_of}）` }));
   sum.append(countsTable(r.counts), Object.assign(document.createElement("p"), { className: "muted small", textContent: countsNote(r) }));
-  // 12-07 以前的燈號（趨勢）在 2021 年起的表現：留著當參考，燈號已經不看趨勢
-  if (lv["多頭比空頭"]) {
-    sum.append(Object.assign(document.createElement("p"), {
-      className: "muted small",
-      textContent: `參考（12-07 以前的燈號是看趨勢）：2021 年起，上漲趨勢的股票之後一個月平均比下跌趨勢${moreLess(lv["多頭比空頭"]["平均差"])}`
-        + `（可行機率 ${pct(lv["多頭比空頭"]["P(多頭較好)"])}）；2016–2020 年沒有明顯差距。趨勢是已經發生的事，2026-12-08 起燈號不看它。`,
-    }));
-  }
   cards.push(sum);
   // 一週內可能確認轉向的股票（使用者 2026-12-03 要求從一個月改成一週；docs/preregistration/turn_week.md）
   const near = nearTurn(r.stocks);
@@ -2941,8 +2559,9 @@ function consistencyTable(c) {
 // ---------------------------------------------------------------- AI 對話（大腦）
 
 // 大腦（crates/app/src/brain.rs）用系統自己的數字回答，不用付費 AI、不編數字。
-// 對話只存在這個瀏覽器分頁（sessionStorage）：關掉就清掉；讀寫失敗時照常運作，只是不保留
-const CHAT_KEY = "fincial.chat.v1";
+// 對話只存在這個瀏覽器分頁（sessionStorage）：關掉就清掉；讀寫失敗時照常運作，只是不保留。
+// v2（2026-12-08）：燈號改成「未來的機會和平常比」，舊對話裡「紅燈，偏空：目前算下跌趨勢」的說法已經不對，換名字讓舊對話清掉
+const CHAT_KEY = "fincial.chat.v2";
 const CHAT_MAX = 60;
 const chat = { items: [], ctx: {}, started: false, busy: false };
 
@@ -2963,8 +2582,8 @@ function chatRestore() {
   }
 }
 
-// 一則回答：一句話、幾段事實（每個數字標明有沒有歷史驗證）、提醒、資料日期
-function brainReplyEl(r) {
+// 一則回答：一句話、幾段事實（每個數字標明有沒有歷史驗證）、提醒、資料日期；下面是「有幫助／不是我要的」（書庫的閉環用）
+function brainReplyEl(r, q) {
   const box = document.createElement("div");
   box.className = "chat-brain";
   box.append(Object.assign(document.createElement("p"), { className: "chat-head", textContent: r.headline ?? "" }));
@@ -2990,12 +2609,35 @@ function brainReplyEl(r) {
   }
   const foot = [r.note ? `※ ${r.note}` : "", r.as_of ? `資料日期：${r.as_of}` : ""].filter(Boolean).join("　");
   if (foot) box.append(Object.assign(document.createElement("p"), { className: "muted small chat-foot", textContent: foot }));
+  if (q) box.append(feedbackEl(r, q));
   return box;
+}
+
+// 回饋：記在本機（data/brain_feedback.jsonl）；書庫回答的那幾段，今晚的閉環會加減分、拿來訓練 AI 核心（B 半變差就不採用）
+function feedbackEl(r, q) {
+  const fb = el("div", { className: "chat-fb" });
+  const send = async (vote) => {
+    for (const b of fb.querySelectorAll("button")) b.disabled = true;
+    try {
+      await invoke("brain_feedback", { q, vote, kind: r.kind ?? "", headline: r.headline ?? "", refs: r.refs ?? [] });
+      fb.replaceChildren(el("span", { className: "muted small", textContent: vote > 0
+        ? "記下來了，謝謝。今晚的閉環會參考。"
+        : "記下來了。今晚的閉環會試著改進；換個說法再問一次，大腦也會學那個說法。" }));
+    } catch (e) {
+      for (const b of fb.querySelectorAll("button")) b.disabled = false;
+      fb.append(el("span", { className: "small lib-bad", textContent: `沒記下來：${e?.message ?? e}` }));
+    }
+  };
+  fb.append(
+    el("button", { type: "button", className: "chip", textContent: "有幫助", onclick: () => send(1) }),
+    el("button", { type: "button", className: "chip", textContent: "不是我要的", onclick: () => send(-1) }),
+  );
+  return fb;
 }
 
 const chatEl = (item) => (item.who === "me"
   ? Object.assign(document.createElement("p"), { className: "chat-me", textContent: item.text })
-  : brainReplyEl(item.reply ?? {}));
+  : brainReplyEl(item.reply ?? {}, item.q));
 
 function chatChips(list) {
   $("chat-chips").replaceChildren(...(list ?? []).map((s) => {
@@ -3023,7 +2665,7 @@ async function askBrain(question) {
   try {
     const reply = await invoke("brain", { q: text, ctx: chat.ctx });
     chat.ctx = reply.ctx ?? {};
-    const item = { who: "brain", reply };
+    const item = { who: "brain", reply, q: text };
     chat.items.push(item);
     wait.replaceWith(chatEl(item));
     chatChips(reply.suggestions);
@@ -3074,6 +2716,346 @@ function clearChat() {
   startChat();
 }
 
+// ---------------------------------------------------------------- 書庫（crates/app/src/library）
+
+// 建一個元素：屬性用 Object.assign 設（書裡的文字一律放 textContent，不當成 HTML）
+function el(tag, props = {}, ...kids) {
+  const e = Object.assign(document.createElement(tag), props);
+  for (const k of kids.flat()) if (k != null && k !== false && k !== "") e.append(k);
+  return e;
+}
+
+const lib = { timer: null, data: null, maxMb: 300 };
+const LIB_ST = { 排隊中: "wait", 讀取中: "wait", 已讀: "ok", 讀不到文字: "ref", 失敗: "bad" };
+const libPct = (x) => (x == null ? "—" : `${(x * 100).toFixed(1)}%`);
+const libTitle = (m) => m.title || m.name || m.id;
+
+async function loadLibrary() {
+  const v = await invoke("library");
+  lib.data = v;
+  lib.maxMb = v.max_mb ?? 300;
+  renderLibrary(v);
+  clearTimeout(lib.timer);
+  // 有書在排隊或讀取中：分頁開著就每 3 秒更新進度
+  if ((v.summary?.waiting ?? 0) > 0 && !$("tab-library").hidden) {
+    lib.timer = setTimeout(() => loadLibrary().catch(() => {}), 3000);
+  }
+}
+
+function renderLibrary(v) {
+  $("lib-limits").textContent = `一個檔最大 ${v.max_mb} MB。可以讀：${v.formats}`;
+  const missing = (v.tools ?? []).filter((t) => !t.ok).map((t) => t.tool);
+  $("lib-tools").hidden = !missing.length;
+  $("lib-tools").textContent = missing.length ? `這台電腦沒有 ${missing.join("、")}：需要它們的格式（例如掃描檔 OCR、Word）會讀不到。` : "";
+  renderLibBooks(v.books ?? []);
+  renderLibLoop(v);
+  renderLibRules(v.rules ?? [], v.rule_doc);
+}
+
+function renderLibBooks(books) {
+  const box = $("lib-books");
+  if (!books.length) {
+    box.replaceChildren(el("p", { className: "muted", textContent: "還沒有書。上傳以後會在這裡看到讀取進度。" }));
+    return;
+  }
+  box.replaceChildren(...books.map((m) => {
+    const st = el("span", { className: `lib-st ${LIB_ST[m.status] ?? "wait"}`, textContent: m.status });
+    const facts = m.status === "已讀"
+      ? [m.lang, m.method, m.pages ? `${m.pages} 頁` : "", `${m.chapters} 章、${m.passages} 段`, `名詞解釋 ${m.definitions}`, `中外文對照 ${m.aliases}`, `規則句 ${m.rules}`, m.read_at ? `${m.read_at} 讀完（${Math.round(m.seconds)} 秒）` : ""]
+      : [m.name !== libTitle(m) ? m.name : "", `${(m.bytes / 1048576).toFixed(1)} MB`, `${m.uploaded_at} 上傳`];
+    const detail = el("div", { className: "lib-detail", hidden: true });
+    const actions = el("div", { className: "lib-actions" });
+    if (m.status === "已讀") {
+      actions.append(el("button", { type: "button", className: "linkish small", textContent: "看內容", onclick: (e) => toggleBook(m.id, detail, e.target) }));
+    }
+    if (["已讀", "讀不到文字", "失敗"].includes(m.status)) {
+      actions.append(el("button", { type: "button", className: "linkish small", textContent: "重讀", onclick: () => libAction("library_requeue", m) }));
+    }
+    if (m.status !== "讀取中") {
+      actions.append(el("button", { type: "button", className: "linkish small", textContent: "拿掉", onclick: () => libAction("library_delete", m) }));
+    }
+    return el("div", { className: "lib-book" },
+      el("div", { className: "row-between" }, el("strong", { textContent: libTitle(m) }), st),
+      ["排隊中", "讀取中"].includes(m.status) && m.step ? el("p", { className: "small", textContent: m.step }) : null,
+      m.error ? el("p", { className: "small lib-bad", textContent: m.error }) : null,
+      el("p", { className: "muted small", textContent: facts.filter(Boolean).join("　") }),
+      (m.notes ?? []).length ? el("p", { className: "muted small", textContent: m.notes.join("；") }) : null,
+      actions, detail);
+  }));
+}
+
+async function libAction(cmd, m) {
+  const t = libTitle(m);
+  const ask = cmd === "library_delete"
+    ? `從書庫拿掉《${t}》？檔案會移到 data/library/.trash/（不會直接刪掉），已經登記的規則檢驗照樣保留。`
+    : `重讀《${t}》？`;
+  if (!confirm(ask)) return;
+  try {
+    await invoke(cmd, { id: m.id });
+  } catch (e) {
+    showError(e);
+  }
+  loadLibrary().catch(showError);
+}
+
+async function toggleBook(id, box, btn) {
+  if (!box.hidden) {
+    box.hidden = true;
+    btn.textContent = "看內容";
+    return;
+  }
+  box.hidden = false;
+  btn.textContent = "收起來";
+  if (box.childElementCount) return;
+  box.append(el("p", { className: "muted small", textContent: "載入中…" }));
+  try {
+    const b = await invoke("library_book", { id });
+    const kids = [];
+    if (b.highlights?.length) {
+      kids.push(el("h3", { textContent: "每章的重點句" }), ...b.highlights.map((h) => el("p", { textContent: h.chapter ? `${h.chapter}：${h.text}` : h.text })));
+    }
+    if (b.terms?.length) {
+      kids.push(el("h3", { textContent: "重點詞（這本書特別常提到的）" }), el("div", { className: "lib-terms" }, ...b.terms.map((t) => el("span", { textContent: t.term }))));
+    }
+    if (b.definitions?.length) {
+      kids.push(el("h3", { textContent: `名詞解釋（${b.definitions.length}）` }), ...b.definitions.slice(0, 30).map((d) => el("p", {}, el("strong", { textContent: d.term }), `：${d.text}`)));
+    }
+    if (b.aliases?.length) {
+      kids.push(el("h3", { textContent: "中外文對照（找段落時一起找）" }), el("p", { className: "small", textContent: b.aliases.slice(0, 60).map(([a, c]) => `${a}＝${c}`).join("　") }));
+    }
+    if (b.rules?.length) {
+      kids.push(el("h3", { textContent: "像選股規則的句子" }), ...b.rules.slice(0, 40).map((r) => el("div", { className: "lib-rule" },
+        el("p", { textContent: `「${r.text}」` }),
+        el("p", { className: "small", textContent: r.rule ? `→ ${r.rule}` : `→ ${r.note ?? ""}` }),
+        r.verdict ? el("p", { className: "small", textContent: r.verdict }) : null)));
+    }
+    if (b.chapters?.length) {
+      kids.push(el("h3", { textContent: `章節（${b.chapters.length}）` }), el("p", { className: "small", textContent: b.chapters.slice(0, 80).join("　") }));
+    }
+    box.replaceChildren(...(kids.length ? kids : [el("p", { className: "muted small", textContent: "這本書沒有整理出重點。" })]));
+  } catch (e) {
+    box.replaceChildren(el("p", { className: "small lib-bad", textContent: `讀不到：${e?.message ?? e}` }));
+  }
+}
+
+function renderLibLoop(v) {
+  const s = v.summary ?? {};
+  const core = (s.core_last ?? [])[0];
+  const metric = (label, value, hint) => el("div", {}, el("div", { className: "label", textContent: label }), el("div", { className: "value", textContent: value }), hint ? el("div", { className: "hint", textContent: hint }) : null);
+  const last = s.last_round;
+  const kids = [el("div", { className: "metrics" },
+    metric("讀完的書", `${s.read ?? 0}`, `共 ${s.total ?? 0} 份；排隊或讀取中 ${s.waiting ?? 0}`),
+    metric("B 半答對率", last ? libPct(last.after?.b ? last.after.b.hit / Math.max(1, last.after.b.n) : null) : "—", last ? `答案在前 3 段；${last.questions} 題（A、B 各一半）` : "還沒有考過"),
+    metric("AI 核心", core?.generation ? `第 ${core.generation} 代` : "還沒上線", core?.generation ? "在用：BM25 找、AI 核心重新排" : "只用 BM25 找段落"),
+    metric("規則檢驗", `${s.rules_passed ?? 0} / ${s.rules_tested ?? 0}`, `通過 / 檢驗過；登記 ${s.rules_registered ?? 0} 條`),
+  )];
+  kids.push(el("p", { className: "muted small", textContent:
+    "感知：讀出文字、切章節段落、找重點詞、名詞解釋、中外文對照、規則句。決策：自己出題（A 半挑設定、B 半決定採不採用）；AI 核心每一輪從上一代接著學、上一代答錯的題目加重，B 半贏了 BM25、也比上一代多答對才換上去；規則先登記再檢驗。行動：採用過關的，大腦用書庫回答；你的回饋和改問的說法變成下一輪的資料。" }));
+  const c = v.core ?? {};
+  kids.push(el("h3", { textContent: "AI 核心" }), el("p", { className: "small", textContent: `${c.engine ?? ""}；${c.shape ?? ""}。` }));
+  if (core) {
+    const seen = core.b_champion == null ? "—" : libPct(core.b_champion);
+    kids.push(el("p", { className: "small", textContent: core.note ?? "" }));
+    if (core.trained) {
+      kids.push(el("p", { className: "muted small", textContent:
+        `這一輪的挑戰者：${core.warm ? `從第 ${core.parent ?? "?"} 代接著學` : "從頭學"}；A 半 ${core.groups} 題（上一代答錯、加重的 ${core.hard} 題）、回饋 ${core.feedback} 則；損失 ${core.loss_first.toFixed(3)} → ${core.loss_last.toFixed(3)}。B 半答對率：BM25 ${libPct(core.b_base)}、上一代 ${seen}、挑戰者 ${libPct(core.b_nn)}（${core.b_n} 題）。` }));
+    }
+  }
+  const rounds = v.rounds ?? [];
+  if (rounds.length) {
+    const rows = rounds.slice(0, 12).map((r) => {
+      const co = (r.core ?? [])[0];
+      const b = (x) => (x?.b?.n ? libPct(x.b.hit / x.b.n) : "—");
+      return el("tr", {}, el("td", { textContent: r.at }), el("td", { textContent: r.trigger }), el("td", { textContent: `${r.questions}` }),
+        el("td", { textContent: `${b(r.before)} → ${b(r.after)}` }), el("td", { textContent: co ? (co.generation ? `第 ${co.generation} 代（${co.used}）` : "BM25") : "—" }));
+    });
+    kids.push(el("h3", { textContent: "每一輪" }), el("div", { className: "table-wrap" }, el("table", {},
+      el("thead", {}, el("tr", {}, ...["時間", "原因", "題數", "B 半答對率", "AI 核心"].map((t) => el("th", { textContent: t })))),
+      el("tbody", {}, ...rows))));
+    kids.push(el("h3", { textContent: "最近一輪做的決定" }), ...(rounds[0].decisions ?? []).map((d) => el("p", { className: "small", textContent: `・${d}` })));
+  }
+  const checks = [];
+  if (s.selftest) checks.push(`大腦固定考題 ${s.selftest.passed}/${s.selftest.total} 題答對種類（${s.selftest.at}）`);
+  if (s.recheck) checks.push(`以前問不到的 ${s.recheck.total} 題，現在會 ${s.recheck.answered} 題`);
+  checks.push(`學到的換個說法 ${s.rephrases ?? 0} 個；採用的對照詞 ${s.aliases ?? 0} 組、回饋加減分 ${s.boosts ?? 0} 則`);
+  kids.push(el("h3", { textContent: "大腦自己檢查（每晚）" }), el("p", { className: "small", textContent: checks.join("；") }));
+  kids.push(el("p", { className: "muted small", textContent: `規則和關卡都在跑之前寫好：${v.rule_doc ?? ""}。B 半拿來決定用哪一個，所以不是完全沒看過的成績；真正的檢驗是上線以後「有幫助」的比例（每季看）。` }));
+  const box = $("lib-loop");
+  box.className = "lib-loop";
+  box.replaceChildren(...kids);
+}
+
+function renderLibRules(rules, doc) {
+  const box = $("lib-rules");
+  box.className = "lib-rules";
+  if (!rules.length) {
+    box.replaceChildren(el("p", { className: "muted", textContent: "還沒有規則。書裡有「本益比低於 15 倍」「跌破季線就賣」這種句子，讀完會先登記，再用台股 2015–2022 的資料檢驗一次（扣手續費和證交稅，和等權重比）。" }));
+    return;
+  }
+  const passed = rules.filter((r) => r.passed === true).length;
+  box.replaceChildren(
+    el("p", { className: "muted small", textContent: `共登記 ${rules.length} 條、通過歷史檢驗 ${passed} 條。檢驗很多條時，有些會碰巧通過；方法和門檻見 ${doc ?? ""}。` }),
+    ...rules.slice(0, 60).map((r) => {
+      const w = r.valid;
+      const stat = w ? `2015–2022：年化超額 ${(w.annual * 100).toFixed(1)}%、夏普 ${w.sharpe.toFixed(2)}、${w.pos_years}/${w.n_years} 年賺` : "";
+      return el("div", { className: "lib-rule" },
+        el("p", {}, el("strong", { textContent: r.text })),
+        el("p", { className: "small", textContent: r.verdict }),
+        stat ? el("p", { className: "muted small", textContent: stat }) : null,
+        el("p", { className: "muted small", textContent: (r.sources ?? []).slice(0, 2).map((x) => `《${x.title}》「${x.sentence}」`).join("　") }));
+    }));
+}
+
+async function libSearch() {
+  const q = $("lib-q").value.trim();
+  const box = $("lib-hits");
+  if (!q) return;
+  box.replaceChildren(el("p", { className: "muted small", textContent: "找…" }));
+  try {
+    const v = await invoke("library_search", { q });
+    box.replaceChildren(...(v.hits?.length
+      ? v.hits.map((h) => el("div", { className: "lib-hit" },
+        el("p", {}, el("strong", { textContent: `《${h.title}》` }), [h.chapter, h.page ? `第 ${h.page} 頁` : ""].filter(Boolean).join("，")),
+        el("p", { textContent: h.text }),
+        el("p", { className: "muted small", textContent: `問題的詞有 ${Math.round(h.coverage * 100)}% 在這段` })))
+      : [el("p", { className: "muted", textContent: "書庫裡找不到。" })]));
+  } catch (e) {
+    box.replaceChildren(el("p", { className: "small lib-bad", textContent: `${e?.message ?? e}` }));
+  }
+}
+
+// 上傳：網頁版用 XMLHttpRequest（看得到上傳進度），桌面版直接送檔案的位元組
+function uploadOne(file, onProgress) {
+  if (window.__TAURI__) {
+    return file.arrayBuffer().then((buf) => window.__TAURI__.core.invoke("library_upload", new Uint8Array(buf), { headers: { "x-name": encodeURIComponent(file.name) } }));
+  }
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", `api/library_upload?name=${encodeURIComponent(file.name)}`);
+    x.setRequestHeader("X-Fincial-Write", "1");
+    x.setRequestHeader("Content-Type", "application/octet-stream");
+    x.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
+    };
+    x.onload = () => (x.status === 200 ? resolve(JSON.parse(x.responseText)) : reject(x.responseText || `HTTP ${x.status}`));
+    x.onerror = () => reject("連線中斷");
+    x.send(file);
+  });
+}
+
+// 檔名像帳號密碼、金鑰的不送出（和伺服器的 looks_secret 同一份字）
+const SECRET_WORDS = ["id_pw", "idpw", "id&pw", "id-pw", "password", "passwd", "密碼", "密码", "帳號", "账号", "credential", "secret", "token", "金鑰", "密钥", "私鑰", "私钥", "api key", "apikey", "api_key", ".env", "id_rsa", ".pem", ".key", "wallet", "助記詞", "助记词", "seed phrase", "mnemonic"];
+const looksSecret = (name) => SECRET_WORDS.some((w) => name.toLowerCase().includes(w));
+
+// 上傳前先過濾：隱藏檔、檔名像帳號密碼的、不是文件的都不送出（資料夾裡常有很多別的檔）
+function pickDocs(files) {
+  const exts = new Set(lib.data?.exts ?? []);
+  const keep = [];
+  const skip = { secret: 0, other: 0, hidden: 0 };
+  for (const f of files) {
+    const name = f.name ?? "";
+    const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+    if (name.startsWith(".")) skip.hidden += 1;
+    else if (looksSecret(name)) skip.secret += 1;
+    else if (exts.size && ext && !exts.has(ext)) skip.other += 1;
+    else keep.push(f);
+  }
+  const parts = [];
+  if (skip.secret) parts.push(`檔名像帳號密碼 ${skip.secret} 個（為了安全不送出）`);
+  if (skip.other) parts.push(`不是文件 ${skip.other} 個`);
+  if (skip.hidden) parts.push(`隱藏檔 ${skip.hidden} 個`);
+  if (parts.length) $("lib-uploads").prepend(el("p", { className: "muted small", textContent: `略過：${parts.join("、")}。` }));
+  return keep;
+}
+
+async function uploadFiles(all) {
+  if (!lib.data) await loadLibrary().catch(() => {});
+  const files = pickDocs(all);
+  for (const f of files) {
+    const bar = el("progress", { max: 100, value: 0 });
+    const msg = el("span", { className: "muted small", textContent: "上傳中…" });
+    $("lib-uploads").prepend(el("div", { className: "lib-up" }, el("span", { textContent: f.name }), bar, msg));
+    if (f.size > lib.maxMb * 1048576) {
+      msg.textContent = `沒有上傳：超過 ${lib.maxMb} MB`;
+      msg.className = "small lib-bad";
+      continue;
+    }
+    try {
+      const m = await uploadOne(f, (p) => { bar.value = p; });
+      bar.value = 100;
+      msg.textContent = `放進書庫了，排隊讀（${m.id}）`;
+    } catch (e) {
+      msg.textContent = `沒有上傳：${e?.message ?? e}`;
+      msg.className = "small lib-bad";
+    }
+    loadLibrary().catch(() => {});
+  }
+}
+
+// 拖進來的檔案；拖的是資料夾就走進去拿裡面全部的檔（要在 drop 事件裡馬上取 entry，所以第一段不能等）
+async function droppedFiles(dt) {
+  const entries = [...(dt?.items ?? [])].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.length) return [...(dt?.files ?? [])];
+  const out = [];
+  const walk = async (entry) => {
+    if (entry.isFile) {
+      out.push(await new Promise((res, rej) => entry.file(res, rej)));
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+        if (!batch.length) break;
+        for (const x of batch) await walk(x);
+      }
+    }
+  };
+  for (const x of entries) await walk(x);
+  return out;
+}
+
+function setupLibrary() {
+  const drop = $("lib-drop");
+  const input = $("lib-file");
+  drop.addEventListener("click", () => input.click());
+  drop.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      input.click();
+    }
+  });
+  input.addEventListener("change", () => {
+    const files = [...input.files];
+    input.value = "";
+    if (files.length) uploadFiles(files);
+  });
+  drop.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    drop.classList.add("over");
+  });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => {
+    e.preventDefault();
+    drop.classList.remove("over");
+    droppedFiles(e.dataTransfer).then((files) => {
+      if (files.length) uploadFiles(files);
+    }).catch(showError);
+  });
+  const dir = $("lib-dir");
+  $("lib-dir-btn").addEventListener("click", () => dir.click());
+  dir.addEventListener("change", () => {
+    const files = [...dir.files];
+    dir.value = "";
+    if (files.length) uploadFiles(files);
+  });
+  $("lib-search").addEventListener("click", libSearch);
+  $("lib-q").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      libSearch();
+    }
+  });
+}
+
 // ---------------------------------------------------------------- 分頁
 
 function selectTab(name) {
@@ -3089,6 +3071,7 @@ function selectTab(name) {
   if (name === "summary") loadSummary().catch(showError);
   if (name === "stocklights") loadStockLights().catch(showError);
   if (name === "chat") startChat();
+  if (name === "library") loadLibrary().catch(showError);
 }
 
 window.addEventListener("DOMContentLoaded", () => {
@@ -3098,6 +3081,7 @@ window.addEventListener("DOMContentLoaded", () => {
   $("search").addEventListener("input", search);
   $("chat-send").addEventListener("click", sendChat);
   $("chat-clear").addEventListener("click", clearChat);
+  setupLibrary();
   $("chat-input").addEventListener("keydown", (e) => {
     // 中文輸入法選字時按 Enter 不送出
     if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {

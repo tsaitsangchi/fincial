@@ -1,0 +1,1836 @@
+//! 書庫：上傳的資料（任何語言、任何格式）讀進來、理解、自我測驗、規則檢驗，讓大腦變好的閉環。
+//!
+//! 感知 → 決策 → 行動（事先登記的規則：docs/preregistration/reading_loop.md；說明：docs/LIBRARY.md）：
+//! - 感知：上傳 → 讀出文字（[`extract`]）→ 切章節、段落（[`text`]）→ 理解（[`understand`]：重點詞、名詞解釋、
+//!   中外文對照、規則句）
+//! - 決策：自我測驗（[`index`]：A 半挑設定、B 半決定採不採用）；規則先登記再檢驗一次（[`rules`]）
+//! - 行動：採用通過關卡的設定、對照詞、回饋加減分；大腦用書庫回答；每晚重來一次（[`learn`]）
+//!
+//! 狀態機：每本書 排隊中 → 讀取中 → 已讀／讀不到文字／失敗（[`Status::can`]）；每一輪 量現況 → 提出改變 →
+//! B 半關卡 → 採用或不採用 → 記錄（[`Round`]）。全部是規則和數字，不用 AI 模型；之後要加 Burn／Candle 的模型，
+//! 從 [`index::Retriever`] 接進來，一樣要過 B 半的關卡。
+//!
+//! AI 核心（[`rerank`]）：`fincial-nn`，純 Rust、只用標準函式庫的小神經網路。第一個工作是把 BM25 找到的段落重新排序；
+//! 每一輪用 A 半重新訓練，B 半要贏 BM25 1 個百分點以上才用（docs/preregistration/reading_loop.md 第 7 節）。
+
+pub mod extract;
+pub mod index;
+pub mod rules;
+pub mod text;
+pub mod rerank;
+pub mod understand;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{Local, NaiveDate, NaiveDateTime};
+use fincial_nn::Mlp;
+use fincial_storage::SqliteStorage;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use index::{Bm25, Boost, Index, Params, QuizScore, Retriever, Scratch};
+use rerank::CoreReport;
+use understand::{Definition, RuleFound, Term};
+
+pub const LIB_DIR: &str = "library";
+pub const CATALOG_FILE: &str = "library.json";
+pub const LOOP_FILE: &str = "library_loop.json";
+pub const RULES_FILE: &str = "library_rules.json";
+pub const FEEDBACK_FILE: &str = "brain_feedback.jsonl";
+pub const LOG_FILE: &str = "brain_log.jsonl";
+pub const PREREG: &str = "docs/preregistration/reading_loop.md";
+/// 一個檔最大 300 MB
+pub const MAX_BYTES: u64 = 300 * 1024 * 1024;
+/// 少於這麼多字（不算空白）當成讀不到文字（2026-12-09 從 200 改成 30：一頁的筆記、圖片常常不到 200 字）
+pub const MIN_CHARS: usize = 30;
+/// 關卡（事先登記）：設定要讓 B 半進步 1 個百分點以上、B 半至少 30 題；新的對照詞、回饋加減分讓 B 半退步不到 0.5 個百分點
+pub const GATE_SWITCH: f64 = 0.01;
+pub const GATE_MIN_B: usize = 30;
+pub const GATE_KEEP: f64 = 0.005;
+
+// ---------------------------------------------------------------- 狀態機
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Status {
+    #[default]
+    #[serde(rename = "排隊中")]
+    Queued,
+    #[serde(rename = "讀取中")]
+    Reading,
+    #[serde(rename = "已讀")]
+    Read,
+    #[serde(rename = "讀不到文字")]
+    NoText,
+    #[serde(rename = "失敗")]
+    Failed,
+}
+
+impl Status {
+    pub fn name(self) -> &'static str {
+        match self {
+            Status::Queued => "排隊中",
+            Status::Reading => "讀取中",
+            Status::Read => "已讀",
+            Status::NoText => "讀不到文字",
+            Status::Failed => "失敗",
+        }
+    }
+
+    /// 狀態只能這樣走：排隊中 → 讀取中 → 已讀／讀不到文字／失敗；讀取中斷（重開機）回到排隊中；讀完的可以重讀
+    pub fn can(self, to: Status) -> bool {
+        use Status::*;
+        matches!((self, to), (Queued, Reading) | (Reading, Read | NoText | Failed | Queued) | (Read | NoText | Failed, Queued))
+    }
+}
+
+/// 書庫裡一本書（或一份資料）的基本資料
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BookMeta {
+    pub id: String,
+    /// 上傳時的檔名
+    pub name: String,
+    pub ext: String,
+    pub bytes: u64,
+    /// 內容的雜湊（同一個檔不會讀兩次）
+    pub hash: String,
+    pub uploaded_at: String,
+    pub status: Status,
+    /// 目前在做什麼（人話）
+    #[serde(default)]
+    pub step: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub pages: usize,
+    #[serde(default)]
+    pub chars: usize,
+    #[serde(default)]
+    pub chapters: usize,
+    #[serde(default)]
+    pub passages: usize,
+    #[serde(default)]
+    pub definitions: usize,
+    #[serde(default)]
+    pub aliases: usize,
+    #[serde(default)]
+    pub rules: usize,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub read_at: String,
+    #[serde(default)]
+    pub seconds: f64,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Catalog {
+    pub books: Vec<BookMeta>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Chapter {
+    pub title: String,
+    /// 這章的第一段
+    pub first: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Passage {
+    pub ch: u32,
+    /// 第幾頁（1 起；0＝沒有頁碼）
+    pub page: u32,
+    pub text: String,
+}
+
+/// 讀完、理解過的一本書（data/library/<id>/book.json）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Book {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub paged: bool,
+    pub chapters: Vec<Chapter>,
+    pub passages: Vec<Passage>,
+    /// 重點詞（讀進書庫時用全書庫重算）
+    #[serde(default)]
+    pub terms: Vec<Term>,
+    /// 出現最多的 400 個候選詞（算「幾本書有這個詞」用）
+    #[serde(default)]
+    pub counts: Vec<Term>,
+    #[serde(default)]
+    pub definitions: Vec<Definition>,
+    #[serde(default)]
+    pub aliases: Vec<(String, String)>,
+    #[serde(default)]
+    pub rules: Vec<RuleFound>,
+    #[serde(default)]
+    pub highlights: Vec<(usize, String)>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// 重寫的說法：問不到的問題，三分鐘內換個說法問到了（docs/preregistration/reading_loop.md 第 5 節）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rephrase {
+    pub from: String,
+    pub to: String,
+    pub learned_at: String,
+}
+
+/// 一輪閉環的紀錄
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Round {
+    pub at: String,
+    pub trigger: String,
+    // 感知
+    pub books: usize,
+    pub passages: usize,
+    pub questions: usize,
+    // 決策
+    pub before: QuizScore,
+    pub grid_best: Option<Params>,
+    pub decisions: Vec<String>,
+    // 行動
+    pub after: QuizScore,
+    pub params: Params,
+    pub aliases: usize,
+    pub boosts: usize,
+    pub rules_registered: usize,
+    pub rules_tested: usize,
+    /// AI 核心各個工作這一輪的成績
+    #[serde(default)]
+    pub core: Vec<CoreReport>,
+}
+
+/// 大腦的固定考題成績（每晚）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SelfTest {
+    pub at: String,
+    pub total: usize,
+    pub passed: usize,
+    pub failed: Vec<String>,
+}
+
+/// 以前問不到的問題，現在問得到幾題（每晚重問）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Recheck {
+    pub at: String,
+    pub total: usize,
+    pub answered: usize,
+    pub examples: Vec<String>,
+}
+
+/// 閉環學到、採用中的東西（data/library_loop.json）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoopState {
+    #[serde(default)]
+    pub params: Params,
+    #[serde(default)]
+    pub aliases: Vec<(String, String)>,
+    #[serde(default)]
+    pub boosts: Vec<Boost>,
+    #[serde(default)]
+    pub rephrases: Vec<Rephrase>,
+    #[serde(default)]
+    pub rounds: Vec<Round>,
+    #[serde(default)]
+    pub selftest: Option<SelfTest>,
+    #[serde(default)]
+    pub recheck: Option<Recheck>,
+    /// AI 核心採用中的模型（工作代號 → 模型）；沒過關卡的工作不在這裡
+    #[serde(default)]
+    pub core: BTreeMap<String, CoreModel>,
+    /// AI 核心發過的最後一個世代號碼（拿掉以後再上線，號碼也接著往下）
+    #[serde(default)]
+    pub core_gen: u32,
+}
+
+/// AI 核心採用中的一個模型（權重存成純文字，見 [`Mlp::to_text`]）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CoreModel {
+    pub model: String,
+    #[serde(default)]
+    pub generation: u32,
+    pub adopted_at: String,
+    pub report: CoreReport,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Registry {
+    pub rule: String,
+    pub tests: Vec<rules::Registered>,
+}
+
+// ---------------------------------------------------------------- 檔案
+
+pub fn lib_dir(dir: &Path) -> PathBuf {
+    dir.join(LIB_DIR)
+}
+
+pub fn incoming_dir(dir: &Path) -> PathBuf {
+    lib_dir(dir).join("incoming")
+}
+
+fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
+    fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// 先寫到暫存檔再換名字（讀的人不會讀到寫一半的檔）
+fn write_json<T: Serialize>(path: &Path, v: &T, pretty: bool) -> Result<()> {
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let bytes = if pretty { serde_json::to_vec_pretty(v)? } else { serde_json::to_vec(v)? };
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+static LOCAL: Mutex<()> = Mutex::new(());
+
+/// 改書庫目錄時上鎖（同一個程式用 Mutex，不同程式——網頁伺服器、桌面程式、每晚的工作——用鎖檔）
+fn with_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _g = LOCAL.lock().unwrap_or_else(PoisonError::into_inner);
+    fs::create_dir_all(lib_dir(dir))?;
+    let lock = lib_dir(dir).join(".catalog.lock");
+    let start = Instant::now();
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let age = fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+                if age.is_some_and(|a| a > Duration::from_secs(30)) {
+                    let _ = fs::remove_file(&lock);
+                    continue;
+                }
+                if start.elapsed() > Duration::from_secs(20) {
+                    bail!("書庫正在忙，請稍後再試");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let r = f();
+    let _ = fs::remove_file(&lock);
+    r
+}
+
+pub fn load_catalog(dir: &Path) -> Catalog {
+    read_json(&dir.join(CATALOG_FILE))
+}
+
+pub fn load_state(dir: &Path) -> LoopState {
+    read_json(&dir.join(LOOP_FILE))
+}
+
+pub fn load_registry(dir: &Path) -> Registry {
+    let mut r: Registry = read_json(&dir.join(RULES_FILE));
+    r.rule = PREREG.into();
+    r
+}
+
+fn update_meta(dir: &Path, id: &str, f: impl FnOnce(&mut BookMeta)) -> Result<()> {
+    with_lock(dir, || {
+        let mut c = load_catalog(dir);
+        if let Some(m) = c.books.iter_mut().find(|m| m.id == id) {
+            f(m);
+            write_json(&dir.join(CATALOG_FILE), &c, true)?;
+        }
+        Ok(())
+    })
+}
+
+/// 照狀態機改狀態；不能走的路會回錯誤
+fn set_status(dir: &Path, id: &str, to: Status, step: &str) -> Result<()> {
+    let mut bad = None;
+    update_meta(dir, id, |m| {
+        if m.status == to || m.status.can(to) {
+            m.status = to;
+            m.step = step.to_string();
+        } else {
+            bad = Some(m.status);
+        }
+    })?;
+    match bad {
+        Some(from) => bail!("書的狀態不能從「{}」直接變成「{}」", from.name(), to.name()),
+        None => Ok(()),
+    }
+}
+
+fn now_text() -> String {
+    Local::now().format("%Y-%m-%d %H:%M").to_string()
+}
+
+fn file_hash(path: &Path) -> Result<String> {
+    let mut f = fs::File::open(path)?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for b in &buf[..n] {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    Ok(format!("{h:016x}"))
+}
+
+/// 檔名看起來像帳號密碼、金鑰：不讀（docs/preregistration/reading_loop.md 第 1 節）
+pub fn looks_secret(name: &str) -> bool {
+    let f = text::fold_str(name);
+    [
+        "id_pw", "idpw", "id&pw", "id-pw", "password", "passwd", "密碼", "帳號", "credential", "secret", "token", "金鑰", "私鑰", "api key", "apikey", "api_key", ".env",
+        "id_rsa", ".pem", ".key", "wallet", "助記詞", "seed phrase", "mnemonic",
+    ]
+    .iter()
+    .any(|w| f.contains(&text::fold_str(w)))
+}
+
+/// 只留檔名本身（去掉路徑、控制字元），最多 200 個字
+pub fn clean_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let s: String = base.chars().filter(|c| !c.is_control()).take(200).collect();
+    let s = s.trim().trim_start_matches('.').to_string();
+    if s.is_empty() { "未命名".into() } else { s }
+}
+
+/// 沒有副檔名的檔看內容猜格式
+fn sniff(path: &Path) -> String {
+    let mut head = [0u8; 8];
+    let n = fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+    let head = &head[..n];
+    if head.starts_with(b"%PDF") {
+        return "pdf".into();
+    }
+    if head.starts_with(b"PK\x03\x04") {
+        let data = fs::read(path).unwrap_or_default();
+        let names = String::from_utf8_lossy(&data[..data.len().min(4096)]).to_string();
+        if names.contains("application/epub+zip") {
+            return "epub".into();
+        }
+        let all = String::from_utf8_lossy(&data);
+        if all.contains("word/document.xml") {
+            return "docx".into();
+        }
+        if all.contains("ppt/slides/") {
+            return "pptx".into();
+        }
+        return "zip".into();
+    }
+    if head.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return "png".into();
+    }
+    if head.starts_with(&[0xFF, 0xD8]) {
+        return "jpg".into();
+    }
+    "txt".into()
+}
+
+fn new_id(dir: &Path) -> String {
+    let base = Local::now().format("%Y%m%d%H%M%S").to_string();
+    (0..1000).map(|k| format!("b{base}{k:03}")).find(|id| !lib_dir(dir).join(id).exists()).unwrap_or_else(|| format!("b{base}x"))
+}
+
+// ---------------------------------------------------------------- 上傳、刪除
+
+/// 上傳完的檔（已經存在 incoming/）放進書庫、排隊等著讀
+pub fn add_upload(dir: &Path, tmp: &Path, name: &str) -> Result<BookMeta> {
+    let name = clean_name(name);
+    let discard = |msg: String| -> Result<BookMeta> {
+        let _ = fs::remove_file(tmp);
+        Err(anyhow!(msg))
+    };
+    if looks_secret(&name) {
+        return discard(format!("「{name}」的檔名看起來像帳號密碼或金鑰，為了安全不讀"));
+    }
+    let bytes = fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
+    if bytes == 0 {
+        return discard("檔案是空的".into());
+    }
+    if bytes > MAX_BYTES {
+        return discard(format!("檔案超過 {} MB", MAX_BYTES / 1024 / 1024));
+    }
+    let ext = match name.rsplit_once('.') {
+        Some((_, e)) if !e.is_empty() && e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()) => e.to_ascii_lowercase(),
+        _ => sniff(tmp),
+    };
+    if let Some(why) = extract::unsupported_reason(&ext) {
+        return discard(why);
+    }
+    let hash = file_hash(tmp)?;
+    let meta = with_lock(dir, || {
+        let mut c = load_catalog(dir);
+        if let Some(same) = c.books.iter().find(|m| m.hash == hash) {
+            let t = if same.title.is_empty() { same.name.clone() } else { same.title.clone() };
+            bail!("這個檔已經在書庫裡了（{t}）");
+        }
+        let id = new_id(dir);
+        let bdir = lib_dir(dir).join(&id);
+        fs::create_dir_all(&bdir)?;
+        fs::rename(tmp, bdir.join(format!("original.{ext}"))).context("無法把上傳的檔放進書庫")?;
+        let meta = BookMeta { id, name: name.clone(), ext, bytes, hash, uploaded_at: now_text(), status: Status::Queued, step: "排隊等著讀".into(), ..Default::default() };
+        c.books.push(meta.clone());
+        write_json(&dir.join(CATALOG_FILE), &c, true)?;
+        Ok(meta)
+    });
+    if meta.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    let meta = meta?;
+    wake();
+    Ok(meta)
+}
+
+/// 從書庫拿掉（檔案移到 data/library/.trash/，不直接刪掉）；登記過的規則和成績照舊保留
+pub fn delete(dir: &Path, id: &str) -> Result<BookMeta> {
+    with_lock(dir, || {
+        let mut c = load_catalog(dir);
+        let pos = c.books.iter().position(|m| m.id == id).ok_or_else(|| anyhow!("書庫裡沒有這本"))?;
+        let meta = c.books.remove(pos);
+        write_json(&dir.join(CATALOG_FILE), &c, true)?;
+        let from = lib_dir(dir).join(id);
+        if from.exists() {
+            let trash = lib_dir(dir).join(".trash");
+            fs::create_dir_all(&trash)?;
+            fs::rename(&from, trash.join(format!("{id}-{}", Local::now().format("%Y%m%d%H%M%S"))))?;
+        }
+        Ok(meta)
+    })
+}
+
+/// 重讀一本（例如讀取方法改進以後）
+pub fn requeue(dir: &Path, id: &str) -> Result<()> {
+    set_status(dir, id, Status::Queued, "排隊等著重讀")?;
+    wake();
+    Ok(())
+}
+
+// ---------------------------------------------------------------- 讀書（感知）
+
+fn units(s: &str) -> usize {
+    let dense = s.chars().filter(|c| text::is_dense(*c)).count();
+    let words = s.split(|c: char| c.is_whitespace() || text::is_dense(c)).filter(|w| w.chars().any(char::is_alphanumeric)).count();
+    dense + 2 * words
+}
+
+const TARGET: usize = 300;
+const MAX_UNITS: usize = 600;
+
+/// 段落切成搜尋用的段（每段約 300 個中文字或 150 個英文字），分好章節
+fn split_book(paras: &[text::Para], paged: bool) -> (Vec<Chapter>, Vec<Passage>) {
+    let headings = paras.iter().filter(|p| p.heading).count();
+    let use_headings = headings >= 2;
+    let mut chapters: Vec<Chapter> = Vec::new();
+    let mut passages: Vec<Passage> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_page = 0u32;
+    let flush = |cur: &mut String, page: u32, chapters: &Vec<Chapter>, passages: &mut Vec<Passage>| {
+        let t = cur.trim();
+        if !t.is_empty() {
+            let ch = chapters.len().saturating_sub(1) as u32;
+            // 太短的尾巴併到同一章的上一段
+            if units(t) < 100
+                && let Some(last) = passages.last_mut()
+                && last.ch == ch
+                && units(&last.text) + units(t) <= MAX_UNITS
+            {
+                last.text.push('\n');
+                last.text.push_str(t);
+            } else {
+                passages.push(Passage { ch, page: if paged { page } else { 0 }, text: t.to_string() });
+            }
+        }
+        cur.clear();
+    };
+    for p in paras {
+        if p.heading && use_headings {
+            flush(&mut cur, cur_page, &chapters, &mut passages);
+            chapters.push(Chapter { title: text::clip(&p.text, 60), first: passages.len() });
+            continue;
+        }
+        if use_headings && chapters.is_empty() {
+            chapters.push(Chapter { title: "開頭".into(), first: 0 });
+        }
+        let pieces: Vec<String> = if units(&p.text) > MAX_UNITS {
+            // 一段太長：照句子切
+            let mut v = Vec::new();
+            let mut buf = String::new();
+            for s in text::sentences(&p.text) {
+                if !buf.is_empty() && units(&buf) + units(&s) > TARGET {
+                    v.push(std::mem::take(&mut buf));
+                }
+                if !buf.is_empty() && !text::is_dense(s.chars().next().unwrap_or(' ')) {
+                    buf.push(' ');
+                }
+                buf.push_str(&s);
+            }
+            if !buf.is_empty() {
+                v.push(buf);
+            }
+            v
+        } else {
+            vec![p.text.clone()]
+        };
+        for piece in pieces {
+            if !cur.is_empty() && units(&cur) + units(&piece) > MAX_UNITS {
+                flush(&mut cur, cur_page, &chapters, &mut passages);
+            }
+            if cur.is_empty() {
+                cur_page = p.page as u32;
+            } else {
+                cur.push('\n');
+            }
+            cur.push_str(&piece);
+            if units(&cur) >= TARGET {
+                flush(&mut cur, cur_page, &chapters, &mut passages);
+            }
+        }
+    }
+    flush(&mut cur, cur_page, &chapters, &mut passages);
+    if !use_headings {
+        // 沒有章節標題：每 20 段算一部分
+        chapters = (0..passages.len()).step_by(20).map(|i| Chapter { title: format!("第 {} 部分", i / 20 + 1), first: i }).collect();
+        for (i, p) in passages.iter_mut().enumerate() {
+            p.ch = (i / 20) as u32;
+        }
+    }
+    (chapters, passages)
+}
+
+fn good_title(t: &str) -> bool {
+    let t = t.trim();
+    let n = t.chars().count();
+    let lower = t.to_lowercase();
+    (2..=120).contains(&n) && !["untitled", "microsoft word", "document", "目錄", "目录", "contents", "unknown"].iter().any(|g| lower.starts_with(g))
+}
+
+/// 每個詞在幾本書出現（用各書出現最多的 400 個候選詞）
+fn doc_freq<'a>(counts: impl Iterator<Item = &'a [Term]>) -> (HashMap<String, usize>, usize) {
+    let mut df: HashMap<String, usize> = HashMap::new();
+    let mut n = 0;
+    for c in counts {
+        n += 1;
+        for t in c {
+            *df.entry(t.term.clone()).or_default() += 1;
+        }
+    }
+    (df, n)
+}
+
+/// 理解一本書：切章節段落、重點詞、名詞解釋、中外文對照、規則句、重點句
+pub fn understand_book(id: &str, file_name: &str, x: &extract::Extracted, others: &[Arc<Book>]) -> Book {
+    let paras = text::paragraphs(&x.pages);
+    let (chapters, passages) = split_book(&paras, x.paged);
+    let texts: Vec<String> = passages.iter().map(|p| p.text.clone()).collect();
+    let counts = understand::candidate_counts(&texts);
+    let top = understand::top_counts(&counts, 400);
+    let (df, n) = doc_freq(others.iter().filter(|b| b.id != id).map(|b| b.counts.as_slice()).chain(std::iter::once(top.as_slice())));
+    let terms = understand::top_terms(&top, &df, n, 40);
+    let chapter_of: Vec<usize> = passages.iter().map(|p| p.ch as usize).collect();
+    let sample: String = texts.iter().flat_map(|t| t.chars()).take(300_000).collect();
+    let title = x.title.clone().filter(|t| good_title(t)).unwrap_or_else(|| {
+        let stem = file_name.rsplit_once('.').map_or(file_name, |(s, _)| s);
+        stem.replace('_', " ")
+    });
+    Book {
+        id: id.to_string(),
+        title,
+        lang: text::language(&sample),
+        method: x.method.clone(),
+        paged: x.paged,
+        highlights: understand::highlights(&texts, &chapter_of, &terms, 12),
+        definitions: understand::definitions(&texts, &counts),
+        aliases: understand::aliases(&texts, &counts),
+        rules: understand::rules(&texts),
+        terms,
+        counts: top,
+        chapters,
+        passages,
+        notes: x.notes.clone(),
+    }
+}
+
+fn book_path(dir: &Path, id: &str) -> PathBuf {
+    lib_dir(dir).join(id).join("book.json")
+}
+
+pub fn load_book(dir: &Path, id: &str) -> Option<Book> {
+    fs::read(book_path(dir, id)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// 讀一本書（背景工作呼叫）：讀出文字 → 理解 → 存起來；狀態照狀態機走
+pub fn process_book(dir: &Path, id: &str) -> Result<()> {
+    let t0 = Instant::now();
+    let meta = load_catalog(dir).books.into_iter().find(|m| m.id == id).ok_or_else(|| anyhow!("書庫裡沒有 {id}"))?;
+    set_status(dir, id, Status::Reading, "讀出文字")?;
+    let bdir = lib_dir(dir).join(id);
+    let path = bdir.join(format!("original.{}", meta.ext));
+    let work = bdir.join("work");
+    let progress = |s: String| {
+        let _ = update_meta(dir, id, |m| m.step = s);
+    };
+    let x = match extract::extract(&path, &meta.ext, &work, &progress) {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&work);
+            let msg = e.to_string();
+            update_meta(dir, id, |m| {
+                m.error = msg.clone();
+                m.seconds = t0.elapsed().as_secs_f64();
+            })?;
+            return set_status(dir, id, Status::Failed, "讀不出來");
+        }
+    };
+    let _ = fs::remove_dir_all(&work);
+    let chars: usize = x.pages.iter().map(|p| p.chars().filter(|c| !c.is_whitespace()).count()).sum();
+    if chars < MIN_CHARS {
+        update_meta(dir, id, |m| {
+            m.method = x.method.clone();
+            m.chars = chars;
+            m.error = "讀不到文字（可能是圖片、空白頁，或掃描的語言這台電腦還不會 OCR）".into();
+            m.seconds = t0.elapsed().as_secs_f64();
+        })?;
+        return set_status(dir, id, Status::NoText, "讀不到文字");
+    }
+    progress("理解內容：章節、重點詞、名詞解釋、中外文對照、規則句".into());
+    let lib = library(dir);
+    let book = understand_book(id, &meta.name, &x, &lib.books);
+    write_json(&book_path(dir, id), &book, false)?;
+    let _ = fs::write(bdir.join("text.txt"), x.pages.join("\n\n"));
+    let secs = t0.elapsed().as_secs_f64();
+    update_meta(dir, id, |m| {
+        m.method = book.method.clone();
+        m.title = book.title.clone();
+        m.lang = book.lang.clone();
+        m.pages = if x.paged { x.pages.len() } else { 0 };
+        m.chars = chars;
+        m.chapters = book.chapters.len();
+        m.passages = book.passages.len();
+        m.definitions = book.definitions.len();
+        m.aliases = book.aliases.len();
+        m.rules = book.rules.iter().filter(|r| r.spec.is_some()).count();
+        m.notes = book.notes.clone();
+        m.error.clear();
+        m.read_at = now_text();
+        m.seconds = secs;
+    })?;
+    set_status(dir, id, Status::Read, "讀完了")
+}
+
+// ---------------------------------------------------------------- 背景工作
+
+static WAKE: LazyLock<(Mutex<bool>, Condvar)> = LazyLock::new(|| (Mutex::new(false), Condvar::new()));
+static WORKER: OnceLock<()> = OnceLock::new();
+
+fn wake() {
+    let (m, cv) = &*WAKE;
+    *m.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    cv.notify_all();
+}
+
+/// 每本書讀的時候放一個鎖檔，避免兩個程式（網頁伺服器、桌面程式、每晚的工作）同時讀同一本；超過 6 小時當成中斷
+fn claim(dir: &Path, id: &str) -> bool {
+    let lock = lib_dir(dir).join(id).join(".reading");
+    if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&lock) {
+        let _ = writeln!(f, "{}", std::process::id());
+        return true;
+    }
+    let age = fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    if age.is_some_and(|a| a > Duration::from_secs(6 * 3600)) {
+        let _ = fs::remove_file(&lock);
+        return claim(dir, id);
+    }
+    false
+}
+
+fn release(dir: &Path, id: &str) {
+    let _ = fs::remove_file(lib_dir(dir).join(id).join(".reading"));
+}
+
+/// 下一本要讀的（排隊中，或讀取中但沒有人在讀——例如重開機）
+fn next_job(dir: &Path) -> Option<String> {
+    let c = load_catalog(dir);
+    for m in c.books.iter().filter(|m| matches!(m.status, Status::Queued | Status::Reading)) {
+        if claim(dir, &m.id) {
+            if m.status == Status::Reading {
+                let _ = set_status(dir, &m.id, Status::Queued, "上次讀到一半中斷，重新讀");
+            }
+            return Some(m.id.clone());
+        }
+    }
+    None
+}
+
+/// 讀完一本以後：自我測驗、調整、規則登記和檢驗（一輪閉環）
+fn after_book(dir: &Path, id: &str) {
+    let title = load_catalog(dir).books.into_iter().find(|m| m.id == id).map(|m| if m.title.is_empty() { m.name } else { m.title }).unwrap_or_default();
+    let store = SqliteStorage::open(dir.join("fincial.db")).ok();
+    if let Err(e) = round(dir, store.as_ref(), &format!("新書：{title}")) {
+        eprintln!("書庫：讀完《{title}》以後的自我測驗失敗：{e:#}");
+    }
+}
+
+/// 背景讀書的工作（網頁伺服器和桌面程式啟動時呼叫；只會啟動一次）
+pub fn start_worker(dir: PathBuf) {
+    if WORKER.set(()).is_err() {
+        return;
+    }
+    let _ = fs::create_dir_all(incoming_dir(&dir));
+    // 上傳到一半中斷留下的暫存檔：超過一天就清掉
+    for e in fs::read_dir(incoming_dir(&dir)).into_iter().flatten().flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > Duration::from_secs(86_400));
+        if old {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+    std::thread::Builder::new()
+        .name("library-worker".into())
+        .spawn(move || {
+            loop {
+                while let Some(id) = next_job(&dir) {
+                    let r = process_book(&dir, &id);
+                    release(&dir, &id);
+                    match r {
+                        Ok(()) => {
+                            if load_catalog(&dir).books.iter().any(|m| m.id == id && m.status == Status::Read) {
+                                after_book(&dir, &id);
+                            }
+                        }
+                        Err(e) => eprintln!("書庫：讀 {id} 失敗：{e:#}"),
+                    }
+                }
+                let (m, cv) = &*WAKE;
+                let mut woke = m.lock().unwrap_or_else(PoisonError::into_inner);
+                if !*woke {
+                    woke = cv.wait_timeout(woke, Duration::from_secs(60)).unwrap_or_else(PoisonError::into_inner).0;
+                }
+                *woke = false;
+            }
+        })
+        .expect("啟動書庫背景工作");
+}
+
+// ---------------------------------------------------------------- 書庫（記憶體裡的樣子）
+
+/// 讀好的書、索引、採用中的設定
+pub struct Library {
+    pub catalog: Catalog,
+    pub books: Vec<Arc<Book>>,
+    pub index: Index,
+    pub state: LoopState,
+    /// 內建對照＋採用的書裡對照
+    pub groups: Vec<Vec<String>>,
+    /// AI 核心的重新排序（沒過關卡是 None，只用 BM25）
+    pub net: Option<Mlp>,
+}
+
+/// 採用中的 AI 核心重新排序模型（形狀不對就不用）
+fn core_net(state: &LoopState) -> Option<Mlp> {
+    core_model(state).map(|(n, _)| n)
+}
+
+/// 採用中的 AI 核心重新排序模型和它的世代
+fn core_model(state: &LoopState) -> Option<(Mlp, u32)> {
+    let m = state.core.get(rerank::JOB)?;
+    Mlp::from_text(&m.model).filter(|n| n.n_in() == rerank::N_FEAT && n.n_out() == 1).map(|n| (n, m.generation))
+}
+
+impl Library {
+    pub fn load(dir: &Path) -> Self {
+        let catalog = load_catalog(dir);
+        let state = load_state(dir);
+        let mut books: Vec<Arc<Book>> = catalog.books.iter().filter(|m| m.status == Status::Read).filter_map(|m| load_book(dir, &m.id)).map(Arc::new).collect();
+        // 重點詞用整個書庫重算（新書進來，舊書的重點詞也會跟著調整）
+        let (df, n) = doc_freq(books.iter().map(|b| b.counts.as_slice()));
+        for b in &mut books {
+            let terms = understand::top_terms(&b.counts, &df, n, 40);
+            Arc::make_mut(b).terms = terms;
+        }
+        let index = Index::build(&books);
+        let groups = groups_with(&state.aliases);
+        let net = core_net(&state);
+        Self { catalog, books, index, state, groups, net }
+    }
+
+    pub fn bm25(&self) -> Bm25<'_> {
+        Bm25 { index: &self.index, params: self.state.params, groups: &self.groups, boosts: &self.state.boosts }
+    }
+
+    /// 現在採用的找段落方法：BM25；AI 核心過了關卡的話，再重新排序
+    pub fn retriever(&self) -> Box<dyn Retriever + '_> {
+        match &self.net {
+            Some(net) => Box::new(rerank::Reranker { base: self.bm25(), net, books: &self.books }),
+            None => Box::new(self.bm25()),
+        }
+    }
+
+    pub fn book(&self, id: &str) -> Option<&Arc<Book>> {
+        self.books.iter().find(|b| b.id == id)
+    }
+}
+
+fn groups_with(aliases: &[(String, String)]) -> Vec<Vec<String>> {
+    let mut g: Vec<Vec<String>> = understand::seed_groups().to_vec();
+    g.extend(aliases.iter().map(|(a, b)| vec![a.clone(), b.clone()]));
+    g
+}
+
+type Stamp = (Option<SystemTime>, u64, u64);
+
+/// 書庫的版本：閉環設定檔的時間、讀完的書（代號和讀完的時間）。讀書進度改目錄檔時不算（不用每次重建索引）。
+fn stamp(dir: &Path) -> Stamp {
+    let lp = fs::metadata(dir.join(LOOP_FILE)).ok();
+    let read: String = load_catalog(dir).books.iter().filter(|m| m.status == Status::Read).map(|m| format!("{}@{};", m.id, m.read_at)).collect();
+    (lp.as_ref().and_then(|x| x.modified().ok()), lp.map_or(0, |x| x.len()), index::fnv(&read))
+}
+
+static CACHE: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Arc<Library>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 書庫（同一個程式共用；目錄或設定改了才重讀）
+pub fn library(dir: &Path) -> Arc<Library> {
+    let s = stamp(dir);
+    if let Some((st, lib)) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(dir)
+        && *st == s
+    {
+        return lib.clone();
+    }
+    let lib = Arc::new(Library::load(dir));
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner).insert(dir.to_path_buf(), (s, lib.clone()));
+    lib
+}
+
+// ---------------------------------------------------------------- 一輪閉環（決策、行動）
+
+fn feedback_boosts(dir: &Path) -> Vec<Boost> {
+    let Ok(f) = fs::File::open(dir.join(FEEDBACK_FILE)) else { return Vec::new() };
+    let mut out: Vec<Boost> = Vec::new();
+    for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let sign: i8 = match v["vote"].as_i64() {
+            Some(x) if x > 0 => 1,
+            Some(x) if x < 0 => -1,
+            _ => continue,
+        };
+        let q = text::tokens(&index::clean_query(v["q"].as_str().unwrap_or("")));
+        if q.is_empty() {
+            continue;
+        }
+        for r in v["refs"].as_array().into_iter().flatten() {
+            let (Some(book), Some(p)) = (r["book"].as_str(), r["passage"].as_u64()) else { continue };
+            let b = Boost { q: q.clone(), book: book.to_string(), passage: p as u32, sign };
+            // 同一題同一段，以最後一次的回饋為準
+            out.retain(|x| !(x.q == b.q && x.book == b.book && x.passage == b.passage));
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// 「有幫助」的書庫回答（同一題同一段以最後一次為準；之後按了「不是我要的」就不算）
+fn feedback_helpful(dir: &Path) -> Vec<rerank::Helpful> {
+    let Ok(f) = fs::File::open(dir.join(FEEDBACK_FILE)) else { return Vec::new() };
+    let mut out: Vec<(rerank::Helpful, bool)> = Vec::new();
+    for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let good = match v["vote"].as_i64() {
+            Some(x) if x > 0 => true,
+            Some(x) if x < 0 => false,
+            _ => continue,
+        };
+        let q = v["q"].as_str().unwrap_or("").to_string();
+        if q.trim().is_empty() {
+            continue;
+        }
+        for r in v["refs"].as_array().into_iter().flatten() {
+            let (Some(book), Some(p)) = (r["book"].as_str(), r["passage"].as_u64()) else { continue };
+            let h = rerank::Helpful { q: q.clone(), book: book.to_string(), passage: p as u32 };
+            out.retain(|(x, _)| x != &h);
+            out.push((h, good));
+        }
+    }
+    out.into_iter().filter(|(_, good)| *good).map(|(h, _)| h).collect()
+}
+
+fn pct(x: f64) -> String {
+    format!("{:.1}%", x * 100.0)
+}
+
+/// 一輪閉環：感知（出題）→ 決策（A 半挑設定、B 半關卡；新對照詞、回饋加減分）→ 行動（採用、記錄）→ 規則登記和檢驗
+pub fn round(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Result<Round> {
+    let lib = Library::load(dir);
+    let mut state = lib.state.clone();
+    let quiz = index::make_quiz(&lib.index, &lib.books);
+    let mut sc = Scratch::default();
+    let mut r = Round {
+        at: now_text(),
+        trigger: trigger.to_string(),
+        books: lib.books.len(),
+        passages: lib.index.docs.len(),
+        questions: quiz.len(),
+        ..Default::default()
+    };
+    let measure = |p: Params, aliases: &[(String, String)], boosts: &[Boost], sc: &mut Scratch| {
+        let groups = groups_with(aliases);
+        let rt = Bm25 { index: &lib.index, params: p, groups: &groups, boosts };
+        index::score(&rt as &dyn Retriever, &lib.index, &quiz, sc)
+    };
+    // 這一輪開始時在用的方法（AI 核心有採用的話也算進去）；決策 1–3 從只用 BM25 開始比
+    r.before = index::score(lib.retriever().as_ref(), &lib.index, &quiz, &mut sc);
+    let mut now = measure(state.params, &state.aliases, &state.boosts, &mut sc);
+    if !quiz.is_empty() {
+        // 決策 1：BM25 設定（A 半挑最好的，B 半要進步 1 個百分點以上、B 半至少 30 題才換）
+        let mut best = (state.params, now.a.recall());
+        for k1 in index::K1_GRID {
+            for b in index::B_GRID {
+                let p = Params { k1, b };
+                if p == state.params {
+                    continue;
+                }
+                let s = measure(p, &state.aliases, &state.boosts, &mut sc);
+                if s.a.recall() > best.1 + 1e-12 {
+                    best = (p, s.a.recall());
+                }
+            }
+        }
+        r.grid_best = Some(best.0);
+        if best.0 != state.params {
+            let s = measure(best.0, &state.aliases, &state.boosts, &mut sc);
+            if s.b.n >= GATE_MIN_B && s.b.recall() - now.b.recall() >= GATE_SWITCH - 1e-12 {
+                r.decisions.push(format!(
+                    "找段落的設定換成 k1 {}、b {}：B 半答對率 {} → {}（進步 1 個百分點以上才換）",
+                    best.0.k1,
+                    best.0.b,
+                    pct(now.b.recall()),
+                    pct(s.b.recall())
+                ));
+                state.params = best.0;
+                now = s;
+            } else if s.b.n < GATE_MIN_B {
+                r.decisions.push(format!("A 半覺得 k1 {}、b {} 比較好，但 B 半只有 {} 題（要 30 題），先不換", best.0.k1, best.0.b, s.b.n));
+            } else {
+                r.decisions.push(format!(
+                    "A 半覺得 k1 {}、b {} 比較好，但 B 半答對率 {} → {}，沒有進步 1 個百分點，不換",
+                    best.0.k1,
+                    best.0.b,
+                    pct(now.b.recall()),
+                    pct(s.b.recall())
+                ));
+            }
+        } else {
+            r.decisions.push(format!("找段落的設定維持 k1 {}、b {}（試過 20 種，現在的最好）", state.params.k1, state.params.b));
+        }
+        // 決策 2：書裡新學到的中外文對照（B 半退步不到 0.5 個百分點才採用）
+        let have: HashSet<(String, String)> = state.aliases.iter().cloned().collect();
+        let mut cands: Vec<(String, String)> = lib.books.iter().flat_map(|b| b.aliases.iter().cloned()).filter(|a| !have.contains(a)).collect();
+        cands.sort();
+        cands.dedup();
+        if !cands.is_empty() {
+            let mut with = state.aliases.clone();
+            with.extend(cands.iter().cloned());
+            let s = measure(state.params, &with, &state.boosts, &mut sc);
+            if s.b.recall() >= now.b.recall() - GATE_KEEP {
+                r.decisions.push(format!("採用書裡學到的 {} 組中外文對照（B 半答對率 {} → {}）", cands.len(), pct(now.b.recall()), pct(s.b.recall())));
+                state.aliases = with;
+                now = s;
+            } else {
+                r.decisions.push(format!("書裡學到的 {} 組中外文對照讓 B 半退步（{} → {}），不採用", cands.len(), pct(now.b.recall()), pct(s.b.recall())));
+            }
+        }
+        // 決策 3：回饋（有幫助／不是我要的）變成加減分
+        let fb: Vec<Boost> = feedback_boosts(dir).into_iter().filter(|b| !state.boosts.contains(b)).collect();
+        if !fb.is_empty() {
+            let mut with: Vec<Boost> = state.boosts.clone();
+            for b in &fb {
+                with.retain(|x| !(x.q == b.q && x.book == b.book && x.passage == b.passage));
+                with.push(b.clone());
+            }
+            let s = measure(state.params, &state.aliases, &with, &mut sc);
+            if s.b.recall() >= now.b.recall() - GATE_KEEP {
+                r.decisions.push(format!("採用 {} 則回饋的加減分（B 半答對率 {} → {}）", fb.len(), pct(now.b.recall()), pct(s.b.recall())));
+                state.boosts = with;
+                now = s;
+            } else {
+                r.decisions.push(format!("{} 則回饋的加減分讓 B 半退步，不採用", fb.len()));
+            }
+        }
+        // 決策 4：AI 核心（純 Rust 小神經網路）重新排序，一代接一代（第 7、8 節）：
+        // 挑戰者從現任接著訓練；挑戰者、現任都要比只用 BM25 高 1 個百分點以上（B 半至少 30 題）才能用；
+        // 兩個都過，挑戰者要在 B 半比現任多答對至少 1 題才換
+        let groups = groups_with(&state.aliases);
+        let base = Bm25 { index: &lib.index, params: state.params, groups: &groups, boosts: &state.boosts };
+        let champion = core_model(&state);
+        let helpful = feedback_helpful(dir);
+        let (net, mut rep) = rerank::train(&base, &lib.books, &quiz, champion.as_ref().map(|c| &c.0), &helpful, &mut sc);
+        rep.parent = champion.as_ref().filter(|_| rep.trained).map(|c| c.1);
+        let champ_s = champion.as_ref().map(|(n, _)| index::score(&rerank::Reranker { base, net: n, books: &lib.books }, &lib.index, &quiz, &mut sc));
+        let chall_s = net.as_ref().map(|n| index::score(&rerank::Reranker { base, net: n, books: &lib.books }, &lib.index, &quiz, &mut sc));
+        (rep.a_base, rep.b_base, rep.b_n) = (now.a.recall(), now.b.recall(), now.b.n);
+        if let Some(s) = &chall_s {
+            (rep.a_nn, rep.b_nn) = (s.a.recall(), s.b.recall());
+        }
+        rep.b_champion = champ_s.as_ref().map(|s| s.b.recall());
+        let pass = |s: &QuizScore| s.b.n >= GATE_MIN_B && s.b.recall() - now.b.recall() >= GATE_SWITCH - 1e-12;
+        let champ_ok = champ_s.as_ref().is_some_and(pass);
+        let chall_ok = chall_s.as_ref().is_some_and(pass);
+        let more_hits = match (&chall_s, &champ_s) {
+            (Some(c), Some(h)) => c.b.hit > h.b.hit,
+            _ => false,
+        };
+        let b = |s: &Option<QuizScore>| s.as_ref().map_or("—".to_string(), |s| pct(s.b.recall()));
+        let scores = format!("B 半答對率：BM25 {}、現任 {}、挑戰者 {}", pct(now.b.recall()), b(&champ_s), b(&chall_s));
+        if chall_ok && (!champ_ok || more_hits) {
+            state.core_gen += 1;
+            rep.generation = state.core_gen;
+            rep.used = "挑戰者".into();
+            rep.adopted = true;
+            rep.note = match &champion {
+                Some((_, g)) if champ_ok => format!("第 {} 代上線（從第 {g} 代接著訓練，B 半多答對了，也比 BM25 高 1 個百分點以上）；{scores}", state.core_gen),
+                Some((_, g)) => format!("第 {} 代上線（第 {g} 代已經沒有比 BM25 好）；{scores}", state.core_gen),
+                None => format!("第 {} 代上線（比 BM25 高 1 個百分點以上）；{scores}", state.core_gen),
+            };
+            let s = chall_s.clone().unwrap_or_default();
+            let model = net.as_ref().map(Mlp::to_text).unwrap_or_default();
+            state.core.insert(rerank::JOB.into(), CoreModel { model, generation: state.core_gen, adopted_at: now_text(), report: rep.clone() });
+            now = s;
+        } else if champ_ok {
+            let g = champion.as_ref().map_or(0, |c| c.1);
+            rep.generation = g;
+            rep.used = "現任".into();
+            rep.note = if rep.trained {
+                format!("留下第 {g} 代（挑戰者在 B 半沒有多答對）；{scores}")
+            } else {
+                format!("留下第 {g} 代（{}）；{scores}", rep.note)
+            };
+            now = champ_s.clone().unwrap_or_default();
+        } else {
+            rep.generation = 0;
+            rep.used = "BM25".into();
+            rep.note = if rep.trained || champion.is_some() {
+                format!("只用 BM25（AI 核心沒有比 BM25 高 1 個百分點，或 B 半不到 {GATE_MIN_B} 題）；{scores}")
+            } else {
+                format!("只用 BM25（{}）", rep.note)
+            };
+            state.core.remove(rerank::JOB);
+        }
+        r.decisions.push(format!("AI 核心（{}）：{}", rerank::JOB_NAME, rep.note));
+        r.core.push(rep);
+    } else {
+        r.decisions.push("書庫還沒有讀好的書，沒有題目可以考".into());
+        state.core.remove(rerank::JOB);
+    }
+    r.after = now;
+    r.params = state.params;
+    r.aliases = state.aliases.len();
+    r.boosts = state.boosts.len();
+    // 規則：先登記、再檢驗一次；之後每晚更新上線成績
+    if let Some(store) = store {
+        let (reg, tested) = rule_tests(dir, store, &lib.books)?;
+        r.rules_registered = reg;
+        r.rules_tested = tested;
+    }
+    // 行動：存下採用的設定和這一輪的紀錄（最多留 200 輪）
+    let mut fresh = load_state(dir);
+    fresh.params = state.params;
+    fresh.aliases = state.aliases;
+    fresh.boosts = state.boosts;
+    fresh.core = state.core;
+    fresh.core_gen = state.core_gen;
+    fresh.rounds.push(r.clone());
+    let n = fresh.rounds.len();
+    if n > 200 {
+        fresh.rounds.drain(..n - 200);
+    }
+    with_lock(dir, || write_json(&dir.join(LOOP_FILE), &fresh, true))?;
+    Ok(r)
+}
+
+/// 書裡的規則登記、檢驗；回傳（這次新登記幾條, 這次檢驗幾條）
+fn rule_tests(dir: &Path, store: &SqliteStorage, books: &[Arc<Book>]) -> Result<(usize, usize)> {
+    let today = Local::now().date_naive();
+    let mut reg = load_registry(dir);
+    let mut registered = 0;
+    for b in books {
+        for f in &b.rules {
+            let Some(spec) = &f.spec else { continue };
+            let key = spec.key();
+            let src = rules::Source { book: b.id.clone(), title: b.title.clone(), sentence: f.text.clone() };
+            if let Some(t) = reg.tests.iter_mut().find(|t| t.key == key) {
+                if !t.sources.iter().any(|s| s.book == src.book && s.sentence == src.sentence) && t.sources.len() < 20 {
+                    t.sources.push(src);
+                }
+                continue;
+            }
+            reg.tests.push(rules::Registered {
+                key,
+                spec: spec.clone(),
+                text: spec.describe(),
+                registered_on: today,
+                sources: vec![src],
+                ran_on: None,
+                valid: None,
+                later: None,
+                passed: None,
+                live: None,
+            });
+            registered += 1;
+        }
+    }
+    // 先存登記（還沒有結果），再檢驗
+    with_lock(dir, || write_json(&dir.join(RULES_FILE), &reg, true))?;
+    if reg.tests.is_empty() {
+        return Ok((registered, 0));
+    }
+    let specs: Vec<&understand::RuleSpec> = reg.tests.iter().map(|t| &t.spec).collect();
+    let cols = rules::needed_cols(&specs);
+    let frame = rules::Frame::load(store, &cols, NaiveDate::from_ymd_opt(2015, 1, 1).expect("固定的日期"))?;
+    if frame.rows.is_empty() {
+        return Ok((registered, 0));
+    }
+    let mut tested = 0;
+    for t in reg.tests.iter_mut() {
+        if t.ran_on.is_none() {
+            rules::run_once(t, &frame, today);
+            tested += 1;
+        }
+        rules::update_live(t, &frame);
+    }
+    with_lock(dir, || write_json(&dir.join(RULES_FILE), &reg, true))?;
+    Ok((registered, tested))
+}
+
+// ---------------------------------------------------------------- 回饋、紀錄
+
+fn append_line(path: &Path, v: &Value, cap: usize) -> Result<()> {
+    let _g = LOCAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{}", serde_json::to_string(v)?)?;
+    drop(f);
+    // 太長就留最後 cap 行
+    if cap > 0
+        && let Ok(text) = fs::read_to_string(path)
+    {
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() > cap + cap / 10 {
+            let keep = lines[lines.len() - cap..].join("\n") + "\n";
+            let tmp = path.with_extension("tmp");
+            fs::write(&tmp, keep)?;
+            fs::rename(&tmp, path)?;
+        }
+    }
+    Ok(())
+}
+
+/// 大腦每次回答都記一行（換個說法學習用；最多留 2000 行）
+pub fn log_ask(dir: &Path, q: &str, kind: &str, answered: bool, refs: &[(String, u32)]) {
+    let v = json!({
+        "at": Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+        "q": q.chars().take(300).collect::<String>(),
+        "kind": kind,
+        "answered": answered,
+        "refs": refs.iter().map(|(b, p)| json!({"book": b, "passage": p})).collect::<Vec<_>>(),
+    });
+    let _ = append_line(&dir.join(LOG_FILE), &v, 2000);
+}
+
+/// 「有幫助」／「不是我要的」
+pub fn record_feedback(dir: &Path, v: &Value) -> Result<Value> {
+    let q: String = v["q"].as_str().unwrap_or("").chars().take(300).collect();
+    let vote = match v["vote"].as_i64() {
+        Some(x) if x > 0 => 1,
+        Some(x) if x < 0 => -1,
+        _ => bail!("vote 要是 1 或 -1"),
+    };
+    if q.trim().is_empty() {
+        bail!("沒有問題");
+    }
+    let refs: Vec<Value> = v["refs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(10)
+        .filter_map(|r| {
+            let book = r["book"].as_str()?;
+            let p = r["passage"].as_u64()?;
+            (book.len() <= 40 && book.chars().all(|c| c.is_ascii_alphanumeric())).then(|| json!({"book": book, "passage": p}))
+        })
+        .collect();
+    let line = json!({
+        "at": Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+        "q": q,
+        "kind": v["kind"].as_str().unwrap_or("").chars().take(40).collect::<String>(),
+        "headline": v["headline"].as_str().unwrap_or("").chars().take(200).collect::<String>(),
+        "vote": vote,
+        "refs": refs,
+    });
+    append_line(&dir.join(FEEDBACK_FILE), &line, 5000)?;
+    Ok(json!({"ok": true, "note": "收到，今晚的自我測驗會試著用這個回饋調整；讓答對率變差就不採用"}))
+}
+
+/// 問題裡的股票代號、數字、燈號（換個說法學習時，兩題要一樣）
+fn entities(q: &str) -> (Vec<String>, Vec<String>) {
+    let f = text::fold_str(q);
+    let mut nums = Vec::new();
+    let mut cur = String::new();
+    for c in f.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_digit() || (c == '.' && !cur.is_empty()) {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            nums.push(std::mem::take(&mut cur));
+        }
+    }
+    let lights: Vec<String> = ["深紅", "淺紅", "深綠", "淺綠", "紅", "綠", "灰"]
+        .iter()
+        .filter(|l| f.contains(**l))
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>();
+    // 「深紅」裡有「紅」：只留最長的
+    let lights: Vec<String> = lights.iter().filter(|l| !lights.iter().any(|o| o.len() > l.len() && o.contains(l.as_str()))).cloned().collect();
+    nums.sort();
+    (nums, lights)
+}
+
+#[derive(Debug, Deserialize)]
+struct LogLine {
+    at: String,
+    q: String,
+    #[serde(default)]
+    answered: bool,
+}
+
+/// 從大腦紀錄學「換個說法」：問不到（或按了「不是我要的」）的問題，3 分鐘內換個說法問到了，
+/// 而且兩題的股票代號、數字、燈號一樣（docs/preregistration/reading_loop.md 第 5 節）
+pub fn mine_rephrases(dir: &Path) -> Vec<Rephrase> {
+    let Ok(text) = fs::read_to_string(dir.join(LOG_FILE)) else { return Vec::new() };
+    let lines: Vec<LogLine> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let bad: HashSet<String> = fs::read_to_string(dir.join(FEEDBACK_FILE))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["vote"].as_i64() == Some(-1))
+        .filter_map(|v| v["q"].as_str().map(str::to_string))
+        .collect();
+    let t = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok();
+    let mut out: Vec<Rephrase> = Vec::new();
+    for w in lines.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        let missed = !a.answered || bad.contains(&a.q);
+        let (Some(ta), Some(tb)) = (t(&a.at), t(&b.at)) else { continue };
+        let secs = (tb - ta).num_seconds();
+        if missed && b.answered && (0..=180).contains(&secs) && a.q.trim() != b.q.trim() && entities(&a.q) == entities(&b.q) {
+            let from = index::clean_query(&a.q);
+            if from.is_empty() || out.iter().any(|r| r.from == from) {
+                continue;
+            }
+            out.push(Rephrase { from, to: b.q.clone(), learned_at: now_text() });
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- 每晚
+
+/// 大腦的固定考題：（問題, 回答的種類要以這個開頭）
+pub const SELF_TEST: &[(&str, &str)] = &[
+    ("大盤燈號", "market"),
+    ("2330", "stock"),
+    ("台積電", "stock"),
+    ("讀了多少書", "books"),
+    ("書庫", "library"),
+    ("系統健康", "health"),
+    ("做多名單", "list"),
+    ("權證", "list"),
+    ("你會什麼", "help"),
+];
+
+/// 每晚：讀完排隊的書 → 一輪閉環 → 學換個說法 → 重問以前問不到的 → 大腦固定考題。回傳要印的幾行人話。
+pub fn learn(dir: &Path, store: &SqliteStorage) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    // 感知：排隊的書（網頁伺服器沒開的時候由這裡讀）
+    while let Some(id) = next_job(dir) {
+        let r = process_book(dir, &id);
+        release(dir, &id);
+        match r {
+            Ok(()) => lines.push(format!("讀了 {id}")),
+            Err(e) => lines.push(format!("讀 {id} 失敗：{e:#}")),
+        }
+    }
+    let r = round(dir, Some(store), "每晚")?;
+    lines.push(format!(
+        "自我測驗：{} 本書、{} 段、{} 題；B 半答對率 {} → {}",
+        r.books,
+        r.passages,
+        r.questions,
+        pct(r.before.b.recall()),
+        pct(r.after.b.recall())
+    ));
+    lines.extend(r.decisions.iter().cloned());
+    lines.push(format!("規則：這次新登記 {} 條、檢驗 {} 條", r.rules_registered, r.rules_tested));
+    // 換個說法
+    let mut state = load_state(dir);
+    let mined = mine_rephrases(dir);
+    let mut added = 0;
+    for m in mined {
+        if !state.rephrases.iter().any(|x| x.from == m.from) {
+            state.rephrases.push(m);
+            added += 1;
+        }
+    }
+    if added > 0 {
+        lines.push(format!("學到 {added} 個換個說法（問不到的問題，換句話問到了）"));
+    }
+    with_lock(dir, || write_json(&dir.join(LOOP_FILE), &state, true))?;
+    // 重問以前問不到的、大腦固定考題
+    let brain = crate::brain::Brain::load(dir);
+    let ctx = crate::brain::BrainCtx::default();
+    let unknown: Vec<String> = fs::read_to_string(dir.join(crate::brain::UNKNOWN_FILE))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| v["q"].as_str().map(str::to_string))
+        .collect();
+    let mut rc = Recheck { at: now_text(), total: unknown.len(), ..Default::default() };
+    for q in &unknown {
+        let a = brain.ask(q, &ctx);
+        if a.kind != "unknown" {
+            rc.answered += 1;
+            if rc.examples.len() < 5 {
+                rc.examples.push(format!("{q} → {}", a.headline));
+            }
+        }
+    }
+    if rc.total > 0 {
+        lines.push(format!("以前問不到的 {} 題，現在問得到 {} 題", rc.total, rc.answered));
+    }
+    let mut st = SelfTest { at: now_text(), total: SELF_TEST.len(), ..Default::default() };
+    for (q, want) in SELF_TEST {
+        let a = brain.ask(q, &ctx);
+        if a.kind.starts_with(want) {
+            st.passed += 1;
+        } else {
+            st.failed.push(format!("{q}（答成 {}）", a.kind));
+        }
+    }
+    lines.push(format!("大腦固定考題：{}/{} 題答對種類", st.passed, st.total));
+    let mut state = load_state(dir);
+    state.selftest = Some(st);
+    state.recheck = Some(rc);
+    with_lock(dir, || write_json(&dir.join(LOOP_FILE), &state, true))?;
+    Ok(lines)
+}
+
+// ---------------------------------------------------------------- 給頁面和大腦
+
+/// 書裡找到的一段
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Hit {
+    pub book: String,
+    pub title: String,
+    pub chapter: String,
+    pub page: u32,
+    pub passage: u32,
+    pub score: f64,
+    /// 問題的詞有幾成出現在這段（0–1）
+    pub coverage: f64,
+    pub text: String,
+}
+
+/// 在書庫裡找（最多 `k` 段）
+pub fn search(dir: &Path, q: &str, k: usize) -> Vec<Hit> {
+    let lib = library(dir);
+    search_in(&lib, q, k)
+}
+
+pub fn search_in(lib: &Library, q: &str, k: usize) -> Vec<Hit> {
+    if lib.books.is_empty() {
+        return Vec::new();
+    }
+    let base: Vec<String> = {
+        let mut t = text::tokens(&index::clean_query(q));
+        t.sort();
+        t.dedup();
+        t
+    };
+    let qt = index::query_tokens(q, &lib.groups);
+    let mut sc = Scratch::default();
+    lib.retriever()
+        .search(q, k, &mut sc)
+        .into_iter()
+        .filter_map(|(d, score)| {
+            let (bi, pi) = lib.index.docs[d as usize];
+            let b = &lib.books[bi as usize];
+            let p = &b.passages[pi as usize];
+            let toks: HashSet<String> = text::tokens(&p.text).into_iter().collect();
+            // 對照詞找到的也算（例如問「本益比」、書裡寫「P/E」）
+            let hit_base = base.iter().filter(|t| toks.contains(*t)).count();
+            let hit_alias = qt.iter().filter(|(t, w)| *w < 1.0 && toks.contains(t)).count();
+            let coverage = if base.is_empty() { 0.0 } else { ((hit_base as f64 + 0.7 * hit_alias.min(base.len()) as f64) / base.len() as f64).min(1.0) };
+            Some(Hit {
+                book: b.id.clone(),
+                title: b.title.clone(),
+                chapter: b.chapters.get(p.ch as usize).map(|c| c.title.clone()).unwrap_or_default(),
+                page: p.page,
+                passage: pi,
+                score,
+                coverage,
+                text: p.text.clone(),
+            })
+        })
+        .collect()
+}
+
+/// 書庫裡的名詞解釋（問「X 是什麼」時）
+pub fn definitions_of(lib: &Library, term: &str) -> Vec<(Arc<Book>, Definition)> {
+    let t = index::clean_query(term);
+    if t.is_empty() {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = vec![t.clone()];
+    for g in &lib.groups {
+        if g.contains(&t) {
+            names.extend(g.iter().cloned());
+        }
+    }
+    let mut out = Vec::new();
+    for b in &lib.books {
+        for d in &b.definitions {
+            if names.contains(&d.term) && !out.iter().any(|(ob, od): &(Arc<Book>, Definition)| ob.id == b.id && od.term == d.term) {
+                out.push((b.clone(), d.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// 書庫的數字（大腦和頁面用）
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Summary {
+    pub total: usize,
+    pub read: usize,
+    pub waiting: usize,
+    pub failed: usize,
+    pub no_text: usize,
+    pub chars: usize,
+    pub passages: usize,
+    pub definitions: usize,
+    pub langs: Vec<(String, usize)>,
+    pub titles: Vec<String>,
+    pub rounds: usize,
+    pub last_round: Option<Round>,
+    pub rules_registered: usize,
+    pub rules_tested: usize,
+    pub rules_passed: usize,
+    pub rules_live_ok: usize,
+    pub rephrases: usize,
+    pub aliases: usize,
+    pub boosts: usize,
+    pub selftest: Option<SelfTest>,
+    pub recheck: Option<Recheck>,
+    /// AI 核心：採用中的工作、最近一輪各工作的成績
+    pub core_on: Vec<String>,
+    pub core_last: Vec<CoreReport>,
+}
+
+pub fn summary(dir: &Path) -> Summary {
+    let c = load_catalog(dir);
+    let st = load_state(dir);
+    let reg = load_registry(dir);
+    let mut s = Summary { total: c.books.len(), ..Default::default() };
+    let mut langs: HashMap<String, usize> = HashMap::new();
+    for m in &c.books {
+        match m.status {
+            Status::Read => {
+                s.read += 1;
+                s.chars += m.chars;
+                s.passages += m.passages;
+                s.definitions += m.definitions;
+                *langs.entry(m.lang.clone()).or_default() += 1;
+                s.titles.push(if m.title.is_empty() { m.name.clone() } else { m.title.clone() });
+            }
+            Status::Queued | Status::Reading => s.waiting += 1,
+            Status::Failed => s.failed += 1,
+            Status::NoText => s.no_text += 1,
+        }
+    }
+    let mut lv: Vec<(String, usize)> = langs.into_iter().collect();
+    lv.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    s.langs = lv;
+    s.rounds = st.rounds.len();
+    s.last_round = st.rounds.last().cloned();
+    s.rules_registered = reg.tests.len();
+    s.rules_tested = reg.tests.iter().filter(|t| t.passed.is_some()).count();
+    s.rules_passed = reg.tests.iter().filter(|t| t.passed == Some(true)).count();
+    s.rules_live_ok = reg.tests.iter().filter(|t| t.passed == Some(true) && t.live_ok() == Some(true)).count();
+    s.rephrases = st.rephrases.len();
+    s.aliases = st.aliases.len();
+    s.boosts = st.boosts.len();
+    s.selftest = st.selftest.clone();
+    s.recheck = st.recheck.clone();
+    s.core_on = st.core.values().map(|m| m.report.name.clone()).collect();
+    s.core_last = st.rounds.last().map(|r| r.core.clone()).unwrap_or_default();
+    s
+}
+
+fn window_value(w: &Option<rules::Window>) -> Value {
+    match w {
+        None => Value::Null,
+        Some(w) => json!({
+            "from": w.from, "to": w.to, "days": w.days, "annual": w.annual, "sharpe": w.sharpe,
+            "pos_years": w.pos_years, "n_years": w.n_years, "max_dd": w.max_dd, "years": w.years,
+            "avg_picks": w.avg_picks, "months": w.months, "fallback_months": w.fallback_months,
+        }),
+    }
+}
+
+fn rule_value(t: &rules::Registered) -> Value {
+    json!({
+        "key": t.key, "text": t.text, "registered_on": t.registered_on, "ran_on": t.ran_on,
+        "passed": t.passed, "live_ok": t.live_ok(), "verdict": t.verdict(),
+        "valid": window_value(&t.valid), "later": window_value(&t.later), "live": window_value(&t.live),
+        "sources": t.sources,
+    })
+}
+
+/// 書庫頁面的資料
+pub fn catalog_value(dir: &Path) -> Value {
+    let mut c = load_catalog(dir);
+    c.books.reverse();
+    let st = load_state(dir);
+    let reg = load_registry(dir);
+    let s = summary(dir);
+    let rounds: Vec<&Round> = st.rounds.iter().rev().take(30).collect();
+    let mut tests: Vec<&rules::Registered> = reg.tests.iter().collect();
+    tests.sort_by(|a, b| b.registered_on.cmp(&a.registered_on).then(a.key.cmp(&b.key)));
+    json!({
+        "books": c.books,
+        "summary": s,
+        "params": st.params,
+        "rounds": rounds,
+        "rephrases": st.rephrases.iter().rev().take(30).collect::<Vec<_>>(),
+        "rules": tests.iter().map(|t| rule_value(t)).collect::<Vec<_>>(),
+        "rule_doc": PREREG,
+        "tools": extract::tools().into_iter().map(|(t, ok)| json!({"tool": t, "ok": ok})).collect::<Vec<_>>(),
+        "max_mb": MAX_BYTES / 1024 / 1024,
+        "exts": extract::supported_exts(),
+        "formats": "PDF（含掃描檔 OCR）、EPUB、Word（docx、doc）、PowerPoint、Excel、OpenDocument、RTF、網頁、純文字（各種編碼）、圖片（OCR）",
+        "gates": {"switch_points": GATE_SWITCH * 100.0, "min_b": GATE_MIN_B, "keep_points": GATE_KEEP * 100.0},
+        "core": {
+            "engine": "fincial-nn：純 Rust、只用標準函式庫、沒有任何外部套件的小神經網路",
+            "shape": format!("{} 個特徵 → {} 個 tanh → 1 個分數（{} 個權重）", rerank::N_FEAT, rerank::HIDDEN, rerank::N_FEAT * rerank::HIDDEN + rerank::HIDDEN * 2 + 1),
+            "jobs": [{"job": rerank::JOB, "name": rerank::JOB_NAME, "on": st.core.contains_key(rerank::JOB)}],
+        },
+    })
+}
+
+/// 一本書的詳細資料
+pub fn book_value(dir: &Path, id: &str) -> Result<Value> {
+    let c = load_catalog(dir);
+    let meta = c.books.into_iter().find(|m| m.id == id).ok_or_else(|| anyhow!("書庫裡沒有這本"))?;
+    let lib = library(dir);
+    let book = lib.book(id).cloned().or_else(|| load_book(dir, id).map(Arc::new));
+    let reg = load_registry(dir);
+    let Some(b) = book else {
+        return Ok(json!({"meta": meta}));
+    };
+    let rules: Vec<Value> = b
+        .rules
+        .iter()
+        .take(100)
+        .map(|r| {
+            let key = r.spec.as_ref().map(understand::RuleSpec::key);
+            let test = key.as_ref().and_then(|k| reg.tests.iter().find(|t| &t.key == k));
+            json!({
+                "text": r.text,
+                "rule": r.spec.as_ref().map(understand::RuleSpec::describe),
+                "note": r.note,
+                "verdict": test.map(rules::Registered::verdict),
+                "valid": test.map_or(Value::Null, |t| window_value(&t.valid)),
+                "chapter": b.chapters.get(b.passages.get(r.passage).map_or(0, |p| p.ch as usize)).map(|c| c.title.clone()),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "meta": meta,
+        "title": b.title,
+        "lang": b.lang,
+        "method": b.method,
+        "chapters": b.chapters.iter().map(|c| &c.title).take(200).collect::<Vec<_>>(),
+        "terms": b.terms.iter().take(40).collect::<Vec<_>>(),
+        "definitions": b.definitions.iter().take(60).map(|d| json!({"term": d.term, "text": d.text})).collect::<Vec<_>>(),
+        "aliases": b.aliases.iter().take(80).collect::<Vec<_>>(),
+        "rules": rules,
+        "highlights": b.highlights.iter().map(|(p, s)| json!({"chapter": b.chapters.get(b.passages.get(*p).map_or(0, |x| x.ch as usize)).map(|c| c.title.clone()), "text": s})).collect::<Vec<_>>(),
+        "notes": b.notes,
+        "passages": b.passages.len(),
+    }))
+}
+
+/// 書庫搜尋（頁面用）
+pub fn search_value(dir: &Path, q: &str) -> Value {
+    let hits = search(dir, q, 8);
+    json!({
+        "q": q,
+        "hits": hits.iter().map(|h| json!({
+            "book": h.book, "title": h.title, "chapter": h.chapter, "page": h.page, "passage": h.passage,
+            "coverage": h.coverage, "text": text::clip(&h.text, 220),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_machine() {
+        use Status::*;
+        assert!(Queued.can(Reading));
+        assert!(Reading.can(Read) && Reading.can(Failed) && Reading.can(NoText));
+        assert!(!Queued.can(Read), "不能沒讀就變成已讀");
+        assert!(!Read.can(Reading), "要重讀先回到排隊");
+        assert!(Read.can(Queued));
+    }
+
+    #[test]
+    fn secret_names_are_refused() {
+        assert!(looks_secret("U+zone ID_PW.txt"));
+        assert!(looks_secret("我的密碼.docx"));
+        assert!(looks_secret("api_key.txt"));
+        assert!(!looks_secret("智慧型股票投資人.pdf"));
+        assert_eq!(clean_name("../../etc/passwd"), "passwd");
+        assert_eq!(clean_name("C:\\書\\投資.pdf"), "投資.pdf");
+    }
+
+    #[test]
+    fn splits_into_chapters_and_passages() {
+        let mut pages = vec![String::from("第一章 價值\n")];
+        for i in 0..12 {
+            pages[0].push_str(&format!("這是第{i}段，價值投資是用低於價值的價格買進股票的方法，要有安全邊際，也要有耐心等待市場先生報出好價格。\n\n"));
+        }
+        pages[0].push_str("第二章 成長\n成長股的營收年增率很高。\n");
+        let paras = text::paragraphs(&pages);
+        let (ch, ps) = split_book(&paras, true);
+        assert_eq!(ch.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), vec!["第一章 價值", "第二章 成長"]);
+        assert!(ps.len() >= 3, "{}", ps.len());
+        assert!(ps.iter().all(|p| units(&p.text) <= MAX_UNITS));
+        assert_eq!(ps.last().unwrap().ch, 1);
+        assert_eq!(ps[0].page, 1);
+    }
+
+    #[test]
+    fn rephrase_entities_must_match() {
+        assert_eq!(entities("2330 深紅嗎"), entities("台積電 2330 是深紅？"));
+        assert_ne!(entities("2330 深紅"), entities("2317 深紅"));
+        assert_ne!(entities("深紅"), entities("紅"));
+    }
+
+    /// 遞迴自我改進（第 8 節）：第一輪 AI 核心贏 BM25 → 第 1 代上線；第二輪挑戰者從第 1 代接著學，留下或換成第 2 代
+    #[test]
+    fn ai_core_improves_generation_by_generation() {
+        let dir = std::env::temp_dir().join(format!("fincial-core-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cat = Catalog::default();
+        for b in 0..3 {
+            let id = format!("b{b}");
+            let mut passages = Vec::new();
+            let mut definitions = Vec::new();
+            for i in 0..40 {
+                // 4 段和名詞解釋一樣長、問題的詞一樣多（BM25 怎麼調都分不出來），排在解釋前面；只有解釋那段說了它是什麼
+                let term = format!("名詞{b}{i:02}號");
+                let lead = ["提到", "談到", "說到", "看到"];
+                let tail = ["常見一種交易的說法", "常說一種操作的方式", "聽過一種買賣的看法", "看到一種配置的做法"];
+                for j in 0..4 {
+                    passages.push(Passage { ch: 0, page: 0, text: format!("{}{term}，{}。", lead[j], tail[j]) });
+                }
+                definitions.push(Definition { term: text::fold_str(&term), text: format!("所謂{term}，是指一種投資的方法"), passage: passages.len() });
+                passages.push(Passage { ch: 0, page: 0, text: format!("所謂{term}，是指一種投資的方法。") });
+            }
+            let book = Book { id: id.clone(), title: id.clone(), chapters: vec![Chapter { title: "一".into(), first: 0 }], passages, definitions, ..Default::default() };
+            write_json(&book_path(&dir, &id), &book, false).unwrap();
+            cat.books.push(BookMeta { id: id.clone(), name: format!("{id}.txt"), status: Status::Read, read_at: "2026-12-09 10:00".into(), ..Default::default() });
+        }
+        write_json(&dir.join(CATALOG_FILE), &cat, true).unwrap();
+        let r1 = round(&dir, None, "第一輪").unwrap();
+        let c1 = &r1.core[0];
+        assert!(c1.trained && !c1.warm && c1.adopted && c1.generation == 1 && c1.used == "挑戰者", "{c1:?}");
+        assert!(c1.b_nn - c1.b_base >= GATE_SWITCH, "{c1:?}");
+        let lib = library(&dir);
+        assert!(lib.net.is_some(), "第 1 代要被載入來找段落");
+        assert!(lib.retriever().name().contains("AI 核心"));
+        // 第二輪：有現任，挑戰者從第 1 代接著學；現任答錯的題目加重
+        let r2 = round(&dir, None, "第二輪").unwrap();
+        let c2 = &r2.core[0];
+        eprintln!("第一輪：{}\n第二輪：{}", r1.decisions.join("；"), r2.decisions.join("；"));
+        assert!(c2.warm && c2.parent == Some(1) && c2.b_champion.is_some(), "{c2:?}");
+        assert!(c2.hard < c1.hard, "第 1 代答錯的比 BM25 少：{} vs {}", c2.hard, c1.hard);
+        assert!(c2.generation >= 1 && (c2.used == "現任" || (c2.used == "挑戰者" && c2.generation == 2)), "{c2:?}");
+        assert_eq!(load_state(&dir).core_gen, c2.generation.max(1));
+        assert!(r2.before.b.recall() >= r1.before.b.recall(), "第二輪開始時已經在用 AI 核心");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_read_and_loop_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("fincial-lib-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(incoming_dir(&dir)).unwrap();
+        let tmp = incoming_dir(&dir).join("t1");
+        let mut body = String::from("第一章 價值投資\n");
+        for i in 0..40 {
+            body.push_str(&format!(
+                "第{i}節。所謂安全邊際，是指價格低於價值的部分。本益比（PER）低於15倍的股票，長期報酬比較好，可以買進。安全邊際越大越好。市場先生每天報價。\n\n"
+            ));
+        }
+        body.push_str("第二章 動能\n動能投資是買進過去漲得多的股票。跌破季線就要賣出。\n");
+        fs::write(&tmp, body.as_bytes()).unwrap();
+        // 檔名像密碼：不讀
+        let secret = incoming_dir(&dir).join("t0");
+        fs::write(&secret, b"x").unwrap();
+        assert!(add_upload(&dir, &secret, "ID_PW.txt").is_err());
+        assert!(!secret.exists());
+        let meta = add_upload(&dir, &tmp, "價值投資筆記.txt").unwrap();
+        assert_eq!(meta.status, Status::Queued);
+        // 同一個檔不讀兩次
+        let dup = incoming_dir(&dir).join("t2");
+        fs::write(&dup, body.as_bytes()).unwrap();
+        assert!(add_upload(&dir, &dup, "again.txt").unwrap_err().to_string().contains("已經在書庫"));
+        assert!(claim(&dir, &meta.id));
+        process_book(&dir, &meta.id).unwrap();
+        release(&dir, &meta.id);
+        let m = load_catalog(&dir).books.remove(0);
+        assert_eq!(m.status, Status::Read, "{m:?}");
+        assert_eq!(m.title, "價值投資筆記");
+        assert!(m.definitions > 0 && m.rules > 0, "{m:?}");
+        let r = round(&dir, None, "測試").unwrap();
+        assert!(r.questions > 0 && r.after.a.n + r.after.b.n == r.questions, "{r:?}");
+        let hits = search(&dir, "安全邊際是什麼", 3);
+        assert!(!hits.is_empty() && hits[0].text.contains("安全邊際"));
+        let lib = library(&dir);
+        assert!(!definitions_of(&lib, "安全邊際是什麼").is_empty());
+        let v = catalog_value(&dir);
+        assert_eq!(v["summary"]["read"], 1);
+        delete(&dir, &meta.id).unwrap();
+        assert!(load_catalog(&dir).books.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

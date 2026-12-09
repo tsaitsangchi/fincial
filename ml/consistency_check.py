@@ -93,7 +93,7 @@ def market(pt: dict, mk: dict) -> dict:
     """今日風險和今日重點、操作建議的大漲／大跌。2026-12-03 起今日風險的大跌也用大跌模型（使用者決定統一），
     只有大跌模型沒有資料時，今日風險才退回風險模型的數字（ui/app.js loadRisk）。
     大漲：今日風險也顯示今日重點的數字（照上線結果自動校正過的話是調整後的）；這裡比的是調整前的數字和風險模型的紀錄。"""
-    name = "大盤兩週內大漲／大跌的機會"
+    name = "大盤兩週後漲超過 3%、大跌預警的機會"
     d = pt.get("direction") or {}
     bu, bd = (d.get("big_up") or {}).get("p"), (d.get("big_down") or {}).get("p")
     bu_raw = (d.get("big_up") or {}).get("p_raw", bu)
@@ -102,11 +102,11 @@ def market(pt: dict, mk: dict) -> dict:
     if bu is not None and up_r is not None:
         if abs(bu_raw - up_r) > SAME:
             status = BAD
-            ex.append(f"大漲超過 3%：今日風險 {pc(up_r)}、今日重點與操作建議 {pc(bu)}（應該是同一個數字）")
+            ex.append(f"兩週後漲超過 3%：今日風險 {pc(up_r)}、今日重點與操作建議 {pc(bu)}（應該是同一個數字）")
         else:
-            ok.append(f"大漲超過 3% 都是 {pc(bu)}")
+            ok.append(f"兩週後漲超過 3% 都是 {pc(bu)}")
     if bd is not None:
-        ok.append(f"大跌超過 5% 都用大跌模型（有歷史驗證），{pc(bd)}")
+        ok.append(f"大跌預警（兩週後跌超過 5%）都用大跌模型（有歷史驗證），{pc(bd)}")
     else:
         status = max(status, NOTE, key=RANK.get)
         ex.append("大跌模型今天沒有資料：今日風險暫時顯示風險模型的數字（僅供參考），今日重點和操作建議不顯示")
@@ -151,7 +151,7 @@ def stock_beat(st: dict, pt: dict, w: dict) -> dict:
     if s.get("method") == "model":  # 股票期貨名單的機率也改用模型時
         for side, label, f in (("long", "操作建議（做多）", False), ("short", "操作建議（做空，跑輸的機會）", True)):
             pairs += [(label, it["stock_id"], it["p"], flip(beat.get(it["stock_id"]), f)) for it in s.get(side, [])]
-    for c in (w.get("directional") or {}).get("top", []):  # 2026-12-04 起方向型權證照虛線挑，沒有方向模型的機會
+    for c in (w.get("directional") or {}).get("top", []):  # 2026-12-04 起方向型權證不用方向模型（12-09 起照一個月的方向機率：chance），沒有 p_dir
         if c.get("p_dir") is not None:
             pairs.append((f"權證（{c['side']}）", c["stock_id"], c["p_dir"], flip(beat.get(c["stock_id"]), c["side"] != "看多")))
     both = [x for x in pairs if x[3] is not None]
@@ -266,52 +266,46 @@ def warrant_lights(st: dict, w: dict) -> dict:
     return result(name, OK, f"權證名單 {len(top)} 檔：看多的都是紅色系（深紅、紅、淺紅），看空的都是綠色系（淺綠、綠、深綠）。")
 
 
-def warrant_dashed(st: dict, cc: dict, w: dict) -> dict:
-    """方向型權證的挑法（使用者 2026-12-04 要求）：上漲趨勢的股票裡上漲虛線第 15 天漲最多、
-    下跌趨勢的股票裡下跌虛線第 15 天跌最多，各前 10 檔；沒有符合條件權證、或最好的一檔可行機率不到 50%（不建議）的跳過。
-    操作建議的做多、做空名單直接用這份（同一天使用者要求兩邊個股一致），所以頁面上兩邊一定相同。
-    這裡照比較圖的虛線和個股燈號另外排一次，應該完全相同。"""
+def warrant_direction(st: dict, w: dict) -> dict:
+    """方向型權證的挑法（使用者 2026-12-09 要求「改照方向機率」；docs/preregistration/chart_up_down.md 2026-12-09 補充）：
+    紅色系燈號的股票裡一個月後上漲的機會最高、綠色系燈號的股票裡下跌的機會最高，各前 10 檔；
+    同分照校正前的原始比例，再照代號；沒有符合條件權證的股票跳過。只用有歷史驗證的機會。
+    操作建議的做多、做空名單直接用這份（使用者 2026-12-04 要求兩邊個股一致），所以頁面上兩邊一定相同。
+    這裡照個股燈號的資料另外排一次，應該完全相同。"""
     name = "方向型權證和做多、做空名單的挑法"
     dd = w.get("directional") or {}
-    if dd.get("rule") != "虛線":
+    if dd.get("rule") != "方向機率":
         return result(name, NOTE, "權證資料還是舊的挑法（等今晚的每日更新），沒有檢查。")
-    if dd.get("chart_as_of") != cc.get("as_of"):
-        return result(name, BAD, f"權證用的虛線是 {dd.get('chart_as_of')} 的，線圖比對是 {cc.get('as_of')} 的。")
-    days = dd.get("dash_days") or 15
-    # 2026-12-08 起照燈號色系（future_lights.md）；之前的檔案照趨勢（state）
-    future = dd.get("light_kind") == "future"
-    side_of = {x["stock_id"]: (LIGHT_SIDE.get(x.get("light")) if future else x.get("state")) for x in all_stocks(st)}
+    if dd.get("light_as_of") != st.get("as_of"):
+        return result(name, BAD, f"權證用的燈號是 {dd.get('light_as_of')} 的，個股燈號是 {st.get('as_of')} 的。")
+    ups = {}
+    side_of = {}
+    for x in all_stocks(st):
+        p = x.get("prob") or {}
+        if p.get("up") is not None and p.get("up_label") == "有歷史驗證":
+            ups[x["stock_id"]] = (p["up"], p["up_raw"] if p.get("up_raw") is not None else p["up"])
+        side_of[x["stock_id"]] = LIGHT_SIDE.get(x.get("light"))
 
-    def agrees(sid: str, up: bool) -> bool:
-        v = side_of.get(sid)
-        return v is not None and (v > 0 if up else v < 0)
-
-    stocks = cc.get("stocks") or {}
-
-    def move(sid: str, up: bool) -> float | None:  # 和頁面的 ownChg 相同
-        c = stocks.get(sid) or {}
-        close = c.get("close") or []
-        o = next((x for x in c.get("own") or [] if x.get("up") is up), None)
-        f = (o or {}).get("fwd") or []
-        return f[days - 1] / close[-1] - 1 if close and close[-1] and len(f) >= days and f[days - 1] is not None else None
+    def chance(sid: str, up: bool, k: int = 0) -> float:
+        return ups[sid][k] if up else 1 - ups[sid][k]
 
     each = dd.get("each") or {}
-    # 12-07 以前的檔案有 min_feasibility：每檔那一邊最好的一檔（each 依可行機率排）不到這個就跳過；12-07 起權證貴不貴不影響名單（使用者要求）
-    floor = dd.get("min_feasibility") or 0.0
     bad = []
     for up, side, key in ((True, "看多", "calls"), (False, "看空", "puts")):
-        ok = [sid for sid, e in each.items() if e.get(key) and e[key][0]["feasibility"] >= floor and move(sid, up) is not None
-              and (not dd.get("light_rule") or agrees(sid, up))]
-        want = sorted(ok, key=lambda sid: ((-1 if up else 1) * move(sid, up), sid))[:10]
+        v = 1 if up else -1
+        ok = [sid for sid, e in each.items() if e.get(key) and sid in ups and side_of.get(sid) == v]
+        want = sorted(ok, key=lambda sid: (-round(chance(sid, up), 4), -chance(sid, up, 1), sid))[:10]
         got = [c["stock_id"] for c in dd.get("top") or [] if c["side"] == side]
         if got != want:
-            bad.append(f"{side}：權證名單 {'、'.join(got) or '沒有'}；照虛線和燈號應該是 {'、'.join(want) or '沒有'}")
+            bad.append(f"{side}：權證名單 {'、'.join(got) or '沒有'}；照方向機率和燈號應該是 {'、'.join(want) or '沒有'}")
+        for c in dd.get("top") or []:  # 名單上寫的機會就是個股燈號的機會
+            if c["side"] == side and c["stock_id"] in ups and abs(c.get("chance", -1) - chance(c["stock_id"], up)) > SAME:
+                bad.append(f"{c['stock_id']} {c.get('stock_name', '')}：權證寫 {pc(c.get('chance'))}、個股燈號換算 {pc(chance(c['stock_id'], up))}")
     if bad:
-        return result(name, BAD, "方向型權證的股票和照虛線、燈號重排的不同。", bad)
+        return result(name, BAD, "方向型權證的股票或機會和照方向機率、燈號重排的不同。", bad)
     n = len(dd.get("top") or [])
-    skip = "沒有符合條件權證、或不建議的股票跳過" if floor else "沒有符合條件權證的股票跳過，權證貴不貴不影響"
-    return result(name, OK, f"方向型權證 {n} 檔和照虛線第 {days} 天、燈號重排的完全相同（{skip}；"
-                            "操作建議的做多、做空直接用這份名單）。")
+    return result(name, OK, f"方向型權證 {n} 檔和照一個月的方向機率、燈號重排的完全相同（沒有符合條件權證的股票跳過，"
+                            "權證貴不貴不影響；操作建議的做多、做空直接用這份名單）。")
 
 
 def warrant_coverage(st: dict, w: dict) -> dict:
@@ -630,7 +624,7 @@ def main() -> None:
         ext = dict(con.execute("SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'p_extreme_20' AND date = ? "
                                "ORDER BY model_version", (risk_date["stock"],)).fetchall())
         checks = [dates(st, cc, pt, w, risk_date, tpj, n5), market(pt, mk), stock_up(st, pt), stock_beat(st, pt, w), stock_extreme(st, ext),
-                  ledger(con, st, cc, pt, n5), calibration(con, st), warrant_lights(st, w), warrant_dashed(st, cc, w), warrant_coverage(st, w), future_lights(st, tpj, n5), light_history(con, st), turn_curve(st),
+                  ledger(con, st, cc, pt, n5), calibration(con, st), warrant_lights(st, w), warrant_direction(st, w), warrant_coverage(st, w), future_lights(st, tpj, n5), light_history(con, st), turn_curve(st),
                   linked(st, cc, pt, tpj), ranges(st, cc, pt, w)]
     finally:
         con.close()

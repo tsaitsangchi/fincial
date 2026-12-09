@@ -820,7 +820,9 @@ dependencies = [
  "chrono",
  "fincial-core",
  "fincial-features",
+ "fincial-nn",
  "fincial-storage",
+ "flate2",
  "serde",
  "serde_json",
 ]
@@ -857,6 +859,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "fincial-nn"
+version = "0.1.0"
 
 [[package]]
 name = "fincial-storage"

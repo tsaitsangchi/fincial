@@ -1,0 +1,7 @@
+[package]
+name = "fincial-nn"
+version.workspace = true
+edition.workspace = true
+description = "小神經網路：純 Rust，只用標準函式庫，沒有任何外部套件"
+
+[dependencies]

@@ -2,6 +2,7 @@
 //!
 //! 計算全部在 `fincial_app`（與 CLI 相同）；這裡只負責找到資料庫、把結果交給畫面。
 //! 檢視報告**不寫入**紙上交易紀錄（那由 `fincial daily` 負責）。
+//! 書庫（上傳的書、讀書和自我改進的閉環，docs/LIBRARY.md）和大腦的回饋會寫在資料庫旁的資料目錄。
 //!
 //! 資料庫位置（依序）：環境變數 `FINCIAL_DB`；從目前目錄與執行檔目錄往上找 `data/fincial.db`；
 //! App 的資料目錄（手機上只有這個位置可用）下的 `fincial.db`。
@@ -126,7 +127,113 @@ async fn brain(q: String, ctx: Option<fincial_app::BrainCtx>) -> Result<fincial_
         {
             eprintln!("無法記下大腦不會回答的問題：{e}");
         }
+        // 每題都記一行（閉環用來學「換個說法」）
+        if !q.trim().is_empty() {
+            let refs: Vec<(String, u32)> = reply.refs.iter().map(|r| (r.book.clone(), r.passage)).collect();
+            fincial_app::library::log_ask(dir, &q, &reply.kind, reply.kind != "unknown", &refs);
+        }
         Ok(reply)
+    })
+    .await
+}
+
+/// 資料目錄（資料庫旁）；第一次用到書庫時啟動背景讀書的工作
+fn data_dir() -> Result<PathBuf, String> {
+    let db = find_db()?;
+    let dir = db.parent().unwrap_or(Path::new(".")).to_path_buf();
+    fincial_app::library::start_worker(dir.clone());
+    Ok(dir)
+}
+
+/// 書庫：目錄、閉環的紀錄、AI 核心、規則檢驗
+#[tauri::command]
+async fn library() -> Result<serde_json::Value, String> {
+    blocking(|| Ok(fincial_app::library::catalog_value(&data_dir()?))).await
+}
+
+/// 書庫裡一本書：章節、重點詞、名詞解釋、規則句
+#[tauri::command]
+async fn library_book(id: String) -> Result<serde_json::Value, String> {
+    blocking(move || fincial_app::library::book_value(&data_dir()?, id.trim()).map_err(|e| format!("{e:#}"))).await
+}
+
+/// 在書庫的書裡找
+#[tauri::command]
+async fn library_search(q: String) -> Result<serde_json::Value, String> {
+    blocking(move || Ok(fincial_app::library::search_value(&data_dir()?, q.trim()))).await
+}
+
+/// 從書庫拿掉（檔案移到 data/library/.trash/）
+#[tauri::command]
+async fn library_delete(id: String) -> Result<serde_json::Value, String> {
+    blocking(move || {
+        let m = fincial_app::library::delete(&data_dir()?, id.trim()).map_err(|e| format!("{e:#}"))?;
+        serde_json::to_value(m).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// 重讀一本
+#[tauri::command]
+async fn library_requeue(id: String) -> Result<serde_json::Value, String> {
+    blocking(move || {
+        fincial_app::library::requeue(&data_dir()?, id.trim()).map_err(|e| format!("{e:#}"))?;
+        Ok(serde_json::json!({"ok": true}))
+    })
+    .await
+}
+
+/// 上傳一個檔到書庫：畫面直接送檔案的位元組（不轉成 JSON），檔名放在 `x-name` 標頭（百分比編碼）
+#[tauri::command]
+fn library_upload(request: tauri::ipc::Request<'_>) -> Result<serde_json::Value, String> {
+    use fincial_app::library as lib;
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("要送檔案的內容".into());
+    };
+    let name = request.headers().get("x-name").and_then(|v| v.to_str().ok()).map(percent_decode).unwrap_or_default();
+    if name.trim().is_empty() {
+        return Err("缺少檔名".into());
+    }
+    if lib::looks_secret(&name) {
+        return Err(format!("「{}」的檔名看起來像帳號密碼或金鑰，為了安全不讀", lib::clean_name(&name)));
+    }
+    if bytes.len() as u64 > lib::MAX_BYTES {
+        return Err(format!("檔案超過 {} MB", lib::MAX_BYTES / 1024 / 1024));
+    }
+    let dir = data_dir()?;
+    let incoming = lib::incoming_dir(&dir);
+    std::fs::create_dir_all(&incoming).map_err(|e| e.to_string())?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let tmp = incoming.join(format!("app-{}-{nanos}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("無法寫入：{e}"))?;
+    let meta = lib::add_upload(&dir, &tmp, &name).map_err(|e| format!("{e:#}"))?;
+    serde_json::to_value(meta).map_err(|e| e.to_string())
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(h) = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(h);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 大腦回答下面的「有幫助／不是我要的」：記下來，今晚的閉環拿來調整（讓答對率變差就不採用）
+#[tauri::command]
+async fn brain_feedback(q: String, vote: i64, kind: Option<String>, headline: Option<String>, refs: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    blocking(move || {
+        let v = serde_json::json!({"q": q, "vote": vote, "kind": kind, "headline": headline, "refs": refs});
+        fincial_app::library::record_feedback(&data_dir()?, &v).map_err(|e| format!("{e:#}"))
     })
     .await
 }
@@ -210,9 +317,11 @@ pub fn run() {
             if let Ok(dir) = app.path().app_data_dir() {
                 let _ = APP_DATA_DB.set(dir.join("fincial.db"));
             }
+            // 書庫的背景工作：讀上傳的書、讀完一本做一輪自我測驗（找不到資料庫就等第一次用到書庫再啟動）
+            let _ = data_dir();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, next5, brain, ui_log])
+        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, next5, brain, ui_log, library, library_book, library_search, library_delete, library_requeue, library_upload, brain_feedback])
         .run(tauri::generate_context!())
         .expect("無法啟動 fincial");
 }

@@ -13,15 +13,9 @@
   --bad: #b3261e;
   --bad-soft: #fbe5e3;
   --bar: #4f97a3;
-  /* 線圖的漲跌：台股習慣，上漲紅色、下跌綠色，實線、虛線都一樣（使用者 2026-12-03 要求）；深色模式跟著 --bad、--ok 變 */
+  /* 漲跌的顏色：台股習慣，上漲紅色、下跌綠色（使用者 2026-12-03 要求）；深色模式跟著 --bad、--ok 變 */
   --rise: var(--bad);
   --fall: var(--ok);
-  /* 燈號的顏色（2026-12-07 起和虛線同色：紅色系＝上漲、綠色系＝下跌，深＝力量強、淺＝轉弱）；
-     代號照舊：g＝原綠燈（深紅）、y＝原黃燈（淺紅）、r＝原紅燈（深綠）、b＝原藍燈（淺綠） */
-  --light-g: #a32d2d;
-  --light-y: #f09595;
-  --light-r: #1d7a46;
-  --light-b: #97c459;
   /* 燈號（2026-12-08 起只說未來的機會，七種；docs/preregistration/future_lights.md）：紅色系＝往上的機會比平常高、
      綠色系＝往下的機會比平常高、灰＝差不多；深淺＝差多少。代號 1 深紅、2 紅、3 淺紅、4 灰、5 淺綠、6 綠、7 深綠 */
   --lv-1: #8f1f1f;
@@ -50,10 +44,6 @@
     --bad: #ff8a80;
     --bad-soft: #3d1c1a;
     --bar: #4f97a3;
-    --light-g: #e5544b;
-    --light-y: #f4b4ae;
-    --light-r: #2b9459;
-    --light-b: #a8d98a;
     --lv-1: #e0483f;
     --lv-2: #f07f77;
     --lv-3: #f8c1bc;
@@ -206,7 +196,7 @@ td.warn { color: var(--warn); }
 .health table.cs td:nth-child(2) { white-space: nowrap; }
 .cs-examples { margin: 4px 0 0; padding-left: 18px; }
 
-/* 線圖比對與模擬走勢（個股燈號分頁） */
+/* 接下來 30 個交易日的機會與範圍（個股燈號分頁）：只畫現在的位置和接下來的範圍、機會（2026-12-09 起不畫過去的例子） */
 .cc select {
   font: inherit; color: var(--text); background: var(--bg);
   border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; max-width: 100%;
@@ -219,11 +209,7 @@ td.warn { color: var(--warn); }
 .cc .mark { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
 .cc .band80 { fill: var(--muted); fill-opacity: .14; }
 .cc .band50 { fill: var(--muted); fill-opacity: .24; }
-.cc .match { fill: none; stroke: var(--muted); stroke-width: 1; stroke-opacity: .55; }
 .cc .now { fill: none; stroke: var(--text); stroke-width: 2.4; stroke-linejoin: round; }
-.cc .up, .cc .down { fill: none; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
-.cc .up { stroke: var(--rise); }
-.cc .down { stroke: var(--fall); }
 .cc .confirm { stroke: var(--warn); stroke-width: 1.2; stroke-dasharray: 6 4; }
 .cc .confirm-label { fill: var(--warn); font-size: 11px; }
 .cc .branch-label { font-size: 11.5px; font-weight: 600; }
@@ -232,43 +218,19 @@ td.warn { color: var(--warn); }
 .cc .confirm-label, .cc .scen-label, .cc .branch-label { paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
 .cc .scen-label { fill: var(--text); font-size: 12px; font-weight: 600; }
 .cc .leader { stroke: var(--muted); stroke-width: 1; }
-.cc .own-line { fill: none; stroke-width: 2; stroke-dasharray: 8 4; stroke-linejoin: round; }
-.cc .own-up .own-line { stroke: var(--rise); }
-.cc .own-down .own-line { stroke: var(--fall); }
-/* 2026-12-07 起虛線照燈號上色（使用者要求）：股價照這條線走的話，紅＝上漲趨勢、綠＝下跌趨勢；今天以前是例子自己的過去，灰色。
-   燈號跟著大盤的 ETF 沒有每天的燈號，照上面兩行整條紅或綠 */
-.cc g .own-line.t-U { stroke: var(--rise); }
-.cc g .own-line.t-D { stroke: var(--fall); }
-.cc g .own-line.own-past { stroke: var(--muted); stroke-width: 1.5; }
-/* 轉折燈（照虛線走、燈號換邊的那天）：外面一圈底色，壓在線上也看得清楚；比較圖的未來那一段是 --bg 底 */
-.turn-mark .turn-ring { fill: var(--surface); }
-.cc .turn-mark .turn-ring { fill: var(--bg); }
-.cc .flip-label { fill: var(--text); font-size: 11.5px; font-weight: 600; paint-order: stroke; stroke: var(--bg); stroke-width: 3px; stroke-linejoin: round; }
-.cc .hit { fill: none; stroke: transparent; stroke-width: 12; pointer-events: stroke; }
-.cc .scen-label.own-label { font-size: 11.5px; font-weight: 400; }
 .cc-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12.5px; color: var(--muted); margin: 0 0 10px; }
 .cc-legend .sw { display: inline-block; width: 18px; height: 0; vertical-align: middle; margin-right: 6px; border-top: 3px solid; }
 .cc-legend .sw.now { border-color: var(--text); }
-.cc-legend .sw.match { border-top-width: 1px; border-color: var(--muted); }
 .cc-legend .sw.band { height: 10px; border: none; background: var(--muted); opacity: .35; }
-.cc-legend .sw.up { border-color: var(--rise); }
-.cc-legend .sw.down { border-color: var(--fall); }
 .cc-legend .sw.confirm { border-top: 2px dashed var(--warn); }
-.cc-legend .sw.own-up { border-top: 2px dashed var(--rise); }
-.cc-legend .sw.own-down { border-top: 2px dashed var(--fall); }
-.cc-legend .sw.own-past { border-top: 2px dashed var(--muted); }
-/* 燈號歷程（已經發生的事）：每格一個交易日，上漲趨勢畫在上半、下跌趨勢畫在下半，重算的日子淡色 */
+/* 燈號歷程（已經發生的事，使用者 2026-12-04 要求保留）：每格一個交易日，紅色系畫在上半、綠色系畫在下半、灰在中間，重算的日子淡色 */
 svg.lh-strip, .cc svg.lh-strip { display: block; width: 100%; min-width: 0; max-width: 300px; height: auto; margin: 0; }
 svg.lh-strip.big, .cc svg.lh-strip.big { max-width: 480px; margin: 4px 0 2px; }
 .lh-strip .lh-mid { stroke: var(--border); stroke-width: 1; }
 .lh-strip .lh-div { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 2; }
 .lh-strip .lh-hit { fill: transparent; }
 .lh-strip g:hover .lh-hit { fill: var(--border); }
-.lh-c.lh-G { fill: var(--light-g); }
-.lh-c.lh-Y { fill: var(--light-y); }
-.lh-c.lh-R { fill: var(--light-r); }
-.lh-c.lh-B { fill: var(--light-b); }
-.lh-c.lh-N, .lh-c.lv-N { fill: var(--border); }
+.lh-c.lv-N { fill: var(--border); }
 .lh-c.lv-1 { fill: var(--lv-1); }
 .lh-c.lv-2 { fill: var(--lv-2); }
 .lh-c.lv-3 { fill: var(--lv-3); }
@@ -302,22 +264,13 @@ svg.lh-sw, .cc svg.lh-sw { display: block; width: 10px; height: 20px; min-width:
 }
 .lh-block { margin: 4px 0 14px; }
 .lh-card > summary { cursor: pointer; font-size: 15px; font-weight: 600; }
-/* 過去的實際燈號與當時的預測、接下來 30 天（虛線的例子、換邊的機會）：左邊名稱、右邊色塊，每列同樣寬，日子對齊 */
+/* 過去的實際燈號與當時的預測、接下來 30 天換邊的機會：左邊名稱、右邊色塊，每列同樣寬，日子對齊 */
 .lh-rows { display: grid; grid-template-columns: max-content minmax(0, 480px); gap: 3px 10px; align-items: center; margin: 2px 0 6px; }
 .lh-rows svg.lh-strip.big, .cc .lh-rows svg.lh-strip.big { max-width: none; margin: 0; }
 .lh-lab { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); white-space: nowrap; }
-.lh-lab .sw { display: inline-block; width: 16px; height: 0; border-top: 2px dashed; }
-.lh-lab .sw.own-up { border-color: var(--rise); }
-.lh-lab .sw.own-down { border-color: var(--fall); }
-.lh-lab .sw.own-any { border-color: var(--muted); }
 .lh-sub { font-weight: 600; margin: 10px 0 2px; }
 .lh-p { fill: var(--accent); }
 .lh-chk { fill: none; stroke: var(--text); stroke-width: 1; stroke-opacity: .5; }
-.lh-ex { fill-opacity: .5; stroke-width: 1; stroke-dasharray: 2 1.5; }
-.lh-ex.lh-G { fill: var(--light-g); stroke: var(--light-g); }
-.lh-ex.lh-R { fill: var(--light-r); stroke: var(--light-r); }
-.lh-ex.lv-2 { fill: var(--rise); stroke: var(--rise); }
-.lh-ex.lv-6 { fill: var(--fall); stroke: var(--fall); }
 svg.lh-grad, .cc svg.lh-grad { display: block; width: 50px; height: 20px; min-width: 0; margin: 0; flex: none; }
 @media (max-width: 560px) {
   .lh-rows { grid-template-columns: minmax(0, 1fr); gap: 1px; }
@@ -330,20 +283,8 @@ svg.lh-grad, .cc svg.lh-grad { display: block; width: 50px; height: 20px; min-wi
 .wlist > summary, .wlist details > summary { cursor: pointer; padding: 6px 0; }
 .wlist details { margin: 2px 0 2px 14px; }
 .wlist input[type="search"] { margin: 4px 0 8px; }
-/* 虛線走勢（操作建議的做多、看好、做空、不看好；只是例子）：和線圖比對的兩條虛線相同，上面是上漲虛線、下面是下跌虛線，照燈號上色 */
+/* 操作建議的做多、做空兩張表上下放 */
 .grid2.one-col { grid-template-columns: minmax(0, 1fr); }
-td.spark-cell { white-space: nowrap; padding-top: 3px; padding-bottom: 3px; }
-svg.spark { display: inline-block; vertical-align: middle; overflow: visible; }
-.spark .spark-base { stroke: var(--border); stroke-width: 1; }
-.spark .spark-line { fill: none; stroke-width: 1.8; stroke-dasharray: 4 2.5; stroke-linejoin: round; }
-.spark .spark-line.own-up { stroke: var(--rise); }
-.spark .spark-line.own-down { stroke: var(--fall); }
-.spark .spark-line.t-U { stroke: var(--rise); }
-.spark .spark-line.t-D { stroke: var(--fall); }
-.spark .spark-dot { fill: var(--text); }
-.spark-val { display: inline-flex; flex-direction: column; vertical-align: middle; margin-left: 6px; min-width: 52px;
-  font-size: 11.5px; line-height: 1.3; color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
-.spark .spark-mark { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 1 2; }
 /* 分批畫卡片用的外框：不影響排版 */
 .contents { display: contents; }
 /* 畫面外的卡片先不排版、不繪製，捲到附近才處理（切換分頁、長清單比較快；不支援的瀏覽器照常顯示） */
@@ -389,3 +330,41 @@ svg.spark { display: inline-block; vertical-align: middle; overflow: visible; }
   .chat-sec dd { margin-bottom: 6px; }
   .chat-me { max-width: 92%; }
 }
+
+/* 書庫（crates/app/src/library）：上傳、書、閉環、在書裡找、規則檢驗 */
+.lib-drop {
+  display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; justify-content: center;
+  padding: 22px 16px; border: 2px dashed var(--border); border-radius: var(--radius); cursor: pointer; text-align: center; color: var(--accent);
+}
+.lib-drop:hover, .lib-drop.over { border-color: var(--accent); background: var(--accent-soft); }
+.lib-limits { flex-basis: 100%; }
+.lib-up { display: grid; grid-template-columns: minmax(0, 1fr) 110px; gap: 2px 10px; align-items: center; margin-top: 10px; font-size: 14px; }
+.lib-up > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-up > .small { grid-column: 1 / -1; }
+.lib-up progress { width: 100%; accent-color: var(--accent); }
+.lib-book { border-top: 1px solid var(--border); padding: 10px 0; }
+.lib-book:first-child { border-top: 0; padding-top: 0; }
+.lib-book .row-between { margin-bottom: 2px; flex-wrap: nowrap; align-items: flex-start; }
+.lib-book p { margin: 2px 0; }
+.lib-st { font-size: 12px; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
+.lib-st.ok { background: var(--ok-soft); color: var(--ok); }
+.lib-st.wait { background: var(--accent-soft); color: var(--accent); }
+.lib-st.ref { background: var(--warn-soft); color: var(--warn); }
+.lib-st.bad { background: var(--bad-soft); color: var(--bad); }
+.lib-bad { color: var(--bad); }
+.lib-actions { display: flex; flex-wrap: wrap; gap: 0 16px; }
+.lib-detail { margin-top: 6px; overflow-wrap: anywhere; }
+.lib-detail h3, .lib-loop h3 { font-size: 13px; margin: 12px 0 4px; color: var(--muted); font-weight: 600; }
+.lib-detail p, .lib-hit p, .lib-loop p { margin: 3px 0; font-size: 14px; }
+.lib-terms { display: flex; flex-wrap: wrap; gap: 4px; }
+.lib-terms span { font-size: 12.5px; padding: 1px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
+.lib-hit { border-top: 1px solid var(--border); padding: 8px 0; overflow-wrap: anywhere; }
+.lib-hit:first-child { border-top: 0; }
+#lib-hits { margin-top: 8px; }
+.lib-loop .metrics { margin-bottom: 4px; }
+.lib-loop table, .lib-rules table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.lib-rule { border-top: 1px solid var(--border); padding: 8px 0; overflow-wrap: anywhere; }
+.lib-rule:first-child { border-top: 0; }
+.lib-rule p { margin: 3px 0; font-size: 14px; }
+.chat-fb { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; align-items: center; }
+.table-wrap { overflow-x: auto; }

@@ -251,9 +251,12 @@ def warrant_items(con) -> list[dict]:
     import warrants as wr
     out = []
     d = wr.dir_paper_summary(con)
-    # 方向型 2026-12-04 起照虛線挑、放 15 天；之前照方向模型挑、放 20 天的另外列（照舊結算，不混在一起）
-    for name, s in (("權證組合（跨式）", wr.paper_summary(con)), ("方向型權證（照虛線挑、放 15 天）", {k: v for k, v in d.items() if k != "old"}),
-                    ("方向型權證（12-03 以前照方向模型挑、放 20 天）", d.get("old") or {})):
+    # 方向型 2026-12-09 起照方向機率挑、放 15 天；之前的挑法（12-04 到 12-08 照虛線挑、放 15 天，12-03 以前照方向模型挑、放 20 天）
+    # 各自另外列（照舊結算，不混在一起）
+    when = {"照虛線挑": "12-04 到 12-08 ", "照方向模型挑": "12-03 以前"}
+    olds = [(f"方向型權證（{when.get(o['rule'], '')}{o['rule']}、放 {o.get('hold_days', '—')} 天）", o) for o in d.get("olds") or []]
+    for name, s in (("權證組合（跨式）", wr.paper_summary(con)), ("方向型權證（照方向機率挑、放 15 天）", {k: v for k, v in d.items() if k != "olds"}),
+                    *olds):
         if not s:
             continue
         item = {"name": name, "settled": s.get("settled", 0), "holding": s.get("holding", 0), "pending": s.get("pending", 0),

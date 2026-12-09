@@ -287,6 +287,22 @@ pub struct PredictionRow {
     pub p_raw: Option<f64>,
 }
 
+/// 個股面板的幾個欄位（[`SqliteStorage::panel_frame`]）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PanelFrame {
+    pub cols: Vec<String>,
+    /// 依日期、代號排序
+    pub rows: Vec<PanelRow>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelRow {
+    pub date: NaiveDate,
+    pub stock_id: String,
+    /// 和 `cols` 同順序；空值是 NaN
+    pub values: Vec<f64>,
+}
+
 /// 和 `ml/prediction_ledger.py` 的 SCHEMA 相同。
 const PREDICTION_LOG: &str = "CREATE TABLE IF NOT EXISTS prediction_log (
     date     TEXT    NOT NULL,
@@ -461,6 +477,42 @@ impl SqliteStorage {
             })
             .map_err(backend)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(backend)
+    }
+
+    /// 個股面板（`stock_panel`，由 ml/stock_panel.py 建立；每天、只用當時看得到的資料）`from` 以後的幾個欄位，
+    /// 依日期、代號排序；空值是 NaN。欄位名稱要是表格裡有的（防止拼出任意 SQL），沒有的回傳錯誤；沒有表格時回傳空的。
+    /// 書庫的規則檢驗用（docs/preregistration/reading_loop.md）。只讀。
+    pub fn panel_frame(&self, cols: &[&str], from: NaiveDate) -> Result<PanelFrame> {
+        let have = self.columns("stock_panel")?;
+        if have.is_empty() {
+            return Ok(PanelFrame { cols: cols.iter().map(|c| c.to_string()).collect(), rows: Vec::new() });
+        }
+        if let Some(bad) = cols.iter().find(|c| !have.iter().any(|h| h == *c)) {
+            return Err(StorageError::Decode(format!("stock_panel 沒有欄位 {bad}")));
+        }
+        let list: Vec<String> = cols.iter().map(|c| format!("\"{c}\"")).collect();
+        let sql = format!("SELECT date, stock_id, {} FROM stock_panel WHERE date >= ?1 ORDER BY date, stock_id", list.join(", "));
+        let mut stmt = self.conn.prepare(&sql).map_err(backend)?;
+        let n = cols.len();
+        let rows = stmt
+            .query_map(params![from.to_string()], |r| {
+                let date: String = r.get(0)?;
+                let id: String = r.get(1)?;
+                let mut values = Vec::with_capacity(n);
+                for i in 0..n {
+                    values.push(r.get::<_, Option<f64>>(i + 2)?.unwrap_or(f64::NAN));
+                }
+                Ok((date, id, values))
+            })
+            .map_err(backend)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (date, stock_id, values) = row.map_err(backend)?;
+            let date = NaiveDate::parse_from_str(&date[..10.min(date.len())], "%Y-%m-%d")
+                .map_err(|e| StorageError::Decode(format!("stock_panel 的日期 {date}：{e}")))?;
+            out.push(PanelRow { date, stock_id, values });
+        }
+        Ok(PanelFrame { cols: cols.iter().map(|c| c.to_string()).collect(), rows: out })
     }
 
     /// 建立預測對帳表；舊的表（2026-12-04 以前）補上 p_raw 欄。

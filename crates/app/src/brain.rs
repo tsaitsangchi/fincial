@@ -11,7 +11,7 @@
 //!   問題的數字每次直接讀頁面用的檔案，所以和頁面一致。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -49,6 +49,9 @@ const LIGHTS: &[&str] = &["深紅", "紅", "淺紅", "灰", "淺綠", "綠", "�
 /// 和平常差多少（和頁面的 LIGHT_DEGREE 相同）
 const LIGHT_DEGREE: &[(&str, &str)] = &[("深紅", "高很多"), ("紅", "高不少"), ("淺紅", "高一些"), ("淺綠", "高一些"), ("綠", "高不少"), ("深綠", "高很多")];
 const CHANCE_NOTE: &str = "這是機會，不是買賣建議";
+/// 問到虛線時先說一聲（2026-12-09 起不用，使用者要求「不要再有未來資訊裡面包含過去資訊」）
+const DASH_GONE: &str = "虛線（這檔自己過去最像的一段）是過去真的發生過的走勢，不是預測，檢驗過也猜不出之後的漲跌；\
+                         2026-12-09 起頁面不畫，排行和名單也不用（你要求未來的資訊不放過去的資訊）。下面照接下來的機會排。";
 /// 問題裡聽得懂的燈號說法；「紅燈」「紅、綠燈」「灰燈」另外看「燈」字前面的字（[`light_words`]）。
 /// 不收「灰色」（「灰色範圍」是比較圖的風險範圍）
 const LIGHT_WORDS: &[(&str, &str)] = &[("深紅", "深紅"), ("淺紅", "淺紅"), ("淡紅", "淺紅"), ("深綠", "深綠"), ("淺綠", "淺綠"), ("淡綠", "淺綠"), ("灰的", "灰")];
@@ -76,6 +79,39 @@ pub struct Knowledge {
     /// 最近還不會回答的問題（新的在前、不重複）：用來加新的問法
     #[serde(default)]
     pub unknown: Vec<String>,
+    /// 開發時讀的書（docs/BOOKS.md；只有自己的整理，沒有原文）
+    #[serde(default)]
+    pub books: Books,
+    /// 風險模型預估的大盤漲跌幅度（一年；和「今日風險」分頁相同，有歷史驗證）：大盤的回答說「接下來一個月正常的漲跌幅度」用
+    /// （2026-12-09 起不再照最近三個月算，使用者要求未來的資訊不放過去的資訊）
+    #[serde(default)]
+    pub market_vol: Option<MarketVol>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MarketVol {
+    /// 加權指數的資料日期
+    pub date: String,
+    /// 預估的一年漲跌幅度（年化波動）
+    pub pred_vol: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Books {
+    /// 讀書的日子（筆記標題括號裡的日期）
+    pub date: Option<String>,
+    /// 「一句話」
+    pub summary: Vec<String>,
+    /// 「怎麼讀的」第一點：讀了多少
+    pub scope: String,
+    /// 每本（或每組）書在這個系統的結果
+    pub items: Vec<BookItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BookItem {
+    pub title: String,
+    pub results: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -211,7 +247,15 @@ pub fn learn(store: &SqliteStorage, dir: &Path, docs: Option<&Path>) -> Result<K
         k.experiments = parse_experiments(&text);
     }
 
-    // 7. 還不會回答的問題（網頁版、桌面版記下的）
+    // 6b. 風險模型預估的大盤漲跌幅度（沒有模型或資料時略過）
+    k.market_vol = crate::risk::latest_risk(store).ok().map(|r| MarketVol { date: r.market_date.to_string(), pred_vol: r.market.pred_vol });
+
+    // 7. 讀書筆記
+    if let Some(text) = docs.and_then(|d| std::fs::read_to_string(d.join("BOOKS.md")).ok()) {
+        k.books = parse_books(&text);
+    }
+
+    // 8. 還不會回答的問題（網頁版、桌面版記下的）
     k.unknown = recent_unknown(dir, 10);
 
     k.report = report(&k);
@@ -421,6 +465,83 @@ pub fn parse_experiments(md: &str) -> Vec<Experiment> {
     out
 }
 
+/// 讀 docs/BOOKS.md：標題的日期、「一句話」、「怎麼讀的」第一點、「每本書」各段的「結果」。
+/// 子項目接在上一點後面；「（見…）」這類指向筆記其他段落的話拿掉。
+pub fn parse_books(md: &str) -> Books {
+    let mut b = Books::default();
+    let mut part = "";
+    let (mut scope_done, mut in_results) = (false, false);
+    for line in md.lines().map(str::trim_end) {
+        let t = line.trim_start();
+        if let Some(h) = line.strip_prefix("# ") {
+            b.date = h.rsplit_once('（').and_then(|(_, r)| r.strip_suffix('）')).filter(|s| looks_like_date(s)).map(String::from);
+            continue;
+        }
+        if line.starts_with("## ") {
+            part = if line.contains("怎麼讀") {
+                "scope"
+            } else if line.contains("每本書") {
+                "items"
+            } else {
+                ""
+            };
+            in_results = false;
+            continue;
+        }
+        if line == "**一句話**" {
+            part = "summary";
+            continue;
+        }
+        let top = line.strip_prefix("- ").map(|x| drop_see(&clean(x)));
+        let sub = (top.is_none() && line.starts_with(' ')).then(|| t.strip_prefix("- ").unwrap_or(t)).map(|x| drop_see(&clean(x)));
+        match part {
+            "summary" => match (top, sub) {
+                (Some(x), _) => b.summary.push(x),
+                (None, Some(x)) => b.summary.last_mut().into_iter().for_each(|s| s.push_str(&x)),
+                _ => {}
+            },
+            "scope" if !scope_done => match (top, sub) {
+                (Some(x), _) if b.scope.is_empty() => b.scope = x,
+                (Some(_), _) => scope_done = true,
+                (None, Some(x)) if !b.scope.is_empty() => b.scope.push_str(&x),
+                _ => {}
+            },
+            "items" => {
+                if t.starts_with("**《") {
+                    b.items.push(BookItem { title: clean(t.trim_matches('*')), results: Vec::new() });
+                    in_results = false;
+                } else if t.starts_with('#') {
+                    in_results = false;
+                } else if let Some(x) = top {
+                    in_results = x.starts_with("結果");
+                    let first = x.split_once('：').map(|(_, rest)| rest.to_string()).filter(|r| in_results && !r.is_empty());
+                    b.items.last_mut().zip(first).into_iter().for_each(|(it, r)| it.results.push(r));
+                } else if let Some(x) = sub.filter(|_| in_results && t.starts_with("- ")) {
+                    b.items.last_mut().into_iter().for_each(|it| it.results.push(x.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    b
+}
+
+/// 拿掉「（見「書的規則檢驗」）」「（今天的檢驗，見下面）」這類指向筆記其他段落的括號。
+fn drop_see(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('（') {
+        let Some(end) = rest[i..].find('）').map(|j| i + j + '）'.len_utf8()) else { break };
+        out.push_str(&rest[..i]);
+        if !rest[i..end].contains('見') {
+            out.push_str(&rest[i..end]);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn verdict(result: &str) -> &'static str {
     if result.contains('❌') {
         "沒通過"
@@ -502,6 +623,16 @@ pub struct BrainReply {
     /// 這個回答用上的條件（[`SLOT_LIGHT`] 等），用來算 `missed`
     #[serde(skip)]
     used: Vec<&'static str>,
+    /// 書庫回答用到的段落（網頁版、桌面版的「有幫助／不是我要的」回饋用）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<BookRef>,
+}
+
+/// 書庫裡的一段：哪本書（書庫代號）的第幾段
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BookRef {
+    pub book: String,
+    pub passage: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -531,6 +662,7 @@ impl BrainReply {
             note: None,
             missed: Vec::new(),
             used: Vec::new(),
+            refs: Vec::new(),
         }
     }
     /// 記下這個回答用上了哪種條件（`yes` 是 false 時不記）
@@ -586,6 +718,8 @@ pub struct Brain {
     /// (名稱, 代號, 是否在頁面上)，長的名稱在前
     names: Vec<(String, String, bool)>,
     ids: HashSet<String>,
+    /// 資料目錄（書庫、閉環學到的換個說法）；測試用的大腦沒有
+    dir: Option<PathBuf>,
 }
 
 impl Brain {
@@ -593,7 +727,7 @@ impl Brain {
     pub fn load(dir: &Path) -> Self {
         let read = |f: &str| read_json(&dir.join(f)).unwrap_or(Value::Null);
         let k: Knowledge = read_json(&dir.join(BRAIN_FILE)).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-        Self::from_parts(
+        let mut b = Self::from_parts(
             k,
             read(STOCK_TURNING_FILE),
             read(CHART_COMPARE_FILE),
@@ -604,7 +738,9 @@ impl Brain {
             read(STATUS_FILE),
             read(LIVE_CALIBRATION_FILE),
             read(NEXT5_FILE),
-        )
+        );
+        b.dir = Some(dir.to_path_buf());
+        b
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -626,7 +762,7 @@ impl Brain {
             }
         }
         names.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()).then(b.2.cmp(&a.2)));
-        Self { k, st, cc, tp, pt, wt, cs, ds, lc, n5, names, ids }
+        Self { k, st, cc, tp, pt, wt, cs, ds, lc, n5, names, ids, dir: None }
     }
 
     pub fn knowledge(&self) -> &Knowledge {
@@ -635,8 +771,14 @@ impl Brain {
 
     /// 回答一個問題。
     pub fn ask(&self, question: &str, ctx: &BrainCtx) -> BrainReply {
+        // 以前問不到、換個說法問到了的：照那時改問的說法回答（書庫的閉環學到的，docs/preregistration/reading_loop.md 第 5 節）
+        let rephrased = self.rephrase(question);
+        let question = rephrased.as_deref().unwrap_or(question);
         let (q, old_dash) = dash_words(&normalize(question));
         let mut r = self.route(&q, ctx);
+        if let Some(to) = &rephrased {
+            r.sections.insert(0, Section::new("").line(format!("這個問法之前問不到，你那時改問「{to}」；這次照那個問法回答。")));
+        }
         // 排行、名單問到的燈號、權證、天數沒有用上：說清楚，不假裝回答了（網頁版、桌面版會把這題記下來）
         if CHECKED_KINDS.contains(&r.kind.as_str()) && !r.sections.is_empty() {
             r.missed = conditions(&q).into_iter().filter(|(slot, _)| !r.used.contains(slot)).map(|(_, text)| text).collect();
@@ -678,6 +820,20 @@ impl Brain {
         {
             return self.stock(s, q);
         }
+        // 「書庫」「AI 核心」「閉環」：書庫和閉環的狀態（要在「書」之前）
+        if has_any(q, LIBRARY_WORDS) {
+            return self.library_status();
+        }
+        // 「你有讀理財書嗎」「讀了多少書」：先講數字（開發時讀的、書庫裡系統自己讀的）；問書的內容的，從書庫找
+        // （要在「學了什麼」「你會什麼」之前）
+        if has_any(q, BOOK_WORDS) {
+            if !has_any(q, BOOK_META_WORDS)
+                && let Some(r) = self.from_library(q)
+            {
+                return r;
+            }
+            return self.books();
+        }
         if has_any(q, HELP_WORDS) {
             return self.help();
         }
@@ -704,7 +860,8 @@ impl Brain {
         }
         let warrant = asks_warrant(q);
         let list_words = ["名單", "做多", "做空", "看好", "看空", "操作建議", "推薦"];
-        // 「15 天下跌前 10 名」「哪些股票會跌」：一群股票的漲跌排行；可以加燈號條件、附上每檔的權證
+        // 「15 天下跌前 10 名」「哪些股票會跌」：一群股票照接下來的機會排（2026-12-09 起不照虛線：虛線是過去的例子，
+        // 使用者要求未來的資訊不放過去的資訊）；可以加燈號條件、附上每檔的權證
         // （「15天內下跌top 10個股 又是紅燈對應的權證」）。問名單、做多做空、權證組合的照舊；
         // 只問「下跌的認售權證前 10 名」（沒有天數、機會、虛線）的回名單。
         if let Some(up) = trend_of(q)
@@ -714,15 +871,15 @@ impl Brain {
             && !has_any(q, PAIR_WORDS)
             && (!warrant || day_count(q).is_some() || has_any(q, &["機會", "虛線"]))
         {
-            return match days_of(q) {
-                Some(days) => self.dash_rank(up, days, q),
-                None if q.contains("虛線") => self.dash_rank(up, 15, q),
-                None => self.chance_rank(up, q),
-            };
+            let mut r = self.chance_rank(up, q, day_count(q));
+            if q.contains("虛線") {
+                r.sections.insert(0, Section::new("").line(DASH_GONE));
+            }
+            return r;
         }
         // 「深綠的股票有哪些」：那幾種燈的股票，照一個月後的機會排（綠色系看下跌，紅色系和灰看上漲）
         if !warrant && is_listish(q) && !has_any(q, TURN_WORDS) && !has_any(q, &list_words) && !lights_of(q).is_empty() {
-            return self.chance_rank(light_side(&lights_of(q)) != Some("看空"), q);
+            return self.chance_rank(light_side(&lights_of(q)) != Some("看空"), q, None);
         }
         if warrant {
             return self.warrants(q);
@@ -752,7 +909,21 @@ impl Brain {
                 .section(Section::new("").line("請確認代號；也可以直接打股票名稱，例如「台積電」。"))
                 .suggest(&["2330", "大盤現在怎樣", "你會回答什麼"]);
         }
+        // 上面都不是：從書庫的書裡找（找不到夠相關的段落就照實說不會）
+        if let Some(r) = self.from_library(q) {
+            return r;
+        }
         self.unknown(q)
+    }
+
+    /// 書庫的閉環學到的「換個說法」：這題以前問不到，後來改問成功的說法
+    fn rephrase(&self, question: &str) -> Option<String> {
+        let dir = self.dir.as_ref()?;
+        let from = crate::library::index::clean_query(question);
+        if from.is_empty() {
+            return None;
+        }
+        crate::library::load_state(dir).rephrases.into_iter().rev().find(|r| r.from == from).map(|r| r.to)
     }
 
     // ---------------------------------------------------------------- 找股票
@@ -930,7 +1101,7 @@ impl Brain {
         let headline = if show_warrants {
             format!("{id} {name}的權證（{} 的資料）：{}；燈號 {}。", self.wt["as_of"].as_str().unwrap_or(""), summary.join("；"), light_of(x))
         } else {
-            format!("{id} {name}：{}。", light_line(x))
+            format!("{id} {name}：{}。", stock_direction_line(x).unwrap_or_else(|| light_line(x)))
         };
         let mut r = BrainReply::new("stock", headline);
         for (s, &w) in parts.into_iter().zip(&want) {
@@ -952,7 +1123,7 @@ impl Brain {
         r
     }
 
-    /// 不在操作建議（權證）名單的原因：燈號那一邊沒有符合條件的權證，或虛線排不進名單；灰的兩邊都不挑
+    /// 不在操作建議（權證）名單的原因：燈號那一邊沒有符合條件的權證，或方向機率排不進前 10；灰的兩邊都不挑
     fn why_not_listed(&self, id: &str, light: &str) -> String {
         let d = &self.wt["directional"];
         let Some(side) = light_side(&[light]) else {
@@ -962,18 +1133,14 @@ impl Brain {
                 "不在今天的操作建議（權證）名單。".into()
             };
         };
-        let (who, kind, dash) = if side == "看多" { ("看好", "認購", "上漲虛線") } else { ("不看好", "認售", "下跌虛線") };
+        let (who, kind, word) = if side == "看多" { ("看好", "認購", "上漲") } else { ("不看好", "認售", "下跌") };
         let base = format!("不在今天的操作建議（權證）名單：{light}算{who}（買{kind}）那一邊");
         // 權證貴不貴不影響名單（使用者 2026-12-07 要求「不考慮權證偏貴，只要方向對就是好的」）
         let best = d["each"][id][if side == "看多" { "calls" } else { "puts" }].as_array().and_then(|a| a.first()).and_then(|w| num(&w["feasibility"]));
         match best {
             None if d["each"].is_object() => format!("{base}，但沒有符合條件的{kind}權證。"),
             None => format!("{base}。"),
-            Some(f) => format!(
-                "{base}，最好的{kind}權證可行機率 {}，但名單照{dash}第 {} 天排、最多 10 檔，這檔沒排進去。",
-                pct(f),
-                d["dash_days"].as_i64().unwrap_or(15)
-            ),
+            Some(f) => format!("{base}，最好的{kind}權證可行機率 {}，但名單照一個月後{word}的機會排、最多 10 檔，這檔沒排進去。", pct(f)),
         }
     }
 
@@ -1078,68 +1245,84 @@ impl Brain {
         if !t.is_object() {
             return BrainReply::new("market", "還沒有大盤燈號的資料（每晚的每日更新會產生）。");
         }
-        const DN: &str = "轉空預警（20 日內跌 ≥ 8%）";
-        const UP: &str = "轉多預警（20 日內漲 ≥ 8%）";
         let verified = |k: &str| t["warnings"][k]["通過"].as_bool() == Some(true);
-        // 先講接下來一個月；燈號（之後 5 個交易日的機會和平常比）放在後面的段落，和頁面的大盤燈號卡相同
-        let ahead = month_ahead(t);
-        let headline = if ahead.is_empty() { format!("大盤：{}。", market_light_line(t, &self.n5)) } else { format!("大盤：{ahead}") };
+        // 第一句就是方向機率（使用者 2026-12-08：「為什麼到現在就方向機率都不能清楚，請重新建構大腦」）：
+        // 先講一個月（使用者 2026-12-07：先講接下來一個月），再講 5 個交易日；燈號、現在的位置放在後面
+        let headline = match direction_headline(t, &self.n5) {
+            Some(h) => format!("大盤方向機率{h}"),
+            None => format!("大盤：{}。", market_light_line(t, &self.n5)),
+        };
         let chance = |k: &str| match (num(&t["today"][k]), num(&t["bases"][k])) {
             (Some(v), Some(b)) => format!("{}（平常 {}）", pct(v), pct(b)),
             (Some(v), None) => pct(v),
             _ => "—".into(),
         };
-        let month = Section::new(format!("接下來一個月（20 個交易日，{} 收盤後）", t["as_of"].as_str().unwrap_or("")))
-            .fact("跌超過 8% 的機會", chance("轉空預警"), if verified(DN) { VERIFIED } else { REFERENCE })
-            .fact("漲超過 8% 的機會", chance("轉多預警"), if verified(UP) { VERIFIED } else { REFERENCE });
 
-        let d = &self.pt["direction"];
-        let mut two = Section::new("接下來兩週（10 個交易日）");
-        if let Some(p) = num(&d["big_down"]["p"]) {
-            let out = num(&d["big_down"]["calib_max"]).is_some_and(|m| p > m);
-            two = two.fact(
-                "大跌超過 5% 的機會",
-                format!("{}（平常 {}）{}", pct(p), num(&d["big_down"]["base"]).map_or("—".into(), pct), if out { "，比驗證過的都高" } else { "" }),
-                VERIFIED,
-            );
-        }
-        if let Some(p) = num(&d["big_up"]["p"]) {
-            two = two.fact("大漲超過 3% 的機會", format!("{}（平常 {}）", pct(p), num(&d["big_up"]["base"]).map_or("—".into(), pct)), VERIFIED);
-        }
-
-        // 之後 5 個交易日：漲超過 2%、盤整、跌超過 2% 的機會（有歷史驗證；docs/preregistration/market_3way_5d.md），和頁面的大盤燈號卡相同。
-        // 一個月後漲或跌的方向模型沒有通過驗證，2026-12-08 起不列（使用者擔心大家照著做多而虧損）
-        let mut dir = Section::new(match self.n5["as_of"].as_str() {
-            Some(day) => format!("接下來 5 個交易日（{day} 收盤後）"),
-            None => "接下來 5 個交易日".into(),
-        });
+        // 方向機率：每段期間漲、跌用同一個門檻，和平常比（使用者 2026-12-08：「應該都以 3% 來比較，這樣的基礎才一致」）
+        let as_of = self.n5["as_of"].as_str().or_else(|| t["as_of"].as_str()).unwrap_or("");
+        let mut dir = Section::new(format!("方向機率（{as_of} 收盤後；每段期間漲、跌用同一個門檻）"));
+        let mut notes = Vec::new();
+        // 5 個交易日後 ±2%：漲、盤整、跌（有歷史驗證；docs/preregistration/market_3way_5d.md），燈號用這個
         if let Some((facts, lines)) = next5_parts(&self.n5) {
             for (label, value) in facts {
-                dir = dir.fact(label, value, VERIFIED);
+                dir = dir.fact(format!("5 個交易日後{}", label.trim_end_matches("的機會").trim_end()), value, VERIFIED);
             }
-            for l in lines {
-                dir = dir.line(l);
-            }
+            notes.extend(lines);
         } else if let Some(line) = next5_line(t) {
             // 還沒有 market_next5.json（例如舊的資料夾）：只講平常的上漲比例
             dir = dir.fact("5 個交易日後會漲", line, VERIFIED);
-            dir = dir.line("系統檢驗過：大盤漲或跌，沒有方法比「歷史上漲的比例」準；比較有把握的是大漲、大跌的機會。");
+            notes.push("系統檢驗過：大盤漲或跌，沒有方法比「歷史上漲的比例」準；比較有把握的是大漲、大跌的機會。".into());
+        }
+        // 兩週後 ±3%：漲用風險模型（有歷史驗證）；跌的模型沒有通過驗證（docs/preregistration/market_3way_10d.md），只寫平常的比例
+        let d = &self.pt["direction"];
+        if let Some(p) = num(&d["big_up"]["p"]) {
+            dir = dir.fact("兩週（10 個交易日）後漲超過 3%", format!("{}（平常 {}）", pct(p), num(&d["big_up"]["base"]).map_or("—".into(), pct)), VERIFIED);
+        }
+        let two_down = num(&self.n5["two_week"]["down"]);
+        dir = dir.fact(
+            "兩週（10 個交易日）後跌超過 3%",
+            format!("算不準{}", two_down.map_or(String::new(), |b| format!("（平常 {}）", pct(b)))),
+            REFERENCE,
+        );
+        // 一個月內 ±8%（轉多、轉空預警）
+        dir = dir
+            .fact("一個月（20 個交易日）內漲超過 8%", chance("轉多預警"), if verified(MONTH_UP) { VERIFIED } else { REFERENCE })
+            .fact("一個月（20 個交易日）內跌超過 8%", chance("轉空預警"), if verified(MONTH_DOWN) { VERIFIED } else { REFERENCE });
+        dir = dir.line("怎麼看：每段期間漲、跌用同一個門檻，和平常比。漲的機會比平常多出得比跌的多，就是往上的機會變大；反過來就是往下。");
+        for l in notes {
+            dir = dir.line(l);
+        }
+        dir = dir
+            .line("兩週跌超過 3% 的模型 2026-12-08 檢驗沒有通過（2023 年起沒有比只看平常的比例準），所以只寫平常的比例，現在的機會算不準。")
+            .line("5 個交易日、兩週看的是那一天的收盤和今天比；一個月看的是這段期間內有沒有漲、跌超過 8%。");
+
+        // 大跌預警：兩週後跌超過 5%（大跌模型，有歷史驗證）。門檻和上面不同，所以不放在方向機率裡（使用者 2026-12-08）
+        let mut alarm = Section::new("大跌預警（兩週後跌超過 5%）");
+        if let Some(p) = num(&d["big_down"]["p"]) {
+            let out = num(&d["big_down"]["calib_max"]).is_some_and(|m| p > m);
+            alarm = alarm
+                .fact(
+                    "兩週（10 個交易日）後跌超過 5% 的機會",
+                    format!("{}（平常 {}）{}", pct(p), num(&d["big_down"]["base"]).map_or("—".into(), pct), if out { "，比驗證過的都高" } else { "" }),
+                    VERIFIED,
+                )
+                .line("這是比「跌超過 3%」更少見的大跌，用另一個有歷史驗證的模型算。");
         }
 
-        let mut normal = Section::new("正常的漲跌幅度");
-        let rm = &t["reasonable_move"];
-        if let (Some(d1), Some(d20)) = (num(&rm["1 日"]), num(&rm["20 日"])) {
-            let level = num(&t["swing"]["最新"]).map(|l| format!("（約 {}）", pct(d20 / l))).unwrap_or_default();
-            normal = normal.line(format!(
-                "一天上下約 {} 點；一個月上下約 {} 點{level}。在這個範圍內的漲跌都算正常，不代表轉向。",
-                thousands(d1.round() as i64),
-                thousands(d20.round() as i64)
-            ));
+        // 接下來一個月正常的漲跌幅度：風險模型（和頁面相同；2026-12-09 起不照最近三個月算）
+        let mut normal = Section::new("接下來一個月正常的漲跌幅度");
+        if let Some(mv) = &self.k.market_vol {
+            let m = mv.pred_vol * (20.0f64 / 252.0).sqrt();
+            let points = num(&t["swing"]["最新"]).map(|l| format!("（約 {} 點）", thousands((l * m).round() as i64))).unwrap_or_default();
+            normal = normal.fact("一個月上下約", format!("{}{points}", pct(m)), VERIFIED).line(
+                "風險模型算的（和「今日風險」分頁相同）。在這個範圍內的漲跌都算正常，不代表轉向；這是幅度，不是方向。",
+            );
         }
         // 燈號（2026-12-08 起只說接下來的機會，和頁面的 marketLight 相同）；0050、00631L 的燈號跟著它，00632R 反過來
         let light = Section::new("燈號")
             .line(format!("{}。", market_light_line(t, &self.n5)))
             .line("紅色系是漲的機會比平常多出的比跌的多，綠色系相反，灰是差不多；深淺是差多少。")
+            .line("燈號說的是第 5 個交易日收盤和今天比的機會，不是說這 5 天每天都漲，也不是說燈號會一直是這個顏色（每晚重算）。")
             .line(format!("{CHANCE_NOTE}：照燈號加減碼的做法檢驗過，沒有比一直持有 0050 好。"))
             .line("0050、00631L 的燈號跟著它，00632R 反過來。");
         // 現在的位置（和頁面相同，20% 的大波段）：已經發生的，不是預測；燈號不看它
@@ -1148,9 +1331,8 @@ impl Brain {
             pos = pos.line(line).line("燈號不看現在的走勢（2026-12-08 起）。");
         }
         BrainReply::new("market", headline)
-            .section(month)
-            .section(two)
             .section(dir)
+            .section(alarm)
             .section(light)
             .section(pos)
             .section(normal)
@@ -1170,14 +1352,13 @@ impl Brain {
         let lt = show_all(&lights);
         // 沒說哪一邊：照問到的燈號（綠色系在不看好那一邊）或漲跌（「下跌的權證」）
         let side = side.or_else(|| light_side(&lights)).or_else(|| trend_of(q).map(|up| if up { "看多" } else { "看空" }));
-        let days = d["dash_days"].as_i64().unwrap_or(15);
         let hold = self.wt["horizon"].as_i64().unwrap_or(15);
         let limit = top_n(q).unwrap_or(10);
         let kind = |s: &str| if s == "看多" { "認購" } else { "認售" };
         let picked = |s: &str| top.iter().filter(|c| c["side"].as_str() == Some(s)).collect::<Vec<_>>();
         // 問到燈號：只留那幾種燈的股票
         let shown = |s: &str| picked(s).into_iter().filter(|c| self.light_ok(c["stock_id"].as_str().unwrap_or(""), &lights)).collect::<Vec<_>>();
-        let section = |s: &str, dash: &str| {
+        let section = |s: &str| {
             let title = if s == "看多" { "看好：買認購" } else { "不看好：買認售" };
             let mut sec = Section::new(format!("{title}，放 {hold} 個交易日"));
             let (all, rows) = (picked(s), shown(s));
@@ -1192,14 +1373,16 @@ impl Brain {
                     .into_iter()
                     .flatten()
                     .collect();
-                let right = self.entry(id).and_then(|x| num(&x["prob"]["up"])).map(|u| if s == "看多" { u } else { 1.0 - u });
+                // 名單上寫的機會（照方向機率挑起）；舊的檔案沒有時用個股燈號的
+                let right = num(&c["chance"])
+                    .or_else(|| self.entry(id).and_then(|x| num(&x["prob"]["up"])).map(|u| if s == "看多" { u } else { 1.0 - u }));
                 chances.extend(right);
                 sec = sec.fact(
                     format!("{id} {}", c["stock_name"].as_str().unwrap_or("")),
                     format!(
-                        "{dash}第 {days} 天 {}；一個月後{word}的機會 {}（有歷史驗證）；權證 {}{}，可行機率 {}",
-                        num(&c["dash"]).map_or("—".into(), chg1),
+                        "一個月後{word}的機會 {}（有歷史驗證）；燈號 {}；權證 {}{}，可行機率 {}",
                         right.map_or("—".into(), pct),
+                        self.entry(id).map_or_else(|| "—".to_string(), light_of),
                         leg["name"].as_str().unwrap_or("—"),
                         if about.is_empty() { String::new() } else { format!("（{}）", about.join("、")) },
                         num(&c["feasibility"]).map_or("—".into(), pct)
@@ -1289,10 +1472,10 @@ impl Brain {
         };
         let mut r = BrainReply::new("list", headline);
         if side != Some("看空") {
-            r = r.section(section("看多", "上漲虛線"));
+            r = r.section(section("看多"));
         }
         if side != Some("看多") {
-            r = r.section(section("看空", "下跌虛線"));
+            r = r.section(section("看空"));
         }
         let first: Vec<String> = top.iter().take(2).filter_map(|c| c["stock_id"].as_str().map(|id| format!("{id} 怎麼樣"))).collect();
         let other = match side {
@@ -1303,17 +1486,17 @@ impl Brain {
         let mut r = r
             .section(
                 Section::new("怎麼挑的")
-                    .line(format!(
-                        "紅色系燈號（上漲的機會比平常高）的股票裡，上漲虛線第 {days} 天漲最多的；綠色系燈號（下跌的機會比平常高）的股票裡，下跌虛線第 {days} 天跌最多的；各最多 10 檔，灰的兩邊都不挑。"
-                    ))
-                    .line("每檔列那一邊可行機率最高的權證；權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）。")
-                    .line(
-                        "虛線的方向沒有通過歷史檢驗（照虛線排猜不出之後的漲跌），所以每檔旁邊附上有歷史驗證的方向機率；可行機率不押方向，只看權證本身貴不貴，只供參考。",
-                    )
-                    .line("只看虛線、不看燈號和權證的排行，請問「15 天上漲前 10 名」「15 天下跌前 10 名」。"),
+                    .line(if d["rule"].as_str() == Some("方向機率") {
+                        "照方向機率挑（2026-12-09 起，你要求的）：紅色系燈號（上漲的機會比平常高）的股票裡，一個月後上漲的機會最高的；綠色系燈號（下跌的機會比平常高）的股票裡，一個月後下跌的機會最高的；各最多 10 檔，灰的兩邊都不挑。"
+                    } else {
+                        "這份名單還是舊的挑法（照虛線，過去的例子），今晚的每日更新會換成照方向機率挑：紅色系燈號的股票裡一個月後上漲的機會最高的、綠色系燈號的股票裡下跌的機會最高的。"
+                    })
+                    .line("機會一樣的（校正後最高約 65%，常常很多檔一樣）照校正前的原始比例排，這個排法沒有驗證過，把它們當成機會差不多。")
+                    .line("你要的是一週內的紅色系、綠色系；一週的機會 2026-12-09 檢驗沒有通過（沒有比只看平常的比例準），所以用一個月的。")
+                    .line("每檔列那一邊可行機率最高的權證；權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）。可行機率不押方向，只看權證本身貴不貴，只供參考。"),
             )
             .suggest(&first)
-            .suggest(&[other, "虛線是什麼意思", "可行機率是什麼意思"])
+            .suggest(&[other, "方向機率是什麼", "可行機率是什麼意思"])
             .uses(SLOT_LIGHT, true)
             .uses(SLOT_WARRANT, true)
             .uses(SLOT_DAYS, day_count(q).is_none_or(|n| n as i64 == hold));
@@ -1387,96 +1570,15 @@ impl Brain {
         r
     }
 
-    /// 「15 天下跌前 10 名」：照上漲虛線（漲）或下跌虛線（跌）第 `days` 天的漲跌幅排，和個股燈號頁的 15／30 天排序相同。
-    /// 虛線是過去的例子、不是預測；附上頁面同樣的歷史檢驗，並列出這幾檔有驗證過的一個月機會對照。
-    /// 問到燈號（「深綠」）只排那幾種燈的股票；問到權證，每檔附上那一邊可行機率最高的權證。
-    fn dash_rank(&self, up: bool, days: usize, q: &str) -> BrainReply {
-        let (word, verb) = if up { ("上漲", "漲") } else { ("下跌", "跌") };
-        let kind = if up { "認購" } else { "認售" };
-        let (lights, warrant) = (lights_of(q), asks_warrant(q));
-        let lt = show_all(&lights);
-        let mut all: Vec<(String, f64)> =
-            self.cc["stocks"].as_object().into_iter().flatten().filter_map(|(id, c)| own_chg(c, up, days).map(|v| (id.clone(), v))).collect();
-        if all.is_empty() {
-            return BrainReply::new("rank", "還沒有今天的線圖比對（每晚的每日更新會產生）。").suggest(&[format!("{word}機會最高的股票")]);
-        }
-        let key = |v: f64| if up { -v } else { v };
-        all.sort_by(|a, b| key(a.1).partial_cmp(&key(b.1)).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
-        let n = top_n(q).unwrap_or(10);
-        let rows: Vec<&(String, f64)> = all.iter().filter(|(id, _)| self.light_ok(id, &lights)).take(n).collect();
-        let mut list = Section::new(format!("{word}虛線第 {days} 天，換算成現在的價格"));
-        let (mut chances, mut no_warrant) = (Vec::new(), false);
-        for (id, v) in rows.iter().copied() {
-            let x = self.entry(id);
-            let mut value = format!("{}；燈號 {}", chg1(*v), x.map_or_else(|| "—".to_string(), light_of));
-            if warrant {
-                match self.best_warrant(id, up) {
-                    Some(w) => value = format!("{value}；{kind}權證 {w}"),
-                    None => {
-                        no_warrant = true;
-                        value = format!("{value}；沒有符合條件的{kind}權證");
-                    }
-                }
-            }
-            list = list.fact(format!("{id} {}", self.cc["stocks"][id]["name"].as_str().unwrap_or("")), value, REFERENCE);
-            if let Some(u) = x.and_then(|x| num(&x["prob"]["up"])) {
-                chances.push(if up { u } else { 1.0 - u });
-            }
-        }
-        let check = sort_check_text(&self.cc, days, up);
-        let mut how = Section::new("怎麼看").line(format!(
-            "{word}虛線是這檔自己過去最像、之後{verb}的那一段：是過去真的發生過的例子，不是預測；照這檔現在平常的漲跌幅度放大或縮小，可能比當時實際的漲跌大很多。"
-        ));
-        if days == 15 {
-            how = how.line(format!("這一段是照 30 天後的結果挑的，第 15 天有可能還比現在{}。", if up { "低" } else { "高" }));
-        }
-        if let Some((text, _)) = &check {
-            how = how.line(text.clone());
-        }
-        if !lights.is_empty() {
-            let ids: Vec<&str> = all.iter().map(|r| r.0.as_str()).collect();
-            how = how.line(self.light_note(&ids, &lights, n)).line("加上燈號條件的排法沒有另外檢驗過。");
-        }
-        if let (Some(lo), Some(hi)) = (chances.iter().copied().reduce(f64::min), chances.iter().copied().reduce(f64::max)) {
-            let range = if pct(lo) == pct(hi) { pct(lo) } else { format!("{}–{}", pct(lo), pct(hi)) };
-            how = how.line(format!("這幾檔一個月後{word}的機會（有歷史驗證）是 {range}；要找會{verb}的股票，請看「{word}機會最高的股票」。"));
-        }
-        if warrant {
-            how = self.warrant_lines(how, up, no_warrant);
-        }
-        let what = match &check {
-            Some((_, p)) if *p >= 0.8 => "檢驗過比隨便挑好一點，但仍只是過去的例子".to_string(),
-            Some(_) => format!("這是過去的例子，檢驗過不能用來找會{verb}的股票"),
-            None => "虛線是過去的例子，不是預測".to_string(),
-        };
-        let as_of = self.cc["as_of"].as_str().unwrap_or("");
-        let headline = if rows.is_empty() {
-            format!("今天沒有{lt}的股票有{word}虛線（{as_of} 的資料）。")
-        } else {
-            format!(
-                "{}照{word}虛線第 {days} 天排的{word}前 {} 名{}（{as_of} 的資料）：{what}。",
-                if lights.is_empty() { String::new() } else { format!("{lt}的股票裡，") },
-                rows.len(),
-                if warrant { format!("和{kind}權證") } else { String::new() }
-            )
-        };
-        let mut r = BrainReply::new("rank", headline)
-            .section(list)
-            .section(how)
-            .suggest(&[format!("{word}機會最高的股票"), (if up { "做多名單" } else { "做空名單" }).to_string(), "虛線是什麼意思".to_string()])
-            .uses(SLOT_LIGHT, true)
-            .uses(SLOT_WARRANT, true)
-            .uses(SLOT_DAYS, day_count(q).is_none_or(|d| d == days));
-        if warrant {
-            r.note = Some(ADVICE_NOTE.into());
-        }
-        r
-    }
-
-    /// 「下跌機會最高的股票」：照一個月後上漲、下跌的機會排（有歷史驗證），和個股燈號頁的「依上漲／下跌機會」排序相同。
+    /// 「下跌機會最高的股票」「15 天下跌前 10 名」：照一個月（或 30 個交易日）後上漲、下跌的機會排（有歷史驗證），
+    /// 和個股燈號頁的「依上漲／下跌機會」排序相同。`asked` 是問到的天數：26 天以上看 30 個交易日後的機會，其他看一個月的，
+    /// 不是 20、30 天的說清楚用的是哪一個期間（系統沒有驗證過的天數不另外算；一週的 2026-12-09 檢驗沒有通過）。
+    /// 2026-12-08 以前「15／30 天前 10 名」照虛線（過去的例子）排，12-09 起不用。
     /// 可以加燈號條件（「深綠的股票有哪些」）；問到權證，另一段列出每檔那一邊可行機率最高的權證（僅供參考）。
-    fn chance_rank(&self, up: bool, q: &str) -> BrainReply {
+    fn chance_rank(&self, up: bool, q: &str, asked: Option<usize>) -> BrainReply {
         let (word, verb) = if up { ("上漲", "漲") } else { ("下跌", "跌") };
+        let h30 = asked.is_some_and(|d| d >= 26);
+        let (key, label_key, span) = if h30 { ("up30", "up30_label", "30 個交易日") } else { ("up", "up_label", "一個月（20 個交易日）") };
         let kind = if up { "認購" } else { "認售" };
         let (lights, warrant) = (lights_of(q), asks_warrant(q));
         let lt = show_all(&lights);
@@ -1489,7 +1591,7 @@ impl Brain {
             .filter(|id| self.light_ok(id, &lights))
             .filter_map(|id| {
                 let x = self.entry(id)?;
-                let u = num(&x["prob"]["up"])?;
+                let u = num(&x["prob"][key])?;
                 Some((id.clone(), if up { u } else { 1.0 - u }, x))
             })
             .collect();
@@ -1502,16 +1604,16 @@ impl Brain {
         }
         rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
         // 有歷史驗證的最高值（反向 ETF 這類「僅供參考」的另外說）
-        let best = rows.iter().filter(|r| label(&r.2["prob"]["up_label"], VERIFIED) == VERIFIED).map(|r| r.1).reduce(f64::max);
+        let best = rows.iter().filter(|r| label(&r.2["prob"][label_key], VERIFIED) == VERIFIED).map(|r| r.1).reduce(f64::max);
         let (top_id, top_p, top_x) = (rows[0].0.clone(), rows[0].1, rows[0].2);
         let total = rows.len();
         rows.truncate(top_n(q).unwrap_or(10));
-        let mut list = Section::new(format!("一個月（20 個交易日）後{word}的機會"));
+        let mut list = Section::new(format!("{span}後{word}的機會"));
         let mut warrants = Section::new(format!("對應的{kind}權證（每檔可行機率最高的一檔）"));
         let mut no_warrant = false;
         for (id, p, x) in &rows {
             let name = format!("{id} {}", x["name"].as_str().unwrap_or(""));
-            list = list.fact(name.clone(), format!("{}；燈號 {}", pct(*p), light_of(x)), label(&x["prob"]["up_label"], VERIFIED));
+            list = list.fact(name.clone(), format!("{}；燈號 {}", pct(*p), light_of(x)), label(&x["prob"][label_key], VERIFIED));
             if warrant {
                 let w = self.best_warrant(id, up);
                 no_warrant |= w.is_none();
@@ -1520,21 +1622,24 @@ impl Brain {
         }
         let verified = |b: f64| format!("最高 {}{}", pct(b), if b <= 0.5 { format!("，沒有一檔{word}的機會超過一半") } else { String::new() });
         let pre = if lights.is_empty() { String::new() } else { format!("{lt}的股票有 {total} 檔；") };
+        let when = if h30 { "30 個交易日" } else { "一個月" };
         let headline = match best {
-            Some(b) if b >= top_p => format!("{pre}一個月後{word}機會最高的 {} 檔（{as_of} 的資料）：{}。", rows.len(), verified(b)),
+            Some(b) if b >= top_p => format!("{pre}{when}後{word}機會最高的 {} 檔（{as_of} 的資料）：{}。", rows.len(), verified(b)),
             _ => format!(
-                "{pre}一個月後{word}機會最高的 {} 檔（{as_of} 的資料）：第一名 {top_id} {} {}（僅供參考）{}。",
+                "{pre}{when}後{word}機會最高的 {} 檔（{as_of} 的資料）：第一名 {top_id} {} {}（僅供參考）{}。",
                 rows.len(),
                 top_x["name"].as_str().unwrap_or(""),
                 pct(top_p),
                 best.map(|b| format!("；有歷史驗證的{}", verified(b))).unwrap_or_default()
             ),
         };
-        let how = Section::new("怎麼看")
-            .line(format!("機會只分幾個等級，很多檔一樣，一樣的照股票代號排（和個股燈號頁「依{word}機會」排序相同）。"))
-            .line(format!(
-                "這是接下來一個月（20 個交易日）的機會；系統沒有驗證過的 15 天漲跌機會。「15 天{word}」的排行看的是{word}虛線，問「15 天{word}前 10 名」。"
+        let mut how = Section::new("怎麼看").line(format!("機會只分幾個等級，很多檔一樣，一樣的照股票代號排（和個股燈號頁「依{when}後{word}的機會」排序相同）。"));
+        if let Some(d) = asked.filter(|d| *d != 20 && *d != 30) {
+            how = how.line(format!(
+                "你問的是 {d} 天；系統只有一個月（20 個交易日）和 30 個交易日後的機會有歷史驗證（一週的 2026-12-09 檢驗沒有通過），所以這裡照{span}後的機會排。"
             ));
+        }
+        how = how.line("只放接下來的機會；以前「15／30 天前 10 名」照虛線（過去最像的一段）排，那是過去的例子，2026-12-09 起不用。");
         let how = if warrant {
             self.warrant_lines(how, up, no_warrant)
         } else {
@@ -1544,10 +1649,15 @@ impl Brain {
             .section(list)
             .section(warrants)
             .section(how)
-            .suggest(&[format!("15 天{word}前 10 名"), (if up { "做多名單" } else { "做空名單" }).to_string(), format!("會{verb}的機會準不準")])
+            .suggest(&[
+                if h30 { format!("{word}機會最高的股票") } else { format!("30 天{word}前 10 名") },
+                (if up { "做多名單" } else { "做空名單" }).to_string(),
+                format!("會{verb}的機會準不準"),
+            ])
             .uses(SLOT_LIGHT, true)
             .uses(SLOT_WARRANT, true)
-            .uses(SLOT_DAYS, day_count(q).is_none_or(|d| d == 20));
+            // 問到別的天數時，上面已經說了用的是哪一個期間
+            .uses(SLOT_DAYS, true);
         if warrant {
             r.note = Some(ADVICE_NOTE.into());
         }
@@ -1557,17 +1667,6 @@ impl Brain {
     /// 燈號條件：沒問燈號都算；問了只留那幾種燈的股票
     fn light_ok(&self, id: &str, lights: &[&str]) -> bool {
         lights.is_empty() || self.entry(id).and_then(|x| x["light"].as_str()).is_some_and(|l| lights.contains(&l))
-    }
-
-    /// 不分燈號的前 `n` 名裡符合燈號的（「前 10 名又是深綠的」也可能是這個意思）
-    fn light_note(&self, ids: &[&str], lights: &[&str], n: usize) -> String {
-        let lt = show_all(lights);
-        let hit: Vec<String> = ids.iter().take(n).filter(|id| self.light_ok(id, lights)).map(|id| format!("{id} {}", self.name_of(id))).collect();
-        if hit.is_empty() {
-            format!("不分燈號的前 {n} 名裡沒有{lt}的股票。")
-        } else {
-            format!("不分燈號的前 {n} 名裡，{lt}的有 {} 檔：{}。", hit.len(), hit.join("、"))
-        }
     }
 
     /// 這檔股票那一邊可行機率最高的權證（`warrants_top.json` 每檔的前 5 名，第一名就是名單會用的那一檔）；沒有符合條件的是 None
@@ -1605,9 +1704,9 @@ impl Brain {
             .map(|c| format!("{} {}", c["stock_id"].as_str().unwrap_or(""), c["stock_name"].as_str().unwrap_or("")))
             .collect();
         how.line(if names.is_empty() {
-            format!("照{list}的規則（{trend}、有符合條件的權證、虛線排前 10），今天沒有股票。")
+            format!("照{list}的規則（{trend}、有符合條件的權證、一個月的方向機率排前 10），今天沒有股票。")
         } else {
-            format!("照{list}的規則（{trend}、有符合條件的權證、虛線排前 10），今天有 {} 檔：{}。", names.len(), names.join("、"))
+            format!("照{list}的規則（{trend}、有符合條件的權證、一個月的方向機率排前 10），今天有 {} 檔：{}。", names.len(), names.join("、"))
         })
     }
 
@@ -1865,17 +1964,157 @@ impl Brain {
 
     // ---------------------------------------------------------------- 說明
 
+    fn books(&self) -> BrainReply {
+        let b = &self.k.books;
+        let lib = self.dir.as_ref().map(|d| crate::library::summary(d)).unwrap_or_default();
+        let dev = dev_book_count(&b.scope).map_or("開發時讀過一些書".to_string(), |n| format!("開發時讀過和投資有關的約 {n} 本"));
+        let mine = if lib.total == 0 {
+            "書庫裡還沒有書（可以到「讀書」分頁上傳）".to_string()
+        } else {
+            let wait = if lib.waiting > 0 { format!("，還有 {} 份排隊或讀取中", lib.waiting) } else { String::new() };
+            format!("書庫裡系統自己讀完了 {} 份{wait}", lib.read)
+        };
+        let count = format!("{dev}（讀書筆記）；{mine}。");
+        if b.summary.is_empty() && b.items.is_empty() {
+            return BrainReply::new("books", count)
+                .section(Section::new("").line("開發時的讀書筆記（docs/BOOKS.md）這裡找不到；每晚重讀資料時會一起讀，也可以手動執行 fincial brain learn。"))
+                .suggest(&["書庫", "你學了什麼"]);
+        }
+        let mut how = Section::new("");
+        if !b.scope.is_empty() {
+            how = how.line(b.scope.clone());
+        }
+        how = how
+            .line(match b.date.as_deref() {
+                Some(d) => format!("開發時（{d}）讀書的是幫忙寫程式的 Claude，回答用的是讀完寫下的筆記和檢驗紀錄。"),
+                None => "開發時讀書的是幫忙寫程式的 Claude，回答用的是讀完寫下的筆記和檢驗紀錄。".to_string(),
+            })
+            .line("書庫是系統自己讀：上傳的檔讀出文字、理解、自己出題考自己，答對率變好才採用；書裡的規則先登記再用台股資料檢驗。")
+            .line("書裡的方法要先變成可以算的數字，在台股過去的資料上事先設定規則再檢驗，通過的才放進系統。");
+        let mut r = BrainReply::new("books", count).section(how);
+        if !b.summary.is_empty() {
+            r = r.section(b.summary.iter().fold(Section::new("一句話"), |s, l| s.line(l.clone())));
+        }
+        if !b.items.is_empty() {
+            let items = b.items.iter().fold(Section::new("每本書在這個系統的結果（✅ 有用或和書一致，❌ 沒用）"), |s, it| {
+                let res: Vec<&str> = it.results.iter().map(|r| r.trim_end_matches('。')).collect();
+                let res = if res.is_empty() { "沒有檢驗".to_string() } else { res.join("；") };
+                s.line(format!("{}：{res}。", it.title))
+            });
+            r = r.section(items);
+        }
+        r.suggest(&["書庫", "Graham 有用嗎", "技術指標有用嗎"])
+    }
+
+    // ---------------------------------------------------------------- 書庫
+
+    /// 書庫和閉環的狀態（「書庫」「AI 核心」「閉環」「自我改進」）
+    fn library_status(&self) -> BrainReply {
+        let Some(dir) = &self.dir else {
+            return BrainReply::new("library", "這裡沒有書庫（只有網頁版、桌面版有）。");
+        };
+        let s = crate::library::summary(dir);
+        let core = s.core_last.first();
+        let core_text = match core {
+            Some(c) if c.generation > 0 => format!("AI 核心第 {} 代在用", c.generation),
+            _ => "AI 核心還沒上線（只用 BM25 找段落）".to_string(),
+        };
+        let head = if s.total == 0 {
+            format!("書庫還沒有書；{core_text}。到「讀書」分頁上傳任何語言的 PDF、EPUB、Word、網頁或圖片（也可以一次選整個資料夾），讀完就會開始自我改進。")
+        } else {
+            format!("書庫有 {} 份資料：讀完 {} 份、排隊或讀取中 {} 份；{core_text}。", s.total, s.read, s.waiting)
+        };
+        let mut r = BrainReply::new("library", head).section(
+            Section::new("閉環：感知 → 決策 → 行動")
+                .line("感知：上傳的檔讀出文字（PDF、掃描檔 OCR、EPUB、Word、網頁、各種語言），切章節段落，找出重點詞、名詞解釋、中外文對照、像選股規則的句子。")
+                .line("決策：自己出題考自己（A 半用來挑設定、B 半決定採不採用）；AI 核心每一輪從上一代接著學，上一代答錯的題目加重，B 半贏了才換上去；書裡的規則先登記，再用台股資料檢驗一次。")
+                .line("行動：採用過關的設定，用書庫回答問題；你按的「有幫助／不是我要的」和改問的說法，變成下一輪的資料，一輪接一輪。"),
+        );
+        if let Some(last) = &s.last_round {
+            let mut sec = Section::new(format!("最近一輪（{}，{}）", last.at, last.trigger))
+                .fact("考了幾題", format!("{} 題（{} 本、{} 段）", last.questions, last.books, last.passages), "")
+                .fact("B 半答對率（答案在前 3 段）", format!("{:.1}% → {:.1}%", last.before.b.recall() * 100.0, last.after.b.recall() * 100.0), "")
+                .fact("規則", format!("登記 {} 條、檢驗過 {} 條、通過歷史檢驗 {} 條", s.rules_registered, s.rules_tested, s.rules_passed), "");
+            for d in last.decisions.iter().take(6) {
+                sec = sec.line(d.clone());
+            }
+            r = r.section(sec);
+        }
+        let mut me = Section::new("大腦自己檢查");
+        if let Some(t) = &s.selftest {
+            me = me.fact("固定考題", format!("{}/{} 題答對種類（{}）", t.passed, t.total, t.at), "");
+        }
+        if let Some(c) = &s.recheck {
+            me = me.fact("以前問不到的問題", format!("{} 題裡現在會 {} 題（{}）", c.total, c.answered, c.at), "");
+        }
+        me = me.fact("學到的換個說法", format!("{} 個", s.rephrases), "").fact("採用的對照詞、回饋加減分", format!("{} 組、{} 則", s.aliases, s.boosts), "");
+        r = r.section(me);
+        r.note = Some("這些都是規則和一個純 Rust 寫的小神經網路（fincial-nn，沒有外部套件），不是 Claude；書的內容是書的說法，僅供參考。".into());
+        r.suggest(&["讀了多少書", "你會回答什麼"])
+    }
+
+    /// 從書庫的書找答案：「X 是什麼」先找名詞解釋；再找最相關的段落。問題的詞在段落裡不到 6 成就回 None（不硬湊）。
+    fn from_library(&self, q: &str) -> Option<BrainReply> {
+        use crate::library::{self, text::clip};
+        let dir = self.dir.as_ref()?;
+        let lib = library::library(dir);
+        if lib.books.is_empty() {
+            return None;
+        }
+        let reg = library::load_registry(dir);
+        let tested = |book: &str, text: &str| -> Option<String> {
+            reg.tests.iter().find(|t| t.passed.is_some() && t.sources.iter().any(|s| s.book == book && text.contains(s.sentence.trim_end_matches('。')))).map(|t| t.verdict())
+        };
+        if library::rerank::asks_definition(q) {
+            let defs = library::definitions_of(&lib, q);
+            if let Some((b, d)) = defs.first() {
+                let mut r = BrainReply::new("library_definition", format!("《{}》這樣解釋「{}」：{}", b.title, d.term, clip(&d.text, 120)));
+                let mut sec = Section::new("書裡的解釋（僅供參考）");
+                for (b2, d2) in defs.iter().take(3) {
+                    sec = sec.line(format!("《{}》{}：{}", b2.title, place(b2, d2.passage), clip(&d2.text, 120)));
+                    r.refs.push(BookRef { book: b2.id.clone(), passage: d2.passage as u32 });
+                }
+                r = r.section(sec);
+                r.note = Some(LIBRARY_NOTE.into());
+                return Some(r.suggest(&["書庫", "讀了多少書"]));
+            }
+        }
+        let hits = library::search_in(&lib, q, 5);
+        let good: Vec<&library::Hit> = hits.iter().filter(|h| h.coverage >= LIBRARY_MIN_COVERAGE).take(3).collect();
+        let top = good.first()?;
+        let book = lib.book(&top.book)?;
+        let mut r = BrainReply::new(
+            "library_answer",
+            format!("書庫裡《{}》{}有談到：{}", top.title, place(book, top.passage as usize), best_quote(&top.text, q, &lib.groups)),
+        );
+        let mut sec = Section::new("書裡的說法（僅供參考）");
+        for h in &good {
+            let Some(b) = lib.book(&h.book) else { continue };
+            sec = sec.line(format!("《{}》{}：{}", h.title, place(b, h.passage as usize), best_quote(&h.text, q, &lib.groups)));
+            if let Some(v) = tested(&h.book, &h.text) {
+                sec = sec.line(format!("　這段的規則用台股資料檢驗過：{v}"));
+            }
+            r.refs.push(BookRef { book: h.book.clone(), passage: h.passage });
+        }
+        r = r.section(sec);
+        r.note = Some(LIBRARY_NOTE.into());
+        let more: Vec<String> = book.terms.iter().take(3).map(|t| format!("{}是什麼", t.term)).collect();
+        Some(r.suggest(&more).suggest(&["書庫"]))
+    }
+
     fn help(&self) -> BrainReply {
         BrainReply::new("help", "我是 fincial 的大腦：用系統自己的數字回答，不用付費 AI，不編數字。")
             .section(
                 Section::new("可以這樣問")
                     .line("個股：「2330」「台積電怎麼樣」「台積電和聯發科比較」；接著問「它的燈號呢」「它在名單嗎」只回那一部分")
-                    .line("大盤：「大盤現在怎樣」「會大跌嗎」")
+                    .line("大盤：「大盤現在怎樣」「大盤方向機率」「會大跌嗎」（第一句就是方向機率：漲、跌用同一個門檻和平常比）")
                     .line("名單：「做多名單」「做空名單」「一週內可能轉向的股票」")
                     .line("權證：「認售權證前 10 名」「認購權證」「權證組合」")
                     .line("排行：「15 天下跌前 10 名」「30 天上漲前 5 名」「下跌機會最高的股票」；可以加燈號、權證，例如「紅色系 15 天上漲前 10 名的權證」")
                     .line("系統：「系統準不準」「系統健康嗎」「你學了什麼」")
                     .line("方法：「技術指標有用嗎」「Graham 有用嗎」（查實驗紀錄）")
+                    .line("讀書：「你讀過哪些書」「讀了多少書」（開發時讀的書和檢驗結果、書庫裡系統自己讀的）")
+                    .line("書庫：「書庫」「AI 核心」；在「讀書」分頁上傳的書讀完以後可以問書的內容，例如「安全邊際是什麼」「書裡怎麼說本益比」")
                     .line("名詞：「燈號是什麼意思」「轉折燈是什麼意思」「可行機率是什麼」"),
             )
             .section(
@@ -1891,7 +2130,7 @@ impl Brain {
             .section(
                 Section::new("")
                     .line(
-                        "我懂的是：個股（代號或名稱）、大盤、做多做空名單、權證（認購、認售、組合）、漲跌排行、一週內可能轉向的股票、系統準不準、系統健康、我學了什麼、名詞解釋、某個方法有沒有用。",
+                        "我懂的是：個股（代號或名稱）、大盤（方向機率）、做多做空名單、權證（認購、認售、組合）、漲跌排行、一週內可能轉向的股票、系統準不準、系統健康、我學了什麼、讀過的書、名詞解釋、某個方法有沒有用；書庫裡的書讀完以後，也會從書裡找答案（這題在書庫裡找不到夠相關的段落）。",
                     )
                     .line("問不懂的問題會記下來，之後拿來加新的問法。"),
             )
@@ -1955,9 +2194,18 @@ const GLOSSARY: &[(&[&str], &str, &str)] = &[
         "燈號只說接下來的機會和平常比，不說過去的走勢（2026-12-08 起）：紅色系（深紅、紅、淺紅）是上漲的機會比平常高，綠色系（淺綠、綠、深綠）是下跌的機會比平常高，灰是差不多；深淺是差多少。大盤看之後 5 個交易日漲、跌超過 2% 的機會：漲的機會比平常多出的、減掉跌的機會比平常多出的，25 個百分點以上深紅、15 以上紅、5 以上淺紅，正負 5 以內灰，綠色系反過來。個股看一個月（20 個交易日）後比現在高的機會：比平常（約 54%）高 12.5 個百分點以上深紅、7.5 以上紅、2.5 以上淺紅，正負 2.5 以內灰；這個機會最低約 52%，所以個股幾乎不會出現綠色系。都有歷史驗證；這是機會，不是買賣建議。個股半紅半綠加箭頭的是轉折燈。2026-12-07 以前的燈號（綠燈、黃燈、紅燈、藍燈）說的是過去的趨勢，已經不用了。",
     ),
     (
-        &["轉空預警", "轉多預警", "大跌", "大漲"],
+        &["方向機率", "方向的機會"],
+        "方向機率",
+        "之後一段時間，漲超過、跌超過同一個幅度的機會（漲跌用同一個門檻），和平常的比例比：漲的機會比平常多出得比跌的多，就是往上的機會變大。\
+         大盤：5 個交易日後 ±2%（漲、跌都有歷史驗證，燈號用這個）；兩週後 ±3%（漲有歷史驗證，跌的模型 2026-12-08 檢驗沒有通過，只寫平常的比例）；\
+         一個月內 ±8%（都有歷史驗證）。個股：一個月（20 個交易日）後比現在高、比現在低的機會（有歷史驗證）。\
+         這些數字最會看的是會不會大動；只問會漲還是會跌，過去只比丟銅板好一點。",
+    ),
+    (
+        &["轉空預警", "轉多預警", "大跌", "大漲", "大跌預警"],
         "大跌、大漲",
-        "大盤：兩週（10 個交易日）內跌超過 5% 叫大跌、漲超過 3% 叫大漲；一個月（20 個交易日）內跌或漲超過 8% 是轉空、轉多預警。這些機會都有歷史驗證。",
+        "大盤：兩週（10 個交易日）後漲超過 3% 的機會有歷史驗證；跌超過 3% 的模型沒有通過驗證，只寫平常的比例。\
+         兩週後跌超過 5% 是大跌預警（另一個有歷史驗證的模型）。一個月（20 個交易日）內跌或漲超過 8% 是轉空、轉多預警，也有歷史驗證。",
     ),
     (
         &["確認轉向", "轉折", "轉向", "拐點"],
@@ -1978,7 +2226,7 @@ const GLOSSARY: &[(&[&str], &str, &str)] = &[
     (
         &["上漲虛線", "下跌虛線", "虛線"],
         "虛線（上漲虛線、下跌虛線）",
-        "比較圖上的兩條虛線：上漲虛線是這檔股票自己過去最像現在、之後漲的那一段，下跌虛線是之後跌的那一段，換算成從現在的價格出發。上漲虛線畫紅色、下跌虛線畫綠色（12-07 那天曾照每天的趨勢換色，2026-12-08 起不換了）。只是例子，不是預測，用來挑做多、做空名單；檢驗過照虛線排猜不出之後的漲跌。",
+        "以前比較圖上的兩條虛線：上漲虛線是這檔股票自己過去最像現在、之後漲的那一段，下跌虛線是之後跌的那一段。那是過去真的發生過的走勢，不是預測，檢驗過照虛線排也猜不出之後的漲跌，所以 2026-12-09 起拿掉了（你要求未來的資訊不放過去的資訊）：頁面不畫，做多、做空名單和排行也不用。要看接下來會漲還是會跌，看「一個月後上漲的機會」（方向機率，有歷史驗證）。",
     ),
     (
         &["灰色範圍"],
@@ -2040,6 +2288,52 @@ fn glossary(i: usize) -> BrainReply {
 const PRONOUNS: &[&str] = &["它", "牠", "這檔", "那檔", "這支", "那支", "這隻", "那隻", "該股", "這家", "那家", "這個股票", "這間"];
 const HELP_WORDS: &[&str] = &["你是誰", "你會", "能問", "可以問", "怎麼用", "怎麼問", "HELP", "幫助", "功能", "介紹你", "會回答"];
 const LEARN_WORDS: &[&str] = &["學了", "學到", "學什麼", "學習", "訓練", "重讀", "讀了", "知道什麼", "知道哪些", "哪些資料", "什麼資料", "資料庫", "大腦"];
+/// 問開發時讀的書（「理財書」「讀了哪些書」「有讀 PDF 嗎」）
+const BOOK_WORDS: &[&str] = &["書", "PDF", "電子檔"];
+/// 問的是讀了哪些、多少書（不是書的內容）
+const BOOK_META_WORDS: &[&str] = &["多少", "幾本", "哪些書", "什麼書", "讀過", "讀了", "有讀", "書單", "理財書", "電子書", "PDF", "電子檔"];
+/// 問書庫、閉環、AI 核心的狀態
+const LIBRARY_WORDS: &[&str] = &["書庫", "讀書頁", "讀書分頁", "上傳", "閉環", "自我改進", "自我測驗", "AI核心", "AI 核心", "核心AI", "核心 AI", "神經網路", "遞迴"];
+/// 書庫回答：問題的詞在段落裡至少要有幾成
+const LIBRARY_MIN_COVERAGE: f64 = 0.6;
+const LIBRARY_NOTE: &str = "這是書的說法，不是這個系統驗證過的預測（僅供參考）；書裡的規則有用台股資料檢驗過的會另外標出。答得不好可以按「不是我要的」，今晚的閉環會試著改進。";
+
+/// 開發時讀書筆記「怎麼讀的」裡的「約 N 本」
+fn dev_book_count(scope: &str) -> Option<u32> {
+    let i = scope.find('約')? + '約'.len_utf8();
+    let rest = scope[i..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if rest[digits.len()..].trim_start().starts_with('本') { digits.parse().ok() } else { None }
+}
+
+/// 段落在書裡的位置：「（章節，第 N 頁）」
+fn place(book: &crate::library::Book, passage: usize) -> String {
+    let Some(p) = book.passages.get(passage) else { return String::new() };
+    let ch = book.chapters.get(p.ch as usize).map(|c| c.title.as_str()).unwrap_or("");
+    match (ch.is_empty(), p.page) {
+        (true, 0) => String::new(),
+        (true, n) => format!("（第 {n} 頁）"),
+        (false, 0) => format!("（{ch}）"),
+        (false, n) => format!("（{ch}，第 {n} 頁）"),
+    }
+}
+
+/// 段落裡和問題最有關的一兩句（最多約 120 個字，不整段照抄）
+/// 段落裡和問題最有關的一句：問題的詞 1 分、對照詞照權重（中文問、英文書也找得到那一句）
+fn best_quote(text: &str, q: &str, groups: &[Vec<String>]) -> String {
+    use crate::library::text::{clip, sentences, tokens};
+    let want: HashMap<String, f64> = crate::library::index::query_tokens(q, groups).into_iter().collect();
+    let ss = sentences(text);
+    let score = |s: &str| -> f64 { tokens(s).into_iter().collect::<HashSet<_>>().iter().filter_map(|t| want.get(t)).sum() };
+    let Some((i, _)) = ss.iter().enumerate().max_by(|a, b| score(a.1).total_cmp(&score(b.1)).then(b.0.cmp(&a.0))) else { return clip(text, 120) };
+    let mut out = ss[i].clone();
+    if out.chars().count() < 40
+        && let Some(next) = ss.get(i + 1)
+    {
+        out.push_str(next);
+    }
+    format!("「{}」", clip(&out, 120))
+}
 const HEALTH_WORDS: &[&str] = &["健康", "更新", "每日", "正常嗎", "一致", "有沒有跑", "跑完", "失敗", "壞了", "出錯", "資料日期", "最新資料"];
 const ACCURACY_WORDS: &[&str] = &["準不準", "準嗎", "準確", "準度", "對帳", "命中", "成績", "戰績", "實際結果", "猜對", "猜錯", "可信", "可靠嗎", "信得過"];
 const MEANING_WORDS: &[&str] = &["意思", "是什麼", "什麼是", "解釋", "定義", "說明", "代表", "怎麼看", "看不懂", "差別", "什麼叫"];
@@ -2080,10 +2374,11 @@ const EXAMPLES: &[&str] = &[
     "台積電怎麼樣", "大盤現在怎樣", "會大跌嗎", "做多名單", "做空名單", "認售權證前 10 名", "認購權證", "權證組合", "一週內可能轉向的股票",
     "15 天下跌前 10 名", "15 天上漲前 10 名", "下跌機會最高的股票", "上漲機會最高的股票", "紅色系 15 天上漲前 10 名的權證", "淺紅的股票有哪些",
     "系統準不準", "系統健康嗎", "你學了什麼", "技術指標有用嗎", "Graham 有用嗎", "燈號是什麼意思", "轉折燈是什麼意思", "可行機率是什麼",
+    "你讀過哪些書", "大盤方向機率", "方向機率是什麼",
 ];
 const MARKET_WORDS: &[&str] = &[
     "大盤", "加權", "台股", "指數", "TAIEX", "市場", "行情", "大跌", "大漲", "崩盤", "股災", "會跌", "會漲", "漲嗎", "跌嗎", "多空", "明天", "下週",
-    "下禮拜", "這週", "下個月", "趨勢", "燈號",
+    "下禮拜", "這週", "下個月", "趨勢", "燈號", "方向", "漲跌機率", "漲還是跌", "漲或跌",
 ];
 const ADVICE_WORDS: &[&str] = &[
     "該買", "要買", "可以買", "能買", "買嗎", "該賣", "要賣", "賣嗎", "進場", "出場", "抄底", "加碼", "停損", "停利", "ALL IN", "梭哈", "推薦", "會賺",
@@ -2160,11 +2455,6 @@ fn trend_of(q: &str) -> Option<bool> {
 /// 問的是一群股票（排行、前幾名），不是大盤或一檔股票
 fn is_listish(q: &str) -> bool {
     has_any(q, &["個股", "股票", "哪些", "哪幾", "排行", "排序", "排名", "幾檔", "前十"]) || contains_word(q, "TOP") || top_n(q).is_some()
-}
-
-/// 虛線的排行只有 15、30 天
-fn days_of(q: &str) -> Option<usize> {
-    day_count(q).filter(|d| *d == 15 || *d == 30)
 }
 
 /// 問題裡的天數：「15 天」「十五日」「30 個交易日」「第 15 天」；「12月15日」是日期，「前一天」「每一天」不算。
@@ -2313,37 +2603,6 @@ fn conditions(q: &str) -> Vec<(&'static str, String)> {
     out
 }
 
-/// 上漲虛線（`up`）或下跌虛線第 `t` 天，換算成現在價格的漲跌幅（和頁面的 ownChg 相同）
-fn own_chg(c: &Value, up: bool, t: usize) -> Option<f64> {
-    let own = c["own"].as_array()?.iter().find(|x| x["up"].as_bool() == Some(up))?;
-    let now = c["close"].as_array()?.last().and_then(num)?;
-    let v = own["fwd"].get(t.checked_sub(1)?).and_then(num)?;
-    (now != 0.0).then(|| v / now - 1.0)
-}
-
-/// 虛線排行的歷史檢驗，和頁面（sortCheckText）相同的說法；也回傳「比隨便挑好」的機率
-fn sort_check_text(cc: &Value, days: usize, up: bool) -> Option<(String, f64)> {
-    let r = &cc["sort_check"][format!("{days} 天{}", if up { "上漲" } else { "下跌" })];
-    let (ex, hit, all, p_rand) = (num(&r["ex"])?, num(&r["hit"])?, num(&r["hit_all"])?, num(&r["p_rand"])?);
-    let verb = if up { "漲" } else { "跌" };
-    let ex_text = if ex.abs() < 0.001 {
-        "和全部股票平均差不多".to_string()
-    } else {
-        format!("{}比全部股票平均{} {:.1}%", if !up && ex > 0.0 { "反而" } else { "" }, if ex > 0.0 { "多漲" } else { "少漲" }, (ex.abs() * 1000.0).round() / 10.0)
-    };
-    let verdict = if p_rand >= 0.8 {
-        "比隨便挑好一點".to_string()
-    } else {
-        format!("{}，不能用來找會{verb}的股票", if p_rand <= 0.2 { "比隨便挑還差" } else { "和隨便挑差不多" })
-    };
-    Some((format!("檢驗（2021 年起）：照這個排序挑前 10 名，之後 {days} 天{ex_text}，真的{verb}的有 {}（全部股票 {}），{verdict}。", pct(hit), pct(all)), p_rand))
-}
-
-/// 漲跌幅：小數一位、帶正負號，負號用「−」（和頁面相同）
-fn chg1(p: f64) -> String {
-    format!("{}{:.1}%", if p >= 0.0 { "+" } else { "−" }, (p.abs() * 1000.0).round() / 10.0)
-}
-
 /// 不懂的問題：和例句共有的兩個字越多越像，最多 3 句。
 fn closest(q: &str) -> Vec<&'static str> {
     let pairs = |s: &str| -> HashSet<(char, char)> {
@@ -2395,8 +2654,8 @@ fn recent_unknown(dir: &Path, n: usize) -> Vec<String> {
 
 /// 簡體字、異體字（「権証」「权证」「红灯」）→ 大腦關鍵字用的繁體字；兩個字串一個字對一個字。
 /// 只收問題裡常用、換了不會變意思的字；「只」「台」「干」「里」「划」這類繁體也常用的字不換。
-const VARIANT_FROM: &str = "証证権权认购涨灯红绿蓝黄号单机会个买卖线綫虚势趋转选择组历验检盘么几学习训练读资库统吗准确绩际结说説释义样实试测预报财术标价钱赚场进损码东风险们这时间后档张数据级变动对帐账賬赢输现战发观点种类别关为爲还没应该当规则条筛产业电积联华鸿湾国广达兴强稳极内问题请周礼坏错败与绍帮谁贵长头图亏赔优筹两边双随万亿笔臺浅";
-const VARIANT_TO: &str = "證證權權認購漲燈紅綠藍黃號單機會個買賣線線虛勢趨轉選擇組歷驗檢盤麼幾學習訓練讀資庫統嗎準確績際結說說釋義樣實試測預報財術標價錢賺場進損碼東風險們這時間後檔張數據級變動對帳帳帳贏輸現戰發觀點種類別關為為還沒應該當規則條篩產業電積聯華鴻灣國廣達興強穩極內問題請週禮壞錯敗與紹幫誰貴長頭圖虧賠優籌兩邊雙隨萬億筆台淺";
+pub(crate) const VARIANT_FROM: &str = "証证権权认购涨灯红绿蓝黄号单机会个买卖线綫虚势趋转选择组历验检盘么几学习训练读资库统吗准确绩际结说説释义样实试测预报财术标价钱赚场进损码东风险们这时间后档张数据级变动对帐账賬赢输现战发观点种类别关为爲还没应该当规则条筛产业电积联华鸿湾国广达兴强稳极内问题请周礼坏错败与绍帮谁贵长头图亏赔优筹两边双随万亿笔臺浅书";
+pub(crate) const VARIANT_TO: &str = "證證權權認購漲燈紅綠藍黃號單機會個買賣線線虛勢趨轉選擇組歷驗檢盤麼幾學習訓練讀資庫統嗎準確績際結說說釋義樣實試測預報財術標價錢賺場進損碼東風險們這時間後檔張數據級變動對帳帳帳贏輸現戰發觀點種類別關為為還沒應該當規則條篩產業電積聯華鴻灣國廣達興強穩極內問題請週禮壞錯敗與紹幫誰貴長頭圖虧賠優籌兩邊雙隨萬億筆台淺書";
 static VARIANTS: LazyLock<HashMap<char, char>> = LazyLock::new(|| VARIANT_FROM.chars().zip(VARIANT_TO.chars()).collect());
 
 /// 全形英數字和標點轉半形、英文字母轉大寫、簡體字和異體字轉繁體（[`VARIANT_FROM`]）。
@@ -2665,7 +2924,7 @@ fn old_name_note(old: &[&str]) -> String {
     format!("{}：2026-12-08 起燈號只說接下來的機會（和平常比），不說過去的走勢；以前的綠燈、黃燈、紅燈、藍燈說的是過去的趨勢。", parts.join("；"))
 }
 
-/// 虛線的舊名稱（上漲虛線畫紅色、下跌虛線畫綠色，問「紅色虛線」就是上漲虛線）；長的在前
+/// 虛線的舊名稱（上漲虛線畫紅色、下跌虛線畫綠色，問「紅色虛線」就是上漲虛線；2026-12-09 起虛線拿掉了）；長的在前
 const DASH_OLD: &[(&str, &str)] = &[
     ("紅色的虛線", "上漲虛線"),
     ("綠色的虛線", "下跌虛線"),
@@ -2688,42 +2947,112 @@ fn dash_words(q: &str) -> (String, Vec<(&'static str, &'static str)>) {
     (q, old)
 }
 
-/// 用顏色問的虛線，說一聲是哪一條：「綠色虛線」就是「下跌虛線」
+/// 用顏色問的虛線，說一聲是哪一條（2026-12-09 起拿掉了）：「綠色虛線」是以前的「下跌虛線」
 fn old_dash_note(old: &[(&str, &str)]) -> String {
-    let names: Vec<String> = old.iter().map(|(was, now)| format!("「{was}」就是「{now}」")).collect();
-    format!("{}（上漲虛線畫紅色、下跌虛線畫綠色）。", names.join("、"))
+    let names: Vec<String> = old.iter().map(|(was, now)| format!("「{was}」是以前的「{now}」")).collect();
+    format!("{}（2026-12-09 起拿掉了）。", names.join("、"))
 }
 
-/// 大盤的第一句：先講接下來一個月（20 個交易日）大跌、大漲的機會，和頁面大盤燈號卡的「一句話」相同（app.js monthAhead）。
-/// 燈號（之後 5 個交易日的機會）放在後面的段落（2026-12-07 使用者要求先講接下來一個月）。
-fn month_ahead(t: &Value) -> String {
-    let (Some(d), Some(u)) = (num(&t["today"]["轉空預警"]), num(&t["today"]["轉多預警"])) else {
-        return String::new();
-    };
-    let (bd, bu) = (num(&t["bases"]["轉空預警"]), num(&t["bases"]["轉多預警"]));
-    let d_high = bd.is_some_and(|b| d >= 2.0 * b);
-    let u_high = bu.is_some_and(|b| u >= 2.0 * b);
-    let tilt = if (d - u).abs() < 0.05 {
-        ""
-    } else if d > u {
-        "，大跌的機會比較高"
+/// 一個月內漲、跌超過 8% 的預警（turning_points.json 的 warnings 名稱）。大盤的第一句是方向機率，
+/// 和頁面大盤燈號卡的「一句話」相同（app.js directionHeadline）。
+const MONTH_DOWN: &str = "轉空預警（20 日內跌 ≥ 8%）";
+const MONTH_UP: &str = "轉多預警（20 日內漲 ≥ 8%）";
+
+/// 一段期間往哪邊：漲的機會比平常多出的 − 跌的機會比平常多出的（和燈號同樣的算法，±5 個百分點以內算差不多）
+fn tilt(up: f64, down: f64, base_up: f64, base_down: f64) -> &'static str {
+    let e = (up - base_up) - (down - base_down);
+    if e >= 0.05 {
+        "漲的機會比平常多出得比較多"
+    } else if e <= -0.05 {
+        "跌的機會比平常多出得比較多"
     } else {
-        "，大漲的機會比較高"
-    };
-    let lead = match (d_high, u_high) {
-        (true, true) => format!("大漲、大跌都比平常容易發生{tilt}"),
-        (true, false) => "要小心大跌".to_string(),
-        (false, true) => "大漲的機會比平常高".to_string(),
-        (false, false) => "大漲、大跌的機會都和平常差不多".to_string(),
-    };
-    let usual = match (bd.map(pct), bu.map(pct)) {
-        (Some(a), Some(b)) if a == b => format!("，平常都約 {a}"),
-        (Some(a), Some(b)) => format!("，平常分別約 {a}、{b}"),
-        _ => String::new(),
-    };
+        "漲跌的機會和平常差不多"
+    }
+}
+
+/// 大盤回答的第一句（「大盤方向機率」後面接的部分）：一個月內 ±8%、5 個交易日後 ±2% 的機會和平常比，再說兩段各往哪邊。
+/// 兩週跌超過 3% 的模型沒有通過驗證，不放在第一句。兩段都沒有資料時是 None。
+fn direction_headline(t: &Value, n5: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut tilts: Vec<(&str, &str)> = Vec::new();
     let ok = |k: &str| t["warnings"][k]["通過"].as_bool() == Some(true);
-    let check = if ok("轉空預警（20 日內跌 ≥ 8%）") && ok("轉多預警（20 日內漲 ≥ 8%）") { "（有歷史驗證）" } else { "（僅供參考：沒有通過歷史驗證）" };
-    format!("接下來一個月{lead}：跌超過 8% 的機會 {}、漲超過 8% 的機會 {}{usual}{check}。一個月後是漲還是跌，沒有把握。", pct(d), pct(u))
+    // 5 個交易日的一定有歷史驗證；一個月的要兩個預警都通過，第一句才標「有歷史驗證」
+    let mut all_verified = true;
+    if let (Some(d), Some(u)) = (num(&t["today"]["轉空預警"]), num(&t["today"]["轉多預警"])) {
+        let (bd, bu) = (num(&t["bases"]["轉空預警"]), num(&t["bases"]["轉多預警"]));
+        let usual = match (bu.map(pct), bd.map(pct)) {
+            (Some(a), Some(b)) if a == b => format!("（平常都約 {a}）"),
+            (Some(a), Some(b)) => format!("（平常 {a}、{b}）"),
+            _ => String::new(),
+        };
+        all_verified = ok(MONTH_DOWN) && ok(MONTH_UP);
+        let check = if all_verified { "" } else { "（僅供參考：沒有通過歷史驗證）" };
+        parts.push(format!("一個月內漲超過 8% 的機會 {}、跌超過 8% {}{usual}{check}", pct(u), pct(d)));
+        if let (Some(bu), Some(bd)) = (bu, bd) {
+            tilts.push(("一個月", tilt(u, d, bu, bd)));
+        }
+    }
+    if let (Some(up), Some(down)) = (num(&n5["up"]), num(&n5["down"])) {
+        let (bu, bd) = (num(&n5["base_up"]), num(&n5["base_down"]));
+        let usual = match (bu, bd) {
+            (Some(a), Some(b)) => format!("（平常 {}、{}）", pct(a), pct(b)),
+            _ => String::new(),
+        };
+        parts.push(format!("5 個交易日後漲超過 2% {}、跌超過 2% {}{usual}", pct(up), pct(down)));
+        if let (Some(bu), Some(bd)) = (bu, bd) {
+            tilts.push(("5 個交易日", tilt(up, down, bu, bd)));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let conclusion = match tilts.as_slice() {
+        [] => String::new(),
+        [(_, a)] => format!("{a}。"),
+        [(_, a), (_, b)] if a == b => format!("兩段都是{a}。"),
+        many => format!("{}（兩段不一樣）。", many.iter().map(|(name, w)| format!("{name}{w}")).collect::<Vec<_>>().join("，")),
+    };
+    Some(format!("{}：{}。{conclusion}", if all_verified { "（有歷史驗證）" } else { "" }, parts.join("；")))
+}
+
+/// 個股回答的第一句：方向機率——一個月後比現在高、比現在低的機會和平常比，再說燈號（使用者 2026-12-08「方向機率都不能清楚」）。
+/// 跟著大盤燈號的 ETF、上漲機會沒有驗證過的，照舊用燈號的說法（None）。兩邊先四捨五入再互補，加起來剛好 100%。
+fn stock_direction_line(x: &Value) -> Option<String> {
+    if x["light_from"].as_str().is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    let p = &x["prob"];
+    if label(&p["up_label"], VERIFIED) != VERIFIED {
+        return None;
+    }
+    let up = (num(&p["up"])? * 100.0).round();
+    let usual = num(&x["light_base"]).map_or(String::new(), |b| {
+        let b = (b * 100.0).round();
+        format!("（平常 {b:.0}%、{:.0}%）", 100.0 - b)
+    });
+    let light = match x["light"].as_str().filter(|l| family(l).is_some()) {
+        Some(l) => {
+            let what = match family(l) {
+                Some(1) => format!("上漲的機會比平常{}", degree(l)),
+                Some(-1) => format!("下跌的機會比平常{}", degree(l)),
+                _ => "和平常差不多".into(),
+            };
+            format!("；燈號{l}（{what}）")
+        }
+        None => String::new(),
+    };
+    let turn = turning(x).map_or(String::new(), |down| {
+        format!(
+            "；{}（轉折燈，半紅半綠），一週內確認轉{}的機會 {}（有歷史驗證）",
+            if down { "↓由上轉下" } else { "↑由下轉上" },
+            if down { "跌" } else { "漲" },
+            pct(num(&p["turn5"]).unwrap_or(f64::NAN))
+        )
+    });
+    Some(format!(
+        "方向機率——一個月（20 個交易日）後比現在高的機會 {up:.0}%、比現在低 {:.0}%{usual}，有歷史驗證{turn}{light}；{CHANCE_NOTE}",
+        100.0 - up
+    ))
 }
 
 /// 之後 5 個交易日：平常的上漲比例（ml/turning_points.py 的 next5）。測過 7 種方法都沒有比這個比例準
@@ -2743,6 +3072,19 @@ type FactsAndLines = (Vec<(String, String)>, Vec<String>);
 
 /// 之後 5 個交易日的三個機會（market_next5.json）→ (事實, 補充說明)；和頁面的 next5Line 相同。
 /// 三個數字先四捨五入到整數百分比，盤整 = 100 − 漲 − 跌，加起來剛好 100%。
+/// 像 2008 年那樣的長空頭裡，漲的機會超過 `top` 的日子實際怎麼走（docs/preregistration/crisis_check_5d.md；
+/// 使用者 2026-12-08 同意加上）。和頁面的 next5Line 相同。
+fn bear_line(b: &Value, top: f64) -> Option<String> {
+    let days = b["days"].as_u64().filter(|d| *d > 0)?;
+    let share = |key: &str| b[key].as_u64().map(|k| pct(k as f64 / days as f64));
+    Some(format!(
+        "像 2008 年那樣的長空頭裡，模型說漲的機會 {} 以上的 {days} 天，實際漲超過 2% 只有 {}、跌超過 2% 有 {}（僅供參考）。",
+        pct(top),
+        share("up_days")?,
+        share("down_days")?
+    ))
+}
+
 fn next5_parts(n: &Value) -> Option<FactsAndLines> {
     let (up, down) = (num(&n["up"])?, num(&n["down"])?);
     let (u, d) = ((up * 100.0).round(), (down * 100.0).round());
@@ -2757,6 +3099,9 @@ fn next5_parts(n: &Value) -> Option<FactsAndLines> {
     for (v, top, name) in [(up, num(&n["up_top"]), "漲"), (down, num(&n["down_top"]), "跌")] {
         if top.is_some_and(|t| v > t) {
             lines.push(format!("{name}的機會比 2023 年起 95% 的日子都高，這麼高的數字很少見，驗證的依據比較少。"));
+            if name == "漲" {
+                lines.extend(top.and_then(|t| bear_line(&n["bear_2008"], t)));
+            }
         }
     }
     if let Some(c) = n["carried"].as_array().filter(|c| !c.is_empty()) {
@@ -2945,11 +3290,11 @@ mod tests {
             "next5": {"up_rate": 0.5754, "since": "2010-01-04", "days": 4089}});
         let pt = json!({"direction": {"market": {"10": {"up": 0.66, "base": 0.61, "feasibility": [0.15, 0.28]}},
             "big_down": {"p": 0.14, "base": 0.047, "calib_max": 0.12}, "big_up": {"p": 0.58, "base": 0.21}}});
-        let wt = json!({"as_of": "2026-12-03", "horizon": 15, "directional": {"dash_days": 15, "light_rule": true,
+        let wt = json!({"as_of": "2026-12-03", "horizon": 15, "directional": {"rule": "方向機率", "light_rule": true,
             "each": {"2330": {"puts": [{"code": "07001P", "name": "台積電售01", "last_day": "2027-02-01", "feasibility": 0.12, "strike": 2200.0, "ask": 1.5}],
                               "calls": [], "n_puts": 3, "n_calls": 0},
                      "2454": {"calls": [{"code": "070001", "name": "聯發科購01", "last_day": "2027-03-01", "feasibility": 0.66}], "puts": []}},
-            "top": [{"stock_id": "2454", "stock_name": "聯發科", "side": "看多", "dash": 0.12, "feasibility": 0.66,
+            "top": [{"stock_id": "2454", "stock_name": "聯發科", "side": "看多", "chance": 0.57, "feasibility": 0.66,
                      "leg": {"name": "聯發科購01", "code": "070001", "last_day": "2027-03-01"}}]},
             "note": "權證的機率是模型推算的。",
             "top": [{"stock_id": "2317", "stock_name": "鴻海", "feasibility": 0.92, "p_win": 0.29, "mean": 0.011, "lot_ratio": [11, 8],
@@ -2970,18 +3315,15 @@ mod tests {
             ),
             ..Default::default()
         };
-        let line = |close: f64, up: f64, down: f64| {
-            json!({"close": [close], "own": [{"up": true, "fwd": vec![up; 30]}, {"up": false, "fwd": vec![down; 30]}]})
-        };
+        let line = |close: f64| json!({"close": [close]});
         let mut cc = json!({"as_of": "2026-12-03",
-            "sort_check": {"15 天下跌": {"ex": 0.004, "hit": 0.48, "hit_all": 0.487, "p_rand": 0.05}},
-            "stocks": {"2330": line(100.0, 110.0, 95.0), "2454": line(200.0, 260.0, 140.0), "3661": line(50.0, 51.0, 49.0),
-                       "00632R": line(20.0, 20.2, 19.8)}});
+            "stocks": {"2330": line(100.0), "2454": line(200.0), "3661": line(50.0), "00632R": line(20.0)}});
         for (id, name) in [("2330", "台積電"), ("2454", "聯發科"), ("3661", "世芯-KY"), ("00632R", "元大台灣50反1")] {
             cc["stocks"][id]["name"] = json!(name);
         }
         let n5 = json!({"as_of": "2026-12-03", "up": 0.5917, "flat": 0.2152, "down": 0.1931, "base_up": 0.2196, "base_flat": 0.6215,
-            "base_down": 0.1589, "up_top": 0.549, "down_top": 0.312, "carried": []});
+            "base_down": 0.1589, "up_top": 0.549, "down_top": 0.312, "carried": [],
+            "bear_2008": {"days": 179, "up_days": 73, "down_days": 55}});
         Brain::from_parts(k, st, cc, tp, pt, wt, json!({}), json!({}), json!({}), n5)
     }
 
@@ -3006,7 +3348,11 @@ mod tests {
     fn stock_by_code_name_and_pronoun() {
         let r = ask("2330 怎麼樣");
         assert_eq!(r.kind, "stock");
-        assert!(r.headline.starts_with("2330 台積電：深綠：一個月後上漲的機會比平常低（下跌的機會高很多）——比現在高的機會 36%（平常 54%）"), "{}", r.headline);
+        assert!(
+            r.headline.starts_with("2330 台積電：方向機率——一個月（20 個交易日）後比現在高的機會 36%、比現在低 64%（平常 54%、46%），有歷史驗證；燈號深綠"),
+            "{}",
+            r.headline
+        );
         assert_eq!(r.ctx.stock.as_deref(), Some("2330"));
         let facts: Vec<&Fact> = r.sections.iter().flat_map(|s| &s.facts).collect();
         assert!(facts.iter().any(|f| f.label.contains("上漲的機會") && f.value == "36%" && f.check == VERIFIED));
@@ -3096,63 +3442,102 @@ mod tests {
     }
 
     #[test]
-    fn market_answer_starts_with_next_month() {
+    fn market_answer_starts_with_direction_chances() {
         let ok = json!({"通過": true});
         let t = json!({
             "today": {"轉空預警": 0.411, "轉多預警": 0.266},
             "bases": {"轉空預警": 0.104, "轉多預警": 0.102},
             "warnings": {"轉空預警（20 日內跌 ≥ 8%）": ok, "轉多預警（20 日內漲 ≥ 8%）": ok}
         });
+        let n5 = json!({"up": 0.59, "down": 0.19, "base_up": 0.22, "base_down": 0.16});
+        // 第一句：一個月內 ±8%、5 個交易日後 ±2%，漲跌同一個門檻和平常比，再說兩段各往哪邊（使用者 2026-12-08）
         assert_eq!(
-            month_ahead(&t),
-            "接下來一個月大漲、大跌都比平常容易發生，大跌的機會比較高：跌超過 8% 的機會 41%、漲超過 8% 的機會 27%，\
-             平常都約 10%（有歷史驗證）。一個月後是漲還是跌，沒有把握。"
+            direction_headline(&t, &n5).unwrap(),
+            "（有歷史驗證）：一個月內漲超過 8% 的機會 27%、跌超過 8% 41%（平常都約 10%）；5 個交易日後漲超過 2% 59%、跌超過 2% 19%（平常 22%、16%）。\
+             一個月跌的機會比平常多出得比較多，5 個交易日漲的機會比平常多出得比較多（兩段不一樣）。"
         );
+        // 一個月的預警沒有通過驗證：不標有歷史驗證；只有一段時只說那一段
         let calm = json!({"today": {"轉空預警": 0.12, "轉多預警": 0.1}, "bases": {"轉空預警": 0.1, "轉多預警": 0.12}});
         assert_eq!(
-            month_ahead(&calm),
-            "接下來一個月大漲、大跌的機會都和平常差不多：跌超過 8% 的機會 12%、漲超過 8% 的機會 10%，\
-             平常分別約 10%、12%（僅供參考：沒有通過歷史驗證）。一個月後是漲還是跌，沒有把握。"
+            direction_headline(&calm, &Value::Null).unwrap(),
+            "：一個月內漲超過 8% 的機會 10%、跌超過 8% 12%（平常 12%、10%）（僅供參考：沒有通過歷史驗證）。漲跌的機會和平常差不多。"
         );
-        let drop = json!({"today": {"轉空預警": 0.3, "轉多預警": 0.1}, "bases": {"轉空預警": 0.1, "轉多預警": 0.1}});
-        assert!(month_ahead(&drop).starts_with("接下來一個月要小心大跌："));
-        assert!(month_ahead(&Value::Null).is_empty());
-        // 大盤的回答：第一句講接下來一個月，燈號（之後 5 個交易日的機會）放在後面的段落，再後面是現在的位置
+        let up = json!({"today": {"轉空預警": 0.1, "轉多預警": 0.3}, "bases": {"轉空預警": 0.1, "轉多預警": 0.1},
+            "warnings": {"轉空預警（20 日內跌 ≥ 8%）": ok, "轉多預警（20 日內漲 ≥ 8%）": ok}});
+        assert!(direction_headline(&up, &n5).unwrap().ends_with("兩段都是漲的機會比平常多出得比較多。"));
+        assert_eq!(direction_headline(&Value::Null, &Value::Null), None);
+
+        // 大盤的回答：第一句就是方向機率；方向機率一段放全部的漲跌機會，大跌預警另一段，再來是燈號、現在的位置
         let m = ask("大盤現在怎樣");
-        assert!(m.headline.starts_with("大盤：接下來一個月大漲、大跌都比平常容易發生，大跌的機會比較高"), "{}", m.headline);
+        assert!(m.headline.starts_with("大盤方向機率（有歷史驗證）：一個月內漲超過 8% 的機會 "), "{}", m.headline);
+        assert!(m.headline.contains("5 個交易日後漲超過 2% 59%、跌超過 2% 19%（平常 22%、16%）"), "{}", m.headline);
+        assert!(!m.headline.contains("沒有把握"), "{}", m.headline);
+        assert_eq!(ask("方向機率").headline, m.headline, "「方向機率」問的是大盤");
         let titles: Vec<&str> = m.sections.iter().map(|s| s.title.as_str()).collect();
         let at = |name: &str| titles.iter().position(|s| s.starts_with(name));
-        let (Some(month), Some(light)) = (at("接下來一個月"), titles.iter().position(|s| *s == "燈號")) else {
+        let (Some(dir_at), Some(alarm), Some(light)) = (at("方向機率（"), at("大跌預警"), titles.iter().position(|s| *s == "燈號")) else {
             panic!("{titles:?}");
         };
-        assert!(month < light, "{titles:?}");
+        assert!(dir_at < alarm && alarm < light, "{titles:?}");
+        assert!(at("接下來兩週").is_none() && at("接下來一個月").is_none(), "舊的段落合進方向機率：{titles:?}");
         assert!(m.sections[light].lines[0].starts_with("深紅：之後 5 個交易日往上的機會比平常高很多——漲超過 2% 的機會 59%"), "{:?}", m.sections[light].lines);
         assert!(m.sections[light].lines.iter().any(|l| l.starts_with("這是機會，不是買賣建議")), "{:?}", m.sections[light].lines);
         let pos = titles.iter().position(|s| s.starts_with("現在的位置")).expect("現在的位置");
         assert!(pos > light, "{titles:?}");
         assert!(m.sections[pos].lines[0].contains("之後反彈到 12/1 的 42,043"), "{:?}", m.sections[pos].lines);
         assert!(!m.sections.iter().flat_map(|s| &s.lines).any(|l| l.contains("燈號才會轉成")), "燈號不看趨勢");
-        // 之後 5 個交易日：漲超過 2%、盤整、跌超過 2% 的機會（有歷史驗證），和頁面相同；一個月後漲或跌的方向模型不列
-        let dir = m.sections.iter().find(|s| s.title == "接下來 5 個交易日（2026-12-03 收盤後）").expect("5 個交易日");
-        let facts: Vec<(&str, &str)> = dir.facts.iter().map(|f| (f.label.as_str(), f.value.as_str())).collect();
-        assert_eq!(facts, vec![("漲超過 2% 的機會", "59%（平常 22%）"), ("在 ±2% 以內（盤整）的機會", "22%（平常 62%）"), ("跌超過 2% 的機會", "19%（平常 16%）")]);
-        assert!(dir.facts.iter().all(|f| f.check == VERIFIED));
-        assert_eq!(dir.lines[0], "做多看漲的機會，做空看跌的機會，空手看盤整的機會。");
-        assert!(dir.lines[1].starts_with("漲的機會比 2023 年起 95% 的日子都高"), "{:?}", dir.lines);
-        assert!(dir.lines.last().unwrap().contains("只比丟銅板好一點"));
+        // 方向機率：5 天 ±2%、兩週 ±3%、一個月 ±8%，每段漲跌同一個門檻；兩週跌超過 3% 的模型沒有通過驗證，只寫算不準
+        let dir = &m.sections[dir_at];
+        assert_eq!(dir.title, "方向機率（2026-12-03 收盤後；每段期間漲、跌用同一個門檻）");
+        let facts: Vec<(&str, &str, &str)> = dir.facts.iter().map(|f| (f.label.as_str(), f.value.as_str(), f.check.as_str())).collect();
+        assert_eq!(&facts[..3], &[
+            ("5 個交易日後漲超過 2%", "59%（平常 22%）", VERIFIED),
+            ("5 個交易日後在 ±2% 以內（盤整）", "22%（平常 62%）", VERIFIED),
+            ("5 個交易日後跌超過 2%", "19%（平常 16%）", VERIFIED),
+        ]);
+        assert_eq!(facts[4], ("兩週（10 個交易日）後跌超過 3%", "算不準", REFERENCE), "{facts:?}");
+        assert!(facts[3].0 == "兩週（10 個交易日）後漲超過 3%" && facts[3].2 == VERIFIED, "{facts:?}");
+        assert!(facts[5].0 == "一個月（20 個交易日）內漲超過 8%" && facts[6].0 == "一個月（20 個交易日）內跌超過 8%", "{facts:?}");
+        assert!(!facts.iter().any(|f| f.0.contains("5%")), "跌超過 5% 不在方向機率裡：{facts:?}");
+        assert!(dir.lines[0].starts_with("怎麼看：每段期間漲、跌用同一個門檻"), "{:?}", dir.lines);
+        assert_eq!(dir.lines[1], "做多看漲的機會，做空看跌的機會，空手看盤整的機會。");
+        assert!(dir.lines[2].starts_with("漲的機會比 2023 年起 95% 的日子都高"), "{:?}", dir.lines);
+        // 很少見的高數字：接著說像 2008 年的長空頭裡實際怎麼走（crisis_check_5d.md）
+        assert_eq!(
+            dir.lines[3],
+            "像 2008 年那樣的長空頭裡，模型說漲的機會 55% 以上的 179 天，實際漲超過 2% 只有 41%、跌超過 2% 有 31%（僅供參考）。"
+        );
+        assert!(dir.lines.iter().any(|l| l.contains("只比丟銅板好一點")), "{:?}", dir.lines);
+        assert!(dir.lines.iter().any(|l| l.starts_with("兩週跌超過 3% 的模型 2026-12-08 檢驗沒有通過")), "{:?}", dir.lines);
+        let alarm = &m.sections[alarm];
+        assert_eq!(alarm.title, "大跌預警（兩週後跌超過 5%）");
+        assert!(alarm.facts.iter().all(|f| f.check == VERIFIED));
+        // 有兩週的平常比例時寫出來
+        let mut b = brain();
+        b.n5["two_week"] = json!({"horizon": 10, "threshold": 0.03, "up": 0.22, "down": 0.152, "days": 4900});
+        let m2 = b.ask("大盤現在怎樣", &BrainCtx::default());
+        let two = m2.sections[0].facts.iter().find(|f| f.label == "兩週（10 個交易日）後跌超過 3%").unwrap();
+        assert_eq!(two.value, "算不準（平常 15%）");
         assert!(!m.sections.iter().flat_map(|s| &s.facts).any(|f| f.label.contains("10 個交易日後會漲")), "方向模型不列");
-        let calm = json!({"up": 0.2, "down": 0.1, "up_top": 0.549, "down_top": 0.312, "carried": ["foreign_net_20"]});
+        let calm = json!({"up": 0.2, "down": 0.1, "up_top": 0.549, "down_top": 0.312, "carried": ["foreign_net_20"],
+            "bear_2008": {"days": 179, "up_days": 73, "down_days": 55}});
         let (f, l) = next5_parts(&calm).unwrap();
         assert_eq!(f[1].1, "70%");
         assert_eq!(l[1], "今天有 1 項資料還沒更新，用最近一天的值算。");
+        assert!(!l.iter().any(|x| x.contains("2008")), "數字不高時不提 2008 年：{l:?}");
         assert_eq!(next5_parts(&json!({})), None);
         // 沒有 market_next5.json：退回平常的上漲比例
         assert!(next5_line(&json!({"next5": {"up_rate": 0.5754, "since": "2010-01-04"}})).unwrap().starts_with("平常約 6 成會漲"));
         assert_eq!(next5_line(&json!({})), None);
-        // 個股的燈號：一個月後比現在高的機會和平常比；跟著大盤的 ETF 用大盤的說法；沒有驗證過的不給燈號
-        assert!(ask("2330").headline.starts_with("2330 台積電：深綠：一個月後上漲的機會比平常低（下跌的機會高很多）"), "{}", ask("2330").headline);
-        assert!(ask("3661").headline.starts_with("3661 世芯-KY：淺綠：一個月後上漲的機會比平常低（下跌的機會高一些）——比現在高的機會 50%（平常 54%）"));
+        // 個股的第一句：方向機率（一個月後比現在高、比現在低，和平常比），再說燈號；跟著大盤的 ETF 用大盤的說法；沒有驗證過的不給燈號
+        let h = ask("3661").headline;
+        assert!(
+            h.starts_with("3661 世芯-KY：方向機率——一個月（20 個交易日）後比現在高的機會 50%、比現在低 50%（平常 54%、46%），有歷史驗證；燈號淺綠（下跌的機會比平常高一些）"),
+            "{h}"
+        );
+        assert!(ask("2330").headline.contains("；燈號深綠（下跌的機會比平常高很多）；這是機會，不是買賣建議。"), "{}", ask("2330").headline);
         assert!(ask("00632R").headline.contains("深綠：跟著大盤燈號反過來（大盤之後 5 個交易日"), "{}", ask("00632R").headline);
+        assert_eq!(stock_direction_line(&json!({"prob": {"up": 0.6, "up_label": "僅供參考"}})), None);
         assert!(light_why(&json!({"prob": {"up": 0.6}})).starts_with("沒有燈號"));
         assert!(light_why(&json!({"light": "灰", "light_base": 0.54, "prob": {"up": 0.55}})).starts_with("灰：一個月後上漲的機會和平常差不多——比現在高的機會 55%（平常 54%）"));
         // 反彈到高點又跌回來：和頁面「現在的位置」相同的說明
@@ -3173,7 +3558,7 @@ mod tests {
         assert_eq!(ask("你會回答什麼").kind, "help");
         let m = ask("大盤現在怎樣");
         assert_eq!(m.kind, "market");
-        assert!(m.headline.contains("大漲、大跌都比平常容易發生"), "{}", m.headline);
+        assert!(m.headline.starts_with("大盤方向機率"), "{}", m.headline);
         let lines: Vec<&String> = m.sections.iter().flat_map(|s| &s.lines).collect();
         assert!(lines.iter().any(|l| l.contains("只比丟銅板好一點")));
         assert!(m.sections.iter().flat_map(|s| &s.facts).any(|f| f.value.contains("比驗證過的都高")));
@@ -3226,7 +3611,8 @@ mod tests {
         assert!(r.headline.starts_with("看好（買認購權證）名單：今天 1 檔"), "{}", r.headline);
         let f: Vec<&Fact> = r.sections.iter().flat_map(|s| &s.facts).collect();
         assert_eq!(f.len(), 1);
-        assert!(f[0].value.contains("；一個月後比現在高的機會 57%（有歷史驗證）；權證 聯發科購01（代號 070001、到期 2027-03-01），可行機率 66%"), "{}", f[0].value);
+        assert!(f[0].value.starts_with("一個月後比現在高的機會 57%（有歷史驗證）；燈號 "), "{}", f[0].value);
+        assert!(f[0].value.ends_with("；權證 聯發科購01（代號 070001、到期 2027-03-01），可行機率 66%"), "{}", f[0].value);
         assert!(r.sections.iter().flat_map(|s| &s.lines).any(|l| l.contains("今天只有 1 檔：紅色系燈號（上漲的機會比平常高）的股票裡，有符合條件認購權證的只有這幾檔")));
         assert!(r.sections.iter().flat_map(|s| &s.lines).any(|l| l == "方向機率（有歷史驗證）：這幾檔一個月後比現在高的機會 57%，都超過一半。"));
         assert_eq!(ask("做空名單").sections.iter().filter(|s| s.title.starts_with("看好")).count(), 0);
@@ -3268,21 +3654,36 @@ mod tests {
     }
 
     #[test]
+    fn market_range_comes_from_the_risk_model() {
+        // 2026-12-09 起「正常的漲跌幅度」用風險模型（有歷史驗證），不照最近三個月算；沒有模型的資料就不說
+        assert!(!ask("大盤現在怎樣").sections.iter().any(|s| s.title.contains("正常的漲跌幅度")));
+        let mut b = brain();
+        b.k.market_vol = Some(MarketVol { date: "2026-12-03".into(), pred_vol: 0.2 });
+        let r = b.ask("大盤現在怎樣", &BrainCtx::default());
+        let sec = r.sections.iter().find(|s| s.title == "接下來一個月正常的漲跌幅度").expect("正常的漲跌幅度");
+        // 0.2 × √(20/252) ≈ 5.6%；38,886 點 × 5.63% ≈ 2,191 點
+        assert_eq!((sec.facts[0].value.as_str(), sec.facts[0].check.as_str()), ("6%（約 2,191 點）", VERIFIED));
+    }
+
+    #[test]
     fn ranking_questions() {
-        // 使用者問過的：「15 天內下跌」是下跌虛線第 15 天跌最多的（個股燈號頁的排序），不是做空名單
+        // 使用者問過的：「15 天內下跌」以前照下跌虛線（過去的例子）排；2026-12-09 起照接下來的機會排，說清楚用的是一個月的
         let r = ask("15天內下跌top 10個股");
         assert_eq!(r.kind, "rank");
-        assert!(r.headline.contains("檢驗過不能用來找會跌的股票"), "{}", r.headline);
+        assert!(r.missed.is_empty(), "{:?}", r.missed);
+        assert!(r.headline.starts_with("一個月後下跌機會最高的 4 檔（2026-12-03 的資料）：第一名 00632R 元大台灣50反1 69%（僅供參考）"), "{}", r.headline);
         let f: Vec<&Fact> = r.sections.iter().flat_map(|s| &s.facts).collect();
-        assert_eq!(f.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), vec!["2454 聯發科", "2330 台積電", "3661 世芯-KY", "00632R 元大台灣50反1"]);
-        assert!(f[0].value.starts_with("−30.0%；燈號 ↓由上轉下（淺紅）") && f[0].check == REFERENCE, "{}", f[0].value);
+        assert_eq!(f.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), vec!["00632R 元大台灣50反1", "2330 台積電", "3661 世芯-KY", "2454 聯發科"]);
+        assert!(f[1].value.starts_with("64%；燈號 深綠") && f[1].check == VERIFIED, "{}", f[1].value);
         let lines: Vec<&String> = r.sections.iter().flat_map(|s| &s.lines).collect();
-        assert!(lines.iter().any(|l| l.contains("之後 15 天反而比全部股票平均多漲 0.4%，真的跌的有 48%（全部股票 49%），比隨便挑還差")));
-        assert!(lines.iter().any(|l| l.contains("一個月後下跌的機會（有歷史驗證）是 43%–69%")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("你問的是 15 天；系統只有一個月（20 個交易日）和 30 個交易日後的機會有歷史驗證")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("2026-12-09 起不用")), "{lines:?}");
+        assert!(!r.sections.iter().flat_map(|s| &s.facts).any(|f| f.value.contains('+') || f.value.contains('−')), "不放虛線的漲跌幅");
+        // 30 天：照 30 個交易日後的機會（測試資料只有 2330 有）
         let r = ask("30 天上漲前 2 名");
-        assert_eq!(r.sections[0].facts.len(), 2);
-        assert!(r.sections[0].facts[0].value.starts_with("+30.0%"), "{}", r.sections[0].facts[0].value);
-        assert!(r.headline.contains("虛線是過去的例子，不是預測"), "{}", r.headline);
+        assert_eq!(r.sections[0].facts.len(), 1);
+        assert!(r.sections[0].facts[0].value.starts_with("60%"), "{}", r.sections[0].facts[0].value);
+        assert!(r.headline.starts_with("30 個交易日後上漲機會最高的 1 檔"), "{}", r.headline);
         // 反向 ETF 排第一但只是僅供參考：標題另外說有歷史驗證的最高值
         let r = ask("下跌機會最高的股票");
         assert!(r.headline.contains("第一名 00632R 元大台灣50反1 69%（僅供參考）；有歷史驗證的最高 64%。"), "{}", r.headline);
@@ -3292,21 +3693,21 @@ mod tests {
         assert_eq!(ask("做空名單").kind, "list");
         assert_eq!(ask("大盤會跌嗎").kind, "market");
         assert_eq!(ask("一週內可能轉向的股票").kind, "turn");
-        // 名單說明怎麼挑，也說只看虛線的排行去哪裡問
-        assert!(ask("做多名單").sections.iter().flat_map(|s| &s.lines).any(|l| l.contains("排行，請問「15 天上漲前 10 名」")));
-        assert_eq!((days_of("15天內"), days_of("三十 個交易日"), days_of("10 天")), (Some(15), Some(30), None));
-        // 用顏色問虛線也聽得懂（沒說漲跌也行），第一段說是哪一條
+        // 名單說明怎麼挑：照方向機率
+        assert!(ask("做多名單").sections.iter().flat_map(|s| &s.lines).any(|l| l.starts_with("照方向機率挑（2026-12-09 起，你要求的）")));
+        // 用顏色問虛線也聽得懂：先說那是以前的虛線、已經拿掉，再照接下來的機會排
         let r = ask("綠色虛線第15天前10名");
         assert_eq!(r.kind, "rank");
-        assert!(r.headline.starts_with("照下跌虛線第 15 天排的下跌前 4 名"), "{}", r.headline);
-        assert_eq!(r.sections[0].lines[0], "「綠色虛線」就是「下跌虛線」（上漲虛線畫紅色、下跌虛線畫綠色）。");
-        assert_eq!(ask("上漲虛線第 30 天前 2 名").sections[0].facts.len(), 2);
+        assert!(r.headline.starts_with("一個月後下跌機會最高的 4 檔"), "{}", r.headline);
+        assert_eq!(r.sections[0].lines[0], "「綠色虛線」是以前的「下跌虛線」（2026-12-09 起拿掉了）。");
+        assert_eq!(r.sections[1].lines[0], DASH_GONE);
+        let r = ask("上漲虛線第 30 天前 2 名");
+        assert_eq!(r.sections.iter().map(|s| s.facts.len()).sum::<usize>(), 1);
         assert_eq!(dash_words("红色的虚线和綠虛線").0, "红色的虚线和下跌虛線");
         assert_eq!(dash_words(&normalize("红色的虚线")).0, "上漲虛線");
         let g = ask("紅色虛線是什麼意思");
         assert_eq!(g.kind, "glossary");
-        assert!(g.headline.contains("上漲虛線畫紅色、下跌虛線畫綠色"), "{}", g.headline);
-        assert_eq!((chg1(-0.124), chg1(0.0)), ("−12.4%".to_string(), "+0.0%".to_string()));
+        assert!(g.headline.contains("2026-12-09 起拿掉了"), "{}", g.headline);
     }
 
     #[test]
@@ -3315,31 +3716,79 @@ mod tests {
         assert_eq!(VARIANT_FROM.chars().count(), VARIANT_TO.chars().count());
         // 關鍵字、例句、名詞本身不會被換掉
         let focus = STOCK_FOCUS.concat();
-        let lists: [&[&str]; 19] = [
+        let lists: [&[&str]; 20] = [
             PRONOUNS, HELP_WORDS, LEARN_WORDS, HEALTH_WORDS, ACCURACY_WORDS, MEANING_WORDS, EXPERIMENT_WORDS, LIST_WORDS, TURN_WORDS, WARRANT_WORDS,
-            PAIR_WORDS, PUT_WORDS, CALL_WORDS, EXAMPLES, MARKET_WORDS, ADVICE_WORDS, STOP_TERMS, LIGHTS, &focus,
+            PAIR_WORDS, PUT_WORDS, CALL_WORDS, EXAMPLES, MARKET_WORDS, ADVICE_WORDS, STOP_TERMS, LIGHTS, &focus, BOOK_WORDS,
         ];
         for w in lists.into_iter().flatten().chain(GLOSSARY.iter().flat_map(|g| g.0.iter())) {
             assert!(!w.chars().any(|c| VARIANTS.contains_key(&c)), "{w}");
         }
     }
 
+    const BOOKS_MD: &str = "# 讀書筆記：書裡的方法在台股有沒有用（2026-12-04）\n\n使用者要求讀三個資料夾。\n\n**一句話**\n\
+        - 有名的方法大多不賺（見「書的規則檢驗」）。\n- 幫助在「怎麼做」：\n  - 用波動決定部位；\n  - 不去猜短期大盤。\n\n\
+        ## 怎麼讀的\n\n- 三個資料夾共 166 個檔案，和投資有關的約 30 本。\n  其他和預測股價無關。\n- 讀到哪裡：\n  - 重點章節。\n\n\
+        ## 每本書的重點和這個系統的狀況\n\n### 選股\n\n**《聪明的投资者》（Graham）**\n- 重點：7 條。\n- 結果：\n  - ❌ 扣成本後都不賺。\n  - ❌ 每年 −4.45%（今天的檢驗，見下面）。\n\n\
+        **《学会估值》（Damodaran）**\n- 重點：故事加數字。\n- 結果：不適用，不檢驗。\n\n\
+        ### 其他\n\n- 小說。\n\n## 今天的檢驗\n\n- 結果：不算。\n";
+
+    #[test]
+    fn parses_the_book_notes() {
+        let b = parse_books(BOOKS_MD);
+        assert_eq!(b.date.as_deref(), Some("2026-12-04"));
+        assert_eq!(b.summary, vec!["有名的方法大多不賺。", "幫助在「怎麼做」：用波動決定部位；不去猜短期大盤。"]);
+        assert_eq!(b.scope, "三個資料夾共 166 個檔案，和投資有關的約 30 本。其他和預測股價無關。");
+        assert_eq!(b.items.len(), 2);
+        assert_eq!(b.items[0].title, "《聪明的投资者》（Graham）");
+        assert_eq!(b.items[0].results, vec!["❌ 扣成本後都不賺。", "❌ 每年 −4.45%。"]);
+        assert_eq!(b.items[1].results, vec!["不適用，不檢驗。"]);
+    }
+
+    #[test]
+    fn book_questions_answer_from_the_notes() {
+        let mut b = brain();
+        let none = b.ask("你有讀到理財書嗎?", &BrainCtx::default());
+        assert_eq!(none.kind, "books");
+        // 先講數字（docs/preregistration/reading_loop.md 第 6 節）：開發時讀的、書庫裡系統自己讀的
+        assert!(none.headline.contains("書庫裡還沒有書"), "{}", none.headline);
+        assert!(none.sections.iter().flat_map(|s| s.lines.iter()).any(|l| l.contains("找不到")), "{:?}", none.sections);
+        b.k.books = parse_books(BOOKS_MD);
+        for q in ["你有讀到理財書嗎?", "你读过哪些书", "你讀了什麼書", "有讀 pdf 嗎", "你會讀書嗎"] {
+            let r = b.ask(q, &BrainCtx::default());
+            assert_eq!(r.kind, "books", "{q}");
+            assert!(r.headline.starts_with("開發時讀過和投資有關的約 30 本（讀書筆記）；書庫裡還沒有書"), "{}", r.headline);
+        }
+        let r = b.ask("你讀過哪些書", &BrainCtx::default());
+        let lines: Vec<String> = r.sections.iter().flat_map(|s| s.lines.clone()).collect();
+        assert!(lines.contains(&"《聪明的投资者》（Graham）：❌ 扣成本後都不賺；❌ 每年 −4.45%。".to_string()), "{lines:?}");
+        assert!(lines.contains(&"《学会估值》（Damodaran）：不適用，不檢驗。".to_string()), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("開發時（2026-12-04）讀書的是幫忙寫程式的 Claude")), "{lines:?}");
+        assert_eq!(dev_book_count("三個資料夾共 166 個檔案，和投資有關的約 30 本。"), Some(30));
+        assert_eq!(dev_book_count("約 3 成"), None);
+        // 沒有「書」字的照舊
+        assert_eq!(b.ask("你學了什麼", &BrainCtx::default()).kind, "learned");
+        assert_eq!(b.ask("Graham 有用嗎", &BrainCtx::default()).kind, ask("Graham 有用嗎").kind);
+    }
+
     #[test]
     fn compound_questions() {
         let facts = |r: &BrainReply| r.sections.iter().flat_map(|s| s.facts.clone()).collect::<Vec<_>>();
         let lines = |r: &BrainReply| r.sections.iter().flat_map(|s| s.lines.clone()).collect::<Vec<_>>();
-        // 使用者問過、原本只回了虛線排行的問題：「権証」是異體字；燈號、權證要和排行一起用
+        // 使用者問過的問題：「権証」是異體字；燈號、權證要和排行一起用（2026-12-09 起照接下來的機會排，不照虛線）
         let r = ask("15天內下跌top 10個股 又是深綠對應的権証?");
         assert_eq!(r.kind, "rank");
         assert!(r.missed.is_empty(), "{:?}", r.missed);
-        assert!(r.headline.starts_with("深綠的股票裡，照下跌虛線第 15 天排的下跌前 2 名和認售權證"), "{}", r.headline);
+        assert!(r.headline.starts_with("深綠的股票有 2 檔；一個月後下跌機會最高的 2 檔"), "{}", r.headline);
         let f = facts(&r);
-        assert_eq!(f.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), vec!["2330 台積電", "00632R 元大台灣50反1"]);
-        assert_eq!(f[0].value, "−5.0%；燈號 深綠；認售權證 台積電售01（代號 07001P、到期 2027-02-01），可行機率 12%");
-        assert!(f[1].value.ends_with("沒有符合條件的認售權證"), "{}", f[1].value);
+        assert_eq!(
+            f.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(),
+            vec!["00632R 元大台灣50反1", "2330 台積電", "00632R 元大台灣50反1", "2330 台積電"]
+        );
+        assert_eq!(f[1].value, "64%；燈號 深綠");
+        assert!(f[2].value.ends_with("沒有符合條件的認售權證"), "{}", f[2].value);
+        assert_eq!(f[3].value, "台積電售01（代號 07001P、到期 2027-02-01），可行機率 12%");
         let l = lines(&r);
-        assert!(l.iter().any(|x| x == "不分燈號的前 10 名裡，深綠的有 2 檔：2330 台積電、00632R 元大台灣50反1。"), "{l:?}");
-        assert!(l.iter().any(|x| x == "照做空名單的規則（綠色系燈號、有符合條件的權證、虛線排前 10），今天沒有股票。"), "{l:?}");
+        assert!(l.iter().any(|x| x == "照做空名單的規則（綠色系燈號、有符合條件的權證、一個月的方向機率排前 10），今天沒有股票。"), "{l:?}");
         assert!(l.iter().any(|x| x.starts_with("「沒有符合條件的權證」")));
         assert!(!l.iter().any(|x| x.contains("以前的燈號")), "{l:?}");
         assert!(r.note.is_some());
@@ -3348,7 +3797,7 @@ mod tests {
         // 用以前的燈號問的：第一段先說一聲；「紅燈」當成現在的「紅」
         let r = ask("15天內下跌top 10個股 又是紅燈對應的権証?");
         assert!(r.sections[0].lines[0].starts_with("「紅燈」現在指「紅」：2026-12-08 起燈號只說接下來的機會"), "{}", r.sections[0].lines[0]);
-        assert!(r.headline.starts_with("今天沒有紅的股票有下跌虛線"), "{}", r.headline);
+        assert!(r.headline.starts_with("今天沒有紅的股票"), "{}", r.headline);
         // 下跌機會排行加燈號、附權證：權證另一段、標僅供參考
         let r = ask("深綠裡下跌機會最高的股票和權證");
         assert!(r.headline.starts_with("深綠的股票有 2 檔；一個月後下跌機會最高的 2 檔"), "{}", r.headline);
@@ -3385,7 +3834,10 @@ mod tests {
         assert_eq!((r.kind.as_str(), r.missed.clone()), ("turn", vec!["紅".to_string()]));
         assert!(r.sections[0].lines[0].starts_with("「紅燈」現在指「紅」"), "{}", r.sections[0].lines[0]);
         assert!(r.sections[1].lines[0].starts_with("這題的「紅」我還不會一起用，下面的回答沒有照這個條件挑"), "{}", r.sections[1].lines[0]);
-        assert_eq!(ask("10 天內下跌機會最高的股票").missed, vec!["10 天"]);
+        // 問到沒有驗證過的天數：說清楚用的是一個月的機會（不算沒用上的條件）
+        let r = ask("10 天內下跌機會最高的股票");
+        assert!(r.missed.is_empty(), "{:?}", r.missed);
+        assert!(r.sections.iter().flat_map(|s| &s.lines).any(|l| l.starts_with("你問的是 10 天")));
         for q in ["下跌機會最高的股票", "2330 是紅燈嗎", "大盤會跌嗎", "做空名單", "15 天下跌前 10 名"] {
             assert!(ask(q).missed.is_empty(), "{q}");
         }
@@ -3401,7 +3853,7 @@ mod tests {
         let titles: Vec<&str> = r.sections.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(titles, vec!["名單", "認售權證：符合條件的 3 檔裡，可行機率最高的 1 檔（2026-12-03 的資料）"]);
         assert!(r.sections[0].lines.contains(
-            &"不在今天的操作建議（權證）名單：深綠算不看好（買認售）那一邊，最好的認售權證可行機率 12%，但名單照下跌虛線第 15 天排、最多 10 檔，這檔沒排進去。".to_string()
+            &"不在今天的操作建議（權證）名單：深綠算不看好（買認售）那一邊，最好的認售權證可行機率 12%，但名單照一個月後下跌的機會排、最多 10 檔，這檔沒排進去。".to_string()
         ));
         let f = &r.sections[1].facts[0];
         assert_eq!((f.label.as_str(), f.check.as_str()), ("台積電售01", REFERENCE));
@@ -3416,7 +3868,7 @@ mod tests {
         let r = b.ask("它在權證名單嗎", &BrainCtx { stock: Some("2330".into()) });
         assert_eq!(r.sections.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), vec!["名單"]);
         // 不問權證時，名單那段也說為什麼不在名單
-        assert!(ask("2330").sections.iter().flat_map(|s| &s.lines).any(|l| l.contains("最好的認售權證可行機率 12%，但名單照下跌虛線")));
+        assert!(ask("2330").sections.iter().flat_map(|s| &s.lines).any(|l| l.contains("最好的認售權證可行機率 12%，但名單照一個月後下跌的機會排")));
     }
 
     #[test]
@@ -3471,8 +3923,8 @@ mod tests {
         // 測試資料的聯發科：現在是上漲趨勢、一週內確認轉跌 62%；燈號淺紅（一個月後上漲的機會比平常高一些）
         assert_eq!(
             ask("2454").headline,
-            "2454 聯發科：↓由上轉下（轉折燈，半紅半綠），一週內確認轉跌的機會 62%（有歷史驗證）；\
-             燈號淺紅：一個月後上漲的機會比平常高一些——比現在高的機會 57%（平常 54%），有歷史驗證；這是機會，不是買賣建議。"
+            "2454 聯發科：方向機率——一個月（20 個交易日）後比現在高的機會 57%、比現在低 43%（平常 54%、46%），有歷史驗證；\
+             ↓由上轉下（轉折燈，半紅半綠），一週內確認轉跌的機會 62%（有歷史驗證）；燈號淺紅（上漲的機會比平常高一些）；這是機會，不是買賣建議。"
         );
         let titles: Vec<String> = ask("台積電和聯發科比較").sections.iter().map(|s| s.title.clone()).collect();
         assert_eq!(titles, vec!["2330 台積電：深綠", "2454 聯發科：↓由上轉下（淺紅）"]);

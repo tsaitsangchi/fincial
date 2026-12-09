@@ -27,6 +27,8 @@ pub fn compute(store: &SqliteStorage) -> Result<Next5> {
     let inp = inputs(store)?;
     let mut r = next5::next5(&inp).map_err(anyhow::Error::msg)?;
     r.history = next5::history(&inp, next5::HISTORY_DAYS);
+    // 兩週 ±3% 的平常比例（頁面和 AI 對話的「兩週」：漲跌用同一個門檻，跌超過 3% 的模型沒有通過驗證，只給平常的比例）
+    r.two_week = next5::base_rates(&inp, next5::TEN);
     Ok(r)
 }
 

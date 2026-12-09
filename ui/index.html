@@ -33,6 +33,7 @@
       <button role="tab" data-tab="warrants" aria-selected="false">權證組合</button>
       <button role="tab" data-tab="eval" aria-selected="false">風險預測對帳</button>
       <button role="tab" data-tab="chat" aria-selected="false">AI 對話</button>
+      <button role="tab" data-tab="library" aria-selected="false">讀書</button>
     </nav>
   </header>
 
@@ -56,8 +57,9 @@
         </div>
         <div class="metrics">
           <div><span class="label">未來一個月，大盤大約上下（模型預估）</span><span id="m-vol" class="value">—</span><span id="m-past" class="hint"></span></div>
-          <div><span class="label">兩週內大漲超過 3% 的機會</span><span id="m-up" class="value">—</span><span class="hint">平常約 22%</span></div>
-          <div><span class="label">兩週內大跌超過 5% 的機會</span><span id="m-down" class="value">—</span><span id="m-down-hint" class="hint"></span></div>
+          <div><span class="label">兩週後漲超過 3% 的機會</span><span id="m-up" class="value">—</span><span class="hint">平常約 22%；有歷史驗證</span></div>
+          <div><span class="label">兩週後跌超過 3% 的機會</span><span class="value">算不準</span><span id="m-down3-hint" class="hint"></span></div>
+          <div><span class="label">大跌預警：兩週後跌超過 5% 的機會</span><span id="m-down" class="value">—</span><span id="m-down-hint" class="hint"></span></div>
           <div><span class="label">想讓風險和平常差不多，股票可放</span><span id="m-exp" class="value">—</span><span class="hint">其餘放現金；只控制風險，不會提高報酬</span></div>
         </div>
       </div>
@@ -131,8 +133,9 @@
       <div class="card">
         <h2>個股燈號</h2>
         <p class="muted small" id="stocklights-asof"></p>
-        <p class="muted small">每檔股票依自己平常的漲跌幅度，判斷是上漲還是下跌趨勢：越會漲跌的股票，要漲跌更多才算轉向（至少 10%）。
-          紅色系是上漲趨勢、綠色系是下跌趨勢（和虛線同色）：深紅 = 上漲、淺紅 = 上漲但接近高點、深綠 = 下跌、淺綠 = 下跌但接近低點；半紅半綠加箭頭是轉折燈（一週內確認轉向的機會 50% 以上）。下面寫了哪些燈號過去有用、哪些沒用。這不是投資建議。</p>
+        <p class="muted small">燈號只說接下來的機會，不說過去的走勢：每檔一個月（20 個交易日）後比現在高的機會，和平常比（有歷史驗證）。
+          紅色系（深紅、紅、淺紅）是上漲的機會比平常高，綠色系（淺綠、綠、深綠）是下跌的機會比平常高，灰是差不多；顏色越深差越多。
+          半紅半綠加箭頭是轉折燈：一週內確認轉向的機會 50% 以上（有歷史驗證），↓是可能轉跌、↑是可能轉漲。這是機會，不是投資建議。</p>
       </div>
       <div id="stocklights-list"><p class="muted">載入中…</p></div>
     </section>
@@ -170,6 +173,44 @@
           <button id="chat-send" type="button" class="primary">送出</button>
         </div>
         <button id="chat-clear" type="button" class="linkish small">清除對話</button>
+      </div>
+    </section>
+
+    <section id="tab-library" class="tab" hidden>
+      <div class="card">
+        <h2>讀書：上傳文件給大腦讀</h2>
+        <p class="muted small">任何語言都可以：PDF（掃描檔會自動 OCR）、EPUB、Word、PowerPoint、Excel、網頁、純文字、圖片。檔案只存在這台電腦，不用付費 AI。
+          讀完以後，系統自己出題考自己；AI 核心（純 Rust 寫的小神經網路）一代接一代學，答對率變好才換上去；書裡像選股規則的句子先登記，再用台股資料檢驗。
+          書的內容是書的說法，僅供參考。只上傳你信任的檔案。</p>
+        <div id="lib-drop" class="lib-drop" tabindex="0" role="button" aria-label="選擇或拖曳檔案上傳到書庫">
+          <strong>選擇檔案</strong><span>或把檔案、資料夾拖到這裡</span>
+          <span id="lib-limits" class="muted small lib-limits"></span>
+        </div>
+        <button id="lib-dir-btn" type="button" class="linkish small">選擇資料夾（整個資料夾的文件一次上傳；不是文件的檔、檔名像帳號密碼的檔會略過，不會送出）</button>
+        <input id="lib-file" type="file" multiple hidden>
+        <input id="lib-dir" type="file" multiple webkitdirectory hidden>
+        <p id="lib-tools" class="note small" hidden></p>
+        <div id="lib-uploads"></div>
+      </div>
+      <div class="card">
+        <h2>書</h2>
+        <div id="lib-books"><p class="muted">載入中…</p></div>
+      </div>
+      <div class="card">
+        <h2>閉環：感知 → 決策 → 行動</h2>
+        <div id="lib-loop"><p class="muted">載入中…</p></div>
+      </div>
+      <div class="card">
+        <h2>在書裡找</h2>
+        <div class="chat-form">
+          <input id="lib-q" type="text" placeholder="例如：安全邊際、本益比、margin of safety" autocomplete="off" enterkeyhint="search" aria-label="在書裡找">
+          <button id="lib-search" type="button" class="primary">找</button>
+        </div>
+        <div id="lib-hits"></div>
+      </div>
+      <div class="card">
+        <h2>書裡的規則：先登記，再用台股資料檢驗</h2>
+        <div id="lib-rules"><p class="muted">載入中…</p></div>
       </div>
     </section>
   </main>

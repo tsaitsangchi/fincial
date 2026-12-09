@@ -2,6 +2,8 @@
 //!
 //! 與桌面版共用同一套畫面（`ui/`，編進執行檔）與同一個應用層（`fincial_app`）。
 //! - **唯讀**：只提供今日風險、持股建議、紙上交易評估；不寫入紙上交易紀錄。
+//!   例外是書庫（上傳書、拿掉、重讀）和大腦的回饋：要密碼，也要帶 `X-Fincial-Write` 標頭
+//!   （別的網站帶不了自訂標頭，擋掉偷偷送出的請求）；上傳的檔直接寫到 data/library/incoming/，最大 300 MB。
 //! - **密碼**：綁定在本機以外的位址時必須設定 `FINCIAL_WEB_PASSWORD`（HTTP Basic 驗證，Safari 會記住）。
 //!   家用網路以 HTTP 傳輸，密碼只是基本保護；不要把這個埠開放到網際網路。
 //! - **快取**：不用參數的資料也能用 GET 取得，瀏覽器記住版本標記，資料沒變只回 304；
@@ -68,6 +70,13 @@ struct IdArgs {
     id: String,
 }
 
+/// 書庫搜尋
+#[derive(Deserialize)]
+struct QArgs {
+    #[serde(default)]
+    q: String,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BrainArgs {
@@ -127,9 +136,12 @@ fn authorized(header: Option<&str>, password: &str) -> bool {
 }
 
 /// 不用參數、只讀取的資料：也可以用 GET 取得，瀏覽器會記住內容和版本標記，下次資料沒變只回「沒變」（304），不重傳。
-const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants", "next5"];
+const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants", "next5", "library"];
 /// 要帶參數（或會記錄）的功能只能用 POST。
-const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain"];
+const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain", "library_book", "library_search", "library_delete", "library_requeue", "brain_feedback"];
+/// 會改資料的功能：要帶這個標頭（值是 1）。跨網站的請求帶自訂標頭要先問伺服器，這裡不答應，所以別的網頁送不出來。
+const WRITE_HEADER: &str = "X-Fincial-Write";
+const WRITE_API: &[&str] = &["library_upload", "library_delete", "library_requeue", "brain_feedback"];
 
 /// 處理一個請求（不含網路傳輸）。
 pub fn route(cfg: &Config, method: &str, path: &str, auth: Option<&str>, body: &[u8]) -> Reply {
@@ -197,7 +209,34 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
             {
                 eprintln!("無法記下大腦不會回答的問題：{e}");
             }
+            // 每題都記一行（data/brain_log.jsonl，最多 2000 行）：閉環用來學「換個說法」
+            if !args.q.trim().is_empty() {
+                let refs: Vec<(String, u32)> = reply.refs.iter().map(|r| (r.book.clone(), r.passage)).collect();
+                fincial_app::library::log_ask(dir, &args.q, &reply.kind, reply.kind != "unknown", &refs);
+            }
             Ok(Reply::json(&reply))
+        }
+        // 書庫（上傳在 respond() 處理：檔案太大，不能先讀進記憶體）
+        "library" => Ok(Reply::json(&fincial_app::library::catalog_value(dir))),
+        "library_book" => {
+            let args: IdArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            fincial_app::library::book_value(dir, args.id.trim()).map(|v| Reply::json(&v)).map_err(|e| format!("{e:#}"))
+        }
+        "library_search" => {
+            let args: QArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            Ok(Reply::json(&fincial_app::library::search_value(dir, args.q.trim())))
+        }
+        "library_delete" => {
+            let args: IdArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            fincial_app::library::delete(dir, args.id.trim()).map(|m| Reply::json(&m)).map_err(|e| format!("{e:#}"))
+        }
+        "library_requeue" => {
+            let args: IdArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            fincial_app::library::requeue(dir, args.id.trim()).map(|()| Reply::json(&serde_json::json!({"ok": true}))).map_err(|e| format!("{e:#}"))
+        }
+        "brain_feedback" => {
+            let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            fincial_app::library::record_feedback(dir, &v).map(|v| Reply::json(&v)).map_err(|e| format!("{e:#}"))
         }
         "ui_log" => Ok(Reply { status: 204, content_type: "text/plain", body: Vec::new(), cache: false }),
         _ => Ok(Reply::text(404, "找不到這個功能")),
@@ -379,10 +418,23 @@ fn respond(mut req: Request, cfg: &Config) {
     let path = req.url().to_string();
     let find = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.to_string());
     let (auth, accept, if_none_match) = (find("Authorization"), find("Accept-Encoding"), find("If-None-Match"));
-    let mut body = Vec::new();
-    let too_large = req.body_length().is_some_and(|n| n as u64 > MAX_BODY)
-        || req.as_reader().take(MAX_BODY + 1).read_to_end(&mut body).map_or(true, |n| n as u64 > MAX_BODY);
-    let reply = if too_large { Reply::text(413, "請求太大") } else { route(cfg, &method, &path, auth.as_deref(), &body) };
+    let name = path.split('?').next().unwrap_or("").strip_prefix("/api/").unwrap_or("").to_string();
+    // 會改資料的功能：先檢查密碼和寫入標頭（上傳的檔還沒讀）
+    let gate = if method == "POST" && WRITE_API.contains(&name.as_str()) {
+        write_gate(cfg, auth.as_deref(), find(WRITE_HEADER).as_deref())
+    } else {
+        None
+    };
+    let reply = if let Some(denied) = gate {
+        denied
+    } else if method == "POST" && name == "library_upload" {
+        upload(&mut req, cfg, &path)
+    } else {
+        let mut body = Vec::new();
+        let too_large = req.body_length().is_some_and(|n| n as u64 > MAX_BODY)
+            || req.as_reader().take(MAX_BODY + 1).read_to_end(&mut body).map_or(true, |n| n as u64 > MAX_BODY);
+        if too_large { Reply::text(413, "請求太大") } else { route(cfg, &method, &path, auth.as_deref(), &body) }
+    };
 
     let wire = encode(reply, accept.as_deref(), if_none_match.as_deref());
     let mut res = Response::from_data(wire.body).with_status_code(wire.status);
@@ -390,6 +442,84 @@ fn respond(mut req: Request, cfg: &Config) {
         res = res.with_header(header(name, value));
     }
     let _ = req.respond(res);
+}
+
+/// 會改資料的請求：密碼對、而且有寫入標頭才放行（回傳 None）
+fn write_gate(cfg: &Config, auth: Option<&str>, write: Option<&str>) -> Option<Reply> {
+    if let Some(pw) = &cfg.password
+        && !authorized(auth, pw)
+    {
+        return Some(Reply::text(401, "需要密碼"));
+    }
+    (write.map(str::trim) != Some("1")).then(|| Reply::text(403, "這個功能要從 fincial 的頁面送出"))
+}
+
+/// 網址參數（`?name=...`，百分比編碼）
+fn query_param(path: &str, key: &str) -> Option<String> {
+    let query = path.split_once('?')?.1;
+    query.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| percent_decode(v))
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(h) = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(h);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 上傳一個檔到書庫：內容直接寫到 data/library/incoming/（不讀進記憶體），最大 300 MB；檔名在網址的 `name` 參數
+fn upload(req: &mut Request, cfg: &Config, path: &str) -> Reply {
+    use fincial_app::library;
+    let dir = cfg.db.parent().unwrap_or(Path::new("."));
+    let name = query_param(path, "name").unwrap_or_default();
+    if name.trim().is_empty() {
+        return Reply::text(400, "缺少檔名");
+    }
+    // 檔名像帳號密碼、或不是文件：內容一個位元組都不讀
+    if library::looks_secret(&name) {
+        return Reply::text(400, format!("「{}」的檔名看起來像帳號密碼或金鑰，為了安全不讀", library::clean_name(&name)));
+    }
+    if let Some((_, ext)) = library::clean_name(&name).rsplit_once('.')
+        && let Some(why) = library::extract::unsupported_reason(ext)
+    {
+        return Reply::text(400, why);
+    }
+    if req.body_length().is_some_and(|n| n as u64 > library::MAX_BYTES) {
+        return Reply::text(413, format!("檔案超過 {} MB", library::MAX_BYTES / 1024 / 1024));
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let incoming = library::incoming_dir(dir);
+    if let Err(e) = std::fs::create_dir_all(&incoming) {
+        return Reply::text(500, format!("無法建立上傳資料夾：{e}"));
+    }
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = incoming.join(format!("up-{}-{seq}-{}", std::process::id(), SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+    let copied = std::fs::File::create(&tmp).and_then(|mut f| std::io::copy(&mut req.as_reader().take(library::MAX_BYTES + 1), &mut f));
+    match copied {
+        Ok(n) if n > library::MAX_BYTES => {
+            let _ = std::fs::remove_file(&tmp);
+            Reply::text(413, format!("檔案超過 {} MB", library::MAX_BYTES / 1024 / 1024))
+        }
+        Ok(_) => match library::add_upload(dir, &tmp, &name) {
+            Ok(meta) => Reply::json(&meta),
+            Err(e) => Reply::text(400, format!("{e:#}")),
+        },
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Reply::text(500, format!("上傳中斷：{e}"))
+        }
+    }
 }
 
 pub fn run(cfg: Config, bind: &str) -> Result<()> {
@@ -401,6 +531,8 @@ pub fn run(cfg: Config, bind: &str) -> Result<()> {
     let server = Server::http(addr).map_err(|e| anyhow::anyhow!("無法監聽 {addr}：{e}"))?;
     println!("fincial 網頁版：http://{addr}/（資料庫 {}；{}）", cfg.db.display(), if cfg.password.is_some() { "需要密碼" } else { "僅限本機" });
     println!("iPhone：在同一個 Wi-Fi 用 Safari 開啟 http://<這台電腦的 IP>:{}/，再按「分享 → 加入主畫面」", addr.port());
+    // 書庫的背景工作：讀上傳的書、讀完一本做一輪自我測驗
+    fincial_app::library::start_worker(cfg.db.parent().unwrap_or(Path::new(".")).to_path_buf());
     let cfg = Arc::new(cfg);
     for req in server.incoming_requests() {
         let cfg = Arc::clone(&cfg);
@@ -567,6 +699,32 @@ mod tests {
         // 還不會回答的問題記在資料目錄
         assert_eq!(route(&open, "POST", "/api/brain", None, r#"{"q":"今天天氣好嗎","ctx":{}}"#.as_bytes()).status, 200);
         assert!(std::fs::read_to_string(dir.join(fincial_app::UNKNOWN_FILE)).unwrap().contains("今天天氣好嗎"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn library_writes_need_password_and_header() {
+        let locked = cfg(Some("pw"));
+        assert_eq!(write_gate(&locked, None, Some("1")).map(|r| r.status), Some(401));
+        let auth = format!("Basic {}", "dTpwdw==");
+        assert_eq!(write_gate(&locked, Some(&auth), None).map(|r| r.status), Some(403), "沒有寫入標頭（別的網站送的）");
+        assert_eq!(write_gate(&locked, Some(&auth), Some("1")), None);
+        assert_eq!(write_gate(&cfg(None), None, Some("1")), None);
+        assert_eq!(query_param("/api/library_upload?x=1&name=%E6%9B%B8%20a%2Bb.pdf", "name").as_deref(), Some("書 a+b.pdf"));
+        assert_eq!(percent_decode("%zz%41"), "%zzA");
+        // 書庫的資料：還沒有書也回得出來；搜尋、拿掉不存在的書
+        let dir = std::env::temp_dir().join(format!("fincial-lib-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = Config { db: dir.join("fincial.db"), password: None };
+        let r = route(&open, "GET", "/api/library", None, b"");
+        assert_eq!(r.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["summary"]["total"], 0);
+        assert_eq!(route(&open, "POST", "/api/library_search", None, r#"{"q":"安全邊際"}"#.as_bytes()).status, 200);
+        assert_eq!(route(&open, "POST", "/api/library_delete", None, br#"{"id":"b1"}"#).status, 500);
+        let fb = route(&open, "POST", "/api/brain_feedback", None, r#"{"q":"安全邊際是什麼","vote":1,"refs":[{"book":"b1","passage":3}]}"#.as_bytes());
+        assert_eq!(fb.status, 200);
+        assert!(std::fs::read_to_string(dir.join(fincial_app::library::FEEDBACK_FILE)).unwrap().contains("安全邊際"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -149,6 +149,9 @@ enum Command {
     /// 大腦：重讀所有資料並學習（learn），或問它問題（ask）；用系統自己的數字回答，不用付費 AI
     #[command(subcommand)]
     Brain(BrainCommand),
+    /// 書庫：放書進來（add）、讀書和自我改進的閉環（learn）、列出（list）、在書裡找（search）
+    #[command(subcommand)]
+    Library(LibraryCommand),
     /// 網頁版（iPhone／任何瀏覽器）：唯讀的今日風險、持股建議、紙上交易評估
     Serve {
         /// 監聽位址；給區域網路上的手機用時設為 0.0.0.0:8787（需要密碼）
@@ -183,6 +186,24 @@ enum BrainCommand {
         /// 以 JSON 輸出
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LibraryCommand {
+    /// 把檔案放進書庫排隊（複製一份，原檔不動），例如：fincial library add 書.pdf
+    Add {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// 讀完排隊的書，跑一輪閉環：自我測驗、AI 核心（小神經網路）、規則檢驗、換個說法、重問以前問不到的（每日更新會執行）
+    Learn,
+    /// 列出書庫
+    List,
+    /// 在書庫的書裡找，例如：fincial library search 安全邊際
+    Search {
+        #[arg(required = true)]
+        q: Vec<String>,
     },
 }
 
@@ -326,6 +347,7 @@ async fn main() -> Result<()> {
             backup(&store, &dir, keep)?
         }
         Command::Brain(cmd) => brain(&store, &cli.db, cmd)?,
+        Command::Library(cmd) => library(&store, &cli.db, cmd)?,
         Command::Watch(cmd) => match cmd {
             WatchCommand::Add { stock_ids } => {
                 for id in &stock_ids {
@@ -608,6 +630,57 @@ fn brain(store: &SqliteStorage, db: &std::path::Path, cmd: BrainCommand) -> Resu
             }
             if !r.suggestions.is_empty() {
                 println!("可以接著問：{}", r.suggestions.join("、"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `fincial library …`：書庫（docs/LIBRARY.md）
+fn library(store: &SqliteStorage, db: &std::path::Path, cmd: LibraryCommand) -> Result<()> {
+    use fincial_app::library as lib;
+    let dir = daily::data_dir(db);
+    match cmd {
+        LibraryCommand::Add { files } => {
+            std::fs::create_dir_all(lib::incoming_dir(&dir))?;
+            for f in files {
+                let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let tmp = lib::incoming_dir(&dir).join(format!("cli-{}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+                if let Err(e) = std::fs::copy(&f, &tmp) {
+                    println!("{}：無法複製（{e}）", f.display());
+                    continue;
+                }
+                match lib::add_upload(&dir, &tmp, &name) {
+                    Ok(m) => println!("{name}：放進書庫排隊（{}）；執行 fincial library learn 或開著網頁版就會讀", m.id),
+                    Err(e) => println!("{name}：{e:#}"),
+                }
+            }
+        }
+        LibraryCommand::Learn => {
+            let t = std::time::Instant::now();
+            let lines = lib::learn(&dir, store)?;
+            println!("書庫閉環完成（{:.0} 秒）：", t.elapsed().as_secs_f64());
+            for l in lines {
+                println!("  {l}");
+            }
+        }
+        LibraryCommand::List => {
+            let c = lib::load_catalog(&dir);
+            if c.books.is_empty() {
+                println!("書庫還沒有書：fincial library add 書.pdf，或在網頁版的「讀書」分頁上傳");
+            }
+            for m in &c.books {
+                let t = if m.title.is_empty() { &m.name } else { &m.title };
+                println!("{}  {}  {t}（{}；{} 段、{} 個名詞解釋、{} 條規則句）{}", m.id, m.status.name(), m.lang, m.passages, m.definitions, m.rules, if m.error.is_empty() { String::new() } else { format!("：{}", m.error) });
+            }
+        }
+        LibraryCommand::Search { q } => {
+            let hits = lib::search(&dir, &q.join(" "), 5);
+            if hits.is_empty() {
+                println!("書庫裡找不到");
+            }
+            for h in hits {
+                println!("《{}》{}（第 {} 段，問題的詞有 {:.0}% 在這段）\n  {}\n", h.title, h.chapter, h.passage, h.coverage * 100.0, lib::text::clip(&h.text, 160));
             }
         }
     }

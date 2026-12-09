@@ -17,8 +17,9 @@
 標的：照官方給的股票代號對（上市看證交所每日收盤行情，上櫃看櫃買中心的權證發行資料），沒有代號的才用名稱。
 每檔股票（選股範圍內和比較圖上的）還在交易的全部權證、第一個不符合的條件，寫入 data/warrants_by_stock.json（使用者 2026-12-03 要求）。
 組合：同一標的的認購＋認售（跨式／勒式，張數比讓 Delta 中性：股價小幅變動時兩邊盈虧互抵）；每檔標的取最好的一組，依可行機率、再依平均報酬排序，取前 10。
-方向型（2026-12-04 起，使用者要求）：和操作建議的做多、做空名單同樣的挑法——紅色系燈號的股票裡上漲虛線第 15 天漲最多的買認購、
-綠色系燈號的股票裡下跌虛線第 15 天跌最多的買認售，各前 10 檔（2026-12-08 起燈號只說未來的機會）；見 directional()。
+方向型（2026-12-09 起，使用者要求「改照方向機率」）：和操作建議的做多、做空名單同樣的挑法——紅色系燈號的股票裡一個月後上漲的機會
+最高的買認購、綠色系燈號的股票裡一個月後下跌的機會最高的買認售，各前 10 檔；見 directional()。
+2026-12-04 到 12-08 照虛線（這檔自己過去最像的一段）第 15 天排，虛線是過去的例子，檢驗過猜不出方向，所以不再用。
 
 用法：ml/.venv/bin/python ml/warrants.py
 """
@@ -442,9 +443,9 @@ def paper_summary(con) -> dict:
 
 
 STOCK_TURNING = Path("data/stock_turning.json")
-CHART_COMPARE = Path("data/chart_compare.json")
-DASH_DAYS = 15  # 方向型名單看虛線第幾天（和操作建議的做多、做空名單相同）
-DIR_RULE = "虛線"  # 方向型名單的挑法（2026-12-04 起）；之前是「方向模型」
+DIR_RULE = "方向機率"  # 方向型名單的挑法（2026-12-09 起）；之前是「虛線」（12-04 到 12-08）、「方向模型」（12-03 以前）
+DIR_HORIZON = 20  # 方向機率看幾個交易日後（一個月後比現在高的機會；一週的沒有通過驗證，docs/preregistration/chart_up_down.md 2026-12-09 補充）
+RULE_NAMES = {"方向機率": "照方向機率挑", "虛線": "照虛線挑", "方向模型": "照方向模型挑"}
 # 2026-12-04 到 12-07 方向型名單跳過可行機率不到 50%（不建議）的股票；12-07 起使用者要求「不考慮權證偏貴，只要方向對就是好的」，
 # 權證貴不貴不再影響挑哪幾檔（可行機率照樣算、照樣顯示，只供參考）
 DIR_SCHEMA = """
@@ -457,7 +458,7 @@ CREATE TABLE IF NOT EXISTS warrant_dir_paper (
     pred_feasibility REAL,
     pred_mean   REAL,
     pred_p_win  REAL,
-    pred_p_dir  REAL,               -- 模型認為方向對（跑贏／跑輸大盤）的機率
+    pred_p_dir  REAL,               -- 方向對的機率：2026-12-09 起是一個月後往這個方向的機會（之前是跑贏／跑輸大盤；照虛線挑的沒有）
     status      TEXT    NOT NULL,   -- 待進場 / 持有中 / 已結算 / 無法進場
     entry_date  TEXT,
     entry       REAL,               -- 權證賣價
@@ -485,33 +486,26 @@ def light_states() -> tuple[str | None, dict[str, int]]:
                              if x.get("light") in LIGHT_SIDE}
 
 
+def direction_chances() -> tuple[float | None, dict[str, tuple[float, float]]]:
+    """一個月後比現在高的機會（有歷史驗證的才用）和平常的比例（data/stock_turning.json，同一晚個股燈號步驟產生）：
+    代號 →（機會, 校正前的原始比例）。原始比例只用來排同分的（校正後很多檔都到最高的 65%），能不能分高低沒有驗證過。"""
+    if not STOCK_TURNING.exists():
+        return None, {}
+    st = json.loads(STOCK_TURNING.read_text())
+    ups = {}
+    for x in st.get("stocks", []) + st.get("watch", []):
+        p = x.get("prob") or {}
+        if p.get("up") is not None and p.get("up_label") == "有歷史驗證":
+            ups[x["stock_id"]] = (float(p["up"]), float(p["up_raw"]) if p.get("up_raw") is not None else float(p["up"]))
+    return st.get("light_base"), ups
+
+
 def chart_stocks() -> set[str]:
     """個股燈號頁比較圖上的股票（含自選清單的 ETF）：每檔都要查得到權證。"""
     if not STOCK_TURNING.exists():
         return set()
     st = json.loads(STOCK_TURNING.read_text())
     return {x["stock_id"] for x in st.get("stocks", []) + st.get("watch", [])}
-
-
-def dash_moves() -> tuple[str | None, dict[str, tuple[float | None, float | None]]]:
-    """比較圖的兩條虛線第 DASH_DAYS 天，換算成現在價格的漲跌幅：代號 →（上漲虛線＝之後漲的那段, 下跌虛線＝之後跌的那段）。
-    和頁面的 ownChg 算法相同（data/chart_compare.json，同一晚線圖比對步驟產生）。"""
-    if not CHART_COMPARE.exists():
-        return None, {}
-    cc = json.loads(CHART_COMPARE.read_text())
-    out = {}
-    for sid, c in (cc.get("stocks") or {}).items():
-        close = c.get("close") or []
-        now = close[-1] if close else None
-
-        def move(up: bool, c=c, now=now) -> float | None:
-            o = next((x for x in c.get("own") or [] if x.get("up") is up), None)
-            f = (o or {}).get("fwd") or []
-            v = f[DASH_DAYS - 1] if len(f) >= DASH_DAYS else None
-            return v / now - 1 if v is not None and now else None
-
-        out[sid] = (move(True), move(False))
-    return cc.get("as_of"), out
 
 
 def side_rng(sid: str, what: str) -> np.random.Generator:
@@ -558,22 +552,22 @@ def brief(r, feas: float, mean: float, pwin: float) -> dict:
 
 
 def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> dict:
-    """方向型名單（2026-12-04 起，使用者要求「資料來源為虛線，方向型各top 10」，同一天要求做多、做空「與燈號一致top 10」）：
-    紅色系燈號（深紅、紅、淺紅：一個月後上漲的機會比平常高；2026-12-08 起，之前是上漲趨勢）的股票裡，上漲虛線第 15 天漲最多的買認購；
-    綠色系燈號（淺綠、綠、深綠：上漲的機會比平常低）的股票裡，下跌虛線第 15 天跌最多的買認售；灰燈兩邊都不挑。
-    各取前 10 檔，沒有符合條件權證的股票跳過、往下遞補。
+    """方向型名單（2026-12-09 起，使用者要求「改照方向機率」；docs/preregistration/chart_up_down.md 2026-12-09 補充）：
+    紅色系燈號（深紅、紅、淺紅：一個月後上漲的機會比平常高）的股票裡，一個月後上漲的機會最高的買認購；
+    綠色系燈號（淺綠、綠、深綠：下跌的機會比平常高）的股票裡，一個月後下跌的機會（1 − 上漲）最高的買認售；灰的兩邊都不挑。
+    只用有歷史驗證的機會。各取前 10 檔，沒有符合條件權證的股票跳過、往下遞補；一樣時照代號。
+    使用者要的是一週內的紅色系、綠色系，但一週的機會檢驗沒有通過（2026-12-09），所以用一個月的。
     每檔取可行機率最高的一檔權證（一樣時平均報酬高的在前）。權證貴不貴不影響挑哪幾檔股票（使用者 2026-12-07 要求「不考慮權證偏貴，
-    只要方向對就是好的」；12-04 到 12-07 曾跳過可行機率不到 50% 的），所以一邊不到 10 檔只會是有符合條件權證的股票不夠。
-    沒有燈號資料（個股燈號步驟沒跑）時不篩燈號。
-    操作建議的做多、做空名單直接用這份的看好、不看好（使用者同一天要求「操作建議的做多與做空應與權證的個股一致」；ui/app.js directionCard）。
+    只要方向對就是好的」），所以一邊不到 10 檔只會是有符合條件權證的股票不夠。
+    操作建議的做多、做空名單直接用這份的看好、不看好（使用者 2026-12-04 要求「操作建議的做多與做空應與權證的個股一致」；ui/app.js directionCard）。
+    2026-12-04 到 12-08 照虛線（過去的例子）第 15 天排；使用者要求未來的資訊不放過去的資訊，12-09 起不用。
 
-    虛線只用來挑股票：檢驗過，照虛線排猜不出之後的漲跌（docs/preregistration/chart_sort_compare.md），
-    所以股價分布不押方向（預測波動相近的歷史報酬，平均調成 0），可行機率只反映權證本身貴不貴。
-    另外每檔股票（選股範圍內、有符合條件的權證）都算自己的認購、認售前 5 名（each），算法相同；
+    股價分布照舊不押方向（預測波動相近的歷史報酬，平均調成 0），可行機率只反映權證本身貴不貴（一個月的方向機率分辨力很弱，
+    不拿來調權證的報酬）。另外每檔股票（選股範圍內、有符合條件的權證）都算自己的認購、認售前 5 名（each），算法相同；
     名單上的權證就是那檔股票那一邊的第一名。
     """
     flat = {"excess": 0.0, "excess_se": 0.0}
-    chart_as_of, dash = dash_moves()
+    base, ups = direction_chances()
     light_as_of, lights = light_states()
 
     def lists(sides: dict) -> dict:
@@ -593,12 +587,14 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
             if not legs.empty:
                 sides[call] = (legs, *leg_eval(legs, flat, rets, months, side_rng(sid, "call" if call else "put")))
         sides_of[sid] = sides
-        up, down = dash.get(sid, (None, None))
-        each[sid] = {"pred_vol": float(vol[sid]), "dash_up": up, "dash_down": down, **lists(sides)}
+        each[sid] = {"pred_vol": float(vol[sid]), "p_up": ups[sid][0] if sid in ups else None, **lists(sides)}
 
     def agree(sid: str, call: bool) -> bool:
         s = lights.get(sid)
-        return not lights or (s is not None and (s > 0 if call else s < 0))
+        return s is not None and (s > 0 if call else s < 0)
+
+    def chance(sid: str, call: bool, k: int = 0) -> float:  # k = 0 校正後的機會、1 校正前的原始比例（只排同分的）
+        return ups[sid][k] if call else 1 - ups[sid][k]
 
     def pick(sid: str, call: bool) -> dict:
         legs, feas, mean, pwin = sides_of[sid][call]
@@ -622,7 +618,8 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
                   "feasibility": float(((Wl @ pm) > 0).mean()), "mean": float(pm.mean()), "median": float(np.median(pe)),
                   "p_win": float((pe > 0).mean())}
         return {"expiry": expiry, "stock_id": sid, "stock_name": stock_names.get(sid, ""), "side": "看多" if call else "看空",
-                "dash": dash[sid][0 if call else 1], "spot": float(spot[sid]), "pred_vol": float(vol[sid]),
+                "chance": chance(sid, call), "chance_raw": chance(sid, call, 1), "chance_base": None if base is None else (base if call else 1 - base),
+                "spot": float(spot[sid]), "pred_vol": float(vol[sid]),
                 "feasibility": float(feas[k]), "mean": float(mean[k]), "p_win": float(pwin[k]), "candidates": int(len(legs)),
                 "leg": {"code": r.權證代號, "name": r.權證簡稱, "type": r.權證類型, "strike": float(r.K), "ratio": float(r.ratio),
                         "last_day": str(r.last_day.date()), "bid": float(r.bid), "ask": float(r.ask), "iv_ask": float(r.iv_ask),
@@ -631,31 +628,35 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
 
     top, pools = [], {}
     for call, side in ((True, "看多"), (False, "看空")):
-        i = 0 if call else 1
-        # 和頁面的 dashedTop 相同：照虛線第 15 天排（看多由高到低、看空由低到高），一樣的照代號
-        ranked = sorted((sid for sid, sides in sides_of.items()
-                         if call in sides and agree(sid, call) and dash.get(sid, (None, None))[i] is not None),
-                        key=lambda sid: ((-1 if call else 1) * dash[sid][i], sid))
+        # 和頁面的 directionTop 相同：同一色系裡，往這個方向的機會由高到低；同分照原始比例，再照代號
+        ranked = sorted((sid for sid, sides in sides_of.items() if call in sides and sid in ups and agree(sid, call)),
+                        key=lambda sid: (-round(chance(sid, call), 4), -chance(sid, call, 1), sid))
         pools[side] = len(ranked)
         top += [pick(sid, call) for sid in ranked[:TOP]]  # 權證貴不貴不影響（2026-12-07 起）
     for c in top:
-        print(f"  方向型｜{c['side']}｜虛線第 {DASH_DAYS} 天 {c['dash']:+.1%}｜可行 {c['feasibility']:.0%}｜獲利 {c['p_win']:.0%}｜"
+        print(f"  方向型｜{c['side']}｜一個月往這個方向的機會 {c['chance']:.1%}｜可行 {c['feasibility']:.0%}｜獲利 {c['p_win']:.0%}｜"
               f"平均 {c['mean']:+.1%}｜{c['stock_id']} {c['stock_name']}｜{c['leg']['code']} {c['leg']['name']}"
               f"（賣價 {c['leg']['ask']}，隱波 {c['leg']['iv_ask']:.0%}，成交 {c['leg']['volume']:.0f} 張）")
-    return {"rule": DIR_RULE, "dash_days": DASH_DAYS, "stocks": len(sides_of), "top": top, "each": each,
-            # 照虛線排的候選：紅色系、有符合條件的認購（看多）／綠色系、有符合條件的認售（看空）的股票數
+    ties = {side: sum(1 for sid in ups if agree(sid, call) and round(chance(sid, call), 4) == round(top_side[0]["chance"], 4))
+            for side, call, top_side in (("看多", True, [c for c in top if c["side"] == "看多"]), ("看空", False, [c for c in top if c["side"] == "看空"]))
+            if top_side}
+    return {"rule": DIR_RULE, "horizon_days": DIR_HORIZON, "base": base, "stocks": len(sides_of), "top": top, "each": each,
+            # 和第一名同分的股票有幾檔（校正後最高 65%，常常很多檔同分；同分照原始比例排，沒有驗證過）
+            "ties": ties,
+            # 候選：紅色系、有符合條件的認購（看多）／綠色系、有符合條件的認售（看空）的股票數
             "calls_pool": pools["看多"], "puts_pool": pools["看空"],
-            "chart_as_of": chart_as_of, "light_rule": bool(lights), "light_kind": "future", "light_as_of": light_as_of,
-            "note": "做法：和操作建議的做多、做空名單同樣的挑法（紅色系燈號的股票裡上漲虛線第 15 天漲最多的買認購，"
-                    "綠色系燈號的股票裡下跌虛線第 15 天跌最多的買認售，各前 10 檔；灰燈兩邊都不挑；沒有符合條件權證的跳過）。"
-                    "權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）。"
-                    "虛線只用來挑股票：檢驗過照虛線排猜不出之後的漲跌，所以可行機率不押方向，只看權證本身貴不貴，只供參考；"
+            "light_rule": True, "light_kind": "future", "light_as_of": light_as_of,
+            "note": "做法：和操作建議的做多、做空名單同樣的挑法（紅色系燈號的股票裡一個月後上漲的機會最高的買認購，"
+                    "綠色系燈號的股票裡一個月後下跌的機會最高的買認售，各前 10 檔；灰的兩邊都不挑；沒有符合條件權證的跳過）。"
+                    "方向機率有歷史驗證，但分辨力很弱；一週的機會 2026-12-09 檢驗沒有通過，所以用一個月的。"
+                    "權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）；可行機率不押方向，只看權證本身貴不貴，只供參考；"
                     "假設權證的貴度不變；機率沒算手續費。"}
 
 
 def dir_paper_update(db, qd: str, q: dict, spot: dict, top: list[dict]) -> str:
     """方向型名單的紙上交易：下一個交易日收盤以賣價進場，持有 H 個交易日後收盤以買價賣出；同時記錄標的價格，檢查方向是否猜對。
-    每筆記下持有天數與挑法（2026-12-04 起 15 天、照虛線挑；之前 20 天、照方向模型挑），各自照記下的天數結算。"""
+    每筆記下持有天數與挑法（2026-12-09 起照方向機率挑、12-04 到 12-08 照虛線挑，都放 15 天；之前 20 天、照方向模型挑），
+    各自照記下的天數結算。pred_p_dir 是一個月往這個方向的機會（照方向機率挑起）。"""
     db.executescript(DIR_SCHEMA)
     add_columns(db)
     cal = [r[0] for r in db.execute("SELECT DISTINCT date FROM warrant_quotes ORDER BY date")]
@@ -680,7 +681,7 @@ def dir_paper_update(db, qd: str, q: dict, spot: dict, top: list[dict]) -> str:
         settled += 1
     db.executemany("INSERT OR IGNORE INTO warrant_dir_paper (signal_date, rank, stock_id, code, side, pred_feasibility, pred_mean, pred_p_win, "
                    "pred_p_dir, hold_days, rule, status) VALUES (?,?,?,?,?,?,?,?,?,?,?, '待進場')",
-                   [(qd, k + 1, c["stock_id"], c["leg"]["code"], c["side"], c["feasibility"], c["mean"], c["p_win"], c.get("p_dir"), H, DIR_RULE)
+                   [(qd, k + 1, c["stock_id"], c["leg"]["code"], c["side"], c["feasibility"], c["mean"], c["p_win"], c.get("chance"), H, DIR_RULE)
                     for k, c in enumerate(top)])
     db.commit()
     return f"方向型紙上交易：今天結算 {settled} 筆，新增名單 {len(top)} 檔"
@@ -692,7 +693,7 @@ def _f(x) -> float | None:
 
 def _dir_stats(t: pd.DataFrame) -> dict:
     done = t[t["status"] == "已結算"].copy()
-    out = {"first_signal": t["signal_date"].min(), "pending": int((t["status"] == "待進場").sum()),
+    out = {"first_signal": t["signal_date"].min(), "last_signal": t["signal_date"].max(), "pending": int((t["status"] == "待進場").sum()),
            "holding": int((t["status"] == "持有中").sum()), "failed": int((t["status"] == "無法進場").sum()), "settled": int(len(done)),
            "hold_days": int(t["hold_days"].max())}
     if len(done):
@@ -709,7 +710,7 @@ def _dir_stats(t: pd.DataFrame) -> dict:
 
 def dir_paper_summary(con) -> dict:
     """方向型名單紙上交易的結果：實際 vs 模型預估，以及方向猜對的比例。
-    只算現在的挑法（照虛線、放 15 天）；之前照方向模型挑、放 20 天的另外放在 old（照舊結算，不混在一起）。"""
+    只算現在的挑法（照方向機率、放 15 天）；之前的挑法（照虛線、照方向模型）各自放在 olds（照舊結算，不混在一起）。"""
     try:
         t = pd.read_sql("SELECT * FROM warrant_dir_paper", con)
     except Exception:  # noqa: BLE001
@@ -718,10 +719,11 @@ def dir_paper_summary(con) -> dict:
         return {}
     if "rule" not in t.columns:  # 還沒跑過 2026-12-04 以後的每日更新
         t = t.assign(rule="方向模型", hold_days=20)
-    cur, old = t[t["rule"] == DIR_RULE], t[t["rule"] != DIR_RULE]
+    cur = t[t["rule"] == DIR_RULE]
     out = _dir_stats(cur) if len(cur) else {}
-    if len(old):
-        out["old"] = {"rule": "照方向模型挑", **_dir_stats(old)}
+    olds = [{"rule": RULE_NAMES.get(r, r), **_dir_stats(g)} for r, g in t[t["rule"] != DIR_RULE].groupby("rule", sort=False)]
+    if olds:
+        out["olds"] = sorted(olds, key=lambda o: o["first_signal"], reverse=True)  # 新的在前
     return out
 
 

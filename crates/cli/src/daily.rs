@@ -216,6 +216,10 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         step(&mut log, "備份實際紀錄", python(py, "ml/export_live_record.py", &opts.db), None);
     }
 
+    // 書庫的閉環：讀完排隊的書 → 自我測驗 → AI 核心（小神經網路）一代接一代 → 規則先登記再檢驗 → 學換個說法、
+    // 重問以前問不到的（docs/LIBRARY.md）；在大腦重讀資料之前，大腦讀到的是這一輪的結果
+    fincial(&mut log, "書庫閉環", &["library", "learn"], None);
+
     // 大腦重讀資料並學習（資料庫每個資料表、每個資料檔、實驗紀錄 → brain.json；「AI 對話」分頁使用）：
     // 放在所有產生頁面資料的步驟之後，學到的是當天最後的狀態
     fincial(&mut log, "大腦重讀資料", &["brain", "learn"], None);
