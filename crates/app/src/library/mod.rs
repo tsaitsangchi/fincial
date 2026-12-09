@@ -824,9 +824,30 @@ fn release(dir: &Path, id: &str) {
 }
 
 /// 下一本要讀的（排隊中，或讀取中但沒有人在讀——例如重開機）
+/// 排隊的順序（背景工作照這個順序讀）：讀到一半中斷的先讀；再來是一下子就讀完的（EPUB、純文字、網頁、Word），
+/// 要轉檔或只有一張圖的（Office、圖片），最後是 PDF，小的先讀（小的多半有文字層，大的多半是要 OCR 的掃描檔）。
+/// 一樣的話照上傳的順序。2026-12-09 使用者問「可以優化讀書速度嗎」：快的先讀，大部分的書幾分鐘內就能問。
+fn queue_order(c: &Catalog) -> Vec<&BookMeta> {
+    let class = |m: &BookMeta| -> u8 {
+        let e = m.ext.as_str();
+        if m.status == Status::Reading {
+            0
+        } else if e == "pdf" {
+            3
+        } else if extract::OFFICE_EXT.contains(&e) || extract::IMAGE_EXT.contains(&e) {
+            2
+        } else {
+            1
+        }
+    };
+    let mut v: Vec<&BookMeta> = c.books.iter().filter(|m| matches!(m.status, Status::Queued | Status::Reading)).collect();
+    v.sort_by_key(|m| (class(m), m.bytes));
+    v
+}
+
 fn next_job(dir: &Path) -> Option<String> {
     let c = load_catalog(dir);
-    for m in c.books.iter().filter(|m| matches!(m.status, Status::Queued | Status::Reading)) {
+    for m in queue_order(&c) {
         if claim(dir, &m.id) {
             if m.status == Status::Reading {
                 let _ = set_status(dir, &m.id, Status::Queued, "上次讀到一半中斷，重新讀");
@@ -1702,7 +1723,18 @@ fn rule_value(t: &rules::Registered) -> Value {
 /// 書庫頁面的資料
 pub fn catalog_value(dir: &Path) -> Value {
     let mut c = load_catalog(dir);
+    // 排隊中的書前面還有幾本排隊的（背景工作讀的順序，不是頁面上列的順序）
+    let ahead: HashMap<String, usize> =
+        queue_order(&c).into_iter().filter(|m| m.status == Status::Queued).enumerate().map(|(i, m)| (m.id.clone(), i)).collect();
     c.books.reverse();
+    let mut books = serde_json::to_value(&c.books).unwrap_or_else(|_| json!([]));
+    if let Value::Array(list) = &mut books {
+        for v in list {
+            if let Some(i) = v["id"].as_str().and_then(|id| ahead.get(id)) {
+                v["queue"] = json!(i);
+            }
+        }
+    }
     let st = load_state(dir);
     let reg = load_registry(dir);
     let s = summary(dir);
@@ -1710,7 +1742,7 @@ pub fn catalog_value(dir: &Path) -> Value {
     let mut tests: Vec<&rules::Registered> = reg.tests.iter().collect();
     tests.sort_by(|a, b| b.registered_on.cmp(&a.registered_on).then(a.key.cmp(&b.key)));
     json!({
-        "books": c.books,
+        "books": books,
         "summary": s,
         "params": st.params,
         "rounds": rounds,
@@ -1875,6 +1907,25 @@ mod tests {
         assert_eq!(load_state(&dir).core_gen, c2.generation.max(1));
         assert!(r2.before.b.recall() >= r1.before.b.recall(), "第二輪開始時已經在用 AI 核心");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 快的先讀：讀到一半中斷的、EPUB 和純文字、Office 和圖片、PDF（小的先）
+    #[test]
+    fn quick_formats_are_read_first() {
+        let book = |id: &str, ext: &str, mb: u64, status: Status| BookMeta { id: id.into(), ext: ext.into(), bytes: mb << 20, status, ..Default::default() };
+        let c = Catalog {
+            books: vec![
+                book("big-pdf", "pdf", 90, Status::Queued),
+                book("small-pdf", "pdf", 2, Status::Queued),
+                book("doc", "doc", 1, Status::Queued),
+                book("epub", "epub", 50, Status::Queued),
+                book("done", "txt", 1, Status::Read),
+                book("txt", "txt", 1, Status::Queued),
+                book("half", "pdf", 30, Status::Reading),
+            ],
+        };
+        let ids: Vec<&str> = queue_order(&c).iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["half", "txt", "epub", "doc", "small-pdf", "big-pdf"]);
     }
 
     /// 一次上傳好幾本：全部讀完才跑一圈（不是每本一圈）

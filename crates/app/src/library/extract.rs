@@ -235,22 +235,52 @@ fn pdf(path: &Path, work: &Path, progress: &(dyn Fn(String, Option<f64>) + Sync)
 /// 最多 OCR 幾頁：等於不設限，只擋明顯不是書的超大檔（2026-12-09 使用者「檔案太大也讀」，原本只讀前 800 頁）
 const OCR_MAX_PAGES: usize = 20_000;
 
+/// 掃描檔的一頁轉成灰階圖。用不壓縮的 PGM：2026-12-09 量過，200 dpi 一頁轉 PNG 要 2.2 秒（壓縮），
+/// PGM 只要 0.12 秒，OCR 讀出來的字一樣（534 對 533 字）；暫存檔大一點（約 7 MB），讀完就刪
 fn render_page(path: &Path, page: usize, out_prefix: &Path) -> Result<PathBuf> {
     let (ok, _, err) = run(
-        Command::new("pdftoppm").args(["-r", "200", "-gray", "-png", "-singlefile", "-f", &page.to_string(), "-l", &page.to_string()]).arg(path).arg(out_prefix),
+        background("pdftoppm").args(["-r", "200", "-gray", "-singlefile", "-f", &page.to_string(), "-l", &page.to_string()]).arg(path).arg(out_prefix),
         None,
         Duration::from_secs(120),
     )?;
-    let png = out_prefix.with_extension("png");
-    if !ok || !png.is_file() {
+    let img = out_prefix.with_extension("pgm");
+    if !ok || !img.is_file() {
         bail!("第 {page} 頁轉成圖失敗（{}）", err.trim());
     }
-    Ok(png)
+    Ok(img)
+}
+
+/// 背景讀書用的外部程式放低優先順序（Linux 的 nice）：OCR 用滿核心時，網頁版和每晚的工作照樣順
+fn background(program: &str) -> Command {
+    static NICE: LazyLock<Option<PathBuf>> = LazyLock::new(|| if cfg!(unix) { find_tool("nice") } else { None });
+    match NICE.as_ref() {
+        Some(nice) => {
+            let mut c = Command::new(nice);
+            c.args(["-n", "10", program]);
+            c
+        }
+        None => Command::new(program),
+    }
+}
+
+/// 同時 OCR 幾頁：留一個核心給網頁版和其他工作，其他都用。原本最多 4 個，12 核心的電腦只用了三分之一。
+/// 每個 OCR 程式大約要 300 MB 記憶體（中文模型、2026-12-09 量到約 160 MB），可用記憶體不夠就少開幾個
+fn ocr_workers() -> usize {
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let by_mem = mem_available_mb().map_or(usize::MAX, |mb| usize::try_from(mb / 300).unwrap_or(usize::MAX).max(1));
+    cores.saturating_sub(1).clamp(1, 16).min(by_mem)
+}
+
+/// 可用記憶體（MB）：Linux、Android 看 /proc/meminfo；其他系統看不出來
+fn mem_available_mb() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    line.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb / 1024)
 }
 
 fn ocr_image(img: &Path, langs: &str) -> Result<String> {
     let (ok, out, err) = run(
-        Command::new("tesseract").arg(img).arg("stdout").args(["-l", langs, "--psm", "3"]).env("OMP_THREAD_LIMIT", "1"),
+        background("tesseract").arg(img).arg("stdout").args(["-l", langs, "--psm", "3"]).env("OMP_THREAD_LIMIT", "1"),
         None,
         Duration::from_secs(300),
     )?;
@@ -344,7 +374,7 @@ fn ocr_pdf(path: &Path, n_pages: usize, work: &Path, progress: &(dyn Fn(String, 
     // 只用一種中文比較快也比較準；其他語言（日、韓…）的掃描檔要另外裝語言檔，先不下載
     let langs = langs.unwrap_or(all);
     progress(format!("開始 OCR（{}），共 {todo} 頁", ocr_names(&langs)), Some(0.0));
-    let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4));
+    let workers = ocr_workers();
     let done = AtomicUsize::new(0);
     let next = AtomicUsize::new(1);
     let started = Instant::now();
@@ -367,7 +397,7 @@ fn ocr_pdf(path: &Path, n_pages: usize, work: &Path, progress: &(dyn Fn(String, 
                         });
                         got.push((p, r));
                         let d = done.fetch_add(1, Ordering::SeqCst) + 1;
-                        if d % 2 == 0 || d == todo {
+                        if d % 4 == 0 || d == todo {
                             let per = started.elapsed().as_secs_f64() / d as f64;
                             let left = ((todo - d) as f64 * per / 60.0).ceil();
                             progress(format!("OCR 第 {d}/{todo} 頁（大約還要 {left} 分鐘）"), Some(d as f64 / todo as f64));
@@ -1187,6 +1217,16 @@ mod tests {
         assert_eq!(join_path("OEBPS", "text/ch%202.xhtml#p3"), "OEBPS/text/ch 2.xhtml");
         assert_eq!(join_path("OEBPS/text", "../img/a.png"), "OEBPS/img/a.png");
         assert_eq!(join_path("", "/a.xhtml"), "a.xhtml");
+    }
+
+    #[test]
+    fn ocr_uses_most_cores_but_keeps_one() {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let w = ocr_workers();
+        assert!(w >= 1 && w <= cores.max(2) - 1 + usize::from(cores == 1), "{w} / {cores}");
+        if let Some(mb) = mem_available_mb() {
+            assert!(mb > 0 && w as u64 <= (mb / 300).max(1));
+        }
     }
 
     #[test]

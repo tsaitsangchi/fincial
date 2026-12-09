@@ -2781,11 +2781,11 @@ function renderLibBooks(books) {
     box.replaceChildren(el("p", { className: "muted", textContent: "還沒有書。上傳以後會在這裡看到讀取進度。" }));
     return;
   }
-  // 排隊的順序：背景工作照書庫的順序一本一本讀
+  // 排隊的順序：伺服器照背景工作讀的順序算好（m.queue＝前面還有幾本排隊的）；舊版沒有就照列表倒過來算
   const ahead = new Map();
   let k = 0;
-  for (const m of books) {
-    if (m.status === "排隊中") ahead.set(m.id, k++);
+  for (const m of [...books].reverse()) {
+    if (m.status === "排隊中") ahead.set(m.id, m.queue ?? k++);
   }
   const reading = books.some((m) => m.status === "讀取中") ? 1 : 0;
   box.replaceChildren(libTotal(books), ...books.map((m) => {
