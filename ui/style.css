@@ -346,6 +346,14 @@ svg.lh-grad, .cc svg.lh-grad { display: block; width: 50px; height: 20px; min-wi
 .lib-book:first-child { border-top: 0; padding-top: 0; }
 .lib-book .row-between { margin-bottom: 2px; flex-wrap: nowrap; align-items: flex-start; }
 .lib-book p { margin: 2px 0; }
+.lib-prog { display: grid; grid-template-columns: minmax(0, 1fr) 44px; gap: 0 8px; align-items: center; margin: 4px 0 2px; }
+.lib-prog progress { width: 100%; height: 10px; accent-color: var(--accent); }
+.lib-prog > .small:nth-child(2) { text-align: right; font-variant-numeric: tabular-nums; }
+.lib-prog .lib-prog-text { grid-column: 1 / -1; }
+.lib-prog.done progress { accent-color: var(--ok); }
+.lib-prog.bad progress { accent-color: var(--bad); }
+.lib-prog.ref progress, .lib-prog.wait progress { accent-color: var(--muted); }
+.lib-total { padding: 0 0 12px; margin-bottom: 10px; border-bottom: 1px solid var(--border); }
 .lib-st { font-size: 12px; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
 .lib-st.ok { background: var(--ok-soft); color: var(--ok); }
 .lib-st.wait { background: var(--accent-soft); color: var(--accent); }

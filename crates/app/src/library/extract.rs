@@ -140,7 +140,7 @@ fn need(tool: &str, what: &str) -> Result<()> {
 // ---------------------------------------------------------------- 主程式
 
 /// 讀出一個檔的文字。`work`：可以放暫存檔的資料夾；`progress`：目前在做什麼（人話）。
-pub fn extract(path: &Path, ext: &str, work: &Path, progress: &(dyn Fn(String) + Sync)) -> Result<Extracted> {
+pub fn extract(path: &Path, ext: &str, work: &Path, progress: &(dyn Fn(String, Option<f64>) + Sync)) -> Result<Extracted> {
     let e = ext.to_ascii_lowercase();
     if let Some(why) = unsupported_reason(&e) {
         bail!(why);
@@ -165,14 +165,14 @@ pub fn extract(path: &Path, ext: &str, work: &Path, progress: &(dyn Fn(String) +
         }
         x if IMAGE_EXT.contains(&x) => {
             need("tesseract", "圖片")?;
-            progress("圖片用 OCR 讀字".into());
+            progress("圖片用 OCR 讀字".into(), None);
             let langs = pick_ocr_langs(path)?;
             let text = ocr_image(path, &langs)?;
             Ok(Extracted { pages: vec![text], paged: true, method: format!("圖片 OCR（{}）", ocr_names(&langs)), ..Default::default() })
         }
         _ => {
             need("soffice", "這種 Office 檔")?;
-            progress("用 LibreOffice 轉成 PDF".into());
+            progress("用 LibreOffice 轉成 PDF".into(), None);
             let pdf_path = office_to_pdf(path, work)?;
             let mut x = pdf(&pdf_path, work, progress)?;
             x.method = format!("LibreOffice 轉成 PDF 後{}", x.method);
@@ -204,11 +204,11 @@ fn pdf_info(path: &Path) -> (usize, Option<String>) {
     (pages, title)
 }
 
-fn pdf(path: &Path, work: &Path, progress: &(dyn Fn(String) + Sync)) -> Result<Extracted> {
+fn pdf(path: &Path, work: &Path, progress: &(dyn Fn(String, Option<f64>) + Sync)) -> Result<Extracted> {
     need("pdftotext", "PDF")?;
-    progress("讀 PDF 的文字".into());
+    progress("讀 PDF 的文字".into(), None);
     let (n_pages, title) = pdf_info(path);
-    let (ok, out, err) = run(Command::new("pdftotext").args(["-enc", "UTF-8", "-eol", "unix"]).arg(path).arg("-"), None, Duration::from_secs(600))?;
+    let (ok, out, err) = run(Command::new("pdftotext").args(["-enc", "UTF-8", "-eol", "unix"]).arg(path).arg("-"), None, Duration::from_secs(1800))?;
     if !ok {
         if err.contains("password") || err.contains("Incorrect") {
             bail!("PDF 有密碼保護，不能讀");
@@ -232,8 +232,8 @@ fn pdf(path: &Path, work: &Path, progress: &(dyn Fn(String) + Sync)) -> Result<E
     Ok(Extracted { pages, paged: true, method: format!("PDF 是掃描檔，用 OCR 讀（{}）", ocr_names(&langs)), title, notes })
 }
 
-/// 最多 OCR 幾頁（太大的掃描檔先讀前面這些頁）
-const OCR_MAX_PAGES: usize = 800;
+/// 最多 OCR 幾頁：等於不設限，只擋明顯不是書的超大檔（2026-12-09 使用者「檔案太大也讀」，原本只讀前 800 頁）
+const OCR_MAX_PAGES: usize = 20_000;
 
 fn render_page(path: &Path, page: usize, out_prefix: &Path) -> Result<PathBuf> {
     let (ok, _, err) = run(
@@ -319,18 +319,19 @@ fn pick_ocr_langs(img: &Path) -> Result<String> {
     usable(langs_for(&sample))
 }
 
-fn ocr_pdf(path: &Path, n_pages: usize, work: &Path, progress: &(dyn Fn(String) + Sync)) -> Result<(Vec<String>, String, Vec<String>)> {
+fn ocr_pdf(path: &Path, n_pages: usize, work: &Path, progress: &(dyn Fn(String, Option<f64>) + Sync)) -> Result<(Vec<String>, String, Vec<String>)> {
     let n = n_pages.max(1);
     let mut notes = Vec::new();
     let todo = n.min(OCR_MAX_PAGES);
     if n > OCR_MAX_PAGES {
         notes.push(format!("掃描檔有 {n} 頁，先讀前 {OCR_MAX_PAGES} 頁"));
     }
-    // 試讀中間幾頁決定語言
+    // 試讀中間幾頁決定語言（用全部語言辨識比較慢，一頁可能要半分鐘：進度條要說在做什麼）
     let all = all_langs()?;
     let mut langs = None;
-    for p in [n / 2, n / 3, (2 * n) / 3, 1] {
+    for (k, p) in [n / 2, n / 3, (2 * n) / 3, 1].into_iter().enumerate() {
         let p = p.clamp(1, n);
+        progress(format!("掃描檔：試讀第 {p} 頁判斷是哪種語言（第 {} 次；之後要 OCR {todo} 頁）", k + 1), Some(0.0));
         let png = render_page(path, p, &work.join(format!("sample{p}")))?;
         let text = ocr_image(&png, &all);
         let _ = std::fs::remove_file(&png);
@@ -342,6 +343,7 @@ fn ocr_pdf(path: &Path, n_pages: usize, work: &Path, progress: &(dyn Fn(String) 
     }
     // 只用一種中文比較快也比較準；其他語言（日、韓…）的掃描檔要另外裝語言檔，先不下載
     let langs = langs.unwrap_or(all);
+    progress(format!("開始 OCR（{}），共 {todo} 頁", ocr_names(&langs)), Some(0.0));
     let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4));
     let done = AtomicUsize::new(0);
     let next = AtomicUsize::new(1);
@@ -365,10 +367,10 @@ fn ocr_pdf(path: &Path, n_pages: usize, work: &Path, progress: &(dyn Fn(String) 
                         });
                         got.push((p, r));
                         let d = done.fetch_add(1, Ordering::SeqCst) + 1;
-                        if d % 5 == 0 || d == todo {
+                        if d % 2 == 0 || d == todo {
                             let per = started.elapsed().as_secs_f64() / d as f64;
                             let left = ((todo - d) as f64 * per / 60.0).ceil();
-                            progress(format!("OCR 第 {d}/{todo} 頁（大約還要 {left} 分鐘）"));
+                            progress(format!("OCR 第 {d}/{todo} 頁（大約還要 {left} 分鐘）"), Some(d as f64 / todo as f64));
                         }
                     }
                     got
@@ -403,7 +405,8 @@ fn office_to_pdf(path: &Path, work: &Path) -> Result<PathBuf> {
             .arg(&work)
             .arg(path),
         None,
-        Duration::from_secs(300),
+        // 大的 Office 檔轉 PDF 可能要好幾分鐘（2026-12-09「檔案太大也讀」：5 分鐘改成 30 分鐘）
+        Duration::from_secs(1800),
     )?;
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("original");
     let out = work.join(format!("{stem}.pdf"));

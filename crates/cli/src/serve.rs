@@ -478,7 +478,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// 上傳一個檔到書庫：內容直接寫到 data/library/incoming/（不讀進記憶體），最大 300 MB；檔名在網址的 `name` 參數
+/// 上傳一個檔到書庫：內容直接寫到 data/library/incoming/（不讀進記憶體），最大 16 GB（等於不設限）；檔名在網址的 `name` 參數
 fn upload(req: &mut Request, cfg: &Config, path: &str) -> Reply {
     use fincial_app::library;
     let dir = cfg.db.parent().unwrap_or(Path::new("."));
@@ -496,7 +496,7 @@ fn upload(req: &mut Request, cfg: &Config, path: &str) -> Reply {
         return Reply::text(400, why);
     }
     if req.body_length().is_some_and(|n| n as u64 > library::MAX_BYTES) {
-        return Reply::text(413, format!("檔案超過 {} MB", library::MAX_BYTES / 1024 / 1024));
+        return Reply::text(413, format!("檔案超過 {}", library::size_text(library::MAX_BYTES)));
     }
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let incoming = library::incoming_dir(dir);
@@ -509,7 +509,7 @@ fn upload(req: &mut Request, cfg: &Config, path: &str) -> Reply {
     match copied {
         Ok(n) if n > library::MAX_BYTES => {
             let _ = std::fs::remove_file(&tmp);
-            Reply::text(413, format!("檔案超過 {} MB", library::MAX_BYTES / 1024 / 1024))
+            Reply::text(413, format!("檔案超過 {}", library::size_text(library::MAX_BYTES)))
         }
         Ok(_) => match library::add_upload(dir, &tmp, &name) {
             Ok(meta) => Reply::json(&meta),

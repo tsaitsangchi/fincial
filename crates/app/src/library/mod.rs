@@ -45,8 +45,15 @@ pub const RULES_FILE: &str = "library_rules.json";
 pub const FEEDBACK_FILE: &str = "brain_feedback.jsonl";
 pub const LOG_FILE: &str = "brain_log.jsonl";
 pub const PREREG: &str = "docs/preregistration/reading_loop.md";
-/// 一個檔最大 300 MB
-pub const MAX_BYTES: u64 = 300 * 1024 * 1024;
+/// 一個檔最大 16 GB，等於不設限（2026-12-09 使用者「檔案太大也讀」，原本 300 MB）。
+/// 網頁版上傳直接寫到磁碟、PDF 交給外部程式一頁一頁讀，都不會把整個檔放進記憶體。
+pub const MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// 檔案大小的說法（300 MB、16 GB）
+pub fn size_text(bytes: u64) -> String {
+    let mb = bytes / 1024 / 1024;
+    if mb >= 1024 && mb % 1024 == 0 { format!("{} GB", mb / 1024) } else { format!("{mb} MB") }
+}
 /// 少於這麼多字（不算空白）當成讀不到文字（2026-12-09 從 200 改成 30：一頁的筆記、圖片常常不到 200 字）
 pub const MIN_CHARS: usize = 30;
 /// 關卡（事先登記）：設定要讓 B 半進步 1 個百分點以上、B 半至少 30 題；新的對照詞、回饋加減分讓 B 半退步不到 0.5 個百分點
@@ -104,6 +111,9 @@ pub struct BookMeta {
     /// 目前在做什麼（人話）
     #[serde(default)]
     pub step: String,
+    /// 讀到哪裡，0 到 1（排隊中 0、讀完 1）：讀書頁每本書的進度條。讀出文字佔 0–0.9（掃描檔照 OCR 的頁數），理解內容 0.9–1
+    #[serde(default)]
+    pub progress: f64,
     #[serde(default)]
     pub method: String,
     #[serde(default)]
@@ -365,6 +375,11 @@ fn set_status(dir: &Path, id: &str, to: Status, step: &str) -> Result<()> {
         if m.status == to || m.status.can(to) {
             m.status = to;
             m.step = step.to_string();
+            m.progress = match to {
+                Status::Queued => 0.0,
+                Status::Reading => 0.02,
+                Status::Read | Status::NoText | Status::Failed => 1.0,
+            };
         } else {
             bad = Some(m.status);
         }
@@ -469,7 +484,7 @@ pub fn add_upload(dir: &Path, tmp: &Path, name: &str) -> Result<BookMeta> {
         return discard("檔案是空的".into());
     }
     if bytes > MAX_BYTES {
-        return discard(format!("檔案超過 {} MB", MAX_BYTES / 1024 / 1024));
+        return discard(format!("檔案超過 {}", size_text(MAX_BYTES)));
     }
     let ext = match name.rsplit_once('.') {
         Some((_, e)) if !e.is_empty() && e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()) => e.to_ascii_lowercase(),
@@ -687,8 +702,14 @@ pub fn process_book(dir: &Path, id: &str) -> Result<()> {
     let bdir = lib_dir(dir).join(id);
     let path = bdir.join(format!("original.{}", meta.ext));
     let work = bdir.join("work");
-    let progress = |s: String| {
-        let _ = update_meta(dir, id, |m| m.step = s);
+    // 進度條：讀出文字佔 2–90%（掃描檔照 OCR 讀完的頁數；其他格式一次讀完），理解內容 90–100%
+    let progress = |s: String, done: Option<f64>| {
+        let _ = update_meta(dir, id, |m| {
+            m.step = s;
+            if let Some(f) = done {
+                m.progress = 0.02 + 0.88 * f.clamp(0.0, 1.0);
+            }
+        });
     };
     let x = match extract::extract(&path, &meta.ext, &work, &progress) {
         Ok(x) => x,
@@ -713,7 +734,7 @@ pub fn process_book(dir: &Path, id: &str) -> Result<()> {
         })?;
         return set_status(dir, id, Status::NoText, "讀不到文字");
     }
-    progress("理解內容：章節、重點詞、名詞解釋、中外文對照、規則句".into());
+    progress("理解內容：章節、重點詞、名詞解釋、中外文對照、規則句".into(), Some(1.0));
     let lib = library(dir);
     let book = understand_book(id, &meta.name, &x, &lib.books);
     write_json(&book_path(dir, id), &book, false)?;
@@ -752,17 +773,51 @@ fn wake() {
 /// 每本書讀的時候放一個鎖檔，避免兩個程式（網頁伺服器、桌面程式、每晚的工作）同時讀同一本；超過 6 小時當成中斷
 fn claim(dir: &Path, id: &str) -> bool {
     let lock = lib_dir(dir).join(id).join(".reading");
-    if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&lock) {
-        let _ = writeln!(f, "{}", std::process::id());
+    let take = |lock: &Path| -> bool {
+        if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(lock) {
+            let _ = writeln!(f, "{}", std::process::id());
+            return true;
+        }
+        false
+    };
+    if take(&lock) {
         return true;
     }
+    // 寫鎖檔的程式已經不在（例如網頁版重新啟動、讀到一半被停掉）：馬上接手；
+    // 看不出來的系統（沒有 /proc）照舊：超過 6 小時才當成中斷
+    let gone = file_pid(&lock).is_some_and(|p| p != std::process::id() && pid_alive(p) == Some(false));
     let age = fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-    if age.is_some_and(|a| a > Duration::from_secs(6 * 3600)) {
+    if gone || age.is_some_and(|a| a > Duration::from_secs(6 * 3600)) {
         let _ = fs::remove_file(&lock);
-        return claim(dir, id);
+        return take(&lock);
     }
     false
 }
+
+/// 檔案第一行寫的程式編號（鎖檔、背景工作檔）
+fn file_pid(path: &Path) -> Option<u32> {
+    fs::read_to_string(path).ok()?.lines().next()?.trim().parse().ok()
+}
+
+/// 這個程式編號還在不在：Linux、Android 看 /proc；其他系統看不出來（None）
+fn pid_alive(pid: u32) -> Option<bool> {
+    let proc = Path::new("/proc");
+    if !proc.join("self").exists() {
+        return None;
+    }
+    Some(proc.join(pid.to_string()).exists())
+}
+
+/// 背景讀書工作的程式編號放在這裡（網頁伺服器、桌面程式啟動時寫）
+const WORKER_FILE: &str = ".worker";
+
+/// 網頁版或桌面程式的背景讀書工作還在跑嗎（每晚的工作看到它在跑，就把排隊的書交給它讀）
+pub fn worker_alive(dir: &Path) -> bool {
+    file_pid(&lib_dir(dir).join(WORKER_FILE)).is_some_and(|p| p == std::process::id() || pid_alive(p) == Some(true))
+}
+
+/// 每晚的工作自己讀書時，最多讀這麼久（讀完手上那本才停），剩下的下次再讀，不拖住每晚的其他步驟
+pub const LEARN_READ_BUDGET: Duration = Duration::from_secs(30 * 60);
 
 fn release(dir: &Path, id: &str) {
     let _ = fs::remove_file(lib_dir(dir).join(id).join(".reading"));
@@ -783,12 +838,42 @@ fn next_job(dir: &Path) -> Option<String> {
 }
 
 /// 讀完一本以後：自我測驗、調整、規則登記和檢驗（一輪閉環）
-fn after_book(dir: &Path, id: &str) {
-    let title = load_catalog(dir).books.into_iter().find(|m| m.id == id).map(|m| if m.title.is_empty() { m.name } else { m.title }).unwrap_or_default();
-    let store = SqliteStorage::open(dir.join("fincial.db")).ok();
-    if let Err(e) = round(dir, store.as_ref(), &format!("新書：{title}")) {
-        eprintln!("書庫：讀完《{title}》以後的自我測驗失敗：{e:#}");
+/// 讀一本排隊的書；讀好了回傳書名
+fn read_one(dir: &Path, id: &str) -> Option<String> {
+    let r = process_book(dir, id);
+    release(dir, id);
+    if let Err(e) = r {
+        eprintln!("書庫：讀 {id} 失敗：{e:#}");
+        return None;
     }
+    load_catalog(dir).books.into_iter().find(|m| m.id == id && m.status == Status::Read).map(|m| if m.title.is_empty() { m.name } else { m.title })
+}
+
+/// 一批新書讀完以後那一圈的名字
+fn batch_trigger(titles: &[String]) -> String {
+    match titles {
+        [] => "新書".to_string(),
+        [one] => format!("新書：{}", text::clip(one, 30)),
+        [first, ..] => format!("新書 {} 本：{} 等", titles.len(), text::clip(first, 30)),
+    }
+}
+
+/// 讀完排隊的書，這一批全部讀完（沒有可以讀的書了）才跑一圈閉環，不是每本都跑。
+/// 2026-12-09 使用者選「改成整批跑」：一次上傳 134 本時每本都跑一圈，書越多每圈越久。新讀好的書照樣馬上找得到。
+/// 回傳這一批讀好的書名。
+pub fn run_queue(dir: &Path) -> Vec<String> {
+    let mut read = Vec::new();
+    while let Some(id) = next_job(dir) {
+        read.extend(read_one(dir, &id));
+    }
+    if !read.is_empty() {
+        let store = SqliteStorage::open(dir.join("fincial.db")).ok();
+        let trigger = batch_trigger(&read);
+        if let Err(e) = round(dir, store.as_ref(), &trigger) {
+            eprintln!("書庫：{trigger} 以後的自我測驗失敗：{e:#}");
+        }
+    }
+    read
 }
 
 /// 背景讀書的工作（網頁伺服器和桌面程式啟動時呼叫；只會啟動一次）
@@ -804,22 +889,12 @@ pub fn start_worker(dir: PathBuf) {
             let _ = fs::remove_file(e.path());
         }
     }
+    let _ = fs::write(lib_dir(&dir).join(WORKER_FILE), format!("{}\n", std::process::id()));
     std::thread::Builder::new()
         .name("library-worker".into())
         .spawn(move || {
             loop {
-                while let Some(id) = next_job(&dir) {
-                    let r = process_book(&dir, &id);
-                    release(&dir, &id);
-                    match r {
-                        Ok(()) => {
-                            if load_catalog(&dir).books.iter().any(|m| m.id == id && m.status == Status::Read) {
-                                after_book(&dir, &id);
-                            }
-                        }
-                        Err(e) => eprintln!("書庫：讀 {id} 失敗：{e:#}"),
-                    }
-                }
+                run_queue(&dir);
                 let (m, cv) = &*WAKE;
                 let mut woke = m.lock().unwrap_or_else(PoisonError::into_inner);
                 if !*woke {
@@ -1366,13 +1441,26 @@ pub const SELF_TEST: &[(&str, &str)] = &[
 /// 每晚：讀完排隊的書 → 一輪閉環 → 學換個說法 → 重問以前問不到的 → 大腦固定考題。回傳要印的幾行人話。
 pub fn learn(dir: &Path, store: &SqliteStorage) -> Result<Vec<String>> {
     let mut lines = Vec::new();
-    // 感知：排隊的書（網頁伺服器沒開的時候由這裡讀）
-    while let Some(id) = next_job(dir) {
-        let r = process_book(dir, &id);
-        release(dir, &id);
-        match r {
-            Ok(()) => lines.push(format!("讀了 {id}")),
-            Err(e) => lines.push(format!("讀 {id} 失敗：{e:#}")),
+    // 感知：排隊的書。網頁版（或桌面程式）開著就交給它的背景工作讀，這裡不搶；
+    // 沒開的時候這裡讀，最多讀 LEARN_READ_BUDGET（讀完手上那本才停），剩下的下次再讀
+    let waiting = |dir: &Path| load_catalog(dir).books.iter().filter(|m| matches!(m.status, Status::Queued | Status::Reading)).count();
+    if worker_alive(dir) {
+        let n = waiting(dir);
+        if n > 0 {
+            lines.push(format!("網頁版正在讀排隊的書（還有 {n} 本），交給它讀；它讀完這一批會自己跑一圈"));
+        }
+    } else {
+        let start = Instant::now();
+        while start.elapsed() < LEARN_READ_BUDGET {
+            let Some(id) = next_job(dir) else { break };
+            match read_one(dir, &id) {
+                Some(title) => lines.push(format!("讀了《{title}》")),
+                None => lines.push(format!("{id} 沒有讀成（原因寫在書庫頁面）")),
+            }
+        }
+        let n = waiting(dir);
+        if n > 0 {
+            lines.push(format!("還有 {n} 本排隊，下次再讀（每晚最多讀 {} 分鐘；開著網頁版會一直讀）", LEARN_READ_BUDGET.as_secs() / 60));
         }
     }
     let r = round(dir, Some(store), "每晚")?;
@@ -1786,6 +1874,57 @@ mod tests {
         assert!(c2.generation >= 1 && (c2.used == "現任" || (c2.used == "挑戰者" && c2.generation == 2)), "{c2:?}");
         assert_eq!(load_state(&dir).core_gen, c2.generation.max(1));
         assert!(r2.before.b.recall() >= r1.before.b.recall(), "第二輪開始時已經在用 AI 核心");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 一次上傳好幾本：全部讀完才跑一圈（不是每本一圈）
+    #[test]
+    fn a_batch_of_books_gets_one_round() {
+        let dir = std::env::temp_dir().join(format!("fincial-batch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (i, name) in ["甲.txt", "乙.txt", "丙.txt"].iter().enumerate() {
+            let src = dir.join(format!("src{i}.txt"));
+            let body: String = (0..12).map(|j| format!("第{j}段：所謂測試名詞{i}{j}，是指第{i}本書裡第{j}個用來檢查整批讀書的說法。\n\n")).collect();
+            fs::write(&src, body).unwrap();
+            add_upload(&dir, &src, name).unwrap();
+        }
+        assert!(load_catalog(&dir).books.iter().all(|m| m.status == Status::Queued && m.progress == 0.0), "排隊中的進度是 0");
+        let read = run_queue(&dir);
+        assert_eq!(read.len(), 3, "{read:?}");
+        assert!(load_catalog(&dir).books.iter().all(|m| m.progress == 1.0), "讀完的進度是 1");
+        let state = load_state(&dir);
+        assert_eq!(state.rounds.len(), 1, "三本書只跑一圈");
+        assert!(state.rounds[0].trigger.starts_with("新書 3 本："), "{}", state.rounds[0].trigger);
+        assert!(load_catalog(&dir).books.iter().all(|m| m.status == Status::Read));
+        // 沒有排隊的書：不再跑
+        assert!(run_queue(&dir).is_empty());
+        assert_eq!(load_state(&dir).rounds.len(), 1);
+        assert_eq!(batch_trigger(&["一本書".to_string()]), "新書：一本書");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 讀到一半的程式不在了（例如網頁版重新啟動）：鎖檔馬上可以接手；還在的程式的鎖不搶
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_from_a_stopped_program_is_taken_over() {
+        let dir = std::env::temp_dir().join(format!("fincial-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(lib_dir(&dir).join("b1")).unwrap();
+        let lock = lib_dir(&dir).join("b1").join(".reading");
+        // 不存在的程式編號（Linux 的上限是 4194304）
+        fs::write(&lock, "4294967000\n").unwrap();
+        assert!(claim(&dir, "b1"), "寫鎖檔的程式已經不在，要能接手");
+        assert_eq!(file_pid(&lock), Some(std::process::id()));
+        // 還在跑的程式（這個測試自己的父程式）的鎖不搶
+        let parent = fs::read_to_string("/proc/self/stat").unwrap().split_whitespace().nth(3).unwrap().parse::<u32>().unwrap();
+        fs::write(&lock, format!("{parent}\n")).unwrap();
+        assert!(!claim(&dir, "b1"));
+        // 背景工作檔：自己的編號算在跑，不存在的編號不算
+        fs::write(lib_dir(&dir).join(WORKER_FILE), format!("{}\n", std::process::id())).unwrap();
+        assert!(worker_alive(&dir));
+        fs::write(lib_dir(&dir).join(WORKER_FILE), "4294967000\n").unwrap();
+        assert!(!worker_alive(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
 

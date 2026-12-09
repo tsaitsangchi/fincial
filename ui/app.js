@@ -2726,6 +2726,7 @@ function el(tag, props = {}, ...kids) {
 }
 
 const lib = { timer: null, data: null, maxMb: 300 };
+const sizeText = (mb) => (mb >= 1024 ? `${Math.round(mb / 1024)} GB` : `${mb} MB`);
 const LIB_ST = { 排隊中: "wait", 讀取中: "wait", 已讀: "ok", 讀不到文字: "ref", 失敗: "bad" };
 const libPct = (x) => (x == null ? "—" : `${(x * 100).toFixed(1)}%`);
 const libTitle = (m) => m.title || m.name || m.id;
@@ -2743,7 +2744,7 @@ async function loadLibrary() {
 }
 
 function renderLibrary(v) {
-  $("lib-limits").textContent = `一個檔最大 ${v.max_mb} MB。可以讀：${v.formats}`;
+  $("lib-limits").textContent = `一個檔最大 ${sizeText(v.max_mb)}。可以讀：${v.formats}`;
   const missing = (v.tools ?? []).filter((t) => !t.ok).map((t) => t.tool);
   $("lib-tools").hidden = !missing.length;
   $("lib-tools").textContent = missing.length ? `這台電腦沒有 ${missing.join("、")}：需要它們的格式（例如掃描檔 OCR、Word）會讀不到。` : "";
@@ -2752,13 +2753,48 @@ function renderLibrary(v) {
   renderLibRules(v.rules ?? [], v.rule_doc);
 }
 
+// 讀取進度（0–100）：排隊中 0、讀完（含讀不到、失敗）100、讀取中照伺服器算的進度
+const LIB_DONE = ["已讀", "讀不到文字", "失敗"];
+const libProgress = (m) => (LIB_DONE.includes(m.status) ? 100 : m.status === "讀取中" ? Math.max(2, Math.min(99, Math.round((m.progress ?? 0) * 100))) : 0);
+
+function libBar(value, text, kind) {
+  return el("div", { className: `lib-prog ${kind}` },
+    el("progress", { max: 100, value, ariaLabel: text }),
+    el("span", { className: "small", textContent: `${value}%` }),
+    el("span", { className: "muted small lib-prog-text", textContent: text }));
+}
+
+// 整個書庫的進度：讀完幾本、讀取中、排隊
+function libTotal(books) {
+  const n = (s) => books.filter((m) => m.status === s).length;
+  const pct = Math.floor(books.reduce((a, m) => a + libProgress(m), 0) / books.length);
+  const parts = [`讀完 ${n("已讀")}`, n("讀取中") ? `讀取中 ${n("讀取中")}` : "", n("排隊中") ? `排隊 ${n("排隊中")}` : "",
+    n("讀不到文字") ? `讀不到文字 ${n("讀不到文字")}` : "", n("失敗") ? `失敗 ${n("失敗")}` : ""].filter(Boolean);
+  return el("div", { className: "lib-total" },
+    el("strong", { textContent: `全部 ${books.length} 本的讀取進度` }),
+    libBar(pct, parts.join("、"), pct >= 100 ? "done" : "run"));
+}
+
 function renderLibBooks(books) {
   const box = $("lib-books");
   if (!books.length) {
     box.replaceChildren(el("p", { className: "muted", textContent: "還沒有書。上傳以後會在這裡看到讀取進度。" }));
     return;
   }
-  box.replaceChildren(...books.map((m) => {
+  // 排隊的順序：背景工作照書庫的順序一本一本讀
+  const ahead = new Map();
+  let k = 0;
+  for (const m of books) {
+    if (m.status === "排隊中") ahead.set(m.id, k++);
+  }
+  const reading = books.some((m) => m.status === "讀取中") ? 1 : 0;
+  box.replaceChildren(libTotal(books), ...books.map((m) => {
+    const value = libProgress(m);
+    const barText = m.status === "排隊中"
+      ? `排隊中，前面還有 ${ahead.get(m.id) + reading} 本`
+      : m.status === "讀取中" ? (m.step || "讀取中")
+        : m.status === "已讀" ? "讀完了" : m.status;
+    const kind = m.status === "已讀" ? "done" : m.status === "失敗" ? "bad" : m.status === "讀不到文字" ? "ref" : m.status === "讀取中" ? "run" : "wait";
     const st = el("span", { className: `lib-st ${LIB_ST[m.status] ?? "wait"}`, textContent: m.status });
     const facts = m.status === "已讀"
       ? [m.lang, m.method, m.pages ? `${m.pages} 頁` : "", `${m.chapters} 章、${m.passages} 段`, `名詞解釋 ${m.definitions}`, `中外文對照 ${m.aliases}`, `規則句 ${m.rules}`, m.read_at ? `${m.read_at} 讀完（${Math.round(m.seconds)} 秒）` : ""]
@@ -2776,7 +2812,7 @@ function renderLibBooks(books) {
     }
     return el("div", { className: "lib-book" },
       el("div", { className: "row-between" }, el("strong", { textContent: libTitle(m) }), st),
-      ["排隊中", "讀取中"].includes(m.status) && m.step ? el("p", { className: "small", textContent: m.step }) : null,
+      libBar(value, barText, kind),
       m.error ? el("p", { className: "small lib-bad", textContent: m.error }) : null,
       el("p", { className: "muted small", textContent: facts.filter(Boolean).join("　") }),
       (m.notes ?? []).length ? el("p", { className: "muted small", textContent: m.notes.join("；") }) : null,
@@ -2976,7 +3012,7 @@ async function uploadFiles(all) {
     const msg = el("span", { className: "muted small", textContent: "上傳中…" });
     $("lib-uploads").prepend(el("div", { className: "lib-up" }, el("span", { textContent: f.name }), bar, msg));
     if (f.size > lib.maxMb * 1048576) {
-      msg.textContent = `沒有上傳：超過 ${lib.maxMb} MB`;
+      msg.textContent = `沒有上傳：超過 ${sizeText(lib.maxMb)}`;
       msg.className = "small lib-bad";
       continue;
     }

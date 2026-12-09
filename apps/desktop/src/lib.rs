@@ -148,8 +148,17 @@ fn data_dir() -> Result<PathBuf, String> {
 /// 書庫：目錄、閉環的紀錄、AI 核心、規則檢驗
 #[tauri::command]
 async fn library() -> Result<serde_json::Value, String> {
-    blocking(|| Ok(fincial_app::library::catalog_value(&data_dir()?))).await
+    blocking(|| {
+        let mut v = fincial_app::library::catalog_value(&data_dir()?);
+        // 桌面版上傳要先把整個檔放進記憶體：頁面照桌面版的上限先擋
+        v["max_mb"] = serde_json::json!(DESKTOP_MAX_BYTES / 1024 / 1024);
+        Ok(v)
+    })
+    .await
 }
+
+/// 桌面版上傳要先把整個檔放進記憶體，一次最多 1 GB；更大的檔用網頁版上傳（直接寫到磁碟），或 `fincial library add`
+const DESKTOP_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// 書庫裡一本書：章節、重點詞、名詞解釋、規則句
 #[tauri::command]
@@ -197,8 +206,11 @@ fn library_upload(request: tauri::ipc::Request<'_>) -> Result<serde_json::Value,
     if lib::looks_secret(&name) {
         return Err(format!("「{}」的檔名看起來像帳號密碼或金鑰，為了安全不讀", lib::clean_name(&name)));
     }
-    if bytes.len() as u64 > lib::MAX_BYTES {
-        return Err(format!("檔案超過 {} MB", lib::MAX_BYTES / 1024 / 1024));
+    if bytes.len() as u64 > lib::MAX_BYTES.min(DESKTOP_MAX_BYTES) {
+        return Err(format!(
+            "桌面版一次最多 {}（整個檔要先放進記憶體）；更大的檔請用網頁版上傳，或執行 fincial library add",
+            lib::size_text(DESKTOP_MAX_BYTES)
+        ));
     }
     let dir = data_dir()?;
     let incoming = lib::incoming_dir(&dir);
