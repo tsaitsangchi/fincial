@@ -4,10 +4,13 @@
 //! - 反向傳播、[`Adam`]、權重衰減都自己寫；[`Rng`] 是固定種子的亂數，同樣的種子每次結果一樣
 //! - 兩種訓練：[`train_binary`]（是／否）、[`train_listwise`]（一組候選裡挑出對的那一個，例如找段落的重新排序）
 //! - 權重存成純文字（[`Mlp::to_text`]、[`Mlp::from_text`]），人看得懂、也不需要其他套件
+//! - [`evolve`]：自我進化（配方的基因、突變、從經驗學哪種突變比較常贏、幾個配方同時訓練）
 //!
 //! 用法（書庫找段落的重新排序）：docs/preregistration/reading_loop.md 第 7 節。
 
 #![forbid(unsafe_code)]
+
+pub mod evolve;
 
 /// 固定種子的亂數（SplitMix64）
 #[derive(Debug, Clone)]

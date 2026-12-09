@@ -140,14 +140,29 @@ fn need(tool: &str, what: &str) -> Result<()> {
 // ---------------------------------------------------------------- 主程式
 
 /// 讀出一個檔的文字。`work`：可以放暫存檔的資料夾；`progress`：目前在做什麼（人話）。
-pub fn extract(path: &Path, ext: &str, work: &Path, progress: &(dyn Fn(String, Option<f64>) + Sync)) -> Result<Extracted> {
+/// PDF 是掃描檔，這次先不 OCR（`extract` 的 `ocr_now` 是 false）：讀書排隊時先讀可以直接讀的書，掃描檔排到最後一起 OCR
+#[derive(Debug)]
+pub struct NeedsOcr {
+    pub pages: usize,
+}
+
+impl std::fmt::Display for NeedsOcr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "掃描檔（{} 頁）要 OCR", self.pages)
+    }
+}
+
+impl std::error::Error for NeedsOcr {}
+
+/// 讀出文字。`ocr_now` 是 false 時，掃描的 PDF 不 OCR，回傳 [`NeedsOcr`] 錯誤（圖片檔照樣 OCR：只有一頁）
+pub fn extract(path: &Path, ext: &str, work: &Path, progress: &(dyn Fn(String, Option<f64>) + Sync), ocr_now: bool) -> Result<Extracted> {
     let e = ext.to_ascii_lowercase();
     if let Some(why) = unsupported_reason(&e) {
         bail!(why);
     }
     std::fs::create_dir_all(work)?;
     match e.as_str() {
-        "pdf" => pdf(path, work, progress),
+        "pdf" => pdf(path, work, progress, ocr_now),
         "epub" => epub(&std::fs::read(path)?),
         "docx" => docx(&std::fs::read(path)?),
         "pptx" => pptx(&std::fs::read(path)?),
@@ -174,7 +189,7 @@ pub fn extract(path: &Path, ext: &str, work: &Path, progress: &(dyn Fn(String, O
             need("soffice", "這種 Office 檔")?;
             progress("用 LibreOffice 轉成 PDF".into(), None);
             let pdf_path = office_to_pdf(path, work)?;
-            let mut x = pdf(&pdf_path, work, progress)?;
+            let mut x = pdf(&pdf_path, work, progress, ocr_now)?;
             x.method = format!("LibreOffice 轉成 PDF 後{}", x.method);
             let _ = std::fs::remove_file(&pdf_path);
             Ok(x)
@@ -204,7 +219,7 @@ fn pdf_info(path: &Path) -> (usize, Option<String>) {
     (pages, title)
 }
 
-fn pdf(path: &Path, work: &Path, progress: &(dyn Fn(String, Option<f64>) + Sync)) -> Result<Extracted> {
+fn pdf(path: &Path, work: &Path, progress: &(dyn Fn(String, Option<f64>) + Sync), ocr_now: bool) -> Result<Extracted> {
     need("pdftotext", "PDF")?;
     progress("讀 PDF 的文字".into(), None);
     let (n_pages, title) = pdf_info(path);
@@ -225,7 +240,10 @@ fn pdf(path: &Path, work: &Path, progress: &(dyn Fn(String, Option<f64>) + Sync)
     if chars / n >= 50 {
         return Ok(Extracted { pages, paged: true, method: "PDF 文字層".into(), title, notes: Vec::new() });
     }
-    // 掃描檔：每頁轉成圖再 OCR
+    // 掃描檔：每頁轉成圖再 OCR（排隊時還有其他書可以直接讀的話，先跳過）
+    if !ocr_now {
+        return Err(NeedsOcr { pages: n_pages.max(pages.len()) }.into());
+    }
     need("pdftoppm", "掃描的 PDF")?;
     need("tesseract", "掃描的 PDF")?;
     let (pages, langs, notes) = ocr_pdf(path, n_pages.max(pages.len()), work, progress)?;
@@ -356,15 +374,35 @@ fn ocr_pdf(path: &Path, n_pages: usize, work: &Path, progress: &(dyn Fn(String, 
     if n > OCR_MAX_PAGES {
         notes.push(format!("掃描檔有 {n} 頁，先讀前 {OCR_MAX_PAGES} 頁"));
     }
-    // 試讀中間幾頁決定語言（用全部語言辨識比較慢，一頁可能要半分鐘：進度條要說在做什麼）
+    // 試讀幾頁決定語言：中間、三分之一、三分之二、第一頁，照這個順序挑第一個字夠多的頁。
+    // 用全部語言辨識比較慢，幾頁同時讀；重複的頁只讀一次（2026-12-09：原本一頁一頁輪流讀，
+    // 頁數少的檔會把同一頁讀好幾次，前面幾頁是空白或圖的書要等好幾倍時間）
     let all = all_langs()?;
-    let mut langs = None;
-    for (k, p) in [n / 2, n / 3, (2 * n) / 3, 1].into_iter().enumerate() {
+    let mut samples: Vec<usize> = Vec::new();
+    for p in [n / 2, n / 3, (2 * n) / 3, 1] {
         let p = p.clamp(1, n);
-        progress(format!("掃描檔：試讀第 {p} 頁判斷是哪種語言（第 {} 次；之後要 OCR {todo} 頁）", k + 1), Some(0.0));
-        let png = render_page(path, p, &work.join(format!("sample{p}")))?;
-        let text = ocr_image(&png, &all);
-        let _ = std::fs::remove_file(&png);
+        if !samples.contains(&p) {
+            samples.push(p);
+        }
+    }
+    progress(format!("掃描檔：試讀 {} 頁判斷是哪種語言（之後要 OCR {todo} 頁）", samples.len()), Some(0.0));
+    let texts: Vec<Result<String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = samples
+            .iter()
+            .map(|&p| {
+                let all = all.as_str();
+                s.spawn(move || {
+                    let img = render_page(path, p, &work.join(format!("sample{p}")))?;
+                    let text = ocr_image(&img, all);
+                    let _ = std::fs::remove_file(&img);
+                    text
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow!("試讀的頁辨識到一半停了")))).collect()
+    });
+    let mut langs = None;
+    for text in texts {
         let text = text?;
         if text.chars().filter(|c| !c.is_whitespace()).count() >= 80 {
             langs = Some(usable(langs_for(&text))?);

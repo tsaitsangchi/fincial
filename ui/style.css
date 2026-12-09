@@ -342,6 +342,7 @@ svg.lh-grad, .cc svg.lh-grad { display: block; width: 50px; height: 20px; min-wi
 .lib-up > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lib-up > .small { grid-column: 1 / -1; }
 .lib-up progress { width: 100%; accent-color: var(--accent); }
+.lib-done-q { width: 100%; box-sizing: border-box; margin: 4px 0 10px; }
 .lib-book { border-top: 1px solid var(--border); padding: 10px 0; }
 .lib-book:first-child { border-top: 0; padding-top: 0; }
 .lib-book .row-between { margin-bottom: 2px; flex-wrap: nowrap; align-items: flex-start; }

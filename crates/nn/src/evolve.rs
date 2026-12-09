@@ -1,0 +1,609 @@
+//! 自我進化：AI 核心的「基因」（網路的形狀和訓練設定）、突變、從經驗學哪種突變比較常贏。
+//!
+//! 和工作無關：找段落的重新排序、之後的其他工作（例如股市預測，要另外事先登記）都用這一套。
+//! 工作自己準備資料、自己訓練和打分數；這裡負責「從現任的配方變出幾個突變、記下哪種突變比較常贏」，
+//! 還有讓幾個配方同時訓練的 [`par_map`]。規則：docs/preregistration/reading_loop.md 第 9 節。
+
+use crate::{Act, Dense, Mlp, Rng};
+
+/// 隱藏層每層可以有幾個單元
+pub const WIDTHS: [usize; 7] = [4, 6, 8, 12, 16, 24, 32];
+/// 學習率
+pub const LRS: [f64; 5] = [0.001, 0.003, 0.01, 0.03, 0.1];
+/// 訓練輪數
+pub const EPOCHS: [usize; 5] = [100, 200, 300, 600, 1000];
+/// 權重衰減
+pub const WDS: [f64; 5] = [0.0, 1e-5, 1e-4, 1e-3, 1e-2];
+/// 錯題的權重
+pub const HARDS: [f64; 4] = [1.0, 1.5, 2.0, 3.0];
+/// 至少用幾個特徵
+pub const MIN_FEATURES: usize = 3;
+
+/// 一個配方（基因）：網路長什麼樣子、怎麼訓練
+#[derive(Debug, Clone, PartialEq)]
+pub struct Genome {
+    /// 隱藏層每層幾個單元（一層或兩層）
+    pub hidden: Vec<usize>,
+    /// 隱藏層的轉換：tanh 或 ReLU
+    pub act: Act,
+    pub lr: f64,
+    pub epochs: usize,
+    pub wd: f64,
+    /// 錯題（現任答錯的題目）的權重
+    pub hard: f64,
+    /// 用哪些特徵（true＝用）
+    pub mask: Vec<bool>,
+    /// 從頭訓練時的亂數種子（接著現任的權重訓練時用不到）
+    pub seed: u64,
+}
+
+impl Genome {
+    /// 一個工作的預設配方：一層隱藏層、全部特徵
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(n_feat: usize, hidden: usize, act: Act, lr: f64, epochs: usize, wd: f64, hard: f64, seed: u64) -> Self {
+        Self { hidden: vec![hidden], act, lr, epochs, wd, hard, mask: vec![true; n_feat], seed }
+    }
+
+    /// 用幾個特徵
+    pub fn n_used(&self) -> usize {
+        self.mask.iter().filter(|m| **m).count()
+    }
+
+    /// 照這個配方的形狀建一個新的網路（輸出一個分數）
+    pub fn new_net(&self) -> Mlp {
+        let mut sizes = vec![self.n_used()];
+        sizes.extend(&self.hidden);
+        sizes.push(1);
+        let mut acts = vec![self.act; self.hidden.len()];
+        acts.push(Act::Linear);
+        Mlp::new(&sizes, &acts, self.seed)
+    }
+
+    /// 形狀一樣（隱藏層、轉換、特徵都一樣）
+    pub fn same_shape(&self, other: &Genome) -> bool {
+        self.hidden == other.hidden && self.act == other.act && self.mask == other.mask
+    }
+
+    /// 可以從 `other` 的權重接著訓練：形狀一樣，而且初始亂數一樣（換亂數的突變＝從頭訓練，真的去試另一條路；第 10 節）
+    pub fn continues(&self, other: &Genome) -> bool {
+        self.same_shape(other) && self.seed == other.seed
+    }
+
+    /// 只留下這個配方用的特徵
+    pub fn pick(&self, x: &[f64]) -> Vec<f64> {
+        x.iter().zip(&self.mask).filter(|(_, m)| **m).map(|(v, _)| *v).collect()
+    }
+
+    /// 存檔用的文字，例如 `hidden=12;act=tanh;lr=0.01;epochs=300;wd=0.0001;hard=2;mask=1111111111;seed=20261209`
+    pub fn to_text(&self) -> String {
+        let hidden: Vec<String> = self.hidden.iter().map(usize::to_string).collect();
+        let mask: String = self.mask.iter().map(|m| if *m { '1' } else { '0' }).collect();
+        format!(
+            "hidden={};act={};lr={};epochs={};wd={};hard={};mask={mask};seed={}",
+            hidden.join(","),
+            self.act.name(),
+            self.lr,
+            self.epochs,
+            self.wd,
+            self.hard,
+            self.seed
+        )
+    }
+
+    /// 讀回 [`Genome::to_text`] 的文字。特徵開關比 `n_feat` 少的（工作後來加了特徵），後面補「不用」；比較多就不收
+    pub fn from_text(s: &str, n_feat: usize) -> Option<Self> {
+        let mut g = Genome { hidden: Vec::new(), act: Act::Tanh, lr: 0.0, epochs: 0, wd: 0.0, hard: 1.0, mask: Vec::new(), seed: 0 };
+        for part in s.split(';') {
+            let (k, v) = part.split_once('=')?;
+            match k {
+                "hidden" => g.hidden = v.split(',').map(|x| x.parse().ok()).collect::<Option<Vec<usize>>>()?,
+                "act" => g.act = Act::parse(v)?,
+                "lr" => g.lr = v.parse().ok()?,
+                "epochs" => g.epochs = v.parse().ok()?,
+                "wd" => g.wd = v.parse().ok()?,
+                "hard" => g.hard = v.parse().ok()?,
+                "mask" => g.mask = v.chars().map(|c| c == '1').collect(),
+                "seed" => g.seed = v.parse().ok()?,
+                _ => return None,
+            }
+        }
+        if g.mask.len() < n_feat {
+            g.mask.resize(n_feat, false);
+        }
+        let ok = !g.hidden.is_empty() && g.hidden.iter().all(|h| *h > 0) && g.mask.len() == n_feat && g.n_used() > 0 && g.epochs > 0 && g.lr > 0.0;
+        ok.then_some(g)
+    }
+
+    /// 人話，例如「隱藏層 12（tanh）、學習率 0.01、300 輪、權重衰減 0.0001、錯題 ×2、特徵 10 個」
+    pub fn describe(&self) -> String {
+        let hidden: Vec<String> = self.hidden.iter().map(usize::to_string).collect();
+        format!(
+            "隱藏層 {}（{}）、學習率 {}、{} 輪、權重衰減 {}、錯題 ×{}、特徵 {} 個",
+            hidden.join("＋"),
+            self.act.name(),
+            self.lr,
+            self.epochs,
+            self.wd,
+            self.hard,
+            self.n_used()
+        )
+    }
+
+    /// 和 `from` 比，改了哪些基因（人話）；一樣就是空字串
+    pub fn diff(&self, from: &Genome) -> String {
+        let mut out = Vec::new();
+        let hidden = |g: &Genome| g.hidden.iter().map(usize::to_string).collect::<Vec<_>>().join("＋");
+        if self.hidden != from.hidden {
+            out.push(format!("隱藏層 {} → {}", hidden(from), hidden(self)));
+        }
+        if self.act != from.act {
+            out.push(format!("轉換 {} → {}", from.act.name(), self.act.name()));
+        }
+        if self.lr != from.lr {
+            out.push(format!("學習率 {} → {}", from.lr, self.lr));
+        }
+        if self.epochs != from.epochs {
+            out.push(format!("訓練 {} → {} 輪", from.epochs, self.epochs));
+        }
+        if self.wd != from.wd {
+            out.push(format!("權重衰減 {} → {}", from.wd, self.wd));
+        }
+        if self.hard != from.hard {
+            out.push(format!("錯題權重 {} → {}", from.hard, self.hard));
+        }
+        if self.mask != from.mask {
+            for (i, (a, b)) in from.mask.iter().zip(&self.mask).enumerate() {
+                if a != b {
+                    out.push(format!("{}第 {} 個特徵", if *b { "加上" } else { "拿掉" }, i + 1));
+                }
+            }
+        }
+        // 換亂數一定要寫出來：第 10 節起換亂數就是從頭學，不寫的話「學習率 0.01 → 0.003」卻從頭學會看不懂
+        if self.seed != from.seed {
+            out.push("換一組初始亂數".to_string());
+        }
+        out.join("；")
+    }
+}
+
+/// 突變的種類
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Op {
+    Width,
+    Depth,
+    Act,
+    Lr,
+    Epochs,
+    Wd,
+    Hard,
+    Feature,
+    Seed,
+}
+
+pub const OPS: [Op; 9] = [Op::Width, Op::Depth, Op::Act, Op::Lr, Op::Epochs, Op::Wd, Op::Hard, Op::Feature, Op::Seed];
+
+impl Op {
+    /// 存檔用的代號
+    pub fn key(self) -> &'static str {
+        match self {
+            Op::Width => "width",
+            Op::Depth => "depth",
+            Op::Act => "act",
+            Op::Lr => "lr",
+            Op::Epochs => "epochs",
+            Op::Wd => "wd",
+            Op::Hard => "hard",
+            Op::Feature => "feature",
+            Op::Seed => "seed",
+        }
+    }
+
+    /// 人話
+    pub fn name(self) -> &'static str {
+        match self {
+            Op::Width => "隱藏層大小",
+            Op::Depth => "隱藏層數",
+            Op::Act => "轉換",
+            Op::Lr => "學習率",
+            Op::Epochs => "訓練輪數",
+            Op::Wd => "權重衰減",
+            Op::Hard => "錯題權重",
+            Op::Feature => "特徵",
+            Op::Seed => "初始亂數",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Op> {
+        OPS.into_iter().find(|o| o.key() == k)
+    }
+}
+
+/// 一種突變的經驗：試過幾次、贏過現任配方幾次
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpStats {
+    pub tried: u32,
+    pub wins: u32,
+}
+
+impl OpStats {
+    /// 被挑中的權重：（贏的次數＋1）÷（試過的次數＋2）。沒試過是 0.5，越常贏越常被挑
+    pub fn weight(self) -> f64 {
+        (f64::from(self.wins) + 1.0) / (f64::from(self.tried) + 2.0)
+    }
+}
+
+/// 數字選項往上或往下移一格（在邊上就往裡面移）
+fn step<T: Copy + PartialOrd>(menu: &[T], now: T, rng: &mut Rng, dist: impl Fn(T, T) -> f64) -> T {
+    let i = (0..menu.len()).min_by(|a, b| dist(menu[*a], now).total_cmp(&dist(menu[*b], now))).unwrap_or(0);
+    let up = rng.uniform() < 0.5;
+    let j = if (up && i + 1 < menu.len()) || i == 0 { (i + 1).min(menu.len() - 1) } else { i - 1 };
+    menu[j]
+}
+
+fn dist_f(a: f64, b: f64) -> f64 {
+    ((a.max(1e-12)).ln() - (b.max(1e-12)).ln()).abs() + if (a == 0.0) != (b == 0.0) { 100.0 } else { 0.0 }
+}
+
+fn dist_u(a: usize, b: usize) -> f64 {
+    (a as f64 - b as f64).abs()
+}
+
+/// 改一個基因
+pub fn apply(g: &mut Genome, op: Op, rng: &mut Rng) {
+    match op {
+        Op::Width => {
+            let k = (rng.next_u64() % g.hidden.len() as u64) as usize;
+            g.hidden[k] = step(&WIDTHS, g.hidden[k], rng, dist_u);
+        }
+        Op::Depth => {
+            if g.hidden.len() >= 2 {
+                g.hidden.truncate(1);
+            } else {
+                let half = (g.hidden[0] / 2).max(WIDTHS[0]);
+                let snap = WIDTHS.into_iter().min_by_key(|w| w.abs_diff(half)).unwrap_or(WIDTHS[0]);
+                g.hidden.push(snap);
+            }
+        }
+        Op::Act => g.act = if g.act == Act::Tanh { Act::Relu } else { Act::Tanh },
+        Op::Lr => g.lr = step(&LRS, g.lr, rng, dist_f),
+        Op::Epochs => g.epochs = step(&EPOCHS, g.epochs, rng, dist_u),
+        Op::Wd => g.wd = step(&WDS, g.wd, rng, dist_f),
+        Op::Hard => g.hard = step(&HARDS, g.hard, rng, dist_f),
+        Op::Feature => {
+            let n = g.mask.len();
+            let mut k = (rng.next_u64() % n as u64) as usize;
+            // 特徵至少留 MIN_FEATURES 個：會少於的話改成打開一個沒用的
+            if g.mask[k] && g.n_used() <= MIN_FEATURES.min(n) {
+                if let Some(off) = (0..n).map(|d| (k + d) % n).find(|i| !g.mask[*i]) {
+                    k = off;
+                } else {
+                    return;
+                }
+            }
+            g.mask[k] = !g.mask[k];
+        }
+        Op::Seed => g.seed = rng.next_u64() >> 11,
+    }
+}
+
+/// 照權重挑一種突變（`skip` 裡的不挑）
+fn pick_op(rng: &mut Rng, stats: &dyn Fn(Op) -> OpStats, skip: &[Op]) -> Op {
+    let cands: Vec<(Op, f64)> = OPS.into_iter().filter(|o| !skip.contains(o)).map(|o| (o, stats(o).weight())).collect();
+    let total: f64 = cands.iter().map(|c| c.1).sum();
+    let mut r = rng.uniform() * total;
+    for (o, w) in &cands {
+        if r < *w {
+            return *o;
+        }
+        r -= w;
+    }
+    cands.last().map_or(Op::Seed, |c| c.0)
+}
+
+/// 一個突變：改 1 個基因（七成）或 2 個（三成），回傳新的配方和改了哪些
+pub fn mutate(base: &Genome, rng: &mut Rng, stats: &dyn Fn(Op) -> OpStats) -> (Genome, Vec<Op>) {
+    let n = if rng.uniform() < 0.7 { 1 } else { 2 };
+    let mut g = base.clone();
+    let mut ops = Vec::new();
+    for _ in 0..n {
+        let op = pick_op(rng, stats, &ops);
+        apply(&mut g, op, rng);
+        ops.push(op);
+    }
+    (g, ops)
+}
+
+/// 從現任的網路 `parent`（配方 `from`）長大成配方 `to` 的網路（第 11 節）。
+///
+/// 只有「加特徵」「隱藏層加寬」才行（層數、轉換、初始亂數都要一樣，也不能拿掉特徵、變窄）；其他回傳 None，照舊從頭學。
+/// 舊的權重照抄；新的輸入欄權重 0；新的神經元進來的權重是亂數（大小和新網路一樣、種子固定），出去的權重 0。
+/// 所以長大後的網路，對每一筆資料的輸出都和 `parent` 完全一樣；接著學了才開始不同。
+pub fn grow(parent: &Mlp, from: &Genome, to: &Genome) -> Option<Mlp> {
+    let same_kind = to.act == from.act && to.seed == from.seed && to.hidden.len() == from.hidden.len() && to.mask.len() == from.mask.len();
+    let wider = to.hidden.iter().zip(&from.hidden).all(|(t, f)| t >= f);
+    let keeps_features = from.mask.iter().zip(&to.mask).all(|(f, t)| !*f || *t);
+    if !same_kind || !wider || !keeps_features || to.same_shape(from) {
+        return None;
+    }
+    // 網路要真的是 `from` 這個形狀
+    let fits = parent.n_in() == from.n_used()
+        && parent.layers.len() == from.hidden.len() + 1
+        && parent.layers.iter().zip(&from.hidden).all(|(l, h)| l.n_out == *h);
+    if !fits {
+        return None;
+    }
+    // 新網路每一個輸入，是舊網路的第幾個輸入（None＝新加的特徵）
+    let mut in_map: Vec<Option<usize>> = Vec::with_capacity(to.n_used());
+    let mut j = 0;
+    for (f, t) in from.mask.iter().zip(&to.mask) {
+        if *t {
+            in_map.push(f.then_some(j));
+        }
+        if *f {
+            j += 1;
+        }
+    }
+    let mut sizes = vec![to.n_used()];
+    sizes.extend(&to.hidden);
+    sizes.push(parent.n_out());
+    let mut rng = Rng::new(to.seed ^ 0x9E37_79B9_7F4A_7C15);
+    let mut layers = Vec::with_capacity(parent.layers.len());
+    for (li, old) in parent.layers.iter().enumerate() {
+        let (n_in, n_out) = (sizes[li], sizes[li + 1]);
+        let scale = (2.0 / (n_in + n_out) as f64).sqrt();
+        let mut w = vec![0.0; n_in * n_out];
+        let mut b = vec![0.0; n_out];
+        for o in 0..n_out {
+            if o < old.n_out {
+                for (i, m) in in_map.iter().enumerate() {
+                    if let Some(j) = m {
+                        w[o * n_in + i] = old.w[o * old.n_in + j];
+                    }
+                }
+                b[o] = old.b[o];
+            } else {
+                for v in &mut w[o * n_in..(o + 1) * n_in] {
+                    *v = rng.normal() * scale;
+                }
+            }
+        }
+        layers.push(Dense { n_in, n_out, w, b, act: old.act });
+        in_map = (0..n_out).map(|o| (o < old.n_out).then_some(o)).collect();
+    }
+    Some(Mlp { layers })
+}
+
+/// 交配：每個基因各一半機會選 `a` 或 `b`（隱藏層整組選一邊；特徵開關一個一個選，至少留 [`MIN_FEATURES`] 個；亂數用 `a` 的）
+pub fn crossover(a: &Genome, b: &Genome, rng: &mut Rng) -> Genome {
+    let mut pick = || rng.uniform() < 0.5;
+    let mut g = a.clone();
+    if pick() {
+        g.hidden = b.hidden.clone();
+    }
+    if pick() {
+        g.act = b.act;
+    }
+    if pick() {
+        g.lr = b.lr;
+    }
+    if pick() {
+        g.epochs = b.epochs;
+    }
+    if pick() {
+        g.wd = b.wd;
+    }
+    if pick() {
+        g.hard = b.hard;
+    }
+    for i in 0..g.mask.len().min(b.mask.len()) {
+        if pick() {
+            g.mask[i] = b.mask[i];
+        }
+    }
+    let need = MIN_FEATURES.min(g.mask.len());
+    for i in 0..g.mask.len() {
+        if g.n_used() >= need {
+            break;
+        }
+        g.mask[i] |= a.mask[i];
+    }
+    g
+}
+
+/// 這一輪要試的一個配方：基因、改了哪些（突變）、是不是交配來的
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    pub genome: Genome,
+    pub ops: Vec<Op>,
+    pub cross: bool,
+}
+
+/// 這一輪要試的配方（第 9、10 節）：第一個是 `base`（現任的配方，沒有改）；`elite`（名人堂）有配方時，
+/// 最多 2 個是 `base` 和名人堂的交配；其餘是突變。總共 `n + 1` 個，都不一樣
+pub fn population(base: &Genome, n: usize, seed: u64, stats: &dyn Fn(Op) -> OpStats, elite: &[Genome]) -> Vec<Candidate> {
+    let mut rng = Rng::new(seed);
+    let mut out = vec![Candidate { genome: base.clone(), ops: Vec::new(), cross: false }];
+    let mut mates: Vec<&Genome> = elite.iter().filter(|e| *e != base).collect();
+    rng.shuffle(&mut mates);
+    for mate in mates.into_iter().take(2.min(n)) {
+        for _ in 0..10 {
+            let child = crossover(base, mate, &mut rng);
+            if out.iter().all(|c| c.genome != child) {
+                out.push(Candidate { genome: child, ops: Vec::new(), cross: true });
+                break;
+            }
+        }
+    }
+    let mut tries = 0;
+    while out.len() < n + 1 && tries < 50 * (n + 1) {
+        tries += 1;
+        let (g, ops) = mutate(base, &mut rng, stats);
+        if out.iter().all(|c| c.genome != g) {
+            out.push(Candidate { genome: g, ops, cross: false });
+        }
+    }
+    out
+}
+
+/// 幾個執行緒一起做，結果照原本的順序。每一個各自算，所以結果和一個一個做完全一樣
+pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8).min(items.len().max(1));
+    if threads <= 1 {
+        return items.iter().map(&f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<R>>> = items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(item) = items.get(k) else { break };
+                    let r = f(item);
+                    *slots[k].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+                }
+            });
+        }
+    });
+    slots.into_iter().map(|m| m.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).expect("每一個都做完了")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> Genome {
+        Genome::new(10, 12, Act::Tanh, 0.01, 300, 1e-4, 2.0, 20_261_209)
+    }
+
+    #[test]
+    fn diff_always_names_a_new_seed() {
+        let b = base();
+        assert_eq!(Genome { seed: 1, ..b.clone() }.diff(&b), "換一組初始亂數");
+        assert_eq!(Genome { lr: 0.003, seed: 1, ..b.clone() }.diff(&b), "學習率 0.01 → 0.003；換一組初始亂數", "和別的改法一起也要寫");
+        assert_eq!(Genome { lr: 0.003, ..b.clone() }.diff(&b), "學習率 0.01 → 0.003");
+    }
+
+    #[test]
+    fn grow_keeps_every_answer_and_only_grows() {
+        // 現任：16 個特徵用了 9 個（第 3 個沒用、後 6 個沒用），隱藏層 12；權重、偏差都不是 0
+        let from = Genome { mask: (0..16).map(|i| i < 10 && i != 3).collect(), ..Genome::new(16, 12, Act::Tanh, 0.01, 300, 1e-4, 2.0, 7) };
+        let mut parent = from.new_net();
+        let mut r = Rng::new(3);
+        parent.layers.iter_mut().for_each(|l| l.b.iter_mut().for_each(|b| *b = r.normal()));
+        let with = |idx: &[usize]| {
+            let mut g = from.clone();
+            idx.iter().for_each(|i| g.mask[*i] = true);
+            g
+        };
+        let xs: Vec<Vec<f64>> = (0..50).map(|_| (0..16).map(|_| r.normal()).collect()).collect();
+        let tos = [with(&[3]), with(&[12, 15]), Genome { hidden: vec![16], ..from.clone() }, Genome { hidden: vec![24], ..with(&[0, 3, 11]) }];
+        for to in &tos {
+            let child = grow(&parent, &from, to).unwrap_or_else(|| panic!("要能長大：{}", to.describe()));
+            assert_eq!(child.n_in(), to.n_used());
+            assert_eq!(child.layers[0].n_out, to.hidden[0]);
+            for x in &xs {
+                assert_eq!(child.forward(&to.pick(x)), parent.forward(&from.pick(x)), "長大後輸出完全一樣：{}", to.describe());
+            }
+        }
+        // 兩層也一樣
+        let from2 = Genome { hidden: vec![8, 4], ..from.clone() };
+        let mut p2 = from2.new_net();
+        p2.layers.iter_mut().for_each(|l| l.b.iter_mut().for_each(|b| *b = r.normal()));
+        let to2 = Genome { hidden: vec![12, 6], mask: with(&[13]).mask, ..from2.clone() };
+        let c2 = grow(&p2, &from2, &to2).unwrap();
+        for x in &xs {
+            assert_eq!(c2.forward(&to2.pick(x)), p2.forward(&from2.pick(x)));
+        }
+        // 不是長大：拿掉特徵、變窄、改層數、改轉換、換亂數、形狀一樣
+        let mut fewer = from.clone();
+        fewer.mask[0] = false;
+        let nots = [
+            fewer,
+            Genome { hidden: vec![8], ..from.clone() },
+            Genome { hidden: vec![12, 6], ..from.clone() },
+            Genome { act: Act::Relu, ..with(&[3]) },
+            Genome { seed: 8, ..with(&[3]) },
+            Genome { lr: 0.1, ..from.clone() },
+        ];
+        for to in &nots {
+            assert!(grow(&parent, &from, to).is_none(), "不該長大：{}", to.describe());
+        }
+        assert!(grow(&parent, &with(&[3]), &with(&[3, 4])).is_none(), "網路和配方對不起來");
+    }
+
+    #[test]
+    fn genome_text_round_trip_and_shape() {
+        let mut g = base();
+        g.hidden = vec![16, 8];
+        g.mask[3] = false;
+        let back = Genome::from_text(&g.to_text(), 10).unwrap();
+        assert_eq!(back, g);
+        assert!(Genome::from_text(&g.to_text(), 9).is_none(), "特徵比工作多");
+        let wider = Genome::from_text(&g.to_text(), 16).unwrap();
+        assert_eq!(wider.mask.len(), 16);
+        assert_eq!(wider.n_used(), 9, "後來加的特徵補「不用」");
+        assert!(wider.continues(&wider) && !wider.continues(&Genome { seed: 1, ..wider.clone() }), "換亂數就從頭訓練");
+        assert!(Genome::from_text("hidden=12;bogus=1", 10).is_none());
+        let net = g.new_net();
+        assert_eq!(net.n_in(), 9);
+        assert_eq!(g.pick(&(0..10).map(f64::from).collect::<Vec<_>>()), vec![0.0, 1.0, 2.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+        assert_eq!(g.diff(&base()), "隱藏層 12 → 16＋8；拿掉第 4 個特徵");
+        assert!(base().same_shape(&Genome { lr: 0.1, epochs: 100, ..base() }));
+        assert!(!base().same_shape(&g));
+    }
+
+    #[test]
+    fn mutations_stay_in_range_and_repeat_exactly() {
+        let none = |_: Op| OpStats::default();
+        let a = population(&base(), 5, 7, &none, &[]);
+        let b = population(&base(), 5, 7, &none, &[]);
+        assert_eq!(a, b, "同樣的種子，同樣的突變");
+        assert_eq!(a.len(), 6);
+        assert_eq!(a[0], Candidate { genome: base(), ops: Vec::new(), cross: false }, "第一個是現任的配方");
+        for (i, c) in a.iter().enumerate().skip(1) {
+            assert!(!c.cross && !c.ops.is_empty() && c.ops.len() <= 2);
+            assert!(a[..i].iter().all(|h| h.genome != c.genome), "不重複");
+            assert!(!c.genome.diff(&base()).is_empty());
+        }
+        // 名人堂有配方：最多 2 個交配，其餘突變
+        let star = Genome { hidden: vec![24, 12], lr: 0.03, epochs: 600, ..base() };
+        let other = Genome { act: Act::Relu, hard: 3.0, ..base() };
+        let p = population(&base(), 5, 9, &none, &[star.clone(), other.clone(), base()]);
+        assert_eq!(p.len(), 6);
+        let crosses: Vec<&Candidate> = p.iter().filter(|c| c.cross).collect();
+        assert!(!crosses.is_empty() && crosses.len() <= 2, "{p:?}");
+        for c in crosses {
+            assert!(c.genome != base() && c.genome.n_used() >= MIN_FEATURES);
+            let from_parents = |g: &Genome| [&base(), &star, &other].iter().any(|x| x.hidden == g.hidden) && [&base(), &star, &other].iter().any(|x| x.lr == g.lr);
+            assert!(from_parents(&c.genome), "交配的基因都來自父母：{:?}", c.genome);
+        }
+        // 很多次突變以後，基因都還在選項裡、特徵至少 3 個
+        let mut rng = Rng::new(1);
+        let mut g = base();
+        for _ in 0..2000 {
+            g = mutate(&g, &mut rng, &none).0;
+            assert!(g.hidden.len() <= 2 && g.hidden.iter().all(|h| WIDTHS.contains(h)), "{g:?}");
+            assert!(LRS.contains(&g.lr) && EPOCHS.contains(&g.epochs) && WDS.contains(&g.wd) && HARDS.contains(&g.hard), "{g:?}");
+            assert!(g.n_used() >= MIN_FEATURES);
+            assert_eq!(Genome::from_text(&g.to_text(), 10).as_ref(), Some(&g));
+        }
+    }
+
+    #[test]
+    fn ops_that_win_get_picked_more() {
+        let lucky = |o: Op| if o == Op::Lr { OpStats { tried: 20, wins: 18 } } else { OpStats { tried: 20, wins: 0 } };
+        let mut rng = Rng::new(3);
+        let n = (0..1000).filter(|_| pick_op(&mut rng, &lucky, &[]) == Op::Lr).count();
+        assert!(n > 500, "常贏的突變比較常被挑：{n}/1000");
+        assert_eq!(Op::from_key("feature"), Some(Op::Feature));
+        assert_eq!(OpStats::default().weight(), 0.5);
+    }
+
+    #[test]
+    fn par_map_keeps_order() {
+        let v: Vec<u64> = (0..100).collect();
+        assert_eq!(par_map(&v, |x| x * x), v.iter().map(|x| x * x).collect::<Vec<_>>());
+        assert!(par_map(&Vec::<u64>::new(), |x| *x).is_empty());
+    }
+}

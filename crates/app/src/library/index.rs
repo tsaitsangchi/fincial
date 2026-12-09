@@ -34,6 +34,52 @@ pub const B_GRID: [f64; 4] = [0.3, 0.5, 0.75, 0.9];
 /// 對照詞找到的詞的權重
 pub const ALIAS_WEIGHT: f64 = 0.7;
 
+/// 索引的詞用的快速雜湊（FxHash 的作法）。標準的雜湊防碰撞攻擊、比較慢；詞來自自己書庫的書，用不到。
+/// 2026-12-09 量到：建索引大部分時間花在把幾百萬個（詞, 段落）放進表裡
+#[derive(Default, Clone, Copy)]
+pub struct FastHasher(u64);
+
+impl FastHasher {
+    fn add(&mut self, w: u64) {
+        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.add(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+        }
+        let mut last = [0u8; 8];
+        let rest = chunks.remainder();
+        last[..rest.len()].copy_from_slice(rest);
+        self.add(u64::from_le_bytes(last) ^ (rest.len() as u64) << 56);
+    }
+
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub type FastHash = std::hash::BuildHasherDefault<FastHasher>;
+
 /// 全部書的段落索引
 #[derive(Debug, Default)]
 pub struct Index {
@@ -41,34 +87,53 @@ pub struct Index {
     pub docs: Vec<(u32, u32)>,
     pub lens: Vec<u32>,
     pub avg_len: f64,
-    pub postings: HashMap<String, Vec<(u32, u16)>>,
+    pub postings: HashMap<String, Vec<(u32, u16)>, FastHash>,
     /// （書的代號, 第幾段）→ 段落編號
     pub by_key: HashMap<(String, u32), u32>,
+    /// 每本書重點詞斷出來的詞（AI 核心第 15 個特徵用；建索引時算一次，不用每題重算）
+    pub book_terms: Vec<HashSet<String>>,
 }
 
 impl Index {
     pub fn build(books: &[Arc<Book>]) -> Self {
+        // 斷詞最花時間（2026-12-09 量到 153 本、2.8 萬段要 4 秒）：一次拿一小批書，幾個執行緒同時斷詞，
+        // 再照書的順序合併。合併的順序不變，索引和一本一本做完全一樣
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
         let mut ix = Index::default();
         let mut total = 0u64;
-        for (bi, b) in books.iter().enumerate() {
-            for (pi, p) in b.passages.iter().enumerate() {
-                let d = ix.docs.len() as u32;
-                ix.docs.push((bi as u32, pi as u32));
-                ix.by_key.insert((b.id.clone(), pi as u32), d);
-                let toks = tokens(&p.text);
-                ix.lens.push(toks.len() as u32);
-                total += toks.len() as u64;
-                let mut tf: HashMap<String, u16> = HashMap::new();
-                for t in toks {
-                    let e = tf.entry(t).or_default();
-                    *e = e.saturating_add(1);
+        let wave = threads * 4;
+        for (w, chunk) in books.chunks(wave).enumerate() {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Vec<(u32, HashMap<String, u16>)>>> = chunk.iter().map(|_| std::sync::Mutex::default()).collect();
+            std::thread::scope(|s| {
+                for _ in 0..threads.min(chunk.len()) {
+                    s.spawn(|| {
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(b) = chunk.get(k) else { break };
+                            let parts: Vec<(u32, HashMap<String, u16>)> = b.passages.iter().map(|p| passage_terms(&p.text)).collect();
+                            *slots[k].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = parts;
+                        }
+                    });
                 }
-                for (t, n) in tf {
-                    ix.postings.entry(t).or_default().push((d, n));
+            });
+            for (k, (b, slot)) in chunk.iter().zip(slots).enumerate() {
+                let bi = w * wave + k;
+                let parts = slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (pi, (len, tf)) in parts.into_iter().enumerate() {
+                    let d = ix.docs.len() as u32;
+                    ix.docs.push((bi as u32, pi as u32));
+                    ix.by_key.insert((b.id.clone(), pi as u32), d);
+                    ix.lens.push(len);
+                    total += u64::from(len);
+                    for (t, n) in tf {
+                        ix.postings.entry(t).or_default().push((d, n));
+                    }
                 }
             }
         }
         ix.avg_len = if ix.docs.is_empty() { 1.0 } else { (total as f64 / ix.docs.len() as f64).max(1.0) };
+        ix.book_terms = books.iter().map(|b| b.terms.iter().flat_map(|t| tokens(&t.term)).collect()).collect();
         ix
     }
 
@@ -218,7 +283,8 @@ pub fn similar(a: &[String], b: &[String]) -> bool {
 }
 
 /// 找段落的方法（之後 Burn／Candle 的模型也實作這個介面）
-pub trait Retriever {
+/// 找段落的方法。要能讓幾個執行緒同時用（考試時分給幾個執行緒一起考）
+pub trait Retriever: Sync {
     fn name(&self) -> String;
     /// 前 `k` 段（段落編號, 分數）
     fn search(&self, q: &str, k: usize, scratch: &mut Scratch) -> Vec<(u32, f64)>;
@@ -376,6 +442,18 @@ pub fn make_quiz(index: &Index, books: &[Arc<Book>]) -> Vec<Question> {
     out
 }
 
+/// 一段的長度（幾個詞）和詞頻
+fn passage_terms(text: &str) -> (u32, HashMap<String, u16>) {
+    let toks = tokens(text);
+    let len = toks.len() as u32;
+    let mut tf: HashMap<String, u16> = HashMap::new();
+    for t in toks {
+        let e = tf.entry(t).or_default();
+        *e = e.saturating_add(1);
+    }
+    (len, tf)
+}
+
 /// 一組題目的成績
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Score {
@@ -397,7 +475,107 @@ pub struct QuizScore {
     pub by_kind: HashMap<String, Score>,
 }
 
+/// 考一組題目。題目多的時候分給幾個執行緒一起考：2026-12-09 量到 194 本、6,337 題，一圈閉環要 69 秒，
+/// 大部分花在這裡（BM25 參數表 20 組，每組都要考全部的題目）。分開考再加總，成績和一題一題考完全一樣
 pub fn score(r: &dyn Retriever, index: &Index, quiz: &[Question], scratch: &mut Scratch) -> QuizScore {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+    if threads == 1 || quiz.len() < 400 {
+        return score_part(r, index, quiz, scratch);
+    }
+    let parts: Vec<QuizScore> = std::thread::scope(|s| {
+        let handles: Vec<_> =
+            quiz.chunks(quiz.len().div_ceil(threads)).map(|chunk| s.spawn(move || score_part(r, index, chunk, &mut Scratch::default()))).collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    let mut s = QuizScore::default();
+    for p in parts {
+        s.a.n += p.a.n;
+        s.a.hit += p.a.hit;
+        s.b.n += p.b.n;
+        s.b.hit += p.b.hit;
+        for (kind, k) in p.by_kind {
+            let e = s.by_kind.entry(kind).or_default();
+            e.n += k.n;
+            e.hit += k.hit;
+        }
+    }
+    s
+}
+
+/// 一題答案的名次：題庫裡找不到答案的不算（None）；Some(None)＝不在前 k 段；Some(Some(0))＝第一名
+pub type Rank = Option<Option<usize>>;
+
+/// 每一題答案的名次（前 `k` 段裡）。題目多的時候分給幾個執行緒一起考，結果和一題一題考一樣
+pub fn ranks(r: &dyn Retriever, index: &Index, quiz: &[Question], k: usize) -> Vec<Rank> {
+    let one = |qs: &[Question], sc: &mut Scratch| -> Vec<Rank> {
+        qs.iter()
+            .map(|q| {
+                let want = *index.by_key.get(&(q.book.clone(), q.passage))?;
+                Some(r.search(&q.q, k, sc).iter().position(|h| h.0 == want))
+            })
+            .collect()
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+    if threads == 1 || quiz.len() < 400 {
+        return one(quiz, &mut Scratch::default());
+    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = quiz.chunks(quiz.len().div_ceil(threads)).map(|chunk| s.spawn(move || one(chunk, &mut Scratch::default()))).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    })
+}
+
+/// 從名次算成績（答案在前 3 段算答對），和 [`score`] 一樣
+pub fn score_from_ranks(quiz: &[Question], ranks: &[Rank]) -> QuizScore {
+    let mut s = QuizScore::default();
+    for (q, r) in quiz.iter().zip(ranks) {
+        let Some(r) = r else { continue };
+        let hit = r.is_some_and(|x| x < 3);
+        let half = if q.half == 0 { &mut s.a } else { &mut s.b };
+        half.n += 1;
+        half.hit += hit as usize;
+        let k = s.by_kind.entry(q.kind.name().to_string()).or_default();
+        k.n += 1;
+        k.hit += hit as usize;
+    }
+    s
+}
+
+/// B 半兩個方法一題一題比（第 10 節）：倒數名次（第 1 名 1 分、第 2 名 1/2…、不在前 k 段 0 分）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Paired {
+    /// 兩個方法的平均倒數名次（MRR）
+    pub mrr_a: f64,
+    pub mrr_b: f64,
+    /// 每題「b 減 a」的平均和 t 值（平均 ÷ 標準誤）
+    pub diff: f64,
+    pub t: f64,
+    pub n: usize,
+}
+
+pub fn paired_rr(quiz: &[Question], a: &[Rank], b: &[Rank]) -> Paired {
+    let rr = |r: Option<usize>| r.map_or(0.0, |x| 1.0 / (x as f64 + 1.0));
+    let pairs: Vec<(f64, f64)> = quiz
+        .iter()
+        .zip(a.iter().zip(b))
+        .filter(|(q, _)| q.half == 1)
+        .filter_map(|(_, (x, y))| Some((rr((*x)?), rr((*y)?))))
+        .collect();
+    let n = pairs.len();
+    if n == 0 {
+        return Paired::default();
+    }
+    let nf = n as f64;
+    let (mrr_a, mrr_b) = (pairs.iter().map(|p| p.0).sum::<f64>() / nf, pairs.iter().map(|p| p.1).sum::<f64>() / nf);
+    let diff = mrr_b - mrr_a;
+    let var = if n > 1 { pairs.iter().map(|p| (p.1 - p.0 - diff).powi(2)).sum::<f64>() / (nf - 1.0) } else { 0.0 };
+    let se = (var / nf).sqrt();
+    // 每題差一樣（標準誤 0）：用很大的有限數，存檔的 JSON 才讀得回來（無限大會變成 null）
+    let t = if se > 0.0 { diff / se } else if diff != 0.0 { diff.signum() * 1e6 } else { 0.0 };
+    Paired { mrr_a, mrr_b, diff, t, n }
+}
+
+fn score_part(r: &dyn Retriever, index: &Index, quiz: &[Question], scratch: &mut Scratch) -> QuizScore {
     let mut s = QuizScore::default();
     for q in quiz {
         let Some(&want) = index.by_key.get(&(q.book.clone(), q.passage)) else { continue };
@@ -469,6 +647,45 @@ mod tests {
         let s = score(&r, &ix, &q1, &mut Scratch::default());
         assert_eq!(s.a.n + s.b.n, q1.len());
         assert_eq!(s.a.hit + s.b.hit, q1.len(), "書裡自己的句子一定找得到");
+    }
+
+    #[test]
+    fn ranks_give_the_same_score_as_scoring() {
+        let books = vec![
+            book("a", &["價值投資是用低於價值的價格買進股票的方法，這是葛拉漢說的。", "動能投資是買進過去十二個月漲得多的股票的方法。", "債券的利率和價格反向，利率升價格跌。"]),
+            book("b", &["The margin of safety is the gap between price and value.", "Momentum investing buys recent winners and sells losers."]),
+        ];
+        let ix = Index::build(&books);
+        let quiz = make_quiz(&ix, &books);
+        assert!(!quiz.is_empty());
+        for p in [Params::default(), Params { k1: 0.6, b: 0.5 }] {
+            let r = Bm25 { index: &ix, params: p, groups: &[], boosts: &[] };
+            let rk = ranks(&r, &ix, &quiz, 20);
+            assert_eq!(score_from_ranks(&quiz, &rk), score(&r, &ix, &quiz, &mut Scratch::default()), "名次算出來的成績和直接考的一樣");
+        }
+        assert_eq!(ix.book_terms.len(), books.len(), "每本書都有重點詞的詞（沒有重點詞就是空的）");
+    }
+
+    #[test]
+    fn paired_compares_b_half_question_by_question() {
+        let q = |half: u8| Question { q: "x".into(), kind: QKind::Sentence, book: "a".into(), passage: 0, half };
+        let quiz = vec![q(1), q(1), q(1), q(1), q(0), q(1)];
+        // 倒數名次：現任 1/2、1/2、1/3、1/2，挑戰者 1、1、1/3、不在前 k 段→0…最後一題題庫找不到答案，不算；A 半那題也不算
+        let a = vec![Some(Some(1)), Some(Some(1)), Some(Some(2)), Some(Some(1)), Some(None), None];
+        let b = vec![Some(Some(0)), Some(Some(0)), Some(Some(2)), Some(None), Some(Some(0)), None];
+        let p = paired_rr(&quiz, &a, &b);
+        assert_eq!(p.n, 4);
+        let d = [0.5, 0.5, 0.0, -0.5];
+        let mean = d.iter().sum::<f64>() / 4.0;
+        let sd = (d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / 3.0).sqrt();
+        assert!((p.diff - mean).abs() < 1e-12 && (p.t - mean / (sd / 2.0)).abs() < 1e-9, "{p:?}");
+        assert!((p.mrr_a - (0.5 + 0.5 + 1.0 / 3.0 + 0.5) / 4.0).abs() < 1e-12);
+        // 每題都一樣好：標準誤 0，t 用很大的有限數（JSON 存得下）
+        let same = paired_rr(&quiz, &a, &a);
+        assert_eq!((same.diff, same.t), (0.0, 0.0));
+        let all_up = paired_rr(&quiz, &vec![Some(Some(1)); 6], &vec![Some(Some(0)); 6]);
+        assert!(all_up.t.is_finite() && all_up.t > 2.0);
+        assert!(serde_json::from_str::<Paired>(&serde_json::to_string(&all_up).unwrap()).is_ok(), "存檔讀得回來");
     }
 
     #[test]

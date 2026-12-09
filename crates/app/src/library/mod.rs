@@ -30,11 +30,12 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{Local, NaiveDate, NaiveDateTime};
 use fincial_nn::Mlp;
+use fincial_nn::evolve::{self, Genome};
 use fincial_storage::SqliteStorage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use index::{Bm25, Boost, Index, Params, QuizScore, Retriever, Scratch};
+use index::{Bm25, Boost, Index, Params, Question, QuizScore, Retriever, Scratch};
 use rerank::CoreReport;
 use understand::{Definition, RuleFound, Term};
 
@@ -60,6 +61,8 @@ pub const MIN_CHARS: usize = 30;
 pub const GATE_SWITCH: f64 = 0.01;
 pub const GATE_MIN_B: usize = 30;
 pub const GATE_KEEP: f64 = 0.005;
+/// 第 10 節：挑戰者換掉現任，B 半一題一題比的 t 值至少要多少
+pub const GATE_T: f64 = 2.0;
 
 // ---------------------------------------------------------------- 狀態機
 
@@ -142,6 +145,12 @@ pub struct BookMeta {
     pub seconds: f64,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// 掃描檔（要 OCR）：排隊時先讀其他可以直接讀的書，掃描檔排到最後再 OCR（2026-12-09）
+    #[serde(default)]
+    pub needs_ocr: bool,
+    /// 讀完（含讀不到文字、失敗）的時間：讀書頁的讀完記錄照這個排，新的在上面
+    #[serde(default)]
+    pub finished_at: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -269,6 +278,28 @@ pub struct LoopState {
     /// AI 核心發過的最後一個世代號碼（拿掉以後再上線，號碼也接著往下）
     #[serde(default)]
     pub core_gen: u32,
+    /// 自我進化的經驗（第 9 節）：每種突變（代號）試過幾次、在 A2 贏過現任的配方幾次
+    #[serde(default)]
+    pub evo_ops: BTreeMap<String, [u32; 2]>,
+    /// AI 核心的家譜：每次換代記一筆（最多留 100 筆）
+    #[serde(default)]
+    pub lineage: Vec<Lineage>,
+    /// 名人堂（第 10 節）：最近 6 圈 A2 第一名的配方（存檔用的文字），拿來和現任的配方交配
+    #[serde(default)]
+    pub elite: Vec<String>,
+}
+
+/// 家譜的一筆：第幾代、上一代、配方、改了什麼、B 半成績
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Lineage {
+    pub generation: u32,
+    pub parent: Option<u32>,
+    pub genome: String,
+    pub mutation: String,
+    pub adopted_at: String,
+    pub b_base: f64,
+    pub b_nn: f64,
+    pub b_champion: Option<f64>,
 }
 
 /// AI 核心採用中的一個模型（權重存成純文字，見 [`Mlp::to_text`]）
@@ -279,6 +310,9 @@ pub struct CoreModel {
     pub generation: u32,
     pub adopted_at: String,
     pub report: CoreReport,
+    /// 配方（第 9 節）；空的＝第 9 節以前上線的，用預設配方
+    #[serde(default)]
+    pub genome: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -379,6 +413,10 @@ fn set_status(dir: &Path, id: &str, to: Status, step: &str) -> Result<()> {
                 Status::Queued => 0.0,
                 Status::Reading => 0.02,
                 Status::Read | Status::NoText | Status::Failed => 1.0,
+            };
+            m.finished_at = match to {
+                Status::Read | Status::NoText | Status::Failed => now_text(),
+                Status::Queued | Status::Reading => String::new(),
             };
         } else {
             bad = Some(m.status);
@@ -711,8 +749,18 @@ pub fn process_book(dir: &Path, id: &str) -> Result<()> {
             }
         });
     };
-    let x = match extract::extract(&path, &meta.ext, &work, &progress) {
+    let x = match extract::extract(&path, &meta.ext, &work, &progress, meta.needs_ocr) {
         Ok(x) => x,
+        // 掃描檔：先放回去排隊（排到其他書後面），等可以直接讀的書都讀完再回來 OCR
+        Err(e) if e.downcast_ref::<extract::NeedsOcr>().is_some() => {
+            let _ = fs::remove_dir_all(&work);
+            let pages = e.downcast_ref::<extract::NeedsOcr>().map_or(0, |n| n.pages);
+            update_meta(dir, id, |m| {
+                m.needs_ocr = true;
+                m.pages = pages;
+            })?;
+            return set_status(dir, id, Status::Queued, &format!("掃描檔（{pages} 頁）：先讀其他可以直接讀的書，再回來 OCR"));
+        }
         Err(e) => {
             let _ = fs::remove_dir_all(&work);
             let msg = e.to_string();
@@ -735,7 +783,7 @@ pub fn process_book(dir: &Path, id: &str) -> Result<()> {
         return set_status(dir, id, Status::NoText, "讀不到文字");
     }
     progress("理解內容：章節、重點詞、名詞解釋、中外文對照、規則句".into(), Some(1.0));
-    let lib = library(dir);
+    let lib = library_for_reading(dir);
     let book = understand_book(id, &meta.name, &x, &lib.books);
     write_json(&book_path(dir, id), &book, false)?;
     let _ = fs::write(bdir.join("text.txt"), x.pages.join("\n\n"));
@@ -826,12 +874,16 @@ fn release(dir: &Path, id: &str) {
 /// 下一本要讀的（排隊中，或讀取中但沒有人在讀——例如重開機）
 /// 排隊的順序（背景工作照這個順序讀）：讀到一半中斷的先讀；再來是一下子就讀完的（EPUB、純文字、網頁、Word），
 /// 要轉檔或只有一張圖的（Office、圖片），最後是 PDF，小的先讀（小的多半有文字層，大的多半是要 OCR 的掃描檔）。
-/// 一樣的話照上傳的順序。2026-12-09 使用者問「可以優化讀書速度嗎」：快的先讀，大部分的書幾分鐘內就能問。
+/// 一樣的話照上傳的順序。2026-12-09 使用者問「可以優化讀書速度嗎」：快的先讀，大部分的書幾分鐘內就能問；
+/// 同一天再問「可以再優化讀取速度嗎」：已經知道是掃描檔（要 OCR，一本幾分鐘到十幾分鐘）的排到最後、頁數少的先讀，
+/// 不再擋住後面一秒就讀完的書。
 fn queue_order(c: &Catalog) -> Vec<&BookMeta> {
     let class = |m: &BookMeta| -> u8 {
         let e = m.ext.as_str();
         if m.status == Status::Reading {
             0
+        } else if m.needs_ocr {
+            4
         } else if e == "pdf" {
             3
         } else if extract::OFFICE_EXT.contains(&e) || extract::IMAGE_EXT.contains(&e) {
@@ -840,8 +892,9 @@ fn queue_order(c: &Catalog) -> Vec<&BookMeta> {
             1
         }
     };
+    let size = |m: &BookMeta| if m.needs_ocr && m.pages > 0 { m.pages as u64 } else { m.bytes };
     let mut v: Vec<&BookMeta> = c.books.iter().filter(|m| matches!(m.status, Status::Queued | Status::Reading)).collect();
-    v.sort_by_key(|m| (class(m), m.bytes));
+    v.sort_by_key(|m| (class(m), size(m)));
     v
 }
 
@@ -882,19 +935,44 @@ fn batch_trigger(titles: &[String]) -> String {
 /// 讀完排隊的書，這一批全部讀完（沒有可以讀的書了）才跑一圈閉環，不是每本都跑。
 /// 2026-12-09 使用者選「改成整批跑」：一次上傳 134 本時每本都跑一圈，書越多每圈越久。新讀好的書照樣馬上找得到。
 /// 回傳這一批讀好的書名。
+/// 一大批書要讀很久時（2026-12-09 使用者一次上傳 880 本，掃描檔 OCR 要好幾個小時），中途每讀完這麼多本就先跑一圈閉環：
+/// AI 核心不用等全部讀完才有機會進化（使用者問「可以讓系統AI再進化嗎」）。關卡不變，見 docs/preregistration/reading_loop.md
+pub const ROUND_EVERY: usize = 100;
+
 pub fn run_queue(dir: &Path) -> Vec<String> {
     let mut read = Vec::new();
+    let mut since_round: Vec<String> = Vec::new();
+    // 上一圈以後、這一批開始以前就讀完的（例如伺服器重開前讀的）也算進「每 100 本」，重開不會從 0 重算
+    let mut carried = read_since_round(dir);
     while let Some(id) = next_job(dir) {
-        read.extend(read_one(dir, &id));
-    }
-    if !read.is_empty() {
-        let store = SqliteStorage::open(dir.join("fincial.db")).ok();
-        let trigger = batch_trigger(&read);
-        if let Err(e) = round(dir, store.as_ref(), &trigger) {
-            eprintln!("書庫：{trigger} 以後的自我測驗失敗：{e:#}");
+        if let Some(title) = read_one(dir, &id) {
+            read.push(title.clone());
+            since_round.push(title);
+        }
+        if !since_round.is_empty() && carried + since_round.len() >= ROUND_EVERY {
+            run_round(dir, &since_round, carried);
+            since_round.clear();
+            carried = 0;
         }
     }
+    if !since_round.is_empty() {
+        run_round(dir, &since_round, carried);
+    }
     read
+}
+
+/// 上一圈以後又讀完幾本：書庫裡讀完的書，減掉上一圈考試時的書數（還沒跑過就是 0）
+fn read_since_round(dir: &Path) -> usize {
+    let read = load_catalog(dir).books.iter().filter(|m| m.status == Status::Read).count();
+    load_state(dir).rounds.last().map_or(0, |r| read.saturating_sub(r.books))
+}
+
+fn run_round(dir: &Path, titles: &[String], earlier: usize) {
+    let store = SqliteStorage::open(dir.join("fincial.db")).ok();
+    let trigger = if earlier == 0 { batch_trigger(titles) } else { format!("{}（加上之前讀完的 {earlier} 本）", batch_trigger(titles)) };
+    if let Err(e) = round(dir, store.as_ref(), &trigger) {
+        eprintln!("書庫：{trigger} 以後的自我測驗失敗：{e:#}");
+    }
 }
 
 /// 背景讀書的工作（網頁伺服器和桌面程式啟動時呼叫；只會啟動一次）
@@ -938,18 +1016,16 @@ pub struct Library {
     /// 內建對照＋採用的書裡對照
     pub groups: Vec<Vec<String>>,
     /// AI 核心的重新排序（沒過關卡是 None，只用 BM25）
-    pub net: Option<Mlp>,
+    pub core: Option<rerank::Core>,
 }
 
 /// 採用中的 AI 核心重新排序模型（形狀不對就不用）
-fn core_net(state: &LoopState) -> Option<Mlp> {
-    core_model(state).map(|(n, _)| n)
-}
-
-/// 採用中的 AI 核心重新排序模型和它的世代
-fn core_model(state: &LoopState) -> Option<(Mlp, u32)> {
+/// 採用中的 AI 核心（權重＋配方）和它是第幾代
+fn core_model(state: &LoopState) -> Option<(rerank::Core, u32)> {
     let m = state.core.get(rerank::JOB)?;
-    Mlp::from_text(&m.model).filter(|n| n.n_in() == rerank::N_FEAT && n.n_out() == 1).map(|n| (n, m.generation))
+    let genome = if m.genome.is_empty() { rerank::legacy_genome() } else { Genome::from_text(&m.genome, rerank::N_FEAT)? };
+    let net = Mlp::from_text(&m.model).filter(|n| n.n_in() == genome.n_used() && n.n_out() == 1)?;
+    Some((rerank::Core { net, genome }, m.generation))
 }
 
 impl Library {
@@ -965,8 +1041,8 @@ impl Library {
         }
         let index = Index::build(&books);
         let groups = groups_with(&state.aliases);
-        let net = core_net(&state);
-        Self { catalog, books, index, state, groups, net }
+        let core = core_model(&state).map(|(c, _)| c);
+        Self { catalog, books, index, state, groups, core }
     }
 
     pub fn bm25(&self) -> Bm25<'_> {
@@ -975,8 +1051,8 @@ impl Library {
 
     /// 現在採用的找段落方法：BM25；AI 核心過了關卡的話，再重新排序
     pub fn retriever(&self) -> Box<dyn Retriever + '_> {
-        match &self.net {
-            Some(net) => Box::new(rerank::Reranker { base: self.bm25(), net, books: &self.books }),
+        match &self.core {
+            Some(core) => Box::new(rerank::Reranker { base: self.bm25(), core, books: &self.books }),
             None => Box::new(self.bm25()),
         }
     }
@@ -1002,6 +1078,18 @@ fn stamp(dir: &Path) -> Stamp {
 }
 
 static CACHE: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Arc<Library>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 讀新書時算重點詞用的書庫：記憶體裡現成的就好（少了最近讀完的幾本，其他書的詞頻幾乎一樣），
+/// 讀完的書比它多四分之一（至少 5 本）才重新載入。原本每讀完一本就整個重新載入、所有段落重新斷詞：
+/// 2026-12-09 量到 153 本要 3.5 秒，一本一秒就讀完的書大部分時間花在這裡，書越多越慢。
+fn library_for_reading(dir: &Path) -> Arc<Library> {
+    let read = load_catalog(dir).books.iter().filter(|m| m.status == Status::Read).count();
+    let cached = CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(dir).map(|(_, lib)| lib.clone());
+    match cached {
+        Some(lib) if read <= lib.books.len() + (lib.books.len() / 4).max(5) => lib,
+        _ => library(dir),
+    }
+}
 
 /// 書庫（同一個程式共用；目錄或設定改了才重讀）
 pub fn library(dir: &Path) -> Arc<Library> {
@@ -1086,11 +1174,14 @@ pub fn round(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Result
         questions: quiz.len(),
         ..Default::default()
     };
-    let measure = |p: Params, aliases: &[(String, String)], boosts: &[Boost], sc: &mut Scratch| {
+    let measure_on = |qs: &[Question], p: Params, aliases: &[(String, String)], boosts: &[Boost], sc: &mut Scratch| {
         let groups = groups_with(aliases);
         let rt = Bm25 { index: &lib.index, params: p, groups: &groups, boosts };
-        index::score(&rt as &dyn Retriever, &lib.index, &quiz, sc)
+        index::score(&rt as &dyn Retriever, &lib.index, qs, sc)
     };
+    let measure = |p: Params, aliases: &[(String, String)], boosts: &[Boost], sc: &mut Scratch| measure_on(&quiz, p, aliases, boosts, sc);
+    // BM25 設定的 20 組只看 A 半的成績來挑，只考 A 半就好（第 10 節：只是比較快，挑出來的一樣）
+    let quiz_a: Vec<Question> = quiz.iter().filter(|q| q.half == 0).cloned().collect();
     // 這一輪開始時在用的方法（AI 核心有採用的話也算進去）；決策 1–3 從只用 BM25 開始比
     r.before = index::score(lib.retriever().as_ref(), &lib.index, &quiz, &mut sc);
     let mut now = measure(state.params, &state.aliases, &state.boosts, &mut sc);
@@ -1103,7 +1194,7 @@ pub fn round(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Result
                 if p == state.params {
                     continue;
                 }
-                let s = measure(p, &state.aliases, &state.boosts, &mut sc);
+                let s = measure_on(&quiz_a, p, &state.aliases, &state.boosts, &mut sc);
                 if s.a.recall() > best.1 + 1e-12 {
                     best = (p, s.a.recall());
                 }
@@ -1177,10 +1268,61 @@ pub fn round(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Result
         let base = Bm25 { index: &lib.index, params: state.params, groups: &groups, boosts: &state.boosts };
         let champion = core_model(&state);
         let helpful = feedback_helpful(dir);
-        let (net, mut rep) = rerank::train(&base, &lib.books, &quiz, champion.as_ref().map(|c| &c.0), &helpful, &mut sc);
+        // 第 9 節以前上線的世代：從每一輪的紀錄補進家譜（那時的配方都是第 7 節的配方，一次就好）
+        if state.lineage.is_empty() {
+            for r in &state.rounds {
+                for c in r.core.iter().filter(|c| c.adopted) {
+                    state.lineage.push(Lineage {
+                        generation: c.generation,
+                        parent: c.parent,
+                        genome: rerank::legacy_genome().describe(),
+                        mutation: String::new(),
+                        adopted_at: r.at.clone(),
+                        b_base: c.b_base,
+                        b_nn: c.b_nn,
+                        b_champion: c.b_champion,
+                    });
+                }
+            }
+        }
+        // 自我進化（第 9 節）：現任的配方＋5 個突變，A1 訓練、A2 挑出挑戰者；突變的經驗越常贏越常被挑
+        let ops_now = state.evo_ops.clone();
+        let stats = |o: evolve::Op| ops_now.get(o.key()).map_or_else(evolve::OpStats::default, |v| evolve::OpStats { tried: v[0], wins: v[1] });
+        let seed = index::fnv(&format!("{}|{}|{}", state.core_gen, quiz.len(), lib.books.len()));
+        let elite: Vec<Genome> = state.elite.iter().filter_map(|t| Genome::from_text(t, rerank::N_FEAT)).collect();
+        let ev = rerank::evolve(&base, &lib.books, &quiz, champion.as_ref().map(|c| &c.0), &helpful, &stats, &elite, seed);
+        for (ops, won) in &ev.ops {
+            for o in ops {
+                let e = state.evo_ops.entry(o.key().to_string()).or_insert([0, 0]);
+                e[0] += 1;
+                e[1] += u32::from(*won);
+            }
+        }
+        for won in &ev.cross {
+            let e = state.evo_ops.entry("cross".to_string()).or_insert([0, 0]);
+            e[0] += 1;
+            e[1] += u32::from(*won);
+        }
+        let (net, mut rep) = (ev.core, ev.report);
+        // 名人堂：記下這一圈 A2 的第一名（最多 6 個，舊的先拿掉）
+        if !rep.genome_text.is_empty() && !state.elite.contains(&rep.genome_text) {
+            state.elite.push(rep.genome_text.clone());
+            let n = state.elite.len();
+            if n > 6 {
+                state.elite.drain(..n - 6);
+            }
+        }
         rep.parent = champion.as_ref().filter(|_| rep.trained).map(|c| c.1);
-        let champ_s = champion.as_ref().map(|(n, _)| index::score(&rerank::Reranker { base, net: n, books: &lib.books }, &lib.index, &quiz, &mut sc));
-        let chall_s = net.as_ref().map(|n| index::score(&rerank::Reranker { base, net: n, books: &lib.books }, &lib.index, &quiz, &mut sc));
+        // 現任、挑戰者各考一次（每題記名次：算 recall@3，也拿來一題一題比）
+        let champ_r = champion.as_ref().map(|(c, _)| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &quiz, rerank::CANDIDATES));
+        let chall_r = net.as_ref().map(|c| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &quiz, rerank::CANDIDATES));
+        let champ_s = champ_r.as_ref().map(|r| index::score_from_ranks(&quiz, r));
+        let chall_s = chall_r.as_ref().map(|r| index::score_from_ranks(&quiz, r));
+        let paired = match (&champ_r, &chall_r) {
+            (Some(a), Some(b)) => Some(index::paired_rr(&quiz, a, b)),
+            _ => None,
+        };
+        rep.paired = paired;
         (rep.a_base, rep.b_base, rep.b_n) = (now.a.recall(), now.b.recall(), now.b.n);
         if let Some(s) = &chall_s {
             (rep.a_nn, rep.b_nn) = (s.a.recall(), s.b.recall());
@@ -1189,32 +1331,49 @@ pub fn round(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Result
         let pass = |s: &QuizScore| s.b.n >= GATE_MIN_B && s.b.recall() - now.b.recall() >= GATE_SWITCH - 1e-12;
         let champ_ok = champ_s.as_ref().is_some_and(pass);
         let chall_ok = chall_s.as_ref().is_some_and(pass);
-        let more_hits = match (&chall_s, &champ_s) {
-            (Some(c), Some(h)) => c.b.hit > h.b.hit,
-            _ => false,
-        };
+        // 第 10 節：兩個都過 BM25 關卡時，挑戰者要一題一題比、統計上站得住地比現任好（倒數名次平均 > 0、t ≥ 2）才換
+        let better = paired.is_some_and(|p| p.diff > 0.0 && p.t >= GATE_T);
         let b = |s: &Option<QuizScore>| s.as_ref().map_or("—".to_string(), |s| pct(s.b.recall()));
-        let scores = format!("B 半答對率：BM25 {}、現任 {}、挑戰者 {}", pct(now.b.recall()), b(&champ_s), b(&chall_s));
-        if chall_ok && (!champ_ok || more_hits) {
+        let mut scores = format!("B 半答對率：BM25 {}、現任 {}、挑戰者 {}", pct(now.b.recall()), b(&champ_s), b(&chall_s));
+        if let Some(p) = paired {
+            scores.push_str(&format!("；B 半平均倒數名次：現任 {:.4}、挑戰者 {:.4}（t = {:.2}，要 ≥ {GATE_T}）", p.mrr_a, p.mrr_b, p.t));
+        }
+        if chall_ok && (!champ_ok || better) {
             state.core_gen += 1;
             rep.generation = state.core_gen;
             rep.used = "挑戰者".into();
             rep.adopted = true;
             rep.note = match &champion {
-                Some((_, g)) if champ_ok => format!("第 {} 代上線（從第 {g} 代接著訓練，B 半多答對了，也比 BM25 高 1 個百分點以上）；{scores}", state.core_gen),
+                Some((_, g)) if champ_ok => format!("第 {} 代上線（從第 {g} 代來，B 半一題一題比統計上比較好，也比 BM25 高 1 個百分點以上）；{scores}", state.core_gen),
                 Some((_, g)) => format!("第 {} 代上線（第 {g} 代已經沒有比 BM25 好）；{scores}", state.core_gen),
                 None => format!("第 {} 代上線（比 BM25 高 1 個百分點以上）；{scores}", state.core_gen),
             };
             let s = chall_s.clone().unwrap_or_default();
-            let model = net.as_ref().map(Mlp::to_text).unwrap_or_default();
-            state.core.insert(rerank::JOB.into(), CoreModel { model, generation: state.core_gen, adopted_at: now_text(), report: rep.clone() });
+            let model = net.as_ref().map(|c| c.net.to_text()).unwrap_or_default();
+            let genome = net.as_ref().map(|c| c.genome.to_text()).unwrap_or_default();
+            let at = now_text();
+            state.lineage.push(Lineage {
+                generation: state.core_gen,
+                parent: rep.parent,
+                genome: rep.genome.clone(),
+                mutation: rep.mutation.clone(),
+                adopted_at: at.clone(),
+                b_base: rep.b_base,
+                b_nn: rep.b_nn,
+                b_champion: rep.b_champion,
+            });
+            let n = state.lineage.len();
+            if n > 100 {
+                state.lineage.drain(..n - 100);
+            }
+            state.core.insert(rerank::JOB.into(), CoreModel { model, generation: state.core_gen, adopted_at: at, report: rep.clone(), genome });
             now = s;
         } else if champ_ok {
             let g = champion.as_ref().map_or(0, |c| c.1);
             rep.generation = g;
             rep.used = "現任".into();
             rep.note = if rep.trained {
-                format!("留下第 {g} 代（挑戰者在 B 半沒有多答對）；{scores}")
+                format!("留下第 {g} 代（挑戰者在 B 半沒有統計上站得住的進步）；{scores}")
             } else {
                 format!("留下第 {g} 代（{}）；{scores}", rep.note)
             };
@@ -1252,6 +1411,9 @@ pub fn round(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Result
     fresh.boosts = state.boosts;
     fresh.core = state.core;
     fresh.core_gen = state.core_gen;
+    fresh.evo_ops = state.evo_ops;
+    fresh.lineage = state.lineage;
+    fresh.elite = state.elite;
     fresh.rounds.push(r.clone());
     let n = fresh.rounds.len();
     if n > 200 {
@@ -1658,6 +1820,9 @@ pub struct Summary {
     /// AI 核心：採用中的工作、最近一輪各工作的成績
     pub core_on: Vec<String>,
     pub core_last: Vec<CoreReport>,
+    /// 採用中的 AI 核心的配方（人話；沒有在用是空的）、家譜有幾代
+    pub core_genome: String,
+    pub lineage: usize,
 }
 
 pub fn summary(dir: &Path) -> Summary {
@@ -1697,6 +1862,8 @@ pub fn summary(dir: &Path) -> Summary {
     s.recheck = st.recheck.clone();
     s.core_on = st.core.values().map(|m| m.report.name.clone()).collect();
     s.core_last = st.rounds.last().map(|r| r.core.clone()).unwrap_or_default();
+    s.core_genome = core_model(&st).map(|(c, _)| c.genome.describe()).unwrap_or_default();
+    s.lineage = st.lineage.len();
     s
 }
 
@@ -1756,8 +1923,19 @@ pub fn catalog_value(dir: &Path) -> Value {
         "gates": {"switch_points": GATE_SWITCH * 100.0, "min_b": GATE_MIN_B, "keep_points": GATE_KEEP * 100.0},
         "core": {
             "engine": "fincial-nn：純 Rust、只用標準函式庫、沒有任何外部套件的小神經網路",
-            "shape": format!("{} 個特徵 → {} 個 tanh → 1 個分數（{} 個權重）", rerank::N_FEAT, rerank::HIDDEN, rerank::N_FEAT * rerank::HIDDEN + rerank::HIDDEN * 2 + 1),
+            "shape": match core_model(&st) {
+                Some((c, g)) => format!("第 {g} 代的配方：{}（{} 個權重）", c.genome.describe(), c.net.n_params()),
+                None => format!("預設配方：{}", rerank::default_genome().describe()),
+            },
             "jobs": [{"job": rerank::JOB, "name": rerank::JOB_NAME, "on": st.core.contains_key(rerank::JOB)}],
+            // 自我進化（第 9 節）：每一輪試幾個突變、家譜（新的在前）、每種突變的經驗
+            "mutants": rerank::MUTANTS,
+            "lineage": st.lineage.iter().rev().take(12).collect::<Vec<_>>(),
+            "ops": evolve::OPS.iter().map(|o| (o.key(), o.name())).chain([("cross", "交配")]).map(|(key, name)| {
+                let v = st.evo_ops.get(key).copied().unwrap_or([0, 0]);
+                json!({"key": key, "name": name, "tried": v[0], "wins": v[1], "weight": evolve::OpStats { tried: v[0], wins: v[1] }.weight()})
+            }).collect::<Vec<_>>(),
+            "elite": st.elite.iter().filter_map(|t| Genome::from_text(t, rerank::N_FEAT)).map(|g| g.describe()).collect::<Vec<_>>(),
         },
     })
 }
@@ -1895,7 +2073,7 @@ mod tests {
         assert!(c1.trained && !c1.warm && c1.adopted && c1.generation == 1 && c1.used == "挑戰者", "{c1:?}");
         assert!(c1.b_nn - c1.b_base >= GATE_SWITCH, "{c1:?}");
         let lib = library(&dir);
-        assert!(lib.net.is_some(), "第 1 代要被載入來找段落");
+        assert!(lib.core.is_some(), "第 1 代要被載入來找段落");
         assert!(lib.retriever().name().contains("AI 核心"));
         // 第二輪：有現任，挑戰者從第 1 代接著學；現任答錯的題目加重
         let r2 = round(&dir, None, "第二輪").unwrap();
@@ -1922,10 +2100,72 @@ mod tests {
                 book("done", "txt", 1, Status::Read),
                 book("txt", "txt", 1, Status::Queued),
                 book("half", "pdf", 30, Status::Reading),
+                BookMeta { needs_ocr: true, pages: 300, ..book("scan-300", "pdf", 1, Status::Queued) },
+                BookMeta { needs_ocr: true, pages: 40, ..book("scan-40", "pdf", 80, Status::Queued) },
             ],
         };
         let ids: Vec<&str> = queue_order(&c).iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["half", "txt", "epub", "doc", "small-pdf", "big-pdf"]);
+        assert_eq!(ids, ["half", "txt", "epub", "doc", "small-pdf", "big-pdf", "scan-40", "scan-300"], "掃描檔排最後，頁數少的先");
+    }
+
+    /// 最小的 PDF：一頁，`text` 是空的就是沒有文字層（像掃描檔）
+    fn tiny_pdf(text: &str) -> Vec<u8> {
+        let body = if text.is_empty() {
+            String::new()
+        } else {
+            let lines: Vec<String> = text.split(". ").filter(|l| !l.trim().is_empty()).map(|l| format!("({}) Tj T*", l.trim())).collect();
+            format!("BT /F1 10 Tf 14 TL 40 740 Td {} ET", lines.join(" "))
+        };
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).bytes());
+        for off in offsets {
+            out.extend(format!("{off:010} 00000 n \n").bytes());
+        }
+        out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).bytes());
+        out
+    }
+
+    /// 掃描檔先放回去排隊，可以直接讀的書先讀；最後再回來 OCR。讀完的時間記在 finished_at（讀完記錄照這個排）
+    #[test]
+    fn scans_wait_until_quick_books_are_read() {
+        if extract::find_tool("pdftotext").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fincial-scan-order-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let scan = dir.join("scan.pdf");
+        fs::write(&scan, tiny_pdf("")).unwrap();
+        let words = "Value investing buys a stock for less than its value; the margin of safety is the gap between them. ".repeat(3);
+        let text = dir.join("text.pdf");
+        fs::write(&text, tiny_pdf(&words)).unwrap();
+        assert!(fs::metadata(&scan).unwrap().len() < fs::metadata(&text).unwrap().len(), "掃描檔比較小：照大小排會先讀到它");
+        add_upload(&dir, &scan, "掃描.pdf").unwrap();
+        add_upload(&dir, &text, "文字.pdf").unwrap();
+        let read = run_queue(&dir);
+        let c = load_catalog(&dir);
+        let get = |name: &str| c.books.iter().find(|m| m.name == name).unwrap().clone();
+        let (s, t) = (get("掃描.pdf"), get("文字.pdf"));
+        assert_eq!(t.status, Status::Read, "{t:?}");
+        assert_eq!(read.len(), 1, "空白的掃描檔讀不到字：{read:?}");
+        assert!(s.needs_ocr, "第一次碰到就知道是掃描檔");
+        assert!(matches!(s.status, Status::NoText | Status::Failed), "最後還是會回來 OCR：{s:?}");
+        assert!(!t.finished_at.is_empty() && !s.finished_at.is_empty());
+        assert!(t.finished_at <= s.finished_at, "文字檔先讀完");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 一次上傳好幾本：全部讀完才跑一圈（不是每本一圈）
@@ -1952,6 +2192,12 @@ mod tests {
         assert!(run_queue(&dir).is_empty());
         assert_eq!(load_state(&dir).rounds.len(), 1);
         assert_eq!(batch_trigger(&["一本書".to_string()]), "新書：一本書");
+        // 「每 100 本」照紀錄算：上一圈考了 3 本，現在讀完 3 本 → 0；上一圈的紀錄少算 2 本 → 2（伺服器重開也接得上）
+        assert_eq!(read_since_round(&dir), 0);
+        let mut st = load_state(&dir);
+        st.rounds.last_mut().unwrap().books = 1;
+        write_json(&dir.join(LOOP_FILE), &st, true).unwrap();
+        assert_eq!(read_since_round(&dir), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 

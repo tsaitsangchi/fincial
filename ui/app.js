@@ -2725,7 +2725,8 @@ function el(tag, props = {}, ...kids) {
   return e;
 }
 
-const lib = { timer: null, data: null, maxMb: 300 };
+// rows：每本書畫好的那一列（id → { sig, node }）；waitShow／doneShow：排隊和讀完記錄先列幾本
+const lib = { timer: null, data: null, maxMb: 300, rows: new Map(), waitShow: 50, doneShow: 50 };
 const sizeText = (mb) => (mb >= 1024 ? `${Math.round(mb / 1024)} GB` : `${mb} MB`);
 const LIB_ST = { 排隊中: "wait", 讀取中: "wait", 已讀: "ok", 讀不到文字: "ref", 失敗: "bad" };
 const libPct = (x) => (x == null ? "—" : `${(x * 100).toFixed(1)}%`);
@@ -2775,10 +2776,12 @@ function libTotal(books) {
     libBar(pct, parts.join("、"), pct >= 100 ? "done" : "run"));
 }
 
+// 讀書頁：上面是讀取中和排隊的書（照背景工作讀的順序），讀完的（含讀不到文字、失敗）移到下面的「讀完記錄」，新的在上面
 function renderLibBooks(books) {
   const box = $("lib-books");
   if (!books.length) {
     box.replaceChildren(el("p", { className: "muted", textContent: "還沒有書。上傳以後會在這裡看到讀取進度。" }));
+    renderLibDone(books);
     return;
   }
   // 排隊的順序：伺服器照背景工作讀的順序算好（m.queue＝前面還有幾本排隊的）；舊版沒有就照列表倒過來算
@@ -2787,37 +2790,73 @@ function renderLibBooks(books) {
   for (const m of [...books].reverse()) {
     if (m.status === "排隊中") ahead.set(m.id, m.queue ?? k++);
   }
-  const reading = books.some((m) => m.status === "讀取中") ? 1 : 0;
-  box.replaceChildren(libTotal(books), ...books.map((m) => {
-    const value = libProgress(m);
-    const barText = m.status === "排隊中"
-      ? `排隊中，前面還有 ${ahead.get(m.id) + reading} 本`
-      : m.status === "讀取中" ? (m.step || "讀取中")
-        : m.status === "已讀" ? "讀完了" : m.status;
-    const kind = m.status === "已讀" ? "done" : m.status === "失敗" ? "bad" : m.status === "讀不到文字" ? "ref" : m.status === "讀取中" ? "run" : "wait";
-    const st = el("span", { className: `lib-st ${LIB_ST[m.status] ?? "wait"}`, textContent: m.status });
-    const facts = m.status === "已讀"
-      ? [m.lang, m.method, m.pages ? `${m.pages} 頁` : "", `${m.chapters} 章、${m.passages} 段`, `名詞解釋 ${m.definitions}`, `中外文對照 ${m.aliases}`, `規則句 ${m.rules}`, m.read_at ? `${m.read_at} 讀完（${Math.round(m.seconds)} 秒）` : ""]
-      : [m.name !== libTitle(m) ? m.name : "", `${(m.bytes / 1048576).toFixed(1)} MB`, `${m.uploaded_at} 上傳`];
-    const detail = el("div", { className: "lib-detail", hidden: true });
-    const actions = el("div", { className: "lib-actions" });
-    if (m.status === "已讀") {
-      actions.append(el("button", { type: "button", className: "linkish small", textContent: "看內容", onclick: (e) => toggleBook(m.id, detail, e.target) }));
-    }
-    if (["已讀", "讀不到文字", "失敗"].includes(m.status)) {
-      actions.append(el("button", { type: "button", className: "linkish small", textContent: "重讀", onclick: () => libAction("library_requeue", m) }));
-    }
-    if (m.status !== "讀取中") {
-      actions.append(el("button", { type: "button", className: "linkish small", textContent: "拿掉", onclick: () => libAction("library_delete", m) }));
-    }
-    return el("div", { className: "lib-book" },
-      el("div", { className: "row-between" }, el("strong", { textContent: libTitle(m) }), st),
-      libBar(value, barText, kind),
-      m.error ? el("p", { className: "small lib-bad", textContent: m.error }) : null,
-      el("p", { className: "muted small", textContent: facts.filter(Boolean).join("　") }),
-      (m.notes ?? []).length ? el("p", { className: "muted small", textContent: m.notes.join("；") }) : null,
-      actions, detail);
-  }));
+  const reading = books.filter((m) => m.status === "讀取中");
+  const queued = books.filter((m) => m.status === "排隊中").sort((a, b) => ahead.get(a.id) - ahead.get(b.id));
+  const shown = queued.slice(0, lib.waitShow);
+  const rows = [...reading, ...shown].map((m) => libRow(m, m.status === "排隊中"
+    ? `排隊中，前面還有 ${ahead.get(m.id) + (reading.length ? 1 : 0)} 本${m.needs_ocr ? "（掃描檔，等其他書讀完再 OCR）" : ""}`
+    : (m.step || "讀取中")));
+  const left = queued.length - shown.length;
+  box.replaceChildren(libTotal(books),
+    ...(rows.length ? rows : [el("p", { className: "muted small", textContent: "沒有在讀或排隊的書，全部讀完了。讀完的書在下面的讀完記錄。" })]),
+    left > 0 ? el("button", { type: "button", className: "linkish small", textContent: `再列出 ${Math.min(left, 100)} 本（還有 ${left} 本排隊）`,
+      onclick: () => { lib.waitShow += 100; renderLibBooks(lib.data?.books ?? []); } }) : null);
+  renderLibDone(books);
+}
+
+const libDoneAt = (m) => m.finished_at || m.read_at || m.uploaded_at || "";
+
+// 讀完記錄：讀完、讀不到文字、失敗的書，新的在上面；可以用書名找
+function renderLibDone(books) {
+  const box = $("lib-done");
+  const done = books.filter((m) => LIB_DONE.includes(m.status)).sort((a, b) => libDoneAt(b).localeCompare(libDoneAt(a)));
+  const n = (s) => done.filter((m) => m.status === s).length;
+  $("lib-done-count").textContent = done.length
+    ? [`共 ${done.length} 本`, `讀完 ${n("已讀")}`, n("讀不到文字") ? `讀不到文字 ${n("讀不到文字")}` : "", n("失敗") ? `失敗 ${n("失敗")}` : ""].filter(Boolean).join("、")
+    : "";
+  const q = $("lib-done-q").value.trim().toLowerCase();
+  const hit = q ? done.filter((m) => `${libTitle(m)} ${m.name}`.toLowerCase().includes(q)) : done;
+  const shown = hit.slice(0, lib.doneShow);
+  const left = hit.length - shown.length;
+  box.replaceChildren(
+    ...(shown.length ? shown.map((m) => libRow(m, m.status === "已讀" ? "讀完了" : m.status))
+      : [el("p", { className: "muted small", textContent: q ? "讀完記錄裡沒有這個書名。" : "還沒有讀完的書。" })]),
+    left > 0 ? el("button", { type: "button", className: "linkish small", textContent: `再列出 ${Math.min(left, 100)} 本（還有 ${left} 本）`,
+      onclick: () => { lib.doneShow += 100; renderLibDone(lib.data?.books ?? []); } }) : null);
+}
+
+// 一本書的一列。這本書的資料沒變就沿用原本那一列：每 3 秒更新進度時，打開的「看內容」不會被收起來
+function libRow(m, barText) {
+  const sig = JSON.stringify([m.status, m.progress, m.step, barText, m.title, m.name, m.error, m.notes, m.read_at, m.finished_at, m.seconds,
+    m.method, m.lang, m.pages, m.chapters, m.passages, m.definitions, m.aliases, m.rules, m.bytes, m.uploaded_at]);
+  const old = lib.rows.get(m.id);
+  if (old?.sig === sig) return old.node;
+  const kind = m.status === "已讀" ? "done" : m.status === "失敗" ? "bad" : m.status === "讀不到文字" ? "ref" : m.status === "讀取中" ? "run" : "wait";
+  const st = el("span", { className: `lib-st ${LIB_ST[m.status] ?? "wait"}`, textContent: m.status });
+  const facts = m.status === "已讀"
+    ? [m.lang, m.method, m.pages ? `${m.pages} 頁` : "", `${m.chapters} 章、${m.passages} 段`, `名詞解釋 ${m.definitions}`, `中外文對照 ${m.aliases}`, `規則句 ${m.rules}`, m.read_at ? `${m.read_at} 讀完（${Math.round(m.seconds)} 秒）` : ""]
+    : [m.name !== libTitle(m) ? m.name : "", `${(m.bytes / 1048576).toFixed(1)} MB`, m.pages ? `${m.pages} 頁` : "", `${m.uploaded_at} 上傳`,
+      LIB_DONE.includes(m.status) && m.finished_at ? `${m.finished_at} 讀完` : ""];
+  const detail = el("div", { className: "lib-detail", hidden: true });
+  const actions = el("div", { className: "lib-actions" });
+  if (m.status === "已讀") {
+    actions.append(el("button", { type: "button", className: "linkish small", textContent: "看內容", onclick: (e) => toggleBook(m.id, detail, e.target) }));
+  }
+  if (LIB_DONE.includes(m.status)) {
+    actions.append(el("button", { type: "button", className: "linkish small", textContent: "重讀", onclick: () => libAction("library_requeue", m) }));
+  }
+  if (m.status !== "讀取中") {
+    actions.append(el("button", { type: "button", className: "linkish small", textContent: "拿掉", onclick: () => libAction("library_delete", m) }));
+  }
+  const node = el("div", { className: "lib-book" },
+    el("div", { className: "row-between" }, el("strong", { textContent: libTitle(m) }), st),
+    libBar(libProgress(m), barText, kind),
+    m.error ? el("p", { className: "small lib-bad", textContent: m.error }) : null,
+    el("p", { className: "muted small", textContent: facts.filter(Boolean).join("　") }),
+    (m.notes ?? []).length ? el("p", { className: "muted small", textContent: m.notes.join("；") }) : null,
+    actions, detail);
+  lib.rows.set(m.id, { sig, node });
+  return node;
 }
 
 async function libAction(cmd, m) {
@@ -2886,9 +2925,35 @@ function renderLibLoop(v) {
     metric("規則檢驗", `${s.rules_passed ?? 0} / ${s.rules_tested ?? 0}`, `通過 / 檢驗過；登記 ${s.rules_registered ?? 0} 條`),
   )];
   kids.push(el("p", { className: "muted small", textContent:
-    "感知：讀出文字、切章節段落、找重點詞、名詞解釋、中外文對照、規則句。決策：自己出題（A 半挑設定、B 半決定採不採用）；AI 核心每一輪從上一代接著學、上一代答錯的題目加重，B 半贏了 BM25、也比上一代多答對才換上去；規則先登記再檢驗。行動：採用過關的，大腦用書庫回答；你的回饋和改問的說法變成下一輪的資料。" }));
+    "感知：讀出文字、切章節段落、找重點詞、名詞解釋、中外文對照、規則句。決策：自己出題（A 半挑設定、B 半決定採不採用）；AI 核心每一輪從上一代接著學、上一代答錯的題目加重，B 半贏了 BM25、而且一題一題比統計上站得住地比上一代好（t ≥ 2）才換上去；規則先登記再檢驗。行動：採用過關的，大腦用書庫回答；你的回饋和改問的說法變成下一輪的資料。" }));
+  kids.push(el("p", { className: "muted small", textContent:
+    "自我進化：每一輪除了現任的配方，還會變出 5 個新配方：突變（改網路大小、層數、學習率、訓練輪數、用哪些特徵…），或和名人堂（最近幾輪的第一名）交配。只加特徵、加寬的，從現任的網路長大再接著學（一開始答案和現任一模一樣），不用從頭追。先用 A 半的一部分（A2）照平均倒數名次挑出最好的一個，再去 B 半過關卡。哪種改法比較常贏會記下來，下次比較常試。" }));
   const c = v.core ?? {};
   kids.push(el("h3", { textContent: "AI 核心" }), el("p", { className: "small", textContent: `${c.engine ?? ""}；${c.shape ?? ""}。` }));
+  if (core?.population?.length) {
+    const rows = core.population.map((t) => el("tr", {},
+      el("td", { textContent: t.mutation || "現任的配方" }),
+      el("td", { textContent: t.grown ? "長大接著學" : t.warm ? "接著學" : "從頭學" }),
+      el("td", { textContent: t.a2_mrr == null ? "—" : t.a2_mrr.toFixed(4) }),
+      el("td", { textContent: libPct(t.a2) }),
+      el("td", { textContent: t.won ? "第一名（挑戰者）" : "" })));
+    kids.push(el("h3", { textContent: `自我進化：這一輪試的 ${core.population.length} 個配方` }),
+      el("p", { className: "muted small", textContent: `A2 ${core.a2_n ?? 0} 題挑選：平均倒數名次（答案排第 1 得 1 分、第 2 得 1/2…）高的贏；挑戰者的配方：${core.genome || "—"}` }),
+      el("div", { className: "table-wrap" }, el("table", {},
+        el("thead", {}, el("tr", {}, ...["改了什麼", "怎麼學", "A2 平均倒數名次", "A2 答案在前 3 段", ""].map((x) => el("th", { textContent: x })))),
+        el("tbody", {}, ...rows))));
+  }
+  if ((c.lineage ?? []).length) {
+    kids.push(el("h3", { textContent: "家譜（新的在上面）" }), ...c.lineage.map((g) => el("p", { className: "small", textContent:
+      `第 ${g.generation} 代${g.parent ? `（從第 ${g.parent} 代來）` : ""}，${g.adopted_at} 上線：${g.mutation || "配方不變，權重接著學"}；B 半答對率 BM25 ${libPct(g.b_base)}、上一代 ${g.b_champion == null ? "—" : libPct(g.b_champion)}、這一代 ${libPct(g.b_nn)}` })));
+  }
+  if ((c.elite ?? []).length) {
+    kids.push(el("p", { className: "muted small", textContent: `名人堂（最近幾輪 A2 的第一名，拿來和現任的配方交配）：${c.elite.join("；")}` }));
+  }
+  const tried = (c.ops ?? []).filter((o) => o.tried > 0).sort((a, b) => b.weight - a.weight);
+  kids.push(el("p", { className: "muted small", textContent: tried.length
+    ? `改法的經驗（贏過現任配方的次數 / 試過的次數）：${tried.map((o) => `${o.name} ${o.wins}/${o.tried}`).join("、")}`
+    : "改法的經驗：還沒試過，下一輪開始記。" }));
   if (core) {
     const seen = core.b_champion == null ? "—" : libPct(core.b_champion);
     kids.push(el("p", { className: "small", textContent: core.note ?? "" }));
@@ -3084,6 +3149,10 @@ function setupLibrary() {
     if (files.length) uploadFiles(files);
   });
   $("lib-search").addEventListener("click", libSearch);
+  $("lib-done-q").addEventListener("input", () => {
+    lib.doneShow = 50;
+    renderLibDone(lib.data?.books ?? []);
+  });
   $("lib-q").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
