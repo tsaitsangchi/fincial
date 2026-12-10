@@ -258,8 +258,10 @@ pub fn is_heading(line: &str) -> bool {
         return false;
     }
     let f = fold_str(t);
-    if f.starts_with('#') {
-        return true;
+    // Markdown 的標題：1–6 個 # 後面空一格（「#![allow(unused)]」「#[derive(Debug)]」這類程式碼不是標題，2026-12-10 讀 Rust 的書時發現）
+    let hashes = f.chars().take_while(|c| *c == '#').count();
+    if hashes > 0 {
+        return hashes <= 6 && f[hashes..].starts_with(' ') && !f[hashes..].trim().is_empty();
     }
     if matches!(t.chars().last(), Some('。' | '，' | ',' | '；' | ';' | '：' | ':' | '、')) {
         return false;
@@ -513,6 +515,13 @@ pub fn clip(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_attributes_are_not_headings() {
+        assert!(is_heading("# What Is Ownership?") && is_heading("### 3.2 Data Types"));
+        assert!(!is_heading("#![allow(unused)]") && !is_heading("#[derive(Debug)]") && !is_heading("#include <stdio.h>"));
+        assert!(!is_heading("####### too deep") && !is_heading("# "));
+    }
 
     #[test]
     fn folds_scripts_to_one_form() {

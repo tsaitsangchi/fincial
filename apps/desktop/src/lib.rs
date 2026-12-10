@@ -168,8 +168,37 @@ async fn library_book(id: String) -> Result<serde_json::Value, String> {
 
 /// 在書庫的書裡找
 #[tauri::command]
-async fn library_search(q: String) -> Result<serde_json::Value, String> {
-    blocking(move || Ok(fincial_app::library::search_value(&data_dir()?, q.trim()))).await
+async fn library_search(q: String, only: Option<String>) -> Result<serde_json::Value, String> {
+    blocking(move || {
+        let dir = data_dir()?;
+        Ok(if only.as_deref() == Some("titles") {
+            fincial_app::library::title_value(&dir, q.trim())
+        } else {
+            fincial_app::library::search_value(&dir, q.trim())
+        })
+    })
+    .await
+}
+
+/// 下載書庫裡一本書的原檔：複製到這台電腦的「下載」資料夾（同名的檔已經在就加上 (2)、(3)…），回傳存到哪裡
+#[tauri::command]
+async fn library_download(app: tauri::AppHandle, id: String) -> Result<String, String> {
+    use tauri::Manager;
+    let downloads = app.path().download_dir().map_err(|e| format!("找不到下載資料夾：{e}"))?;
+    blocking(move || {
+        let o = fincial_app::library::original_file(&data_dir()?, id.trim()).ok_or("書庫裡沒有這本書的原檔")?;
+        let (stem, ext) = o.name.rsplit_once('.').map_or((o.name.clone(), String::new()), |(a, b)| (a.to_string(), format!(".{b}")));
+        let mut to = downloads.join(&o.name);
+        for k in 2.. {
+            if !to.exists() {
+                break;
+            }
+            to = downloads.join(format!("{stem} ({k}){ext}"));
+        }
+        std::fs::copy(&o.path, &to).map_err(|e| format!("無法存到 {}：{e}", to.display()))?;
+        Ok(to.display().to_string())
+    })
+    .await
 }
 
 /// 從書庫拿掉（檔案移到 data/library/.trash/）
@@ -333,7 +362,7 @@ pub fn run() {
             let _ = data_dir();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, next5, brain, ui_log, library, library_book, library_search, library_delete, library_requeue, library_upload, brain_feedback])
+        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, next5, brain, ui_log, library, library_book, library_search, library_download, library_delete, library_requeue, library_upload, brain_feedback])
         .run(tauri::generate_context!())
         .expect("無法啟動 fincial");
 }

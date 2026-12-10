@@ -134,6 +134,12 @@ impl Index {
         }
         ix.avg_len = if ix.docs.is_empty() { 1.0 } else { (total as f64 / ix.docs.len() as f64).max(1.0) };
         ix.book_terms = books.iter().map(|b| b.terms.iter().flat_map(|t| tokens(&t.term)).collect()).collect();
+        // 每個詞的段落表照實際大小收好：一路加上去時表會多留空間（最多一倍）
+        for v in ix.postings.values_mut() {
+            v.shrink_to_fit();
+        }
+        ix.postings.shrink_to_fit();
+        ix.by_key.shrink_to_fit();
         ix
     }
 
@@ -148,6 +154,44 @@ impl Index {
     }
 
     /// 前 `k` 段（段落編號, 分數）
+    /// 同時有 `terms` 每一個詞的段落（段落編號, 這些詞的 BM25 分數），段落編號由小到大。讀書頁「搜尋電子書」數每本書提到幾段用；
+    /// 有一個詞書庫裡完全沒有、或 `terms` 是空的時候，沒有段落
+    pub fn with_all(&self, terms: &[String], p: Params) -> Vec<(u32, f64)> {
+        let mut lists: Vec<(f64, &Vec<(u32, u16)>)> = Vec::with_capacity(terms.len());
+        for t in terms {
+            match self.postings.get(t) {
+                Some(l) => lists.push((self.idf(t), l)),
+                None => return Vec::new(),
+            }
+        }
+        if lists.is_empty() {
+            return Vec::new();
+        }
+        lists.sort_by_key(|(_, l)| l.len());
+        let part = |idf: f64, d: u32, tf: u16| {
+            let tf = f64::from(tf);
+            let len = f64::from(self.lens[d as usize]);
+            idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * len / self.avg_len))
+        };
+        // 從最短的詞開始，每個詞都要有
+        let (idf0, first) = lists[0];
+        let mut acc: HashMap<u32, (f64, usize)> = first.iter().map(|&(d, tf)| (d, (part(idf0, d, tf), 1))).collect();
+        for (k, &(idf, l)) in lists.iter().enumerate().skip(1) {
+            for &(d, tf) in l {
+                if let Some(e) = acc.get_mut(&d)
+                    && e.1 == k
+                {
+                    e.0 += part(idf, d, tf);
+                    e.1 += 1;
+                }
+            }
+            acc.retain(|_, e| e.1 == k + 1);
+        }
+        let mut out: Vec<(u32, f64)> = acc.into_iter().map(|(d, (s, _))| (d, s)).collect();
+        out.sort_by_key(|x| x.0);
+        out
+    }
+
     pub fn top(&self, q: &[(String, f64)], p: Params, k: usize, scratch: &mut Scratch) -> Vec<(u32, f64)> {
         if scratch.scores.len() != self.docs.len() {
             scratch.scores = vec![0.0; self.docs.len()];

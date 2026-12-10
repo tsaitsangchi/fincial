@@ -70,11 +70,58 @@ struct IdArgs {
     id: String,
 }
 
+/// 網路上的電子書：在哪個網站找什麼
+#[derive(Deserialize)]
+struct WebArgs {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    source: String,
+}
+
+/// 把網路上的電子書加入書庫：下載網址、書名、作者（當檔名）
+#[derive(Deserialize)]
+struct FetchArgs {
+    url: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    author: String,
+}
+
+/// 從網路加入書庫的檔最大多大
+const WEB_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// 找網路上的電子書、下載時用的非同步執行環境（整個網頁版共用一個）
+fn rt() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("web-books").enable_all().build().expect("無法建立非同步執行環境")
+    })
+}
+
+/// 從網路加入書庫時的檔名：「書名 - 作者.副檔名」，拿掉檔名不能用的字
+fn web_name(title: &str, author: &str, ext: &str) -> String {
+    let clean = |s: &str, n: usize| -> String {
+        s.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { ' ' } else { c }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ").chars().take(n).collect()
+    };
+    let (t, a) = (clean(title, 100), clean(author, 40));
+    let base = match (t.is_empty(), a.is_empty()) {
+        (true, _) => "網路上的電子書".to_string(),
+        (false, true) => t,
+        (false, false) => format!("{t} - {a}"),
+    };
+    format!("{base}.{ext}")
+}
+
 /// 書庫搜尋
 #[derive(Deserialize)]
 struct QArgs {
     #[serde(default)]
     q: String,
+    /// "titles"：只找書名（搜尋電子書先列書名，不用等書庫載入）
+    #[serde(default)]
+    only: String,
 }
 
 #[derive(Deserialize)]
@@ -138,10 +185,10 @@ fn authorized(header: Option<&str>, password: &str) -> bool {
 /// 不用參數、只讀取的資料：也可以用 GET 取得，瀏覽器會記住內容和版本標記，下次資料沒變只回「沒變」（304），不重傳。
 const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants", "next5", "library"];
 /// 要帶參數（或會記錄）的功能只能用 POST。
-const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain", "library_book", "library_search", "library_delete", "library_requeue", "brain_feedback"];
+const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain", "library_book", "library_search", "library_delete", "library_requeue", "brain_feedback", "web_books", "library_fetch"];
 /// 會改資料的功能：要帶這個標頭（值是 1）。跨網站的請求帶自訂標頭要先問伺服器，這裡不答應，所以別的網頁送不出來。
 const WRITE_HEADER: &str = "X-Fincial-Write";
-const WRITE_API: &[&str] = &["library_upload", "library_delete", "library_requeue", "brain_feedback"];
+const WRITE_API: &[&str] = &["library_upload", "library_delete", "library_requeue", "brain_feedback", "library_fetch"];
 
 /// 處理一個請求（不含網路傳輸）。
 pub fn route(cfg: &Config, method: &str, path: &str, auth: Option<&str>, body: &[u8]) -> Reply {
@@ -224,7 +271,33 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
         }
         "library_search" => {
             let args: QArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
-            Ok(Reply::json(&fincial_app::library::search_value(dir, args.q.trim())))
+            Ok(Reply::json(&if args.only == "titles" {
+                fincial_app::library::title_value(dir, args.q.trim())
+            } else {
+                fincial_app::library::search_value(dir, args.q.trim())
+            }))
+        }
+        // 網路上的免費電子書（一次一個網站，快的先列出來）
+        "web_books" => {
+            let args: WebArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            let src = fincial_data::ebooks::Source::parse(args.source.trim()).ok_or("沒有這個網站")?;
+            let t0 = std::time::Instant::now();
+            let found = rt().block_on(fincial_data::ebooks::search(src, args.q.trim()));
+            Ok(Reply::json(&match found {
+                Ok(books) => serde_json::json!({"key": src.key(), "source": src.name(), "books": books, "seconds": t0.elapsed().as_secs_f64()}),
+                Err(e) => serde_json::json!({"key": src.key(), "source": src.name(), "error": e}),
+            }))
+        }
+        // 把網路上的電子書下載到書庫，排隊等著讀
+        "library_fetch" => {
+            let args: FetchArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            let incoming = fincial_app::library::incoming_dir(dir);
+            std::fs::create_dir_all(&incoming).map_err(|e| format!("無法建立暫存資料夾：{e}"))?;
+            let tmp = incoming.join(format!("web-{}-{}", std::process::id(), SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+            let got = rt().block_on(fincial_data::ebooks::fetch(args.url.trim(), &tmp, WEB_MAX_BYTES))?;
+            let added = fincial_app::library::add_upload(dir, &tmp, &web_name(&args.title, &args.author, &got.ext));
+            let _ = std::fs::remove_file(&tmp);
+            added.map(|m| Reply::json(&m)).map_err(|e| format!("{e:#}"))
         }
         "library_delete" => {
             let args: IdArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
@@ -429,6 +502,19 @@ fn respond(mut req: Request, cfg: &Config) {
         denied
     } else if method == "POST" && name == "library_upload" {
         upload(&mut req, cfg, &path)
+    } else if method == "GET" && name == "library_file" {
+        // 書的原檔：直接從硬碟送（檔可能很大，不整個讀進記憶體）
+        match library_file(cfg, &path, auth.as_deref()) {
+            Ok((file, headers)) => {
+                let mut res = Response::from_file(file).with_status_code(200);
+                for (name, value) in &headers {
+                    res = res.with_header(header(name, value));
+                }
+                let _ = req.respond(res);
+                return;
+            }
+            Err(reply) => reply,
+        }
     } else {
         let mut body = Vec::new();
         let too_large = req.body_length().is_some_and(|n| n as u64 > MAX_BODY)
@@ -442,6 +528,61 @@ fn respond(mut req: Request, cfg: &Config) {
         res = res.with_header(header(name, value));
     }
     let _ = req.respond(res);
+}
+
+/// 讀書頁「打開」「下載」：書庫裡一本書的原檔和回應標頭。PDF、圖片可以在瀏覽器裡直接打開（`dl=1` 時也下載），
+/// 其他的一律下載：網頁、SVG 這類檔不在這個網站裡打開，裡面的程式不會執行
+fn library_file(cfg: &Config, path: &str, auth: Option<&str>) -> Result<(std::fs::File, Vec<(&'static str, String)>), Reply> {
+    if let Some(pw) = &cfg.password
+        && !authorized(auth, pw)
+    {
+        return Err(Reply::text(401, "需要密碼"));
+    }
+    let dir = cfg.db.parent().unwrap_or(Path::new("."));
+    let id = query_param(path, "id").unwrap_or_default();
+    let Some(o) = fincial_app::library::original_file(dir, id.trim()) else { return Err(Reply::text(404, "書庫裡沒有這本書的原檔")) };
+    let file = std::fs::File::open(&o.path).map_err(|e| Reply::text(404, format!("打不開原檔：{e}")))?;
+    let ext = o.ext.to_ascii_lowercase();
+    let inline = query_param(path, "dl").is_none() && INLINE_EXTS.contains(&ext.as_str());
+    Ok((file, vec![
+        ("Content-Type", file_type(&ext).to_string()),
+        ("Content-Disposition", content_disposition(&o.name, inline)),
+        ("X-Content-Type-Options", "nosniff".to_string()),
+        ("Cache-Control", "private, max-age=3600".to_string()),
+    ]))
+}
+
+/// 可以在瀏覽器裡直接打開的原檔（其他的一律下載）
+const INLINE_EXTS: &[&str] = &["pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp"];
+
+fn file_type(ext: &str) -> &'static str {
+    match ext {
+        "pdf" => "application/pdf",
+        "epub" => "application/epub+zip",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "txt" | "md" => "text/plain",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "doc" => "application/msword",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 下載時的檔名：中文檔名用 RFC 5987（filename*），舊瀏覽器看 filename（非英數字換成 _）
+fn content_disposition(name: &str, inline: bool) -> String {
+    let ascii: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || " .-_()[]".contains(c) { c } else { '_' }).collect();
+    let mut enc = String::new();
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            enc.push(b as char);
+        } else {
+            enc.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("{}; filename=\"{ascii}\"; filename*=UTF-8''{enc}", if inline { "inline" } else { "attachment" })
 }
 
 /// 會改資料的請求：密碼對、而且有寫入標頭才放行（回傳 None）
@@ -532,7 +673,10 @@ pub fn run(cfg: Config, bind: &str) -> Result<()> {
     println!("fincial 網頁版：http://{addr}/（資料庫 {}；{}）", cfg.db.display(), if cfg.password.is_some() { "需要密碼" } else { "僅限本機" });
     println!("iPhone：在同一個 Wi-Fi 用 Safari 開啟 http://<這台電腦的 IP>:{}/，再按「分享 → 加入主畫面」", addr.port());
     // 書庫的背景工作：讀上傳的書、讀完一本做一輪自我測驗
-    fincial_app::library::start_worker(cfg.db.parent().unwrap_or(Path::new(".")).to_path_buf());
+    let dir = cfg.db.parent().unwrap_or(Path::new(".")).to_path_buf();
+    fincial_app::library::start_worker(dir.clone());
+    // 先把書庫載入記憶體：搜尋電子書、大腦回答書的問題時不用等（883 本書要一兩分鐘）
+    std::thread::Builder::new().name("library-warm".into()).spawn(move || drop(fincial_app::library::library(&dir)))?;
     let cfg = Arc::new(cfg);
     for req in server.incoming_requests() {
         let cfg = Arc::clone(&cfg);
@@ -725,6 +869,48 @@ mod tests {
         let fb = route(&open, "POST", "/api/brain_feedback", None, r#"{"q":"安全邊際是什麼","vote":1,"refs":[{"book":"b1","passage":3}]}"#.as_bytes());
         assert_eq!(fb.status, 200);
         assert!(std::fs::read_to_string(dir.join(fincial_app::library::FEEDBACK_FILE)).unwrap().contains("安全邊際"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn web_books_names_and_gates() {
+        assert_eq!(web_name("Reminiscences of a Stock Operator", "Edwin Lefevre", "epub"), "Reminiscences of a Stock Operator - Edwin Lefevre.epub");
+        assert_eq!(web_name("a/b:c*?\"<>|", "", "pdf"), "a b c.pdf");
+        assert_eq!(web_name("  ", "x", "txt"), "網路上的電子書.txt");
+        assert!(WRITE_API.contains(&"library_fetch") && POST_API.contains(&"library_fetch") && POST_API.contains(&"web_books"));
+        let open = Config { db: std::env::temp_dir().join("fincial-web-none.db"), password: None };
+        let r = route(&open, "POST", "/api/web_books", None, br#"{"q":"x","source":"nope"}"#);
+        assert_eq!(r.status, 500, "沒有這個網站");
+        let r = route(&open, "POST", "/api/library_fetch", None, br#"{"url":"https://evil.example.com/a.pdf","title":"a"}"#);
+        assert_eq!(r.status, 500);
+        assert!(String::from_utf8_lossy(&r.body).contains("只能從"), "不在名單上的網站不下載");
+    }
+
+    #[test]
+    fn library_file_sends_only_catalog_books_with_safe_headers() {
+        let dir = std::env::temp_dir().join(format!("fincial-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("library/b1")).unwrap();
+        std::fs::write(dir.join("library/b1/original.pdf"), b"%PDF-1.4").unwrap();
+        std::fs::create_dir_all(dir.join("library/b2")).unwrap();
+        std::fs::write(dir.join("library/b2/original.html"), b"<script>alert(1)</script>").unwrap();
+        let book = |id: &str, name: &str, ext: &str| serde_json::json!({"id": id, "name": name, "ext": ext, "bytes": 8, "hash": id, "uploaded_at": "", "status": "已讀"});
+        std::fs::write(dir.join("library.json"), serde_json::json!({"books": [book("b1", "書/價值 筆記.pdf", "pdf"), book("b2", "page.html", "html")]}).to_string()).unwrap();
+        let cfg = Config { db: dir.join("fincial.db"), password: Some("pw".into()) };
+        let ok = Some("Basic ZmluY2lhbDpwdw==");
+        assert_eq!(library_file(&cfg, "/api/library_file?id=b1", None).err().unwrap().status, 401);
+        assert_eq!(library_file(&cfg, "/api/library_file?id=nope", ok).err().unwrap().status, 404);
+        assert_eq!(library_file(&cfg, "/api/library_file?id=..%2Flibrary.json", ok).err().unwrap().status, 404);
+        let (_, h) = library_file(&cfg, "/api/library_file?id=b1", ok).unwrap();
+        let get = |h: &[(&str, String)], k: &str| h.iter().find(|x| x.0 == k).unwrap().1.clone();
+        assert_eq!(get(&h, "Content-Type"), "application/pdf");
+        assert_eq!(get(&h, "Content-Disposition"), "inline; filename=\"__ __.pdf\"; filename*=UTF-8''%E5%83%B9%E5%80%BC%20%E7%AD%86%E8%A8%98.pdf");
+        let (_, h) = library_file(&cfg, "/api/library_file?id=b1&dl=1", ok).unwrap();
+        assert!(get(&h, "Content-Disposition").starts_with("attachment;"));
+        let (_, h) = library_file(&cfg, "/api/library_file?id=b2", ok).unwrap();
+        assert!(get(&h, "Content-Disposition").starts_with("attachment;"), "網頁檔一律下載，不在網站裡打開");
+        assert_eq!(get(&h, "Content-Type"), "application/octet-stream");
+        assert_eq!(get(&h, "X-Content-Type-Options"), "nosniff");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

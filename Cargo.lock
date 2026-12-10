@@ -439,6 +439,7 @@ dependencies = [
  "chrono",
  "fincial-core",
  "fincial-storage",
+ "futures-util",
  "reqwest",
  "rust_decimal",
  "serde",

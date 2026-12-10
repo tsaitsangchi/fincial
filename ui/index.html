@@ -193,6 +193,19 @@
         <div id="lib-uploads"></div>
       </div>
       <div class="card">
+        <h2>搜尋電子書</h2>
+        <div class="lib-modes" role="group" aria-label="在哪裡找">
+          <button id="lib-mode-web" type="button" aria-pressed="true">網路上的免費電子書</button>
+          <button id="lib-mode-lib" type="button" aria-pressed="false">我的書庫</button>
+        </div>
+        <p id="lib-find-note" class="muted small"></p>
+        <div class="chat-form">
+          <input id="lib-q" type="search" placeholder="例如：Benjamin Graham、stock operator、論語" autocomplete="off" enterkeyhint="search" aria-label="搜尋電子書">
+          <button id="lib-search" type="button" class="primary">找</button>
+        </div>
+        <div id="lib-hits" class="lib-find"></div>
+      </div>
+      <div class="card">
         <h2>讀取中和排隊的書</h2>
         <div id="lib-books"><p class="muted">載入中…</p></div>
       </div>
@@ -204,14 +217,6 @@
       <div class="card">
         <h2>閉環：感知 → 決策 → 行動</h2>
         <div id="lib-loop"><p class="muted">載入中…</p></div>
-      </div>
-      <div class="card">
-        <h2>在書裡找</h2>
-        <div class="chat-form">
-          <input id="lib-q" type="text" placeholder="例如：安全邊際、本益比、margin of safety" autocomplete="off" enterkeyhint="search" aria-label="在書裡找">
-          <button id="lib-search" type="button" class="primary">找</button>
-        </div>
-        <div id="lib-hits"></div>
       </div>
       <div class="card">
         <h2>書裡的規則：先登記，再用台股資料檢驗</h2>

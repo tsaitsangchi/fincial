@@ -994,6 +994,8 @@ pub fn start_worker(dir: PathBuf) {
         .spawn(move || {
             loop {
                 run_queue(&dir);
+                // 排隊的書都讀完了：書庫的檔案改過的話（剛讀完書、跑完一圈、每晚的閉環），記憶體裡的那份在背景先換新
+                refresh_if_loaded(&dir);
                 let (m, cv) = &*WAKE;
                 let mut woke = m.lock().unwrap_or_else(PoisonError::into_inner);
                 if !*woke {
@@ -1091,17 +1093,60 @@ fn library_for_reading(dir: &Path) -> Arc<Library> {
     }
 }
 
-/// 書庫（同一個程式共用；目錄或設定改了才重讀）
-pub fn library(dir: &Path) -> Arc<Library> {
-    let s = stamp(dir);
-    if let Some((st, lib)) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(dir)
-        && *st == s
-    {
-        return lib.clone();
+/// 同時只載入一份書庫：第二個要用的人等第一個載完，直接用它的。2026-12-10 網頁版重開後，
+/// 搜尋電子書和另一個請求同時載入，一個程式佔到 8 GB（另外 2.3 GB 換到 swap），這台電腦只有 12 GB
+static LOADING: Mutex<()> = Mutex::new(());
+
+fn cached(dir: &Path, s: &Stamp) -> Option<Arc<Library>> {
+    match CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(dir) {
+        Some((st, lib)) if st == s => Some(lib.clone()),
+        _ => None,
     }
+}
+
+/// 記憶體裡的書庫是最新的（不用重新載入）
+pub fn is_loaded(dir: &Path) -> bool {
+    cached(dir, &stamp(dir)).is_some()
+}
+
+/// 書庫（同一個程式共用；目錄或設定改了才重讀；同時只載入一份）
+pub fn library(dir: &Path) -> Arc<Library> {
+    if let Some(lib) = cached(dir, &stamp(dir)) {
+        return lib;
+    }
+    let _one = LOADING.lock().unwrap_or_else(PoisonError::into_inner);
+    let s = stamp(dir);
+    if let Some(lib) = cached(dir, &s) {
+        return lib;
+    }
+    // 舊的那份先放掉，新舊兩份不同時佔記憶體（還在用舊的那份的人用完才真的放掉）
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner).remove(dir);
     let lib = Arc::new(Library::load(dir));
+    release_free_memory();
     CACHE.lock().unwrap_or_else(PoisonError::into_inner).insert(dir.to_path_buf(), (s, lib.clone()));
     lib
+}
+
+/// 記憶體裡有書庫、但檔案改過了：在背景先換成新的，下一次搜尋、問答不用等。2026-12-10 讀完 13 本書
+/// （和讀完以後的那一圈自我測驗）以後，第一個問題等了 106 秒，因為整個書庫要重新載入。
+/// 沒有人用過書庫（記憶體裡沒有）就不載入，不平白佔記憶體
+fn refresh_if_loaded(dir: &Path) {
+    let had = CACHE.lock().unwrap_or_else(PoisonError::into_inner).contains_key(dir);
+    if had && !is_loaded(dir) {
+        drop(library(dir));
+    }
+}
+
+/// 把用完的記憶體還給系統：載入書庫、自我測驗時的暫存很大，Linux 的 glibc 用完不會自己還，程式一直佔著
+pub fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            // glibc 的 malloc_trim：只整理 malloc 自己沒在用的記憶體，什麼時候呼叫都安全
+            safe fn malloc_trim(pad: usize) -> i32;
+        }
+        malloc_trim(0);
+    }
 }
 
 // ---------------------------------------------------------------- 一輪閉環（決策、行動）
@@ -1162,6 +1207,12 @@ fn pct(x: f64) -> String {
 
 /// 一輪閉環：感知（出題）→ 決策（A 半挑設定、B 半關卡；新對照詞、回饋加減分）→ 行動（採用、記錄）→ 規則登記和檢驗
 pub fn round(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Result<Round> {
+    let r = round_inner(dir, store, trigger);
+    release_free_memory();
+    r
+}
+
+fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Result<Round> {
     let lib = Library::load(dir);
     let mut state = lib.state.clone();
     let quiz = index::make_quiz(&lib.index, &lib.books);
@@ -1984,14 +2035,189 @@ pub fn book_value(dir: &Path, id: &str) -> Result<Value> {
 }
 
 /// 書庫搜尋（頁面用）
+/// 讀書頁「搜尋電子書」：書名符合的書（目錄裡每一本，排隊中、讀不到文字的也算）、內容提到的書
+/// （同時有每一個詞的段落，照段落數排；一段都沒有時改列有部分詞的書），和 AI 核心排出最相關的段落
 pub fn search_value(dir: &Path, q: &str) -> Value {
-    let hits = search(dir, q, 8);
+    let cat = load_catalog(dir);
+    let titles = title_matches(&cat, q);
+    let lib = library(dir);
+    let hits = search_in(&lib, q, 8);
+    let needles = needles(q);
     json!({
         "q": q,
-        "hits": hits.iter().map(|h| json!({
-            "book": h.book, "title": h.title, "chapter": h.chapter, "page": h.page, "passage": h.passage,
-            "coverage": h.coverage, "text": text::clip(&h.text, 220),
-        })).collect::<Vec<_>>(),
+        "titles": {"n": titles.len(), "books": titles.iter().take(SEARCH_BOOKS).collect::<Vec<_>>()},
+        "content": content_matches(&lib, q, &needles, &cat),
+        "hits": hits.iter().map(|h| {
+            let (text, marks) = snippet(&h.text, &needles, 220);
+            json!({"book": h.book, "title": h.title, "chapter": h.chapter, "page": h.page, "passage": h.passage,
+                   "coverage": h.coverage, "text": text, "marks": marks})
+        }).collect::<Vec<_>>(),
+    })
+}
+
+/// 搜尋電子書的第一步：只找書名（只讀目錄，不用載入書庫，馬上回來）；`loaded` 說內容搜尋要不要等書庫載入
+pub fn title_value(dir: &Path, q: &str) -> Value {
+    let cat = load_catalog(dir);
+    let titles = title_matches(&cat, q);
+    json!({
+        "q": q,
+        "titles": {"n": titles.len(), "books": titles.iter().take(SEARCH_BOOKS).collect::<Vec<_>>()},
+        "loaded": is_loaded(dir),
+        "read": cat.books.iter().filter(|m| m.status == Status::Read).count(),
+    })
+}
+
+/// 一本書上傳時的原檔：讀書頁「打開」「下載」用。只認目錄裡有的代號，路徑由目錄的資料組成（不用請求裡的路徑）
+pub struct Original {
+    pub path: PathBuf,
+    /// 上傳時的檔名（不含資料夾）
+    pub name: String,
+    pub ext: String,
+    pub bytes: u64,
+}
+
+pub fn original_file(dir: &Path, id: &str) -> Option<Original> {
+    let m = load_catalog(dir).books.into_iter().find(|m| m.id == id)?;
+    let path = lib_dir(dir).join(&m.id).join(format!("original.{}", m.ext));
+    let bytes = fs::metadata(&path).ok().filter(|x| x.is_file())?.len();
+    let name = m.name.rsplit(['/', '\\']).next().unwrap_or(&m.name).trim().to_string();
+    let name = if name.is_empty() { format!("{}.{}", m.id, m.ext) } else { name };
+    Some(Original { path, name, ext: m.ext, bytes })
+}
+
+/// 搜尋電子書一次最多列幾本書（書名、內容各自）、每本書列幾段
+const SEARCH_BOOKS: usize = 100;
+const SEARCH_PASSAGES: usize = 3;
+
+/// 書名、檔名符合 `q` 的書：不分大小寫、簡繁、全形半形，空白分開的每個詞都要有。
+/// 書名完全一樣的在前，再來書名開頭是、書名裡有、只有檔名有；一樣時書名短的在前
+pub fn title_matches<'a>(cat: &'a Catalog, q: &str) -> Vec<&'a BookMeta> {
+    let words: Vec<String> = q.split_whitespace().map(text::fold_str).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let whole = words.join(" ");
+    let mut hits: Vec<(u8, usize, &BookMeta)> = cat
+        .books
+        .iter()
+        .filter_map(|m| {
+            let title = text::fold_str(if m.title.is_empty() { &m.name } else { &m.title });
+            let name = text::fold_str(&m.name);
+            let in_title = words.iter().all(|w| title.contains(w.as_str()));
+            if !in_title && !words.iter().all(|w| title.contains(w.as_str()) || name.contains(w.as_str())) {
+                return None;
+            }
+            let rank = if title == whole {
+                0
+            } else if title.starts_with(&whole) {
+                1
+            } else if in_title {
+                2
+            } else {
+                3
+            };
+            Some((rank, title.chars().count(), m))
+        })
+        .collect();
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.id.cmp(&b.2.id)));
+    hits.into_iter().map(|x| x.2).collect()
+}
+
+/// 要在段落裡標出來的字：空白分開的每個詞（比對用寫法）；拼音文字只有 1 個字母的、英文的 of、the 這類字不標
+fn needles(q: &str) -> Vec<Vec<char>> {
+    let mut v: Vec<Vec<char>> = q
+        .split_whitespace()
+        .map(text::fold_str)
+        .filter(|w| !text::is_en_stop(w))
+        .map(|w| w.chars().collect::<Vec<char>>())
+        .filter(|w| w.len() >= 2 || w.iter().any(|c| text::is_dense(*c)))
+        .collect();
+    v.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    v.dedup();
+    v
+}
+
+/// 一段的摘錄：從第一個找到的字前面一點開始，最多 `width` 個字；`marks` 是摘錄裡找到的字的位置（第幾個字起、到第幾個字前，Unicode 字元算）。
+/// 簡體書用繁體找也標得出來（比對用寫法一個字換一個字，位置不變）
+pub fn snippet(text: &str, needles: &[Vec<char>], width: usize) -> (String, Vec<(usize, usize)>) {
+    let chars: Vec<char> = text.trim().chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    let folded: Vec<char> = chars.iter().map(|&c| text::fold(c)).collect();
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for n in needles.iter().filter(|n| !n.is_empty()) {
+        let mut i = 0;
+        while i + n.len() <= folded.len() {
+            if folded[i..i + n.len()] == n[..] {
+                found.push((i, i + n.len()));
+                i += n.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    found.sort();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in found {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    let start = match merged.first() {
+        Some(&(a, _)) if chars.len() > width => a.saturating_sub(width / 4).min(chars.len() - width),
+        _ => 0,
+    };
+    let end = (start + width).min(chars.len());
+    let lead = usize::from(start > 0);
+    let mut out: String = if start > 0 { "…".into() } else { String::new() };
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    let marks = merged
+        .into_iter()
+        .filter(|&(a, b)| b > start && a < end)
+        .map(|(a, b)| (a.max(start) - start + lead, b.min(end) - start + lead))
+        .collect();
+    (out, marks)
+}
+
+/// 內容提到 `q` 的書：同時有每一個詞的段落，一本書幾段（段落多的在前，一樣時看最相關的一段），每本列最相關的幾段。
+/// 沒有一段同時有全部的詞時，改列 BM25 找到的前 300 段（有部分詞）在哪些書
+fn content_matches(lib: &Library, q: &str, needles: &[Vec<char>], cat: &Catalog) -> Value {
+    let ext: HashMap<&str, &str> = cat.books.iter().map(|m| (m.id.as_str(), m.ext.as_str())).collect();
+    let mut terms = text::tokens(&index::clean_query(q));
+    terms.sort();
+    terms.dedup();
+    let all = lib.index.with_all(&terms, lib.state.params);
+    let partial = all.is_empty();
+    let docs = if partial { lib.bm25().search(q, 300, &mut Scratch::default()) } else { all };
+    let mut per: HashMap<u32, Vec<(u32, f64)>> = HashMap::new();
+    for (d, s) in docs {
+        let (bi, pi) = lib.index.docs[d as usize];
+        per.entry(bi).or_default().push((pi, s));
+    }
+    let mut books: Vec<(u32, Vec<(u32, f64)>)> = per.into_iter().collect();
+    for (_, v) in &mut books {
+        v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    }
+    books.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(b.1[0].1.total_cmp(&a.1[0].1)).then(a.0.cmp(&b.0)));
+    let n_passages: usize = books.iter().map(|(_, v)| v.len()).sum();
+    json!({
+        "partial": partial,
+        "n_books": books.len(),
+        "n_passages": n_passages,
+        "books": books.iter().take(SEARCH_BOOKS).map(|(bi, v)| {
+            let b = &lib.books[*bi as usize];
+            json!({
+                "book": b.id, "title": b.title, "n": v.len(), "of": b.passages.len(), "ext": ext.get(b.id.as_str()).copied().unwrap_or(""),
+                "passages": v.iter().take(SEARCH_PASSAGES).map(|&(pi, _)| {
+                    let p = &b.passages[pi as usize];
+                    let (text, marks) = snippet(&p.text, needles, 160);
+                    json!({"passage": pi, "chapter": b.chapters.get(p.ch as usize).map(|c| c.title.as_str()).unwrap_or(""),
+                           "page": p.page, "text": text, "marks": marks})
+                }).collect::<Vec<_>>(),
+            })
+        }).collect::<Vec<_>>(),
     })
 }
 
@@ -2223,6 +2449,123 @@ mod tests {
         fs::write(lib_dir(&dir).join(WORKER_FILE), "4294967000\n").unwrap();
         assert!(!worker_alive(&dir));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_in_memory_is_refreshed_after_new_books_only_if_it_was_loaded() {
+        let dir = std::env::temp_dir().join(format!("fincial-refresh-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(incoming_dir(&dir)).unwrap();
+        let add = |name: &str, body: &str| {
+            let tmp = incoming_dir(&dir).join(format!("t-{}", index::fnv(name)));
+            fs::write(&tmp, body.as_bytes()).unwrap();
+            let m = add_upload(&dir, &tmp, name).unwrap();
+            assert!(claim(&dir, &m.id));
+            process_book(&dir, &m.id).unwrap();
+            release(&dir, &m.id);
+        };
+        add("一.txt", "第一章 風險\n分散持股可以降低風險，不要把全部的錢放在同一家公司，也不要只買同一個產業的股票。\n");
+        // 讀書時算重點詞會載入書庫；拿掉它，當成沒有人用過：不載入
+        CACHE.lock().unwrap().remove(&dir);
+        refresh_if_loaded(&dir);
+        assert!(!CACHE.lock().unwrap().contains_key(&dir));
+        assert_eq!(library(&dir).books.len(), 1);
+        add("二.txt", "第一章 價值\n價值投資看本益比和股價淨值比，買進價格要比估出來的價值低，留下安全邊際。\n");
+        assert!(!is_loaded(&dir), "讀了新書，記憶體裡的是舊的");
+        refresh_if_loaded(&dir);
+        assert!(is_loaded(&dir));
+        assert_eq!(library(&dir).books.len(), 2);
+        CACHE.lock().unwrap().remove(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_finds_books_by_title_and_content_in_either_script() {
+        let dir = std::env::temp_dir().join(format!("fincial-find-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(incoming_dir(&dir)).unwrap();
+        let add = |name: &str, body: &str| {
+            let tmp = incoming_dir(&dir).join(format!("t-{}", index::fnv(name)));
+            fs::write(&tmp, body.as_bytes()).unwrap();
+            let m = add_upload(&dir, &tmp, name).unwrap();
+            assert!(claim(&dir, &m.id));
+            process_book(&dir, &m.id).unwrap();
+            release(&dir, &m.id);
+            m.id
+        };
+        let mut simp = String::from("第一章 量化投资\n");
+        for i in 0..40 {
+            simp.push_str(&format!("第{i}节。量化投资是用数学模型挑选股票的方法，很多基金用量化投资赚钱。\n\n"));
+        }
+        simp.push_str("第二章 风险\n分散持股可以降低风险。\n");
+        let mut trad = String::from("第一章 價值\n");
+        for i in 0..40 {
+            let also = if i == 0 { "偶爾也用量化投資的方法檢查。" } else { "" };
+            trad.push_str(&format!("第{i}節。價值投資看本益比，{also}安全邊際很重要。\n\n"));
+        }
+        let a = add("量化投资入门.txt", &simp);
+        let b = add("價值投資筆記.txt", &trad);
+        // 還沒讀的書也找得到書名
+        let tmp = incoming_dir(&dir).join("t-q");
+        fs::write(&tmp, "第一章 動能\n動能投資。\n".as_bytes()).unwrap();
+        let c = add_upload(&dir, &tmp, "動能投資入門.txt").unwrap().id;
+
+        // 書名：繁體找簡體書名；空白分開的詞都要有
+        let v = search_value(&dir, "量化投資");
+        assert_eq!(v["titles"]["n"], 1);
+        assert_eq!(v["titles"]["books"][0]["id"], a.as_str());
+        let v2 = search_value(&dir, "投資 筆記");
+        assert_eq!(v2["titles"]["books"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(), vec![b.as_str()]);
+        let v3 = search_value(&dir, "投资");
+        let ids: Vec<&str> = v3["titles"]["books"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), 3, "排隊中的書也算：{ids:?}");
+        assert!(ids.contains(&c.as_str()));
+        assert_eq!(v3["titles"]["books"].as_array().unwrap().iter().find(|x| x["id"] == c.as_str()).unwrap()["status"], "排隊中");
+
+        // 內容：兩本都提到量化投資，簡體書提到的段落多，排前面；摘錄標出找到的字
+        let content = &v["content"];
+        assert_eq!(content["partial"], false);
+        assert_eq!(content["n_books"], 2, "{content}");
+        assert_eq!(content["books"][0]["book"], a.as_str());
+        assert!(content["books"][0]["n"].as_u64().unwrap() > content["books"][1]["n"].as_u64().unwrap());
+        let p = &content["books"][0]["passages"][0];
+        let text: Vec<char> = p["text"].as_str().unwrap().chars().collect();
+        let (s0, e0) = (p["marks"][0][0].as_u64().unwrap() as usize, p["marks"][0][1].as_u64().unwrap() as usize);
+        assert_eq!(text[s0..e0].iter().collect::<String>(), "量化投资", "繁體找、簡體書標得出來");
+        // 沒有一段同時有全部的詞：改列有部分詞的書
+        let v4 = search_value(&dir, "數學模型 安全邊際");
+        assert_eq!(v4["content"]["partial"], true);
+        assert_eq!(v4["content"]["n_books"], 2);
+        // AI 核心的段落照舊在
+        assert!(!v["hits"].as_array().unwrap().is_empty());
+        assert_eq!(v["content"]["books"][0]["ext"], "txt");
+        // 只找書名：不用載入書庫
+        let t = title_value(&dir, "量化投資");
+        assert_eq!(t["titles"]["n"], 1);
+        assert_eq!(t["loaded"], true, "上面搜尋過，書庫已經在記憶體裡");
+        assert_eq!(t["read"], 2);
+        // 原檔：只認目錄裡的代號
+        let o = original_file(&dir, &a).unwrap();
+        assert_eq!((o.name.as_str(), o.ext.as_str()), ("量化投资入门.txt", "txt"));
+        assert!(fs::read_to_string(&o.path).unwrap().contains("量化投资") && o.bytes > 0);
+        assert!(original_file(&dir, "../library.json").is_none() && original_file(&dir, "").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snippet_starts_near_the_first_match_and_marks_it() {
+        let text = format!("{}安全邊際{}", "甲".repeat(100), "乙".repeat(100));
+        let (s, marks) = snippet(&text, &needles("安全邊際"), 40);
+        let chars: Vec<char> = s.chars().collect();
+        assert_eq!(chars.len(), 42, "前後各一個 …");
+        assert_eq!(marks.len(), 1);
+        assert_eq!(chars[marks[0].0..marks[0].1].iter().collect::<String>(), "安全邊際");
+        let (short, m2) = snippet("價值投資和 Margin of Safety", &needles("margin safety of"), 100);
+        assert_eq!(short, "價值投資和 Margin of Safety");
+        let c: Vec<char> = short.chars().collect();
+        let got: Vec<String> = m2.iter().map(|&(a, b)| c[a..b].iter().collect()).collect();
+        assert_eq!(got, vec!["Margin", "Safety"], "of 這類字不標");
+        assert_eq!(snippet("沒有", &needles("安全"), 10), ("沒有".to_string(), vec![]));
     }
 
     #[test]

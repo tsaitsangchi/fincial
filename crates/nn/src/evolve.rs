@@ -302,11 +302,17 @@ fn pick_op(rng: &mut Rng, stats: &dyn Fn(Op) -> OpStats, skip: &[Op]) -> Op {
 
 /// 一個突變：改 1 個基因（七成）或 2 個（三成），回傳新的配方和改了哪些
 pub fn mutate(base: &Genome, rng: &mut Rng, stats: &dyn Fn(Op) -> OpStats) -> (Genome, Vec<Op>) {
+    mutate_without(base, rng, stats, &[])
+}
+
+/// 和 [`mutate`] 相同，但 `never` 裡的改法不用（例如某個工作用不到「錯題權重」）。`never` 是空的時和 [`mutate`] 完全一樣
+pub fn mutate_without(base: &Genome, rng: &mut Rng, stats: &dyn Fn(Op) -> OpStats, never: &[Op]) -> (Genome, Vec<Op>) {
     let n = if rng.uniform() < 0.7 { 1 } else { 2 };
     let mut g = base.clone();
-    let mut ops = Vec::new();
+    let mut ops: Vec<Op> = Vec::new();
     for _ in 0..n {
-        let op = pick_op(rng, stats, &ops);
+        let skip: Vec<Op> = ops.iter().chain(never).copied().collect();
+        let op = pick_op(rng, stats, &skip);
         apply(&mut g, op, rng);
         ops.push(op);
     }
@@ -421,6 +427,11 @@ pub struct Candidate {
 /// 這一輪要試的配方（第 9、10 節）：第一個是 `base`（現任的配方，沒有改）；`elite`（名人堂）有配方時，
 /// 最多 2 個是 `base` 和名人堂的交配；其餘是突變。總共 `n + 1` 個，都不一樣
 pub fn population(base: &Genome, n: usize, seed: u64, stats: &dyn Fn(Op) -> OpStats, elite: &[Genome]) -> Vec<Candidate> {
+    population_without(base, n, seed, stats, elite, &[])
+}
+
+/// 和 [`population`] 相同，但突變不用 `never` 裡的改法。`never` 是空的時和 [`population`] 完全一樣
+pub fn population_without(base: &Genome, n: usize, seed: u64, stats: &dyn Fn(Op) -> OpStats, elite: &[Genome], never: &[Op]) -> Vec<Candidate> {
     let mut rng = Rng::new(seed);
     let mut out = vec![Candidate { genome: base.clone(), ops: Vec::new(), cross: false }];
     let mut mates: Vec<&Genome> = elite.iter().filter(|e| *e != base).collect();
@@ -437,7 +448,7 @@ pub fn population(base: &Genome, n: usize, seed: u64, stats: &dyn Fn(Op) -> OpSt
     let mut tries = 0;
     while out.len() < n + 1 && tries < 50 * (n + 1) {
         tries += 1;
-        let (g, ops) = mutate(base, &mut rng, stats);
+        let (g, ops) = mutate_without(base, &mut rng, stats, never);
         if out.iter().all(|c| c.genome != g) {
             out.push(Candidate { genome: g, ops, cross: false });
         }
@@ -474,6 +485,17 @@ mod tests {
 
     fn base() -> Genome {
         Genome::new(10, 12, Act::Tanh, 0.01, 300, 1e-4, 2.0, 20_261_209)
+    }
+
+    #[test]
+    fn population_without_leaves_out_an_op() {
+        let none = |_: Op| OpStats::default();
+        for seed in 0..30 {
+            assert_eq!(population(&base(), 5, seed, &none, &[]), population_without(&base(), 5, seed, &none, &[], &[]), "沒有拿掉的時候完全一樣");
+            let p = population_without(&base(), 5, seed, &none, &[], &[Op::Hard]);
+            assert_eq!(p.len(), 6);
+            assert!(p.iter().all(|c| !c.ops.contains(&Op::Hard) && c.genome.hard == base().hard), "不改錯題權重：{p:?}");
+        }
     }
 
     #[test]

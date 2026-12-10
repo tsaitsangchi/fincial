@@ -16,7 +16,7 @@ async function readJson(res) {
 // 桌面版（Tauri）直接呼叫 Rust；網頁版（fincial serve）改用 HTTP，同一套畫面。
 // 網頁版不用參數的資料用 GET：瀏覽器會記住，資料沒變時伺服器只回「沒變」，不重新下載。
 // 會改資料的功能（書庫、回饋）帶寫入標頭：別的網站帶不了自訂標頭，伺服器不收沒有標頭的
-const WRITE_CMDS = new Set(["library_delete", "library_requeue", "brain_feedback"]);
+const WRITE_CMDS = new Set(["library_delete", "library_requeue", "brain_feedback", "library_fetch"]);
 const postHeaders = (cmd) => ({ "Content-Type": "application/json", ...(WRITE_CMDS.has(cmd) ? { "X-Fincial-Write": "1" } : {}) });
 const invoke = window.__TAURI__
   ? (cmd, args) => window.__TAURI__.core.invoke(cmd, args)
@@ -2845,6 +2845,7 @@ function libRow(m, barText) {
   if (LIB_DONE.includes(m.status)) {
     actions.append(el("button", { type: "button", className: "linkish small", textContent: "重讀", onclick: () => libAction("library_requeue", m) }));
   }
+  actions.append(...libFileLinks(m.id, m.ext, detail).filter(Boolean));
   if (m.status !== "讀取中") {
     actions.append(el("button", { type: "button", className: "linkish small", textContent: "拿掉", onclick: () => libAction("library_delete", m) }));
   }
@@ -3007,22 +3008,319 @@ function renderLibRules(rules, doc) {
     }));
 }
 
+// 搜尋電子書：書名符合的書（每一本，排隊中的也算）、內容提到的書（同時有每個詞的段落）、AI 核心排出最相關的段落。
+// 先只找書名（只讀目錄，馬上回來），再找內容（書庫要在記憶體裡；伺服器剛重開時要先載入，一兩分鐘）
+const libFind = { v: null, titles: 8, books: 8, seq: 0, busy: null, mode: "web", web: null, webRows: new Map(), webShow: {} };
+
+// 在哪裡找：網路上的免費電子書（預設）或我的書庫。記在這個瀏覽器（記不住也沒關係）
+const LIB_FIND_MODES = {
+  web: {
+    note: "只找可以合法免費下載的書：Project Gutenberg（公共領域）、Open Library／Internet Archive（公共領域的掃描書）、維基文庫（中文古籍）。受版權保護的新書找不到，也不會去找盜版網站。你打的字會送到這幾個網站；按「加入書庫」會下載到這台電腦讓大腦讀。",
+    placeholder: "例如：Benjamin Graham、stock operator、論語",
+  },
+  lib: {
+    note: "找書庫裡的書名或書裡的詞。簡體、繁體都找得到；空白分開的幾個詞要同時出現，例如「巴菲特 護城河」。還在排隊、沒讀完的書只找得到書名。",
+    placeholder: "例如：巴菲特、量化投資、本益比、margin of safety",
+  },
+};
+
+function setFindMode(mode, keep) {
+  libFind.mode = LIB_FIND_MODES[mode] ? mode : "web";
+  $("lib-mode-web").setAttribute("aria-pressed", String(libFind.mode === "web"));
+  $("lib-mode-lib").setAttribute("aria-pressed", String(libFind.mode === "lib"));
+  $("lib-find-note").textContent = LIB_FIND_MODES[libFind.mode].note;
+  $("lib-q").placeholder = LIB_FIND_MODES[libFind.mode].placeholder;
+  try {
+    localStorage.setItem("fincial.libFindMode", libFind.mode);
+  } catch {
+    // 記不住就算了
+  }
+  if (!keep && $("lib-q").value.trim()) libSearch();
+}
+
 async function libSearch() {
   const q = $("lib-q").value.trim();
-  const box = $("lib-hits");
-  if (!q) return;
-  box.replaceChildren(el("p", { className: "muted small", textContent: "找…" }));
-  try {
-    const v = await invoke("library_search", { q });
-    box.replaceChildren(...(v.hits?.length
-      ? v.hits.map((h) => el("div", { className: "lib-hit" },
-        el("p", {}, el("strong", { textContent: `《${h.title}》` }), [h.chapter, h.page ? `第 ${h.page} 頁` : ""].filter(Boolean).join("，")),
-        el("p", { textContent: h.text }),
-        el("p", { className: "muted small", textContent: `問題的詞有 ${Math.round(h.coverage * 100)}% 在這段` })))
-      : [el("p", { className: "muted", textContent: "書庫裡找不到。" })]));
-  } catch (e) {
-    box.replaceChildren(el("p", { className: "small lib-bad", textContent: `${e?.message ?? e}` }));
+  const seq = ++libFind.seq;
+  if (!q) {
+    libFindBusy(false);
+    libFind.v = null;
+    libFind.web = null;
+    $("lib-hits").replaceChildren();
+    return;
   }
+  if (libFind.mode === "web") return webSearch(q, seq);
+  libFind.web = null;
+  Object.assign(libFind, { v: null, titles: 8, books: 8 });
+  libFindBusy(true, "正在找書名…");
+  renderLibFind();
+  try {
+    const t = await invoke("library_search", { q, only: "titles" });
+    if (seq !== libFind.seq) return; // 已經改找別的
+    libFind.v = { q, titles: t.titles, content: null, hits: null };
+    libFindBusy(true, t.loaded === false
+      ? `正在把 ${t.read ?? ""} 本書載入記憶體再找內容（伺服器剛重開時要一兩分鐘，之後每次不到 1 秒）。書名的結果先列在下面。`
+      : "正在找書裡的內容…");
+    renderLibFind();
+    const v = await invoke("library_search", { q });
+    if (seq !== libFind.seq) return;
+    libFind.v = v;
+    libFindBusy(false);
+    renderLibFind();
+  } catch (e) {
+    if (seq !== libFind.seq) return;
+    libFindBusy(false);
+    $("lib-hits").replaceChildren(el("p", { className: "small lib-bad", textContent: `搜尋失敗：${e?.message ?? e}` }));
+  }
+}
+
+// 網路上的免費電子書：三個網站同時找，哪個先回來先列哪個
+const WEB_SOURCES = [
+  ["gutenberg", "Project Gutenberg", "公共領域的書，大多是英文，也有中文古籍。這個網站比較慢（10–20 秒）。"],
+  ["openlibrary", "Open Library／Internet Archive", "公共領域的掃描書可以下載；其他的要用他們的帳號借閱，只能線上看。"],
+  ["wikisource", "維基文庫", "中文古籍和文獻（公共領域或自由授權），下載時轉成 EPUB。"],
+];
+
+async function webSearch(q, seq) {
+  libFind.v = null;
+  if (window.__TAURI__) {
+    libFindBusy(false);
+    $("lib-hits").replaceChildren(el("p", { className: "muted small", textContent: "桌面版還不能找網路上的書，請用網頁版；「我的書庫」可以用。" }));
+    return;
+  }
+  libFind.web = { q, src: Object.fromEntries(WEB_SOURCES.map(([k]) => [k, { state: "busy" }])) };
+  libFind.webRows = new Map();
+  libFind.webShow = {};
+  libFindBusy(true, "正在找 3 個網站（Project Gutenberg 比較慢，大約 15 秒）…");
+  renderWebFind();
+  await Promise.all(WEB_SOURCES.map(async ([k]) => {
+    let r;
+    try {
+      const v = await invoke("web_books", { q, source: k });
+      r = v.error ? { state: "bad", error: v.error } : { state: "ok", books: v.books ?? [], seconds: v.seconds };
+    } catch (e) {
+      r = { state: "bad", error: `${e?.message ?? e}` };
+    }
+    if (seq !== libFind.seq) return;
+    libFind.web.src[k] = r;
+    const left = WEB_SOURCES.filter(([x]) => libFind.web.src[x].state === "busy").map(([, name]) => name);
+    libFindBusy(left.length > 0, `還在找：${left.join("、")}`);
+    renderWebFind();
+  }));
+}
+
+function renderWebFind() {
+  const w = libFind.web;
+  if (!w) return;
+  const kids = [libFind.busy?.node ?? null];
+  for (const [k, name, about] of WEB_SOURCES) {
+    const r = w.src[k];
+    const free = r.books?.filter((b) => b.files?.length).length ?? 0;
+    kids.push(el("h3", { textContent: r.state === "busy" ? `${name}：搜尋中…`
+      : r.state === "bad" ? `${name}：沒有找成`
+        : r.books.length ? `${name}：找到 ${r.books.length} 本，可以下載 ${free} 本` : `${name}：沒有找到` }));
+    if (r.state === "bad") kids.push(el("p", { className: "small lib-bad", textContent: r.error }));
+    if (r.state === "ok" && r.books.length) {
+      const n = libFind.webShow[k] ?? 5;
+      kids.push(...r.books.slice(0, n).map(webBookRow));
+      if (r.books.length > n) {
+        kids.push(el("button", { type: "button", className: "linkish small", textContent: `再列出 ${Math.min(r.books.length - n, 10)} 本（還有 ${r.books.length - n} 本）`,
+          onclick: () => { libFind.webShow[k] = n + 10; renderWebFind(); } }));
+      }
+    } else {
+      kids.push(el("p", { className: "muted small", textContent: about }));
+    }
+  }
+  $("lib-hits").replaceChildren(...kids);
+}
+
+const mbText = (bytes) => `${(bytes / 1048576).toFixed(1)} MB`;
+
+// 網路上的一本：網址、可以直接下載的檔、加入書庫（下載到這台電腦，排隊讓大腦讀）。同一次搜尋裡沿用同一列（加入書庫的進度不會不見）
+function webBookRow(b) {
+  const key = `${b.source}|${b.url}`;
+  const old = libFind.webRows.get(key);
+  if (old) return old;
+  const meta = [b.authors?.join("、"), b.year, b.lang].filter(Boolean).join(" · ");
+  const note = el("p", { className: "muted small" });
+  const best = b.files?.[0];
+  const add = best ? el("button", { type: "button", className: "linkish small", textContent: "加入書庫（讓大腦讀）", onclick: async (e) => {
+    const btn = e.target;
+    btn.disabled = true;
+    btn.textContent = "下載中…";
+    note.textContent = `從 ${new URL(best.url).host} 下載 ${best.kind}${best.bytes ? `（${mbText(best.bytes)}）` : ""}，下載完會排隊等著讀。`;
+    try {
+      const m = await invoke("library_fetch", { url: best.url, title: b.title, author: b.authors?.[0] ?? "" });
+      btn.textContent = "已加入書庫";
+      note.textContent = `已加入書庫：${m.name}（${mbText(m.bytes)}），排隊等著讀；讀完以後，大腦回答問題時就會用到。`;
+      loadLibrary().catch(() => {});
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = "加入書庫（讓大腦讀）";
+      note.textContent = `沒有加入：${err?.message ?? err}`;
+    }
+  } }) : null;
+  const node = el("div", { className: "lib-book" },
+    el("div", { className: "row-between" }, el("strong", { textContent: b.title }),
+      el("span", { className: `lib-st ${best ? "ok" : "wait"}`, textContent: best ? "可以下載" : "只能線上看" })),
+    meta ? el("p", { className: "muted small", textContent: meta }) : null,
+    el("p", { className: "small", textContent: b.access }),
+    el("p", { className: "small lib-weburl" }, "網址：", el("a", { href: b.url, target: "_blank", rel: "noopener noreferrer", textContent: b.url })),
+    el("div", { className: "lib-actions" },
+      ...(b.files ?? []).map((f) => el("a", { href: f.url, target: "_blank", rel: "noopener noreferrer", className: "small",
+        textContent: `下載 ${f.kind}${f.bytes ? `（${mbText(f.bytes)}）` : ""}` })),
+      add),
+    note);
+  libFind.webRows.set(key, node);
+  return node;
+}
+
+// 搜尋中：按鈕改成「搜尋中…」，結果上面一行轉圈、已經找了幾秒、在做什麼
+function libFindBusy(on, note) {
+  const btn = $("lib-search");
+  btn.textContent = on ? "搜尋中…" : "找";
+  btn.classList.toggle("busy", on);
+  if (!on) {
+    clearInterval(libFind.busy?.tick);
+    libFind.busy = null;
+    return;
+  }
+  if (!libFind.busy) {
+    const time = el("strong", { textContent: "搜尋中…" });
+    const what = el("span", { className: "small" });
+    const t0 = Date.now();
+    const tick = setInterval(() => { time.textContent = `搜尋中… ${Math.round((Date.now() - t0) / 1000)} 秒`; }, 1000);
+    libFind.busy = { tick, what, node: el("div", { className: "lib-busy", role: "status" }, el("span", { className: "spin", ariaHidden: "true" }), time, what) };
+  }
+  libFind.busy.what.textContent = note ?? "";
+}
+
+// 把摘錄裡找到的字標出來：marks＝[第幾個字起, 到第幾個字前]（照 Unicode 字元算）
+function marked(text, marks) {
+  const chars = Array.from(text ?? "");
+  const out = [];
+  let at = 0;
+  for (const [a, b] of marks ?? []) {
+    if (a > at) out.push(chars.slice(at, a).join(""));
+    out.push(el("mark", { textContent: chars.slice(a, b).join("") }));
+    at = b;
+  }
+  if (at < chars.length) out.push(chars.slice(at).join(""));
+  return out;
+}
+
+const libWhere = (p) => [p.chapter, p.page ? `第 ${p.page} 頁` : ""].filter(Boolean).join("，");
+
+function libMore(left, step, onclick) {
+  return left > 0 ? el("button", { type: "button", className: "linkish small", textContent: `再列出 ${Math.min(left, step)} 本（還有 ${left} 本）`, onclick }) : null;
+}
+
+function renderLibFind() {
+  if (libFind.mode === "web" && libFind.web) return renderWebFind();
+  const v = libFind.v;
+  const busy = libFind.busy?.node ?? null;
+  if (!v) {
+    $("lib-hits").replaceChildren(...(busy ? [busy] : []));
+    return;
+  }
+  const byId = new Map((lib.data?.books ?? []).map((m) => [m.id, m]));
+  const t = v.titles ?? { n: 0, books: [] };
+  const pending = !v.content;
+  const c = v.content ?? { n_books: 0, n_passages: 0, books: [] };
+  const titleRows = t.books.slice(0, libFind.titles).map((m) => libFindTitle(byId.get(m.id) ?? m));
+  const bookRows = c.books.slice(0, libFind.books).map((b) => libFindBook(b, !c.partial));
+  const head = pending ? "內容提到的書：搜尋中…" : c.n_books
+    ? (c.partial ? `沒有一段同時有全部的詞；有部分詞的書：${c.n_books} 本` : `內容提到的書：${c.n_books} 本、共 ${c.n_passages} 段`)
+    : "內容提到的書：沒有";
+  $("lib-hits").replaceChildren(
+    busy,
+    el("h3", { textContent: t.n ? `書名符合：${t.n} 本` : "書名符合：沒有" }),
+    ...titleRows,
+    libMore(t.books.length - titleRows.length, 20, () => { libFind.titles += 20; renderLibFind(); }),
+    t.n > t.books.length ? el("p", { className: "muted small", textContent: `書名符合的太多，只列前 ${t.books.length} 本；多打幾個字可以找得更準。` }) : null,
+    el("h3", { textContent: head }),
+    c.n_books ? el("p", { className: "muted small", textContent: c.partial ? "照有部分詞的段落數排，多的在前。" : "照提到的段落數排，多的在前；每本列最相關的幾段。" }) : null,
+    ...bookRows,
+    libMore(c.books.length - bookRows.length, 20, () => { libFind.books += 20; renderLibFind(); }),
+    c.n_books > c.books.length ? el("p", { className: "muted small", textContent: `只列前 ${c.books.length} 本。` }) : null,
+    ...(v.hits?.length ? [el("h3", { textContent: "最相關的段落（AI 核心排的）" }),
+      ...v.hits.slice(0, 5).map((h) => el("div", { className: "lib-hit" },
+        el("p", {}, el("strong", { textContent: `《${h.title}》` }), libWhere(h)),
+        el("p", {}, ...marked(h.text, h.marks))))] : []));
+}
+
+// 書名符合的一本：狀態、讀到哪裡；讀完的可以看內容
+function libFindTitle(m) {
+  const facts = m.status === "已讀"
+    ? [m.lang, m.pages ? `${m.pages} 頁` : "", `${m.chapters} 章、${m.passages} 段`, m.read_at ? `${m.read_at} 讀完` : ""]
+    : m.status === "排隊中"
+      ? [m.queue != null ? `排隊中，前面還有 ${m.queue} 本` : "排隊中", m.needs_ocr ? "掃描檔，等其他書讀完再 OCR" : "", `${(m.bytes / 1048576).toFixed(1)} MB`]
+      : m.status === "讀取中" ? [`讀到 ${libProgress(m)}%`, m.step] : [m.error || m.status];
+  const detail = el("div", { className: "lib-detail", hidden: true });
+  return el("div", { className: "lib-book" },
+    el("div", { className: "row-between" }, el("strong", { textContent: libTitle(m) }),
+      el("span", { className: `lib-st ${LIB_ST[m.status] ?? "wait"}`, textContent: m.status })),
+    m.name && m.name !== libTitle(m) ? el("p", { className: "muted small", textContent: m.name }) : null,
+    el("p", { className: "muted small", textContent: facts.filter(Boolean).join("　") }),
+    el("div", { className: "lib-actions" },
+      m.status === "已讀" ? el("button", { type: "button", className: "linkish small", textContent: "看內容", onclick: (e) => toggleBook(m.id, detail, e.target) }) : null,
+      ...libFileLinks(m.id, m.ext, detail)),
+    detail);
+}
+
+// 原檔：PDF、圖片可以直接打開；每一本都可以下載；網頁版另外給網址（可以複製到同一個網路的其他裝置，一樣要密碼）
+const LIB_INLINE = ["pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp"];
+function libFileLinks(id, ext, box) {
+  const url = `api/library_file?id=${encodeURIComponent(id)}`;
+  if (window.__TAURI__) {
+    return [el("button", { type: "button", className: "linkish small", textContent: "下載原檔", onclick: async (e) => {
+      const btn = e.target;
+      btn.disabled = true;
+      btn.textContent = "存檔中…";
+      try {
+        const to = await invoke("library_download", { id });
+        btn.textContent = "已存到下載資料夾";
+        box.before(el("p", { className: "muted small", textContent: `已存到 ${to}` }));
+      } catch (err) {
+        btn.textContent = "下載原檔";
+        showError(err);
+      } finally {
+        btn.disabled = false;
+      }
+    } })];
+  }
+  const full = new URL(`${url}&dl=1`, location.href).href;
+  let shown = null;
+  return [
+    LIB_INLINE.includes((ext ?? "").toLowerCase()) ? el("a", { href: url, target: "_blank", rel: "noopener", className: "small", textContent: "打開原檔" }) : null,
+    el("a", { href: `${url}&dl=1`, download: "", className: "small", textContent: "下載原檔" }),
+    el("button", { type: "button", className: "linkish small", textContent: "網址", onclick: () => {
+      if (shown) {
+        shown.remove();
+        shown = null;
+        return;
+      }
+      shown = el("input", { className: "lib-url", type: "text", readOnly: true, value: full, ariaLabel: "原檔的網址", onfocus: (e) => e.target.select() });
+      box.before(shown);
+      shown.focus();
+    } }),
+  ];
+}
+
+// 內容提到的一本：幾段提到、最相關的幾段（找到的字標出來）
+function libFindBook(b, all) {
+  const detail = el("div", { className: "lib-detail", hidden: true });
+  const share = b.of ? (b.n / b.of) * 100 : 0;
+  return el("div", { className: "lib-book" },
+    el("div", { className: "row-between" }, el("strong", { textContent: `《${b.title}》` }),
+      el("span", { className: "muted small", textContent: `${b.n} 段` })),
+    el("p", { className: "muted small", textContent: `全書 ${b.of} 段，${share < 0.1 ? "不到 0.1" : share.toFixed(1)}% 的段落${all ? "提到" : "有部分詞"}` }),
+    ...b.passages.map((p) => el("div", { className: "lib-find-p" },
+      libWhere(p) ? el("p", { className: "muted small", textContent: libWhere(p) }) : null,
+      el("p", {}, ...marked(p.text, p.marks)))),
+    el("div", { className: "lib-actions" },
+      el("button", { type: "button", className: "linkish small", textContent: "看內容", onclick: (e) => toggleBook(b.book, detail, e.target) }),
+      ...libFileLinks(b.book, b.ext, detail)),
+    detail);
 }
 
 // 上傳：網頁版用 XMLHttpRequest（看得到上傳進度），桌面版直接送檔案的位元組
@@ -3149,9 +3447,24 @@ function setupLibrary() {
     if (files.length) uploadFiles(files);
   });
   $("lib-search").addEventListener("click", libSearch);
+  $("lib-mode-web").addEventListener("click", () => setFindMode("web"));
+  $("lib-mode-lib").addEventListener("click", () => setFindMode("lib"));
+  let saved = "web";
+  try {
+    saved = localStorage.getItem("fincial.libFindMode") || "web";
+  } catch {
+    // 記不住就用預設
+  }
+  setFindMode(saved, true);
   $("lib-done-q").addEventListener("input", () => {
     lib.doneShow = 50;
     renderLibDone(lib.data?.books ?? []);
+  });
+  $("lib-q").addEventListener("input", () => {
+    if (!$("lib-q").value.trim()) {
+      libFind.v = null;
+      $("lib-hits").replaceChildren();
+    }
   });
   $("lib-q").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
