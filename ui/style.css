@@ -395,3 +395,7 @@ button.busy { opacity: 0.8; }
 .lib-rule p { margin: 3px 0; font-size: 14px; }
 .chat-fb { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; align-items: center; }
 .table-wrap { overflow-x: auto; }
+
+/* 大腦寫的程式：自己橫向捲動，不撐開整頁 */
+.code-block { margin: 6px 0; padding: 8px 10px; max-width: 100%; overflow-x: auto; white-space: pre; font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.45; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+.chat-code details { margin: 4px 0; }

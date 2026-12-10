@@ -23,8 +23,8 @@ pub const MUTANTS: usize = 5;
 pub const ELITE: usize = 6;
 /// 起點配方的種子
 pub const START_SEED: u64 = 20_261_210;
-/// 這個工作不用的改法：錯題權重（固定 1）
-pub const NEVER: [Op; 1] = [Op::Hard];
+/// 這個工作不用的改法：錯題權重（固定 1）、候選段落數（書庫第 12 節加的；這個工作沒有候選清單）
+pub const NEVER: [Op; 2] = [Op::Hard, Op::Pool];
 
 /// 起點配方：隱藏層 12（tanh）、學習率 0.01、300 輪、權重衰減 0.0001、15 個特徵全用
 pub fn start_genome() -> Genome {

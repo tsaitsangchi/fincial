@@ -152,6 +152,9 @@ enum Command {
     /// 書庫：放書進來（add）、讀書和自我改進的閉環（learn）、列出（list）、在書裡找（search）
     #[command(subcommand)]
     Library(LibraryCommand),
+    /// 寫 Rust 程式（本機模型＋沙盒裡編譯）：確認考題（check）、照事先登記考試（bench）、寫一次（write）
+    #[command(subcommand)]
+    Coder(CoderCommand),
     /// 網頁版（iPhone／任何瀏覽器）：唯讀的今日風險、持股建議、紙上交易評估
     Serve {
         /// 監聽位址；給區域網路上的手機用時設為 0.0.0.0:8787（需要密碼）
@@ -190,6 +193,23 @@ enum BrainCommand {
 }
 
 #[derive(Subcommand)]
+enum CoderCommand {
+    /// 確認 48 題的測試本身是對的：參考答案要通過、只有骨架的要不通過（不用模型）
+    Check,
+    /// 照 docs/preregistration/rust_writer.md 考一次（本機模型，要幾個小時）
+    Bench {
+        /// 這次考試的原因，記在紀錄裡；同一個原因中斷過會接著跑
+        #[arg(long)]
+        why: String,
+    },
+    /// 用上線的配方寫一次（還沒考過用基準配方），例如：fincial coder write 寫一個函式把字串反轉
+    Write {
+        #[arg(required = true)]
+        ask: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum LibraryCommand {
     /// 把檔案放進書庫排隊（複製一份，原檔不動），例如：fincial library add 書.pdf
     Add {
@@ -197,7 +217,11 @@ enum LibraryCommand {
         files: Vec<PathBuf>,
     },
     /// 讀完排隊的書，跑一輪閉環：自我測驗、AI 核心（小神經網路）、規則檢驗、換個說法、重問以前問不到的（每日更新會執行）
-    Learn,
+    Learn {
+        /// 這一圈的原因，記在每一輪的紀錄裡（每晚的工作不用給，預設「每晚」）
+        #[arg(long, default_value = "每晚")]
+        why: String,
+    },
     /// 列出書庫
     List,
     /// 在書庫的書裡找，例如：fincial library search 安全邊際
@@ -348,6 +372,7 @@ async fn main() -> Result<()> {
         }
         Command::Brain(cmd) => brain(&store, &cli.db, cmd)?,
         Command::Library(cmd) => library(&store, &cli.db, cmd)?,
+        Command::Coder(cmd) => coder(&cli.db, cmd)?,
         Command::Watch(cmd) => match cmd {
             WatchCommand::Add { stock_ids } => {
                 for id in &stock_ids {
@@ -637,6 +662,51 @@ fn brain(store: &SqliteStorage, db: &std::path::Path, cmd: BrainCommand) -> Resu
 }
 
 /// `fincial library …`：書庫（docs/LIBRARY.md）
+fn coder(db: &std::path::Path, cmd: CoderCommand) -> Result<()> {
+    use fincial_app::coder;
+    let dir = daily::data_dir(db);
+    match cmd {
+        CoderCommand::Check => {
+            let tools = coder::Tools::find()?;
+            let t = std::time::Instant::now();
+            let bad = coder::check_tasks(&tools)?;
+            if !bad.is_empty() {
+                for b in &bad {
+                    println!("{b}");
+                }
+                anyhow::bail!("考題有 {} 個問題", bad.len());
+            }
+            println!("{} 題都對：參考答案都通過、只有骨架（todo!()）的都不通過（{:.0} 秒）", coder::tasks::TASKS.len(), t.elapsed().as_secs_f64());
+        }
+        CoderCommand::Bench { why } => {
+            let t = std::time::Instant::now();
+            let b = coder::run_bench(&dir, &why, |l| println!("{l}"))?;
+            println!("考完（{:.0} 分鐘），紀錄在 {}", t.elapsed().as_secs_f64() / 60.0, coder::bench_path(&dir).display());
+            if let Some((r, rate)) = b.adopted() {
+                println!("大腦上線用的：{}；B 半通過 {:.0}%", r.describe(), rate * 100.0);
+            }
+        }
+        CoderCommand::Write { ask } => {
+            let ask = ask.join(" ");
+            let r = coder::load_bench(&dir).and_then(|b| b.adopted()).map_or(coder::RECIPES[0], |(r, _)| r);
+            let tools = coder::Tools::find()?;
+            let mut ollama = coder::Ollama::ensure(coder::NEED_MB)?;
+            let docs = coder::Docs::load(&dir);
+            let w = coder::write(&tools, &docs, coder::MODEL, &r, &ask, None, std::time::Duration::from_secs(coder::TASK_SECS))?;
+            ollama.stop();
+            println!("{}；{:.0} 秒、改了 {} 次；{}", r.describe(), w.secs, w.fixes, if w.compiles { "編譯通過（只編譯，沒有執行）" } else { "編譯沒有通過" });
+            println!("```rust\n{}\n```", w.code);
+            if !w.compiles {
+                println!("錯誤：\n{}", w.errors);
+            }
+            for d in &w.refs {
+                println!("參考：《{}》〈{}〉", d.title, d.chapter);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn library(store: &SqliteStorage, db: &std::path::Path, cmd: LibraryCommand) -> Result<()> {
     use fincial_app::library as lib;
     let dir = daily::data_dir(db);
@@ -656,9 +726,9 @@ fn library(store: &SqliteStorage, db: &std::path::Path, cmd: LibraryCommand) -> 
                 }
             }
         }
-        LibraryCommand::Learn => {
+        LibraryCommand::Learn { why } => {
             let t = std::time::Instant::now();
-            let lines = lib::learn(&dir, store)?;
+            let lines = lib::learn_as(&dir, store, &why)?;
             println!("書庫閉環完成（{:.0} 秒）：", t.elapsed().as_secs_f64());
             for l in lines {
                 println!("  {l}");

@@ -250,6 +250,64 @@ const WHOLE_HEADINGS: &[&str] = &[
 const EN_HEADINGS: &[&str] =
     &["chapter", "part", "section", "appendix", "introduction", "preface", "prologue", "epilogue", "conclusion", "foreword", "afterword", "lesson"];
 
+/// 章節標題去掉前面的編號，剩下的當問題（第 12 節的標題題）：
+/// 「第三章 安全邊際」→「安全邊際」、「12.2 Reading a File」→「Reading a File」、「Chapter 4: Data Types」→「Data Types」、
+/// 「IV. 結論」→「結論」、「一、緒論」→「緒論」、「## 3.2 Data Types」→「Data Types」。沒有編號的原樣回傳（去掉前後空白）
+pub fn strip_numbering(title: &str) -> String {
+    const EN_NUMBERED: &[&str] = &["chapter", "part", "section", "lesson", "appendix", "unit", "volume", "book", "step"];
+    let punct = |c: char| c.is_whitespace() || "#、.．:：-—–)）(（[]【】·•*".contains(c);
+    // 開頭的數字（12、12.2、3.）：後面要是空白、標點或結尾才算編號（「3D 列印」不是）
+    let digits = |s: &str| -> Option<usize> {
+        let n: usize = s.chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '．') || ('０'..='９').contains(c)).map(char::len_utf8).sum();
+        (n > 0 && s[..n].chars().next().is_some_and(|c| c.is_ascii_digit() || ('０'..='９').contains(&c)) && s[n..].chars().next().is_none_or(punct)).then_some(n)
+    };
+    // 羅馬數字（IV、iv）：`strict` 時後面要接「.」或「)」（「I am」不是編號）
+    let roman = |s: &str, strict: bool| -> Option<usize> {
+        let n: usize = s.chars().take_while(|c| "IVXLCDMivxlcdm".contains(*c)).map(char::len_utf8).sum();
+        let ok_case = s[..n].chars().all(|c| c.is_ascii_uppercase()) || s[..n].chars().all(|c| c.is_ascii_lowercase());
+        let next = s[n..].chars().next();
+        let ok_next = if strict { matches!(next, Some('.' | ')' | '）')) } else { next.is_none_or(punct) };
+        (n > 0 && n <= 6 && ok_case && ok_next).then_some(n)
+    };
+    let mut s: &str = title.trim_start_matches(punct);
+    for _ in 0..4 {
+        let before = s;
+        // 第三章、第 12 節
+        if let Some(rest) = s.strip_prefix('第') {
+            let n: usize = rest.chars().take_while(|c| NUMERAL_CHARS.contains(*c) || *c == ' ').map(char::len_utf8).sum();
+            if !rest[..n].trim().is_empty()
+                && let Some(u) = rest[n..].chars().next().filter(|c| HEADING_UNITS.contains(c))
+            {
+                s = &rest[n + u.len_utf8()..];
+            }
+        }
+        // Chapter 4、Part II、Section 3.1
+        for w in EN_NUMBERED {
+            if s.get(..w.len()).is_some_and(|p| p.eq_ignore_ascii_case(w)) && s[w.len()..].starts_with(char::is_whitespace) {
+                let rest = s[w.len()..].trim_start();
+                if let Some(n) = digits(rest).or_else(|| roman(rest, false)) {
+                    s = &rest[n..];
+                }
+                break;
+            }
+        }
+        // 12.2、3.、IV.、一、
+        if let Some(n) = digits(s).or_else(|| roman(s, true)) {
+            s = &s[n..];
+        } else {
+            let n: usize = s.chars().take_while(|c| "一二三四五六七八九十百".contains(*c)).map(char::len_utf8).sum();
+            if n > 0 && matches!(s[n..].chars().next(), Some('、' | '.' | '．')) {
+                s = &s[n..];
+            }
+        }
+        s = s.trim_start_matches(punct);
+        if s == before {
+            break;
+        }
+    }
+    s.trim().to_string()
+}
+
 /// 這一行像不像標題（章節名稱）。
 pub fn is_heading(line: &str) -> bool {
     let t = line.trim();
@@ -515,6 +573,31 @@ pub fn clip(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbering_is_stripped_from_chapter_titles() {
+        for (t, want) in [
+            ("第三章 安全邊際", "安全邊際"),
+            ("第 12 節 風險", "風險"),
+            ("12.2 Reading a File", "Reading a File"),
+            ("## 3.2 Data Types", "Data Types"),
+            ("Chapter 4: Data Types", "Data Types"),
+            ("CHAPTER IV THE BEGINNING", "THE BEGINNING"),
+            ("Part II Overview", "Overview"),
+            ("IV. 結論", "結論"),
+            ("一、緒論", "緒論"),
+            ("(1) 分散投資", "分散投資"),
+            ("342      投資指南", "投資指南"),
+            ("3D 列印", "3D 列印"),
+            ("I am a title", "I am a title"),
+            ("一個人的投資", "一個人的投資"),
+            ("Rust 1.0", "Rust 1.0"),
+            ("Book Review", "Book Review"),
+            ("1984", ""),
+        ] {
+            assert_eq!(strip_numbering(t), want, "{t}");
+        }
+    }
 
     #[test]
     fn code_attributes_are_not_headings() {

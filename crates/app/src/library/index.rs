@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::Book;
-use super::text::{fold_str, is_dense, sentences, tokens};
+use super::text::{fold_str, is_dense, sentences, strip_numbering, tokens};
 
 /// BM25 的兩個設定
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -380,6 +380,9 @@ pub enum QKind {
     /// 用另一種語言問名詞（「what is P/E」→ 本益比的解釋）
     #[serde(rename = "跨語言題")]
     Cross,
+    /// 章節標題（去掉前面的編號）→ 這一章的第一段（第 12 節）
+    #[serde(rename = "標題題")]
+    Heading,
 }
 
 impl QKind {
@@ -388,6 +391,7 @@ impl QKind {
             QKind::Sentence => "句子題",
             QKind::Term => "名詞題",
             QKind::Cross => "跨語言題",
+            QKind::Heading => "標題題",
         }
     }
 }
@@ -415,6 +419,8 @@ pub fn fnv(s: &str) -> u64 {
 const SEED: &str = "20261209";
 pub const PER_BOOK: usize = 30;
 pub const TERMS_PER_BOOK: usize = 10;
+/// 每本書最多幾題標題題（第 12 節）
+pub const HEADINGS_PER_BOOK: usize = 10;
 
 fn ask_term(term: &str) -> String {
     if term.chars().any(is_dense) { format!("{term}是什麼") } else { format!("what is {term}") }
@@ -478,6 +484,34 @@ pub fn make_quiz(index: &Index, books: &[Arc<Book>]) -> Vec<Question> {
             };
             out.push(Question { q: ask_term(ask), kind: QKind::Cross, book: b.id.clone(), passage: def.passage as u32, half: 0 });
             n_cross += 1;
+        }
+        // 標題題（第 12 節）：章節標題去掉編號當問題，答案是這一章的第一段。至少 2 個找得到的詞、
+        // 同一本書裡只出現一次（頁首、重複的標題不算）、不等於書名、這一章至少一段
+        let names: Vec<String> = b.chapters.iter().map(|c| fold_str(&strip_numbering(&c.title))).collect();
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for n in &names {
+            *counts.entry(n.as_str()).or_default() += 1;
+        }
+        let book_title = fold_str(b.title.trim());
+        let mut heads: Vec<(u64, usize, String)> = Vec::new();
+        for (ci, c) in b.chapters.iter().enumerate() {
+            let next = b.chapters.get(ci + 1).map_or(b.passages.len(), |n| n.first);
+            let name = names[ci].as_str();
+            if c.first >= next || c.first >= b.passages.len() || name.is_empty() || name == book_title || counts[name] != 1 {
+                continue;
+            }
+            let q = strip_numbering(&c.title);
+            let mut toks = tokens(&q);
+            toks.sort();
+            toks.dedup();
+            toks.retain(|t| index.df(t) > 0);
+            if toks.len() >= 2 {
+                heads.push((fnv(&format!("{SEED}^{}^{ci}", b.id)), c.first, q));
+            }
+        }
+        heads.sort_by_key(|h| (h.0, h.1));
+        for (_, first, q) in heads.into_iter().take(HEADINGS_PER_BOOK) {
+            out.push(Question { q, kind: QKind::Heading, book: b.id.clone(), passage: first as u32, half: 0 });
         }
     }
     for q in &mut out {
@@ -637,7 +671,31 @@ fn score_part(r: &dyn Retriever, index: &Index, quiz: &[Question], scratch: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::{Book, Passage};
+    use crate::library::{Book, Chapter, Passage};
+
+    #[test]
+    fn heading_questions_strip_numbers_and_skip_repeats() {
+        let ps = |n: usize, ch: u32, t: &str| (0..n).map(|i| Passage { ch, page: 0, text: format!("{t}第{i}段，談風險和報酬。") }).collect::<Vec<_>>();
+        let titles = ["投資書", "第三章 安全邊際", "12.2 Reading a File", "342 投資書", "Summary", "342 投資書", "第四章 空的", "Chapter 4: Data Types"];
+        let mut passages = Vec::new();
+        let mut chapters = Vec::new();
+        for (i, t) in titles.iter().enumerate() {
+            chapters.push(Chapter { title: t.to_string(), first: passages.len() });
+            // 「第四章 空的」沒有段落：下一章馬上開始
+            if *t != "第四章 空的" {
+                passages.extend(ps(2, i as u32, &format!("安全邊際 reading a file data types {i}")));
+            }
+        }
+        let book = Arc::new(Book { id: "h".into(), title: "投資書".into(), chapters, passages, ..Default::default() });
+        let books = vec![book];
+        let ix = Index::build(&books);
+        let quiz = make_quiz(&ix, &books);
+        let mut heads: Vec<(String, u32)> = quiz.iter().filter(|q| q.kind == QKind::Heading).map(|q| (q.q.clone(), q.passage)).collect();
+        heads.sort();
+        // 書名、重複的頁首（「342 投資書」去掉編號是書名，也出現兩次）、只有一個詞的、沒有段落的都不算
+        assert_eq!(heads, vec![("Data Types".to_string(), 12), ("Reading a File".to_string(), 4), ("安全邊際".to_string(), 2)], "{heads:?}");
+        assert_eq!(make_quiz(&ix, &books), quiz, "固定的雜湊順序：每次一樣");
+    }
 
     fn book(id: &str, texts: &[&str]) -> Arc<Book> {
         Arc::new(Book {

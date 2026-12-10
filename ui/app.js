@@ -16,7 +16,8 @@ async function readJson(res) {
 // 桌面版（Tauri）直接呼叫 Rust；網頁版（fincial serve）改用 HTTP，同一套畫面。
 // 網頁版不用參數的資料用 GET：瀏覽器會記住，資料沒變時伺服器只回「沒變」，不重新下載。
 // 會改資料的功能（書庫、回饋）帶寫入標頭：別的網站帶不了自訂標頭，伺服器不收沒有標頭的
-const WRITE_CMDS = new Set(["library_delete", "library_requeue", "brain_feedback", "library_fetch"]);
+// 寫程式（coder）也帶：會開本機模型、用很多 CPU，不讓別的網站叫得動
+const WRITE_CMDS = new Set(["library_delete", "library_requeue", "brain_feedback", "library_fetch", "coder"]);
 const postHeaders = (cmd) => ({ "Content-Type": "application/json", ...(WRITE_CMDS.has(cmd) ? { "X-Fincial-Write": "1" } : {}) });
 const invoke = window.__TAURI__
   ? (cmd, args) => window.__TAURI__.core.invoke(cmd, args)
@@ -2635,9 +2636,56 @@ function feedbackEl(r, q) {
   return fb;
 }
 
+// 大腦寫的程式：編譯結果、程式碼（可以複製）、編譯錯誤、參考的文件段落、考試的通過率
+function codeEl(a) {
+  const box = el("div", { className: "chat-brain chat-code" });
+  const status = a.compiles ? "編譯通過（只編譯，沒有執行）" : "編譯沒有通過";
+  box.append(el("p", { className: "chat-head", textContent: `${status}：${Math.round(a.secs ?? 0)} 秒${a.fixes ? `，照錯誤自己改了 ${a.fixes} 次` : ""}` }));
+  const copy = el("button", { type: "button", className: "chip", textContent: "複製程式碼" });
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(a.code ?? "");
+      copy.textContent = "複製好了";
+    } catch (_) {
+      copy.textContent = "這個網址不能自動複製，請自己選取";
+    }
+  });
+  box.append(el("pre", { className: "code-block" }, el("code", { textContent: a.code ?? "" })), copy);
+  if (!a.compiles && a.errors) {
+    box.append(el("details", {}, el("summary", { className: "small", textContent: "編譯錯誤" }), el("pre", { className: "code-block small", textContent: a.errors })));
+  }
+  if (a.refs?.length) box.append(el("p", { className: "muted small", textContent: `參考：${a.refs.map((d) => `《${d.title}》〈${d.chapter}〉`).join("、")}` }));
+  box.append(el("p", { className: "muted small chat-foot", textContent: `※ ${a.note ?? ""}（${a.recipe ?? ""}）` }));
+  return box;
+}
+
 const chatEl = (item) => (item.who === "me"
   ? Object.assign(document.createElement("p"), { className: "chat-me", textContent: item.text })
-  : brainReplyEl(item.reply ?? {}, item.q));
+  : item.who === "code"
+    ? codeEl(item.answer ?? {})
+    : brainReplyEl(item.reply ?? {}, item.q));
+
+// 大腦說要寫程式：接著叫本機模型寫（網頁版才有；大約 1–2 分鐘，每秒更新等了多久）
+async function writeCode(q) {
+  const log = $("chat-log");
+  const t0 = Date.now();
+  const wait = el("p", { className: "muted small", textContent: "寫程式中…（電腦裡的本機模型；第一次要先載入模型）" });
+  log.append(wait);
+  const tick = setInterval(() => {
+    wait.textContent = `寫程式中…（電腦裡的本機模型；已經 ${Math.round((Date.now() - t0) / 1000)} 秒，大約要 1–2 分鐘）`;
+  }, 1000);
+  try {
+    const answer = await invoke("coder", { q });
+    const item = { who: "code", answer, q };
+    chat.items.push(item);
+    wait.replaceWith(chatEl(item));
+  } catch (e) {
+    const msg = window.__TAURI__ ? "桌面版不能寫程式（只有網頁版有）" : `寫不出來：${e?.message ?? e}`;
+    wait.replaceWith(Object.assign(document.createElement("p"), { className: "error", textContent: msg }));
+  } finally {
+    clearInterval(tick);
+  }
+}
 
 function chatChips(list) {
   $("chat-chips").replaceChildren(...(list ?? []).map((s) => {
@@ -2669,6 +2717,7 @@ async function askBrain(question) {
     chat.items.push(item);
     wait.replaceWith(chatEl(item));
     chatChips(reply.suggestions);
+    if (reply.kind === "code") await writeCode(text);
     while (chat.items.length > CHAT_MAX) chat.items.shift();
     chatSave();
   } catch (e) {
@@ -2928,7 +2977,7 @@ function renderLibLoop(v) {
   kids.push(el("p", { className: "muted small", textContent:
     "感知：讀出文字、切章節段落、找重點詞、名詞解釋、中外文對照、規則句。決策：自己出題（A 半挑設定、B 半決定採不採用）；AI 核心每一輪從上一代接著學、上一代答錯的題目加重，B 半贏了 BM25、而且一題一題比統計上站得住地比上一代好（t ≥ 2）才換上去；規則先登記再檢驗。行動：採用過關的，大腦用書庫回答；你的回饋和改問的說法變成下一輪的資料。" }));
   kids.push(el("p", { className: "muted small", textContent:
-    "自我進化：每一輪除了現任的配方，還會變出 5 個新配方：突變（改網路大小、層數、學習率、訓練輪數、用哪些特徵…），或和名人堂（最近幾輪的第一名）交配。只加特徵、加寬的，從現任的網路長大再接著學（一開始答案和現任一模一樣），不用從頭追。先用 A 半的一部分（A2）照平均倒數名次挑出最好的一個，再去 B 半過關卡。哪種改法比較常贏會記下來，下次比較常試。" }));
+    "自我進化：每一輪除了現任的配方，還會變出 5 個新配方：突變（改網路大小、層數、學習率、訓練輪數、用哪些特徵…），或和名人堂（最近幾輪的第一名）交配。只加特徵、加寬的，從現任的網路長大再接著學（一開始答案和現任一模一樣），不用從頭追。先用 A 半的一部分（A2）照平均倒數名次挑出最好的一個，再去 B 半過關卡。哪種改法比較常贏會記下來，下次比較常試。第 12 節起，配方也決定每題看 BM25 的前 20、50 還是 100 段，每一輪固定試一個只改段數的配方。" }));
   const c = v.core ?? {};
   kids.push(el("h3", { textContent: "AI 核心" }), el("p", { className: "small", textContent: `${c.engine ?? ""}；${c.shape ?? ""}。` }));
   if (core?.population?.length) {
@@ -2942,6 +2991,17 @@ function renderLibLoop(v) {
       el("p", { className: "muted small", textContent: `A2 ${core.a2_n ?? 0} 題挑選：平均倒數名次（答案排第 1 得 1 分、第 2 得 1/2…）高的贏；挑戰者的配方：${core.genome || "—"}` }),
       el("div", { className: "table-wrap" }, el("table", {},
         el("thead", {}, el("tr", {}, ...["改了什麼", "怎麼學", "A2 平均倒數名次", "A2 答案在前 3 段", ""].map((x) => el("th", { textContent: x })))),
+        el("tbody", {}, ...rows))));
+  }
+  if (core?.reach?.length) {
+    const at = [3, 20, 50, 100];
+    const rows = core.reach.map((r) => el("tr", {},
+      el("td", { textContent: r.kind }), el("td", { className: "num", textContent: `${r.n}` }),
+      ...r.at.map((x) => el("td", { className: "num", textContent: libPct(r.n ? x / r.n : null) }))));
+    kids.push(el("h3", { textContent: "答案在 BM25 先找的前幾段裡（只記錄）" }),
+      el("p", { className: "muted small", textContent: `AI 核心只看得到 BM25 先找出來的段落，答案不在裡面的題目它怎麼排都找不到。現在每題看前 ${c.pool ?? 20} 段。` }),
+      el("div", { className: "table-wrap" }, el("table", {},
+        el("thead", {}, el("tr", {}, ...["題型", "題數", ...at.map((k) => `前 ${k} 段`)].map((x, i) => el("th", { className: i ? "num" : "", textContent: x })))),
         el("tbody", {}, ...rows))));
   }
   if ((c.lineage ?? []).length) {

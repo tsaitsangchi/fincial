@@ -14,6 +14,7 @@ pub mod decision;
 pub mod evaluate;
 pub mod risk;
 pub mod library;
+pub mod coder;
 
 use chrono::NaiveDate;
 use serde::Serialize;

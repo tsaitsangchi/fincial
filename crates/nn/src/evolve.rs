@@ -18,6 +18,8 @@ pub const WDS: [f64; 5] = [0.0, 1e-5, 1e-4, 1e-3, 1e-2];
 pub const HARDS: [f64; 4] = [1.0, 1.5, 2.0, 3.0];
 /// 至少用幾個特徵
 pub const MIN_FEATURES: usize = 3;
+/// 每題給網路看幾個候選（第 12 節）。只有「排順序」的工作用得到；其他工作把 [`Op::Pool`] 放進不用的改法
+pub const POOLS: [usize; 3] = [20, 50, 100];
 
 /// 一個配方（基因）：網路長什麼樣子、怎麼訓練
 #[derive(Debug, Clone, PartialEq)]
@@ -35,13 +37,15 @@ pub struct Genome {
     pub mask: Vec<bool>,
     /// 從頭訓練時的亂數種子（接著現任的權重訓練時用不到）
     pub seed: u64,
+    /// 每題看幾個候選（第 12 節；第 12 節以前的配方沒有記，算 [`POOLS`] 的第一個）。不改網路的形狀
+    pub pool: usize,
 }
 
 impl Genome {
     /// 一個工作的預設配方：一層隱藏層、全部特徵
     #[allow(clippy::too_many_arguments)]
     pub fn new(n_feat: usize, hidden: usize, act: Act, lr: f64, epochs: usize, wd: f64, hard: f64, seed: u64) -> Self {
-        Self { hidden: vec![hidden], act, lr, epochs, wd, hard, mask: vec![true; n_feat], seed }
+        Self { hidden: vec![hidden], act, lr, epochs, wd, hard, mask: vec![true; n_feat], seed, pool: POOLS[0] }
     }
 
     /// 用幾個特徵
@@ -74,12 +78,14 @@ impl Genome {
         x.iter().zip(&self.mask).filter(|(_, m)| **m).map(|(v, _)| *v).collect()
     }
 
-    /// 存檔用的文字，例如 `hidden=12;act=tanh;lr=0.01;epochs=300;wd=0.0001;hard=2;mask=1111111111;seed=20261209`
+    /// 存檔用的文字，例如 `hidden=12;act=tanh;lr=0.01;epochs=300;wd=0.0001;hard=2;mask=1111111111;seed=20261209`。
+    /// 候選數不是預設的 20 才寫 `;pool=100`，所以第 12 節以前存的配方文字不變，舊的程式也讀得懂
     pub fn to_text(&self) -> String {
         let hidden: Vec<String> = self.hidden.iter().map(usize::to_string).collect();
         let mask: String = self.mask.iter().map(|m| if *m { '1' } else { '0' }).collect();
+        let pool = if self.pool == POOLS[0] { String::new() } else { format!(";pool={}", self.pool) };
         format!(
-            "hidden={};act={};lr={};epochs={};wd={};hard={};mask={mask};seed={}",
+            "hidden={};act={};lr={};epochs={};wd={};hard={};mask={mask};seed={}{pool}",
             hidden.join(","),
             self.act.name(),
             self.lr,
@@ -92,7 +98,7 @@ impl Genome {
 
     /// 讀回 [`Genome::to_text`] 的文字。特徵開關比 `n_feat` 少的（工作後來加了特徵），後面補「不用」；比較多就不收
     pub fn from_text(s: &str, n_feat: usize) -> Option<Self> {
-        let mut g = Genome { hidden: Vec::new(), act: Act::Tanh, lr: 0.0, epochs: 0, wd: 0.0, hard: 1.0, mask: Vec::new(), seed: 0 };
+        let mut g = Genome { hidden: Vec::new(), act: Act::Tanh, lr: 0.0, epochs: 0, wd: 0.0, hard: 1.0, mask: Vec::new(), seed: 0, pool: POOLS[0] };
         for part in s.split(';') {
             let (k, v) = part.split_once('=')?;
             match k {
@@ -104,21 +110,30 @@ impl Genome {
                 "hard" => g.hard = v.parse().ok()?,
                 "mask" => g.mask = v.chars().map(|c| c == '1').collect(),
                 "seed" => g.seed = v.parse().ok()?,
+                "pool" => g.pool = v.parse().ok()?,
                 _ => return None,
             }
         }
         if g.mask.len() < n_feat {
             g.mask.resize(n_feat, false);
         }
-        let ok = !g.hidden.is_empty() && g.hidden.iter().all(|h| *h > 0) && g.mask.len() == n_feat && g.n_used() > 0 && g.epochs > 0 && g.lr > 0.0;
+        let ok = !g.hidden.is_empty()
+            && g.hidden.iter().all(|h| *h > 0)
+            && g.mask.len() == n_feat
+            && g.n_used() > 0
+            && g.epochs > 0
+            && g.lr > 0.0
+            && POOLS.contains(&g.pool);
         ok.then_some(g)
     }
 
-    /// 人話，例如「隱藏層 12（tanh）、學習率 0.01、300 輪、權重衰減 0.0001、錯題 ×2、特徵 10 個」
+    /// 人話，例如「隱藏層 12（tanh）、學習率 0.01、300 輪、權重衰減 0.0001、錯題 ×2、特徵 10 個」；
+    /// 候選數不是預設的 20 才寫（「、候選 100 段」）
     pub fn describe(&self) -> String {
         let hidden: Vec<String> = self.hidden.iter().map(usize::to_string).collect();
+        let pool = if self.pool == POOLS[0] { String::new() } else { format!("、候選 {} 段", self.pool) };
         format!(
-            "隱藏層 {}（{}）、學習率 {}、{} 輪、權重衰減 {}、錯題 ×{}、特徵 {} 個",
+            "隱藏層 {}（{}）、學習率 {}、{} 輪、權重衰減 {}、錯題 ×{}、特徵 {} 個{pool}",
             hidden.join("＋"),
             self.act.name(),
             self.lr,
@@ -158,6 +173,9 @@ impl Genome {
                 }
             }
         }
+        if self.pool != from.pool {
+            out.push(format!("候選 {} → {} 段", from.pool, self.pool));
+        }
         // 換亂數一定要寫出來：第 10 節起換亂數就是從頭學，不寫的話「學習率 0.01 → 0.003」卻從頭學會看不懂
         if self.seed != from.seed {
             out.push("換一組初始亂數".to_string());
@@ -178,9 +196,11 @@ pub enum Op {
     Hard,
     Feature,
     Seed,
+    /// 每題看幾個候選（第 12 節）
+    Pool,
 }
 
-pub const OPS: [Op; 9] = [Op::Width, Op::Depth, Op::Act, Op::Lr, Op::Epochs, Op::Wd, Op::Hard, Op::Feature, Op::Seed];
+pub const OPS: [Op; 10] = [Op::Width, Op::Depth, Op::Act, Op::Lr, Op::Epochs, Op::Wd, Op::Hard, Op::Feature, Op::Seed, Op::Pool];
 
 impl Op {
     /// 存檔用的代號
@@ -195,6 +215,7 @@ impl Op {
             Op::Hard => "hard",
             Op::Feature => "feature",
             Op::Seed => "seed",
+            Op::Pool => "pool",
         }
     }
 
@@ -210,6 +231,7 @@ impl Op {
             Op::Hard => "錯題權重",
             Op::Feature => "特徵",
             Op::Seed => "初始亂數",
+            Op::Pool => "候選段落數",
         }
     }
 
@@ -283,6 +305,7 @@ pub fn apply(g: &mut Genome, op: Op, rng: &mut Rng) {
             g.mask[k] = !g.mask[k];
         }
         Op::Seed => g.seed = rng.next_u64() >> 11,
+        Op::Pool => g.pool = step(&POOLS, g.pool, rng, dist_u),
     }
 }
 
@@ -405,6 +428,10 @@ pub fn crossover(a: &Genome, b: &Genome, rng: &mut Rng) -> Genome {
         if pick() {
             g.mask[i] = b.mask[i];
         }
+    }
+    // 第 12 節：放在最後抽，前面基因的抽法和以前一樣
+    if pick() {
+        g.pool = b.pool;
     }
     let need = MIN_FEATURES.min(g.mask.len());
     for i in 0..g.mask.len() {
@@ -567,6 +594,14 @@ mod tests {
         assert_eq!(wider.n_used(), 9, "後來加的特徵補「不用」");
         assert!(wider.continues(&wider) && !wider.continues(&Genome { seed: 1, ..wider.clone() }), "換亂數就從頭訓練");
         assert!(Genome::from_text("hidden=12;bogus=1", 10).is_none());
+        // 第 12 節：候選數是預設的 20 就不寫，舊的文字讀回來是 20；其他值要在選項裡
+        assert!(!g.to_text().contains("pool") && Genome::from_text(&base().to_text(), 10).unwrap().pool == 20);
+        let wide = Genome { pool: 100, ..g.clone() };
+        assert!(wide.to_text().ends_with(";pool=100") && Genome::from_text(&wide.to_text(), 10).as_ref() == Some(&wide));
+        assert!(Genome::from_text(&format!("{};pool=30", base().to_text()), 10).is_none(), "候選數不在選項裡");
+        assert_eq!(wide.diff(&g), "候選 20 → 100 段");
+        assert!(wide.describe().ends_with("、候選 100 段") && !g.describe().contains("候選"));
+        assert!(wide.continues(&g) && wide.same_shape(&g), "只改候選數：網路一樣，可以接著學");
         let net = g.new_net();
         assert_eq!(net.n_in(), 9);
         assert_eq!(g.pick(&(0..10).map(f64::from).collect::<Vec<_>>()), vec![0.0, 1.0, 2.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
@@ -607,6 +642,7 @@ mod tests {
             g = mutate(&g, &mut rng, &none).0;
             assert!(g.hidden.len() <= 2 && g.hidden.iter().all(|h| WIDTHS.contains(h)), "{g:?}");
             assert!(LRS.contains(&g.lr) && EPOCHS.contains(&g.epochs) && WDS.contains(&g.wd) && HARDS.contains(&g.hard), "{g:?}");
+            assert!(POOLS.contains(&g.pool), "{g:?}");
             assert!(g.n_used() >= MIN_FEATURES);
             assert_eq!(Genome::from_text(&g.to_text(), 10).as_ref(), Some(&g));
         }
@@ -619,6 +655,7 @@ mod tests {
         let n = (0..1000).filter(|_| pick_op(&mut rng, &lucky, &[]) == Op::Lr).count();
         assert!(n > 500, "常贏的突變比較常被挑：{n}/1000");
         assert_eq!(Op::from_key("feature"), Some(Op::Feature));
+        assert_eq!(Op::from_key("pool"), Some(Op::Pool));
         assert_eq!(OpStats::default().weight(), 0.5);
     }
 

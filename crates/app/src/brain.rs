@@ -809,6 +809,10 @@ impl Brain {
         if q.trim().is_empty() {
             return self.help();
         }
+        // 「用 Rust 寫…」「寫一個函式…」：交給本機模型寫（要在找股票之前：「寫一個算 2330 移動平均的函式」是要程式）
+        if is_code_request(q) {
+            return self.code_request(q);
+        }
         let ids = self.find_stocks(q);
         match ids.len() {
             0 => {}
@@ -973,6 +977,38 @@ impl Brain {
     // ---------------------------------------------------------------- 個股
 
     /// 個股的回答；問題只問某一部分（例如「它的四種走勢呢」）時只回那幾段，見 [`STOCK_FOCUS`]。
+    /// 要大腦寫程式：考完試才開（docs/preregistration/rust_writer.md）。開了的話，網頁版接著呼叫 `coder` 寫、在沙盒裡編譯
+    fn code_request(&self, q: &str) -> BrainReply {
+        let l = q.to_lowercase();
+        const OTHER: [&str; 11] = ["python", "javascript", "java", "c++", "c#", "golang", "php", "ruby", "swift", "kotlin", "typescript"];
+        if !l.contains("rust") && OTHER.iter().any(|w| l.contains(w)) {
+            return BrainReply::new("code_off", "我只會寫 Rust")
+                .section(Section::new("").line("寫程式用的是電腦裡的本機模型，考試只考了 Rust；其他語言沒有考過，所以不寫。"))
+                .suggest(&["用 Rust 寫一個函式，把字串反轉"]);
+        }
+        let status = self.dir.as_deref().and_then(crate::coder::status);
+        match status {
+            Some((r, rate, n)) => {
+                let mut reply = BrainReply::new("code", "我用電腦裡的本機模型寫 Rust，大約 1–2 分鐘")
+                    .section(
+                        Section::new("怎麼寫")
+                            .line(format!("{}。參考資料是書庫裡的 Rust 官方文件。", r.describe()))
+                            .line("寫好以後在沙盒裡編譯檢查（沒有網路、看不到你的檔案）：只編譯、不執行。")
+                            .fact("考試的 B 半通過", format!("{:.0}%（{n} 題）", rate * 100.0), "有實測"),
+                    )
+                    .suggest(&["Rust 的 ownership 是什麼", "用 Rust 寫一個函式，算 N 日移動平均"]);
+                reply.note = Some(if rate < 0.5 { "常寫錯，只當參考；用之前請自己看過、測過。" } else { "本機小模型寫的；用之前請自己看過、測過。" }.into());
+                reply
+            }
+            None => {
+                let running = self.dir.as_deref().and_then(crate::coder::load_bench).is_some_and(|b| b.finished.is_empty());
+                BrainReply::new("code_off", if running { "寫程式的功能還在考試，考完才開" } else { "寫程式的功能還沒開" })
+                    .section(Section::new("").line("要先照事先登記考過試（48 題，A 半挑做法、B 半過關卡），知道它寫得多準才開。現在可以問 Rust 書裡怎麼說，例如「Rust 的 ownership 是什麼」。"))
+                    .suggest(&["Rust 的 ownership 是什麼"])
+            }
+        }
+    }
+
     fn stock(&self, id: &str, q: &str) -> BrainReply {
         let Some(x) = self.entry(id) else { return self.not_covered(id) };
         let name = x["name"].as_str().unwrap_or("");
@@ -2294,6 +2330,17 @@ const LEARN_WORDS: &[&str] = &["學了", "學到", "學什麼", "學習", "訓�
 const BOOK_WORDS: &[&str] = &["書", "PDF", "電子檔"];
 /// 問的是讀了哪些、多少書（不是書的內容）
 const BOOK_META_WORDS: &[&str] = &["多少", "幾本", "哪些書", "什麼書", "讀過", "讀了", "有讀", "書單", "理財書", "電子書", "PDF", "電子檔"];
+/// 要大腦寫程式的問題：「用 Rust 寫…」「寫一個函式…」「write a Rust function…」。「程式交易」不算
+pub fn is_code_request(q: &str) -> bool {
+    let l = q.to_lowercase();
+    if l.contains("程式交易") {
+        return false;
+    }
+    let write = ["寫", "write", "implement", "實作", "產生", "generate"].iter().any(|w| l.contains(w));
+    let code = ["rust", "程式", "函式", "函數", "code", "function", "struct", "trait", "fn "].iter().any(|w| l.contains(w));
+    write && code
+}
+
 /// 問書庫、閉環、AI 核心的狀態
 const LIBRARY_WORDS: &[&str] =
     &["書庫", "讀書頁", "讀書分頁", "上傳", "閉環", "自我改進", "自我測驗", "AI核心", "AI 核心", "核心AI", "核心 AI", "神經網路", "遞迴", "自我進化", "AI進化", "AI 進化", "家譜"];
@@ -3553,6 +3600,20 @@ mod tests {
         let up = path_line(&json!({"from_high": false, "ext_date": "2025-12-30", "ext_price": 200.0, "ret_date": "2026-01-05",
                                    "ret_price": 180.0, "ret_days": 3, "latest": 190.0}), "2026-01-08").unwrap();
         assert_eq!(up, "2025/12/30 最高 200 之後拉回到 1/5 的 180（跌了 10%），接著 3 個交易日又漲了 6%。");
+    }
+
+    #[test]
+    fn code_requests_go_to_the_writer() {
+        for q in ["用 Rust 寫一個函式，把字串反轉", "寫一個函式算 2330 的移動平均", "write a Rust function that reverses a string", "幫我寫程式", "實作一個 trait"] {
+            assert!(is_code_request(q), "{q}");
+        }
+        for q in ["Rust 的 ownership 是什麼", "how do I read a file in Rust", "書裡寫了什麼", "安全邊際是誰寫的", "書裡怎麼寫程式交易", "台積電怎麼樣"] {
+            assert!(!is_code_request(q), "{q}");
+        }
+        // 測試用的大腦沒有資料目錄：沒有考試結果，不開
+        let r = ask("寫一個函式算 2330 的移動平均");
+        assert_eq!(r.kind, "code_off", "{}", r.headline);
+        assert_eq!(ask("寫一個 Python 程式").headline, "我只會寫 Rust");
     }
 
     #[test]

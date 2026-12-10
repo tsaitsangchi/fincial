@@ -1032,9 +1032,15 @@ fn core_model(state: &LoopState) -> Option<(rerank::Core, u32)> {
 
 impl Library {
     pub fn load(dir: &Path) -> Self {
+        Self::load_only(dir, |_| true)
+    }
+
+    /// 只載入 `keep` 選的書，其他和 [`Library::load`] 一樣（寫程式時只找 Rust 官方文件，不用把整個書庫放進記憶體）
+    pub fn load_only(dir: &Path, keep: impl Fn(&BookMeta) -> bool) -> Self {
         let catalog = load_catalog(dir);
         let state = load_state(dir);
-        let mut books: Vec<Arc<Book>> = catalog.books.iter().filter(|m| m.status == Status::Read).filter_map(|m| load_book(dir, &m.id)).map(Arc::new).collect();
+        let mut books: Vec<Arc<Book>> =
+            catalog.books.iter().filter(|m| m.status == Status::Read && keep(m)).filter_map(|m| load_book(dir, &m.id)).map(Arc::new).collect();
         // 重點詞用整個書庫重算（新書進來，舊書的重點詞也會跟著調整）
         let (df, n) = doc_freq(books.iter().map(|b| b.counts.as_slice()));
         for b in &mut books {
@@ -1365,8 +1371,9 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         }
         rep.parent = champion.as_ref().filter(|_| rep.trained).map(|c| c.1);
         // 現任、挑戰者各考一次（每題記名次：算 recall@3，也拿來一題一題比）
-        let champ_r = champion.as_ref().map(|(c, _)| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &quiz, rerank::CANDIDATES));
-        let chall_r = net.as_ref().map(|c| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &quiz, rerank::CANDIDATES));
+        // 各用自己看的段數（第 12 節）；答案不在裡面的算 0
+        let champ_r = champion.as_ref().map(|(c, _)| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &quiz, c.pool()));
+        let chall_r = net.as_ref().map(|c| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &quiz, c.pool()));
         let champ_s = champ_r.as_ref().map(|r| index::score_from_ranks(&quiz, r));
         let chall_s = chall_r.as_ref().map(|r| index::score_from_ranks(&quiz, r));
         let paired = match (&champ_r, &chall_r) {
@@ -1674,6 +1681,11 @@ pub const SELF_TEST: &[(&str, &str)] = &[
 
 /// 每晚：讀完排隊的書 → 一輪閉環 → 學換個說法 → 重問以前問不到的 → 大腦固定考題。回傳要印的幾行人話。
 pub fn learn(dir: &Path, store: &SqliteStorage) -> Result<Vec<String>> {
+    learn_as(dir, store, "每晚")
+}
+
+/// 和 [`learn`] 一樣，但這一圈的原因（記在紀錄裡）由呼叫的人給，例如手動跑的「手動：第 12 節第一次」
+pub fn learn_as(dir: &Path, store: &SqliteStorage, trigger: &str) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     // 感知：排隊的書。網頁版（或桌面程式）開著就交給它的背景工作讀，這裡不搶；
     // 沒開的時候這裡讀，最多讀 LEARN_READ_BUDGET（讀完手上那本才停），剩下的下次再讀
@@ -1697,7 +1709,7 @@ pub fn learn(dir: &Path, store: &SqliteStorage) -> Result<Vec<String>> {
             lines.push(format!("還有 {n} 本排隊，下次再讀（每晚最多讀 {} 分鐘；開著網頁版會一直讀）", LEARN_READ_BUDGET.as_secs() / 60));
         }
     }
-    let r = round(dir, Some(store), "每晚")?;
+    let r = round(dir, Some(store), trigger)?;
     lines.push(format!(
         "自我測驗：{} 本書、{} 段、{} 題；B 半答對率 {} → {}",
         r.books,
@@ -1978,6 +1990,8 @@ pub fn catalog_value(dir: &Path) -> Value {
                 Some((c, g)) => format!("第 {g} 代的配方：{}（{} 個權重）", c.genome.describe(), c.net.n_params()),
                 None => format!("預設配方：{}", rerank::default_genome().describe()),
             },
+            // 每題看 BM25 的前幾段（第 12 節；還沒上線是預設的 20）
+            "pool": core_model(&st).map_or(rerank::CANDIDATES, |(c, _)| c.pool()),
             "jobs": [{"job": rerank::JOB, "name": rerank::JOB_NAME, "on": st.core.contains_key(rerank::JOB)}],
             // 自我進化（第 9 節）：每一輪試幾個突變、家譜（新的在前）、每種突變的經驗
             "mutants": rerank::MUTANTS,
