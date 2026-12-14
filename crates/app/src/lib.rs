@@ -9,6 +9,7 @@ pub mod turning;
 pub mod next5;
 pub mod next5_ai;
 pub mod stockdir_ai;
+pub mod stockpath;
 pub mod warrants;
 pub mod data;
 pub mod decision;
