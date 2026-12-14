@@ -24,6 +24,25 @@
 //!    已知的（2019-04-19、2026 年缺的 9 天）以外不超過 5 天；
 //! 7. MeasuringWorth 已知的 3 個問題：FinMind 的 2002-09-25 是 7841.82（差 0.01 點以內）、沒有 2019-04-19、
 //!    2026 年缺的 9 天都有。
+//!
+//! 第三種用法（2026-12-14，使用者「抓取1885 年起到現在的道瓊所有資料」；FinMind ^DJI 1992 年起重新下載到最新一天）：
+//!   cargo run --release -p fincial-cli --example us_history_check -- --join <DJA.csv> <dji_1992_新.json> <輸出.csv> [dji_1992_舊.json]
+//! 照 docs/US_HISTORY_DATA.md 的結論接成一份：1885-02-16..1991-12-31 用 MeasuringWorth（只有收盤），
+//! 1992-01-02 起用 FinMind（開高低收量）。寫 CSV：date,open,high,low,close,volume,source（沒有的留空）。
+//! 檢查：標準 1、2、4 和 3（官方最大漲跌 40 天，1914-12-12 以前換回官方點數）看整份；接點 1992-01-02 的漲跌和
+//! MeasuringWorth 自己那天的漲跌比；給了舊的 FinMind 檔時，看兩次下載重疊的日子有沒有不一樣（FinMind 有沒有改過去的數字）。
+//!
+//! 第四種用法（2026-12-14，使用者同意下載席勒教授的 ie_data.xls；LibreOffice 把 Data 工作表轉成 CSV）：
+//!   cargo run --release -p fincial-cli --example us_history_check -- --shiller <ie_data-Data.csv> <gspc_1927_1999.json> <dow_daily_1885.csv> <輸出.csv>
+//! 看資料之前先定好的標準（docs/US_HISTORY_DATA.md，2026-12-14 16:31 寫下）：
+//! 1. 從 1871-01 起每個月都有、沒有重複、沒有缺月；價格、物價都大於 0；
+//! 2. 和我們的 S&P 每天收盤（檔＋資料庫）同一個月的平均比：1928-01 到席勒最後一個完整月份，差在 ±1% 以內的至少 95%，
+//!    差超過 ±3% 的不超過 5 個月；
+//! 3. 沒有一個月的價格漲跌超過 ±50%；
+//! 4. 和道瓊每月平均的漲跌比：1885 年以後每個年代的相關都至少 0.8，而且同一個月的相關比錯開一個月的高；
+//! 5. 只描述：最後幾個月沒有股利、盈餘的有幾個月。
+//! 輸出：month,price,dividend,earnings,cpi,gs10,cape,price_source。席勒最後一個月只有月初一天，不用；
+//! 那個月起改用我們的 S&P 每天收盤的月平均（只有價格），到最後一個完整的月份。
 
 use anyhow::{ensure, Context, Result};
 use chrono::{Datelike, NaiveDate, Weekday};
@@ -631,8 +650,320 @@ fn dji_mode(dja_path: &str, json: &str, gspc: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+type Month = (i32, u32);
+
+fn month_of(day: NaiveDate) -> Month {
+    (day.year(), day.month())
+}
+
+fn next_month((y, m): Month) -> Month {
+    if m == 12 { (y + 1, 1) } else { (y, m + 1) }
+}
+
+/// 每天的收盤 → 每月平均（只算有收盤的日子）
+fn monthly_avg(s: &[Day]) -> BTreeMap<Month, f64> {
+    let mut acc: BTreeMap<Month, (f64, usize)> = BTreeMap::new();
+    for (day, c) in s {
+        let e = acc.entry(month_of(*day)).or_default();
+        e.0 += c;
+        e.1 += 1;
+    }
+    acc.into_iter().map(|(k, (sum, n))| (k, sum / n as f64)).collect()
+}
+
+/// 席勒 Data 工作表的一個月
+struct ShillerRow {
+    month: Month,
+    p: f64,
+    d: Option<f64>,
+    e: Option<f64>,
+    cpi: Option<f64>,
+    gs10: Option<f64>,
+    cape: Option<f64>,
+}
+
+/// LibreOffice 轉出來的 Data 工作表：第一格是 1871.01 這種年.月（10 月寫成 1871.1）
+fn read_shiller(path: &str) -> Result<Vec<ShillerRow>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("讀不到 {path}"))?;
+    let num = |c: &str| -> Option<f64> { c.trim().parse::<f64>().ok().filter(|v| v.is_finite()) };
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let cells: Vec<&str> = line.split(',').collect();
+        let first = cells[0].trim();
+        let Some((y, m)) = first.split_once('.') else { continue };
+        let (Ok(y), Ok(mut m)) = (y.parse::<i32>(), m.parse::<u32>()) else { continue };
+        if first.len() - first.find('.').unwrap_or(0) == 2 {
+            m *= 10; // 1871.1 是 10 月
+        }
+        ensure!((1..=12).contains(&m), "第 {} 行的月份 {first}", n + 1);
+        let get = |i: usize| cells.get(i).and_then(|c| num(c));
+        out.push(ShillerRow { month: (y, m), p: get(1).with_context(|| format!("第 {} 行沒有價格", n + 1))?, d: get(2), e: get(3), cpi: get(4), gs10: get(6), cape: get(12) });
+    }
+    ensure!(!out.is_empty(), "{path} 裡找不到資料");
+    Ok(out)
+}
+
+/// 每月的漲跌（log）：(月份, 漲跌)
+fn month_changes(m: &BTreeMap<Month, f64>) -> BTreeMap<Month, f64> {
+    m.iter().filter_map(|(k, v)| m.get(&prev_month(*k)).map(|p| (*k, (v / p).ln()))).collect()
+}
+
+fn prev_month((y, m): Month) -> Month {
+    if m == 1 { (y - 1, 12) } else { (y, m - 1) }
+}
+
+/// 第四種用法：席勒的每月資料，檢查後接到現在
+fn shiller_mode(csv: &str, gspc: &str, dow: &str, out: &str) -> Result<()> {
+    let rows = read_shiller(csv)?;
+    println!("【席勒 Data 工作表】{} 個月（{}-{:02} 到 {}-{:02}）", rows.len(), rows[0].month.0, rows[0].month.1, rows[rows.len() - 1].month.0, rows[rows.len() - 1].month.1);
+    // 標準 1
+    let mut gaps = Vec::new();
+    for w in rows.windows(2) {
+        if w[1].month != next_month(w[0].month) {
+            gaps.push(format!("{}-{:02}→{}-{:02}", w[0].month.0, w[0].month.1, w[1].month.0, w[1].month.1));
+        }
+    }
+    let bad_p = rows.iter().filter(|r| r.p <= 0.0).count();
+    let bad_cpi = rows.iter().filter(|r| r.cpi.is_some_and(|c| c <= 0.0)).count();
+    let no_cpi = rows.iter().filter(|r| r.cpi.is_none()).count();
+    let ok1 = rows[0].month == (1871, 1) && gaps.is_empty() && bad_p == 0 && bad_cpi == 0;
+    println!("  月份不連續 {} 處{}；價格 ≤ 0 {bad_p} 個月；物價 ≤ 0 {bad_cpi} 個月、沒有物價 {no_cpi} 個月", gaps.len(), if gaps.is_empty() { String::new() } else { format!("：{}", gaps.join("、")) });
+    // 標準 3
+    let shiller: BTreeMap<Month, f64> = rows.iter().map(|r| (r.month, r.p)).collect();
+    let ch = month_changes(&shiller);
+    let mut big: Vec<(Month, f64)> = ch.iter().map(|(k, v)| (*k, v.exp() - 1.0)).collect();
+    big.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+    let huge = big.iter().filter(|(_, x)| x.abs() > 0.5).count();
+    println!(
+        "  每月價格漲跌最大的：{}",
+        big.iter().take(6).map(|((y, m), x)| format!("{y}-{m:02} {:+.1}%", x * 100.0)).collect::<Vec<_>>().join("、")
+    );
+    // 標準 2
+    let db = std::env::var("FINCIAL_DB").unwrap_or_else(|_| "data/fincial.db".into());
+    let store = SqliteStorage::open(&db).with_context(|| format!("無法開啟 {db}"))?;
+    let (spx_bars, _) = read_gspc(gspc, &store)?;
+    let spx: Vec<Day> = spx_bars.iter().map(|(day, b)| (*day, b.close)).collect();
+    let ours = monthly_avg(&spx);
+    let last = rows[rows.len() - 1].month;
+    let mut diffs: Vec<(Month, f64)> = shiller
+        .iter()
+        .filter(|(k, _)| **k >= (1928, 1) && **k < last)
+        .filter_map(|(k, v)| ours.get(k).map(|o| (*k, v / o - 1.0)))
+        .collect();
+    let n2 = diffs.len();
+    let within1 = diffs.iter().filter(|(_, x)| x.abs() <= 0.01).count();
+    let over3: Vec<(Month, f64)> = diffs.iter().copied().filter(|(_, x)| x.abs() > 0.03).collect();
+    let ok2 = n2 > 0 && within1 as f64 >= 0.95 * n2 as f64 && over3.len() <= 5;
+    diffs.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+    println!(
+        "\n【和我們的 S&P 每月平均比】1928-01 到 {}-{:02}，{n2} 個月：差在 ±1% 以內 {within1} 個月（{:.1}%）、超過 ±3% {} 個月；差最多的：{}",
+        prev_month(last).0,
+        prev_month(last).1,
+        within1 as f64 / n2.max(1) as f64 * 100.0,
+        over3.len(),
+        diffs.iter().take(8).map(|((y, m), x)| format!("{y}-{m:02} {:+.2}%", x * 100.0)).collect::<Vec<_>>().join("、")
+    );
+    let mut by_dec: BTreeMap<i32, (usize, usize)> = BTreeMap::new();
+    for ((y, _), x) in &diffs {
+        let e = by_dec.entry(y / 10 * 10).or_default();
+        e.0 += 1;
+        e.1 += usize::from(x.abs() <= 0.001);
+    }
+    println!(
+        "  每個年代差在 ±0.1% 以內的比例：{}",
+        by_dec.iter().map(|(dec, (n, k))| format!("{dec}s {:.0}%", *k as f64 / *n as f64 * 100.0)).collect::<Vec<_>>().join("、")
+    );
+    // 標準 4
+    let text = std::fs::read_to_string(dow).with_context(|| format!("讀不到 {dow}"))?;
+    let mut dow_days: Vec<Day> = Vec::new();
+    for line in text.lines().skip(1) {
+        let c: Vec<&str> = line.split(',').collect();
+        ensure!(c.len() >= 5, "{dow} 的格式不對");
+        dow_days.push((c[0].parse()?, c[4].parse()?));
+    }
+    let dow_m = monthly_avg(&dow_days);
+    let (dc, sc) = (month_changes(&dow_m), ch.clone());
+    println!("\n【和道瓊每月平均的漲跌比】年代：同一個月的相關（錯開一個月：席勒早一個月／晚一個月）");
+    let mut ok4 = true;
+    let mut lines = Vec::new();
+    let decades: Vec<i32> = dc.keys().map(|(y, _)| y / 10 * 10).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    for dec in decades {
+        let pick = |shift: i32| -> (Vec<f64>, Vec<f64>) {
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+            for (k, v) in dc.iter().filter(|((y, _), _)| y / 10 * 10 == dec) {
+                let mut j = *k;
+                for _ in 0..shift.abs() {
+                    j = if shift > 0 { next_month(j) } else { prev_month(j) };
+                }
+                if let Some(s) = sc.get(&j) {
+                    xs.push(*v);
+                    ys.push(*s);
+                }
+            }
+            (xs, ys)
+        };
+        let (a0, b0) = pick(0);
+        let (am, bm) = pick(-1);
+        let (ap, bp) = pick(1);
+        if a0.len() < 12 {
+            continue;
+        }
+        let (c0, cm, cp) = (corr(&a0, &b0), corr(&am, &bm), corr(&ap, &bp));
+        let ok = c0 >= 0.8 && c0 > cm && c0 > cp;
+        ok4 &= ok;
+        lines.push(format!("{dec}s {c0:.2}（{cm:.2}／{cp:.2}）{}", if ok { "" } else { " ✗" }));
+    }
+    for chunk in lines.chunks(4) {
+        println!("  {}", chunk.join("、"));
+    }
+    // 標準 5
+    let tail_no_de = rows.iter().rev().take_while(|r| r.d.is_none() || r.e.is_none()).count();
+    let no_de = rows.iter().filter(|r| r.d.is_none() || r.e.is_none()).count();
+    println!("\n【股利、盈餘】最後 {tail_no_de} 個月沒有股利或盈餘（全部 {no_de} 個月）");
+    // 輸出：席勒到最後一個完整的月份，之後用我們的 S&P 每月平均（到最後一個完整的月份）
+    let last_day = spx[spx.len() - 1].0;
+    let ours_last_full = if last_day.succ_opt().is_some_and(|n| n.month() == last_day.month()) { prev_month(month_of(last_day)) } else { month_of(last_day) };
+    let f = |v: Option<f64>| v.map_or_else(String::new, |x| format!("{x}"));
+    let mut text = String::from("month,price,dividend,earnings,cpi,gs10,cape,price_source\n");
+    let mut n_sh = 0;
+    // 看了標準 2 的結果才加的（不在事先定好的標準裡）：1974-07 席勒填的是月底收盤（79.31），不是月平均；
+    // 我們的 S&P 月平均 82.82，前後兩個月的漲跌和道瓊對得上。這個月的價格改用我們的月平均（原始檔不改）
+    const FIX: [Month; 1] = [(1974, 7)];
+    for r in rows.iter().filter(|r| r.month < last) {
+        let (p, src) = match (FIX.contains(&r.month), ours.get(&r.month)) {
+            (true, Some(o)) => (*o, "FinMind S&P 每天收盤的月平均（席勒這個月是月底收盤）"),
+            _ => (r.p, "Shiller"),
+        };
+        text.push_str(&format!("{}-{:02},{p},{},{},{},{},{},{src}\n", r.month.0, r.month.1, f(r.d), f(r.e), f(r.cpi), f(r.gs10), f(r.cape)));
+        n_sh += 1;
+    }
+    let mut m = last;
+    let mut n_ext = 0;
+    while m <= ours_last_full {
+        let p = ours.get(&m).with_context(|| format!("我們的 S&P 沒有 {}-{:02}", m.0, m.1))?;
+        text.push_str(&format!("{}-{:02},{p},,,,,,FinMind S&P 每天收盤的月平均\n", m.0, m.1));
+        n_ext += 1;
+        m = next_month(m);
+    }
+    std::fs::write(out, &text).with_context(|| format!("寫不了 {out}"))?;
+    println!(
+        "\n寫好 {out}：席勒 {n_sh} 個月（1871-01 到 {}-{:02}）＋ 我們的 S&P 月平均 {n_ext} 個月（{}-{:02} 到 {}-{:02}），{} bytes",
+        prev_month(last).0,
+        prev_month(last).1,
+        last.0,
+        last.1,
+        ours_last_full.0,
+        ours_last_full.1,
+        text.len()
+    );
+    println!("\n【事先定好的標準（席勒每月資料）】");
+    let mark = |ok: bool| if ok { "通過" } else { "沒通過" };
+    println!("1. 1871-01 起每個月都有、沒有重複缺月、價格物價大於 0：{}", mark(ok1));
+    println!("2. 和我們的 S&P 每月平均差 ±1% 以內至少 95%、超過 ±3% 不超過 5 個月：{}", mark(ok2));
+    println!("3. 一個月漲跌超過 ±50%：{huge} 個月：{}", mark(huge == 0));
+    println!("4. 和道瓊每個年代的相關至少 0.8、同一個月最高：{}", mark(ok4));
+    println!("5.（只描述）最後 {tail_no_de} 個月沒有股利或盈餘");
+    Ok(())
+}
+
+/// 第三種用法：接成一份 1885 年起的道瓊，寫 CSV
+fn join_mode(dja_path: &str, json: &str, out: &str, old: Option<&str>) -> Result<()> {
+    let dja = read_dja(dja_path)?;
+    let (bars, no_close) = read_finmind(json)?;
+    ensure!(!bars.is_empty(), "FinMind 檔沒有資料");
+    if no_close > 0 {
+        println!("（FinMind 檔裡有 {no_close} 天沒有收盤，先拿掉）");
+    }
+    let cut = d("1992-01-02");
+    let mut rows: Vec<(NaiveDate, Bar, &str)> = dja
+        .iter()
+        .filter(|(day, _)| *day < cut)
+        .map(|(day, c)| (*day, Bar { open: None, high: None, low: None, close: *c, volume: None }, "MeasuringWorth"))
+        .collect();
+    rows.extend(bars.iter().filter(|(day, _)| *day >= cut).map(|(day, b)| (*day, *b, "FinMind")));
+    let s: Vec<Day> = rows.iter().map(|(day, b, _)| (*day, b.close)).collect();
+    println!("【接起來的道瓊】");
+    let ok1 = integrity("道瓊（1885 年起）", &s);
+    let ok2 = calendar("道瓊（1885 年起）", &s);
+    let splice = d("1914-12-12");
+    let (big_ok, big_n, huge) = big_days("道瓊（1885 年起）", &s, DOW_BIG, |day| if day < splice { 74.56 / 54.62 } else { 1.0 });
+    let at = s.iter().position(|(day, _)| *day >= cut).context("沒有 1992 年以後的資料")?;
+    let (a, b) = (s[at - 1], s[at]);
+    let mw = dja.iter().find(|(day, _)| *day == b.0).map(|(_, c)| *c);
+    println!(
+        "\n【接點】{} {:.2}（MeasuringWorth）→ {} {:.2}（FinMind）：{:+.3}%；MeasuringWorth 自己那天 {}",
+        a.0,
+        a.1,
+        b.0,
+        b.1,
+        (b.1 / a.1 - 1.0) * 100.0,
+        mw.map_or_else(|| "沒有".to_string(), |c| format!("{c:.2}（{:+.3}%）", (c / a.1 - 1.0) * 100.0))
+    );
+    let fm_part: Vec<(NaiveDate, Bar)> = rows.iter().filter(|(_, _, src)| *src == "FinMind").map(|(day, b, _)| (*day, *b)).collect();
+    ohlc("道瓊（1992 年起，FinMind）", &fm_part);
+    if let Some(old) = old {
+        let (ob, _) = read_finmind(old)?;
+        let new: HashMap<NaiveDate, Bar> = bars.iter().map(|(day, b)| (*day, *b)).collect();
+        let olds: HashMap<NaiveDate, Bar> = ob.iter().map(|(day, b)| (*day, *b)).collect();
+        let same_bar = |x: &Bar, y: &Bar| {
+            let eq = |p: Option<f64>, q: Option<f64>| match (p, q) {
+                (Some(p), Some(q)) => (p - q).abs() < 0.005,
+                (None, None) => true,
+                _ => false,
+            };
+            (x.close - y.close).abs() < 0.005 && eq(x.open, y.open) && eq(x.high, y.high) && eq(x.low, y.low) && eq(x.volume, y.volume)
+        };
+        let changed: Vec<NaiveDate> = ob.iter().filter(|(day, b)| new.get(day).is_some_and(|n| !same_bar(b, n))).map(|(day, _)| *day).collect();
+        let gone: Vec<NaiveDate> = ob.iter().filter(|(day, _)| !new.contains_key(day)).map(|(day, _)| *day).collect();
+        let added: Vec<NaiveDate> = bars.iter().filter(|(day, _)| !olds.contains_key(day)).map(|(day, _)| *day).collect();
+        println!(
+            "\n【和上次下載的 FinMind 比】上次 {} 天（到 {}）、這次 {} 天（到 {}）：重疊的日子有變的 {} 天{}；上次有、這次沒有的 {} 天；新增 {} 天：{}",
+            ob.len(),
+            ob.last().map(|(day, _)| day.to_string()).unwrap_or_default(),
+            bars.len(),
+            bars.last().map(|(day, _)| day.to_string()).unwrap_or_default(),
+            changed.len(),
+            if changed.is_empty() { String::new() } else { format!("（{}）", days_zh(&changed[..changed.len().min(10)])) },
+            gone.len(),
+            added.len(),
+            days_zh(&added[..added.len().min(10)])
+        );
+    }
+    let f = |v: Option<f64>| v.map_or_else(String::new, |x| format!("{x}"));
+    let mut text = String::from("date,open,high,low,close,volume,source\n");
+    for (day, b, src) in &rows {
+        text.push_str(&format!("{day},{},{},{},{},{},{src}\n", f(b.open), f(b.high), f(b.low), b.close, f(b.volume)));
+    }
+    std::fs::write(out, &text).with_context(|| format!("寫不了 {out}"))?;
+    let mw_n = rows.iter().filter(|(_, _, src)| *src == "MeasuringWorth").count();
+    println!(
+        "\n寫好 {out}：{} 天（{} 到 {}），MeasuringWorth {mw_n} 天、FinMind {} 天，{} bytes",
+        rows.len(),
+        s[0].0,
+        s[s.len() - 1].0,
+        rows.len() - mw_n,
+        text.len()
+    );
+    println!("\n【事先定好的標準（接起來的道瓊）】");
+    let mark = |ok: bool| if ok { "通過" } else { "沒通過" };
+    println!("1. 沒有重複、順序錯、0 或負數：{}", mark(ok1));
+    println!("2. 休市日沒資料、沒有星期日、1952 年 6 月以後沒有星期六：{}", mark(ok2));
+    println!("3. 官方列的最大漲跌：{big_ok}/{big_n} 對得上");
+    println!("4. 一天漲跌超過 25%：{huge} 天：{}", mark(huge == 0));
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--shiller") {
+        ensure!(args.len() == 5, "用法：us_history_check --shiller <ie_data-Data.csv> <gspc_1927_1999.json> <dow_daily_1885.csv> <輸出.csv>");
+        return shiller_mode(&args[1], &args[2], &args[3], &args[4]);
+    }
+    if args.first().map(String::as_str) == Some("--join") {
+        ensure!(matches!(args.len(), 4 | 5), "用法：us_history_check --join <DJA.csv> <dji_1992_新.json> <輸出.csv> [dji_1992_舊.json]");
+        return join_mode(&args[1], &args[2], &args[3], args.get(4).map(String::as_str));
+    }
     if args.first().map(String::as_str) == Some("--dji") {
         ensure!(matches!(args.len(), 3 | 4), "用法：us_history_check --dji <DJA.csv> <dji_1992_2026.json> [gspc_1927_1999.json]");
         return dji_mode(&args[1], &args[2], args.get(3).map(String::as_str));
