@@ -18,6 +18,7 @@
 | 大盤 5 天漲跌機會 | `fincial market-next5` |
 | AI 核心（小神經網路、自我進化、書庫找段落） | `crates/nn`、`crates/app/src/library/` |
 | **形狀比對的圖庫**（2026-12-14 換） | `fincial shape-library`（`crates/app/src/shape.rs`）；`ml/shape_analog.py` 讀 `data/shape_library.json`／`.bin` |
+| **個股拐點燈號**（2026-12-14 換） | `fincial stock-turning`（`crates/app/src/stockturn/`）；寫 `data/stock_turning.json`、`chart_compare.json`、預測對帳。Rust 失敗時每晚改跑 `ml/stock_turning.py` |
 
 ### 形狀比對的圖庫怎麼換的（2026-12-14，有實測）
 
@@ -29,11 +30,30 @@
 - 2026 年的 4,492 個查詢，在兩個圖庫上找最像的 200 個：每一個都相同、順序也相同，上漲、轉向的比例差 0。
 - 每晚的「形狀比對圖庫」步驟：圖庫超過 30 天才重建（和以前 Python 的快取一樣），下一次大約 2027-01-04。
 
+### 個股拐點燈號怎麼換的（2026-12-14，有實測）
+
+- 分塊寫成 Rust：`frames`（每檔的指標、轉折、位置、形狀、自己最像的兩段）、`analog`（最像的 200 個、灰色範圍、四種走勢、比較圖）、
+  `probs`（轉折、一週、30 天每一天、上漲的機會，跟著大盤的 ETF、反向 ETF）、`pattern`（低檔區／高檔區名單與檢驗、持有期報酬、短期反彈名單）、
+  `history`（30 天的燈號、預測與實際對照）、`ledger`（預測對帳）。pandas／numpy／scipy 的算法照抄（pairwise 加總、Kahan 平均、
+  NaN 排最後、cephes 的常態分配、numpy 的亂數 PCG64、Python 的四捨五入與小數寫法），輸出的欄位順序和 Python 的 dict 一樣。
+- 第一塊（每檔的指標、轉折）：616 檔、1,575,908 列，除了 20 日波動（pandas 的 rolling std 最多差 1.1e-14）全部位元相同。
+- 整個跑一次（2026-12-11 的資料，都不寫資料庫）：
+  - `stock_turning.json`、`chart_compare.json`、`turn_curve_backfill.json`：欄位順序、文字完全一樣；數字只有模型機率差（見下一點）。
+  - 預測對帳 892 筆、燈號 99 筆、30 天每一天的機會 99 筆：同樣的列、同樣的順序，數字最多差 1.4e-15，文字完全一樣。
+  - 以前已經對過答案的 198 筆，用 Rust 再算一次：0 筆不一樣。
+- 邏輯迴歸：Rust 用牛頓法算到最佳解，和 scikit-learn 算到最佳解（newton-cholesky、tol 1e-12）的係數最多差 3.8e-10。
+  Python 版用 scikit-learn 預設（lbfgs、tol 1e-4）會提早停，係數最多差 0.016，所以頁面上的低檔區／高檔區機率和檢驗數字會差一點點：
+  今天的名單、燈號完全一樣，檢驗的結論一樣（兩份名單都「不成立」），可行機率 16.2%→15.7%、16.8%→17.6%，力旺 44%→45%。
+  讓 Python 也算到最佳解再比：三個檔的每一個數字都在 1e-9 以內（最大是模型機率的 8.8e-10）。
+- 找到 Python 的一個錯：`ml/shape_analog.py` 的 `chart()` 在迴圈裡蓋掉了 `sid`，`own_in_examples`（200 個例子裡有幾個是這檔自己的）
+  數成最後一個例子那檔的。頁面和大腦都沒有用到這個數字；Python 版已經改好，Rust 版是對的。
+- 速度：Rust 43–76 秒，Python 309–417 秒。2026-12-14 16:11 在真的資料上跑一次：資料庫筆數沒變（同一天的紀錄已經有了），
+  網頁讀到 Rust 寫的檔。
+
 ## 還是 Python 的每晚步驟（建議的順序）
 
 | 步驟 | 程式 | 行數 | 說明 |
 |---|---|---|---|
-| 個股拐點燈號 | `ml/stock_turning.py` | 983（另用 shape_analog、turning_points、stock_model…） | 頁面上個股的燈號、機會、比較圖、名單、預測對帳。分三塊換：① 找最像的 200 個和機會、比較圖 ② 每檔今天的位置與指標 ③ 舊名單的檢驗、反彈名單、燈號歷程、記帳 |
 | 大盤方向機率 | `ml/direction_today.py` | 52 | 小 |
 | 休市日 | `ml/market_calendar.py` | 82 | 小（要上網抓證交所休市日） |
 | 備份實際紀錄 | `ml/export_live_record.py` | 90 | 小 |

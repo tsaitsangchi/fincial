@@ -201,10 +201,19 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         step(&mut log, "短期反彈模型（每月重訓）", cmd, None);
         let out = dir.join(format!("paper_report_{today}.txt"));
         step(&mut log, "紙上交易", python(py, "ml/paper_trade.py", &opts.db), Some(&out));
-        // 個股拐點燈號與名單（價量型態模型；data/stock_turning.json）。放在紙上交易之後：
-        // 它讀紙上交易剛寫好的當天個股方向機率（data/stock_direction_today.json），否則會用到前一天的
-        let out = dir.join(format!("stock_turning_{today}.txt"));
-        step(&mut log, "個股拐點燈號", python(py, "ml/stock_turning.py", &opts.db), Some(&out));
+    }
+
+    // 個股拐點燈號與名單（Rust，crates/app/src/stockturn；data/stock_turning.json、chart_compare.json、預測對帳）。
+    // 放在紙上交易之後：它讀紙上交易剛寫好的當天個股方向機率（data/stock_direction_today.json），否則會用到前一天的。
+    // 2026-12-14 起用 Rust（和 ml/stock_turning.py 逐欄比對過，docs/RUST_MIGRATION.md）；Rust 失敗時改跑 Python 版
+    let out = dir.join(format!("stock_turning_{today}.txt"));
+    if !fincial(&mut log, "個股拐點燈號", &["stock-turning"], Some(&out)) {
+        if let Some(py) = &opts.python {
+            step(&mut log, "個股拐點燈號（Python 備案）", python(py, "ml/stock_turning.py", &opts.db), Some(&out));
+        }
+    }
+
+    if let Some(py) = &opts.python {
         // 權證組合（權證組合頁籤）：證交所的權證條件與收盤報價，需要網路
         let out = dir.join(format!("warrants_{today}.txt"));
         step(&mut log, "權證組合", python(py, "ml/warrants.py", &opts.db), Some(&out));

@@ -5,6 +5,9 @@
 - 上線：用全部已確認的資料重新訓練，產生今天的名單，寫入 data/stock_turning.json；通過條件的名單納入預測對帳。
 
 用法：ml/.venv/bin/python ml/stock_turning.py
+
+2026-12-14 起每晚用 Rust 版（`fincial stock-turning`，crates/app/src/stockturn；和這個檔逐欄比對過，docs/RUST_MIGRATION.md）。
+這個檔留著當備案（Rust 失敗時每晚改跑它），也給其他程式 import（frames、fit、predict、taiex_open_tr、SPLIT 等）。
 """
 
 from __future__ import annotations

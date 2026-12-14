@@ -103,15 +103,22 @@ pub fn adj_returns(conn: &Connection, sid: &str) -> Result<HashMap<String, f64>>
 /// 一檔股票的還原價格（ml/stock_turning_check.py 的 stock_frame）；不到 [`MIN_BARS`] 天是 None
 pub struct Frame {
     pub dates: Vec<NaiveDate>,
+    /// 還原股價（指數，第一天前 = 100）
     pub close: Vec<f64>,
+    /// 成交量（股）
+    pub volume: Vec<f64>,
+    /// 當天實際的收盤價
+    pub raw: Vec<f64>,
 }
 
 pub fn stock_frame(conn: &Connection, sid: &str, until: Option<NaiveDate>) -> Result<Option<Frame>> {
     let end = until.map_or_else(|| "9999-12-31".to_string(), |d| d.to_string());
     let mut st = conn.prepare_cached(
-        "SELECT date FROM daily_bars WHERE stock_id = ?1 AND date >= ?2 AND date <= ?3 AND close > 0 AND volume > 0 ORDER BY date",
+        "SELECT date, volume, close FROM daily_bars WHERE stock_id = ?1 AND date >= ?2 AND date <= ?3 AND close > 0 AND volume > 0 ORDER BY date",
     )?;
-    let days: Vec<String> = st.query_map([sid, START, end.as_str()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let bars: Vec<(String, f64, f64)> =
+        st.query_map([sid, START, end.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let days: Vec<&String> = bars.iter().map(|b| &b.0).collect();
     if days.len() < MIN_BARS {
         return Ok(None);
     }
@@ -119,11 +126,16 @@ pub fn stock_frame(conn: &Connection, sid: &str, until: Option<NaiveDate>) -> Re
     let mut close = Vec::with_capacity(days.len());
     let mut level = 1.0;
     for (i, d) in days.iter().enumerate() {
-        let x = 1.0 + r.get(d).copied().unwrap_or(0.0);
+        let x = 1.0 + r.get(*d).copied().unwrap_or(0.0);
         level = if i == 0 { x } else { level * x };
         close.push(level * 100.0);
     }
-    Ok(Some(Frame { dates: days.iter().map(|d| day(d)).collect::<Result<_>>()?, close }))
+    Ok(Some(Frame {
+        dates: days.iter().map(|d| day(d)).collect::<Result<_>>()?,
+        close,
+        volume: bars.iter().map(|b| b.1).collect(),
+        raw: bars.iter().map(|b| b.2).collect(),
+    }))
 }
 
 /// 每天的漲跌（簡單報酬）最近 `w` 天的標準差（ddof 1；不滿 `w` 天是 NaN；和 pandas 的 pct_change().rolling(w).std() 一樣）
@@ -398,7 +410,7 @@ mod tests {
         let n = 140;
         let dates: Vec<NaiveDate> = (0..n).map(|i| NaiveDate::from_ymd_opt(2020, 1, 1).unwrap() + chrono::Duration::days(i as i64)).collect();
         let close: Vec<f64> = (0..n).map(|i| 100.0 * (0.002 * i as f64 + 0.03 * ((i * 13 % 7) as f64 - 3.0) / 3.0).exp()).collect();
-        let fr = Frame { dates: dates.clone(), close: close.clone() };
+        let fr = Frame { dates: dates.clone(), close: close.clone(), volume: vec![1.0; close.len()], raw: close.clone() };
         let skip = dates[65];
         let vol: HashMap<NaiveDate, f64> = [(dates[60], 0.3)].into_iter().collect();
         let got = samples_of("x", &fr, Some(&vol), |d| d != skip);

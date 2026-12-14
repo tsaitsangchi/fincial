@@ -96,6 +96,16 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// 個股轉折（頁面「個股燈號」：每檔的燈號、機會、比較圖、低檔區／高檔區名單、預測對帳；crates/app/src/stockturn）：
+    /// 寫資料庫旁的 stock_turning.json、chart_compare.json，記預測對帳。ml/stock_turning.py 的 Rust 版
+    StockTurning {
+        /// 寫到這個資料夾（預設：資料庫旁）
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// 不寫資料庫（預測對帳只算不記）
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// 每日風險報告：讀取 risk_models 的係數計算風險，寫入 risk_predictions
     Risk {
         /// 使用指定的模型版本（預設為最新訓練的版本）
@@ -326,6 +336,17 @@ enum SyncCommand {
 }
 
 /// 形狀比對的圖庫（`fincial shape-library`）
+fn stock_turning(db: &std::path::Path, out: Option<PathBuf>, dry_run: bool) -> Result<()> {
+    use fincial_app::stockturn;
+    let t0 = std::time::Instant::now();
+    let r = stockturn::run(db, &stockturn::Opts { out, dry_run, today: Some(taiwan_today()) })?;
+    for line in &r.lines {
+        println!("{line}");
+    }
+    println!("個股轉折：{}，{} 檔，{:.0} 秒", r.as_of, r.universe, t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
 fn shape_library(
     db: &std::path::Path,
     force: bool,
@@ -415,6 +436,7 @@ async fn main() -> Result<()> {
         Command::Universe { size, pool, window } => stocks::build_universe(&mut store, size, pool, window)?,
         Command::StockFeatures => stocks::build_stock_panel(&mut store)?,
         Command::ShapeLibrary { force, as_of, t30_as_of, built, out } => shape_library(&cli.db, force, as_of, t30_as_of, built, out)?,
+        Command::StockTurning { out, dry_run } => stock_turning(&cli.db, out, dry_run)?,
         Command::Risk { model_version, date, catch_up, json } => risk::report(&mut store, model_version.as_deref(), date, catch_up, json)?,
         Command::Decide { target_vol, holdings, json } => decide::report(&store, target_vol, &holdings, json)?,
         Command::MarketFeatures { horizons, csv } => market_features(&mut store, &horizons, csv.as_deref())?,

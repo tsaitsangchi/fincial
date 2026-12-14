@@ -192,11 +192,13 @@ def chart(latest: float, move20: float, close: list[float], start: str, nearest:
     full = ~np.isnan(f).any(axis=1)
     shown, seen = [], []
     for i in nearest[full]:
-        sid, day = str(meta["sid"][i]), pd.Timestamp(meta["date"][i])
-        if any(s == sid and abs((day - t).days) < 30 for s, t in seen):
+        # 用 s_，不能用 sid：sid 是這檔股票自己（下面 own_in_examples 要用；2026-12-14 以前這裡蓋掉了 sid，
+        # own_in_examples 數成最後一個例子那檔的；頁面和大腦都沒有用到這個數字）
+        s_, day = str(meta["sid"][i]), pd.Timestamp(meta["date"][i])
+        if any(s == s_ and abs((day - t).days) < 30 for s, t in seen):
             continue
-        seen.append((sid, day))
-        shown.append({"stock_id": sid, "name": names.get(sid, ""), "date": str(meta["date"][i]),
+        seen.append((s_, day))
+        shown.append({"stock_id": s_, "name": names.get(s_, ""), "date": str(meta["date"][i]),
                       "back": to_price(list(X[i, :sac.LOOK // sac.STEP]) + [0.0]), "fwd": to_price(meta["fwd"][i])})
         if len(shown) == N_SHOW:
             break

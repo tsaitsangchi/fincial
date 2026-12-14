@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 pub const TURNING_FILE: &str = "turning_points.json";
-/// 個股拐點燈號與名單（由 `ml/stock_turning.py` 產生）
+/// 個股拐點燈號與名單（由 `fincial stock-turning` 產生，crates/app/src/stockturn；Python 備案 `ml/stock_turning.py`）
 pub const STOCK_TURNING_FILE: &str = "stock_turning.json";
 /// 實際結果檢討（由 `ml/live_review.py` 產生；docs/preregistration/live_review.md）
 pub const LIVE_REVIEW_FILE: &str = "live_review.json";
