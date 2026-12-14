@@ -63,6 +63,8 @@ pub const GATE_MIN_B: usize = 30;
 pub const GATE_KEEP: f64 = 0.005;
 /// 第 10 節：挑戰者換掉現任，B 半一題一題比的 t 值至少要多少
 pub const GATE_T: f64 = 2.0;
+/// 第 14 節「不能顧此失彼」：B 半題數至少這麼多的題型，各自一題一題比；挑戰者比現任差、而且 t ≤ −[`GATE_T`] 就不換
+pub const GATE_KIND_MIN: usize = 300;
 
 // ---------------------------------------------------------------- 狀態機
 
@@ -1482,6 +1484,14 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
             _ => None,
         };
         rep.paired = paired;
+        // 第 14 節：B 半每種題型各自一題一題比
+        rep.kinds = match (&champ_r, &chall_r) {
+            (Some(a), Some(b)) => index::paired_by_kind(&quiz, a, b),
+            _ => Vec::new(),
+        };
+        let worse: Vec<String> =
+            rep.kinds.iter().filter(|k| k.n >= GATE_KIND_MIN && k.diff < 0.0 && k.t <= -GATE_T).map(|k| format!("{}（t = {:.2}）", k.kind, k.t)).collect();
+        let worse_text = worse.join("、");
         (rep.a_base, rep.b_base, rep.b_n) = (now.a.recall(), now.b.recall(), now.b.n);
         if let Some(s) = &chall_s {
             (rep.a_nn, rep.b_nn) = (s.a.recall(), s.b.recall());
@@ -1491,11 +1501,17 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         let champ_ok = champ_s.as_ref().is_some_and(pass);
         let chall_ok = chall_s.as_ref().is_some_and(pass);
         // 第 10 節：兩個都過 BM25 關卡時，挑戰者要一題一題比、統計上站得住地比現任好（倒數名次平均 > 0、t ≥ 2）才換
-        let better = paired.is_some_and(|p| p.diff > 0.0 && p.t >= GATE_T);
+        // 第 14 節：而且每種題型（B 半 ≥ 300 題）都不能明顯變差
+        let better = paired.is_some_and(|p| p.diff > 0.0 && p.t >= GATE_T) && worse.is_empty();
         let b = |s: &Option<QuizScore>| s.as_ref().map_or("—".to_string(), |s| pct(s.b.recall()));
         let mut scores = format!("B 半答對率：BM25 {}、現任 {}、挑戰者 {}", pct(now.b.recall()), b(&champ_s), b(&chall_s));
         if let Some(p) = paired {
             scores.push_str(&format!("；B 半平均倒數名次：現任 {:.4}、挑戰者 {:.4}（t = {:.2}，要 ≥ {GATE_T}）", p.mrr_a, p.mrr_b, p.t));
+        }
+        if !rep.kinds.is_empty() {
+            let rate = |hit: usize, n: usize| if n == 0 { "—".to_string() } else { pct(hit as f64 / n as f64) };
+            let each: Vec<String> = rep.kinds.iter().map(|k| format!("{} {} → {}（t = {:.2}）", k.kind, rate(k.hit_a, k.n), rate(k.hit_b, k.n), k.t)).collect();
+            scores.push_str(&format!("；各題型（B 半答對率，現任 → 挑戰者）：{}", each.join("、")));
         }
         if chall_ok && (!champ_ok || better) {
             state.core_gen += 1;
@@ -1531,7 +1547,9 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
             let g = champion.as_ref().map_or(0, |c| c.1);
             rep.generation = g;
             rep.used = "現任".into();
-            rep.note = if rep.trained {
+            rep.note = if rep.trained && !worse.is_empty() && paired.is_some_and(|p| p.diff > 0.0 && p.t >= GATE_T) {
+                format!("留下第 {g} 代（挑戰者整體比較好，但 {worse_text} 明顯變差，不能顧此失彼）；{scores}")
+            } else if rep.trained {
                 format!("留下第 {g} 代（挑戰者在 B 半沒有統計上站得住的進步）；{scores}")
             } else {
                 format!("留下第 {g} 代（{}）；{scores}", rep.note)
@@ -2096,6 +2114,7 @@ pub fn catalog_value(dir: &Path) -> Value {
             // 第 13 節：第一步的鄰段、標題加權（還沒上線是 0）；連續幾圈沒換代、幾圈就放大突變
             "near": core_model(&st).map_or(0, |(c, _)| c.genome.near),
             "title": core_model(&st).map_or(0.0, |(c, _)| c.genome.title),
+            "tmatch": core_model(&st).map_or(0, |(c, _)| c.genome.tmatch),
             "stuck": stuck_rounds(&st.rounds),
             "stuck_big": rerank::STUCK_BIG,
             "daily": DAILY_TRIGGER,

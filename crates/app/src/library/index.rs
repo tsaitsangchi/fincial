@@ -241,11 +241,21 @@ impl Index {
 
     /// 第 13 節：BM25 分數＋`title` ×（這一段所在章節標題的 BM25 分數），前 `k` 段。`title` 是 0 時和 [`Index::top`] 完全一樣
     pub fn top_titled(&self, q: &[(String, f64)], p: Params, title: f64, k: usize, scratch: &mut Scratch) -> Vec<(u32, f64)> {
+        self.top_titled_by(q, p, title, false, k, scratch)
+    }
+
+    /// 和 [`Index::top_titled`] 相同；`cover`（第 14 節「覆蓋」）時章節標題的分數再乘上「問題詞對上幾成」（[`Index::chapter_scores`]）。
+    /// `cover` 是 false 時和 [`Index::top_titled`] 完全一樣
+    pub fn top_titled_by(&self, q: &[(String, f64)], p: Params, title: f64, cover: bool, k: usize, scratch: &mut Scratch) -> Vec<(u32, f64)> {
         if title == 0.0 {
             return self.top(q, p, k, scratch);
         }
         self.add_body(q, p, scratch);
-        for (c, s) in self.chapter_scores(q, p) {
+        for (c, s) in self.chapter_scores(q, p, cover) {
+            // 「覆蓋」的對上比例是 0 的章不加分（BM25 的標題分數一定大於 0，所以第 13 節的做法不變）
+            if s == 0.0 {
+                continue;
+            }
             let (a, b) = self.ch_docs[c as usize];
             for d in a..b {
                 if self.ch_of[d as usize] != c {
@@ -274,23 +284,44 @@ impl Index {
         w * idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * len / self.title_avg))
     }
 
-    /// 每一章標題的 BM25 分數（只列有分數的章）；每章照問題詞的順序加總
-    fn chapter_scores(&self, q: &[(String, f64)], p: Params) -> Vec<(u32, f64)> {
-        let mut out: HashMap<u32, f64> = HashMap::new();
+    /// 每一章標題的 BM25 分數（只列有分數的章）；每章照問題詞的順序加總。
+    /// `cover`（第 14 節）時再乘上這一章的「對上比例」：標題也有的問題詞的 IDF×權重 加總 ÷ [`Index::cover_total`]（是 0 就算 0）
+    fn chapter_scores(&self, q: &[(String, f64)], p: Params, cover: bool) -> Vec<(u32, f64)> {
+        let mut out: HashMap<u32, (f64, f64)> = HashMap::new();
         for (t, w) in q {
             let Some(post) = self.title_postings.get(t) else { continue };
             let idf = self.title_idf(t);
+            let mass = self.cover_mass(t, *w);
             for &(c, tf) in post {
-                *out.entry(c).or_insert(0.0) += self.title_part(*w, idf, tf, self.title_lens[c as usize], p);
+                let e = out.entry(c).or_insert((0.0, 0.0));
+                e.0 += self.title_part(*w, idf, tf, self.title_lens[c as usize], p);
+                e.1 += mass;
             }
         }
-        let mut v: Vec<(u32, f64)> = out.into_iter().collect();
+        let total = if cover { self.cover_total(q) } else { 0.0 };
+        let mut v: Vec<(u32, f64)> = out.into_iter().map(|(c, (s, m))| (c, if cover { covered(s, m, total) } else { s })).collect();
         v.sort_by_key(|x| x.0);
         v
     }
 
+    /// 第 14 節：一個問題詞在「對上比例」裡的份量：段落的 IDF × 權重；書庫段落裡沒有的詞是 0
+    fn cover_mass(&self, t: &str, w: f64) -> f64 {
+        if self.df(t) > 0 { w * self.idf(t) } else { 0.0 }
+    }
+
+    /// 第 14 節：全部問題詞的份量加總（「對上比例」的分母）
+    pub fn cover_total(&self, q: &[(String, f64)]) -> f64 {
+        q.iter().map(|(t, w)| self.cover_mass(t, *w)).sum()
+    }
+
     /// 第 13 節：一段自己的分數兩部分（BM25、所在章節標題的 BM25），補上的鄰段用；算法和 [`Index::top_titled`] 一樣
     pub fn doc_parts(&self, q: &[(String, f64)], p: Params, d: u32) -> (f64, f64) {
+        let (body, ttl, _) = self.doc_parts3(q, p, d);
+        (body, ttl)
+    }
+
+    /// 和 [`Index::doc_parts`] 相同，再加第三部分：「覆蓋」的章節標題分數（第 14 節；算法和 [`Index::top_titled_by`] 一樣）
+    pub fn doc_parts3(&self, q: &[(String, f64)], p: Params, d: u32) -> (f64, f64, f64) {
         let mut body = 0.0;
         for (t, w) in q {
             let Some(post) = self.postings.get(t) else { continue };
@@ -301,15 +332,17 @@ impl Index {
             body += w * idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * len / self.avg_len));
         }
         let c = self.ch_of.get(d as usize).copied().unwrap_or(NO_CHAPTER);
-        let mut ttl = 0.0;
+        let (mut ttl, mut mass) = (0.0, 0.0);
         if c != NO_CHAPTER {
             for (t, w) in q {
                 let Some(post) = self.title_postings.get(t) else { continue };
                 let Ok(i) = post.binary_search_by_key(&c, |x| x.0) else { continue };
                 ttl += self.title_part(*w, self.title_idf(t), post[i].1, self.title_lens[c as usize], p);
+                mass += self.cover_mass(t, *w);
             }
         }
-        (body, ttl)
+        let cov = if ttl == 0.0 { 0.0 } else { covered(ttl, mass, self.cover_total(q)) };
+        (body, ttl, cov)
     }
 
     /// 問題詞的 BM25 分數加進計分空間
@@ -452,6 +485,11 @@ pub fn similar(a: &[String], b: &[String]) -> bool {
 }
 
 /// 找段落的方法（之後 Burn／Candle 的模型也實作這個介面）
+/// 第 14 節：標題分數 × 對上比例（分母是 0 就算 0）。[`Index::chapter_scores`]、[`Index::doc_parts3`] 共用，所以兩邊算出來一模一樣
+fn covered(score: f64, mass: f64, total: f64) -> f64 {
+    if total > 0.0 { score * mass / total } else { 0.0 }
+}
+
 /// 找段落的方法。要能讓幾個執行緒同時用（考試時分給幾個執行緒一起考）
 pub trait Retriever: Sync {
     fn name(&self) -> String;
@@ -481,8 +519,13 @@ impl Retriever for Bm25<'_> {
 impl Bm25<'_> {
     /// 第 13 節：BM25（加上 `title` × 章節標題的分數）前 `k` 段，回饋的加減分照舊。`title` 是 0 時和 [`Retriever::search`] 完全一樣
     pub fn search_titled(&self, q: &str, k: usize, title: f64, scratch: &mut Scratch) -> Vec<(u32, f64)> {
+        self.search_titled_by(q, k, title, false, scratch)
+    }
+
+    /// 和 [`Bm25::search_titled`] 相同；`cover` 是第 14 節的「覆蓋」（[`Index::top_titled_by`]）
+    pub fn search_titled_by(&self, q: &str, k: usize, title: f64, cover: bool, scratch: &mut Scratch) -> Vec<(u32, f64)> {
         let qt = query_tokens(q, self.groups);
-        let mut hits = self.index.top_titled(&qt, self.params, title, if self.boosts.is_empty() { k } else { k.max(30) }, scratch);
+        let mut hits = self.index.top_titled_by(&qt, self.params, title, cover, if self.boosts.is_empty() { k } else { k.max(30) }, scratch);
         if !self.boosts.is_empty() {
             let base: Vec<String> = tokens(&clean_query(q));
             for b in self.boosts.iter().filter(|b| similar(&base, &b.q)) {
@@ -800,6 +843,38 @@ pub fn paired_rr(quiz: &[Question], a: &[Rank], b: &[Rank]) -> Paired {
     Paired { mrr_a, mrr_b, diff, t, n }
 }
 
+/// 第 14 節：B 半一種題型的一題一題比（倒數名次）和答對率（前 3 段）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KindPair {
+    pub kind: String,
+    pub n: usize,
+    /// 答案排進前 3 段的題數（a＝現任、b＝挑戰者）
+    pub hit_a: usize,
+    pub hit_b: usize,
+    pub mrr_a: f64,
+    pub mrr_b: f64,
+    pub diff: f64,
+    pub t: f64,
+}
+
+/// 第 14 節：B 半每種題型各自一題一題比（和 [`paired_rr`] 同樣的算法），照題型名稱排
+pub fn paired_by_kind(quiz: &[Question], a: &[Rank], b: &[Rank]) -> Vec<KindPair> {
+    let mut kinds: Vec<&'static str> = quiz.iter().filter(|q| q.half == 1).map(|q| q.kind.name()).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    kinds
+        .into_iter()
+        .map(|k| {
+            let keep: Vec<bool> = quiz.iter().map(|q| q.kind.name() == k).collect();
+            let pick = |r: &[Rank]| -> Vec<Rank> { r.iter().zip(&keep).map(|(x, &y)| if y { *x } else { None }).collect() };
+            let (ra, rb) = (pick(a), pick(b));
+            let p = paired_rr(quiz, &ra, &rb);
+            let hits = |r: &[Rank]| quiz.iter().zip(r).filter(|(q, x)| q.half == 1 && x.flatten().is_some_and(|i| i < 3)).count();
+            KindPair { kind: k.to_string(), n: p.n, hit_a: hits(&ra), hit_b: hits(&rb), mrr_a: p.mrr_a, mrr_b: p.mrr_b, diff: p.diff, t: p.t }
+        })
+        .collect()
+}
+
 fn score_part(r: &dyn Retriever, index: &Index, quiz: &[Question], scratch: &mut Scratch) -> QuizScore {
     let mut s = QuizScore::default();
     for q in quiz {
@@ -935,6 +1010,27 @@ mod tests {
         let all_up = paired_rr(&quiz, &vec![Some(Some(1)); 6], &vec![Some(Some(0)); 6]);
         assert!(all_up.t.is_finite() && all_up.t > 2.0);
         assert!(serde_json::from_str::<Paired>(&serde_json::to_string(&all_up).unwrap()).is_ok(), "存檔讀得回來");
+    }
+
+    #[test]
+    fn paired_by_kind_splits_the_b_half() {
+        let q = |kind: QKind, half: u8| Question { q: "x".into(), kind, book: "a".into(), passage: 0, half };
+        let quiz = vec![q(QKind::Sentence, 1), q(QKind::Heading, 1), q(QKind::Sentence, 1), q(QKind::Heading, 1), q(QKind::Heading, 0), q(QKind::Sentence, 1)];
+        // 句子題：現任 1、1、1/2 → 挑戰者 1/2、1/2、1/4（變差）；標題題：現任 0、1/2 → 挑戰者 1、1（變好）；A 半那題不算
+        let a = vec![Some(Some(0)), Some(None), Some(Some(0)), Some(Some(1)), Some(Some(5)), Some(Some(1))];
+        let b = vec![Some(Some(1)), Some(Some(0)), Some(Some(1)), Some(Some(0)), Some(Some(0)), Some(Some(3))];
+        let k = paired_by_kind(&quiz, &a, &b);
+        assert_eq!(k.iter().map(|x| x.kind.as_str()).collect::<Vec<_>>(), vec!["句子題", "標題題"]);
+        let (sent, head) = (&k[0], &k[1]);
+        assert_eq!((sent.n, sent.hit_a, sent.hit_b), (3, 3, 2), "前 3 段：第 4 名不算答對");
+        assert!(sent.diff < 0.0 && (sent.mrr_a - 2.5 / 3.0).abs() < 1e-12 && (sent.mrr_b - 1.25 / 3.0).abs() < 1e-12, "{sent:?}");
+        assert_eq!((head.n, head.hit_a, head.hit_b), (2, 1, 2));
+        assert!(head.diff > 0.0, "{head:?}");
+        // 每種題型的 t 和只拿那種題目算的一樣
+        let only = |kind: QKind, r: &[Rank]| -> Vec<Rank> { quiz.iter().zip(r).map(|(qq, x)| if qq.kind == kind { *x } else { None }).collect() };
+        let direct = paired_rr(&quiz, &only(QKind::Sentence, &a), &only(QKind::Sentence, &b));
+        assert_eq!((sent.diff, sent.t, sent.n), (direct.diff, direct.t, direct.n));
+        assert!(paired_by_kind(&[], &[], &[]).is_empty());
     }
 
     #[test]

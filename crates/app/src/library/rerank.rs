@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use fincial_nn::evolve::{self, Direction, FIRST_STAGE, Genome, Op, OpStats, TITLES};
+use fincial_nn::evolve::{self, Direction, FIRST_STAGE, Genome, Op, OpStats, TITLES, TMATCHES};
 use fincial_nn::{Act, Group, Mlp, TrainConfig};
 use serde::{Deserialize, Serialize};
 
@@ -217,16 +217,17 @@ fn neighbors(ix: &Index, docs: &[u32]) -> Vec<f64> {
 
 /// 一個配方的候選段落（第 13 節；大腦回答、關卡、訓練都是這個方法）：
 /// BM25（加上標題加權）前 100 段、回饋的加減分照舊，取前「段數」段，再補前「鄰段」個的前一段、後一段
-/// （補上的分數照 BM25＋標題加權算，不加回饋）
+/// （補上的分數照 BM25＋標題加權算，不加回饋）。標題比對是「覆蓋」時（第 14 節），標題分數再乘上對上比例
 pub fn candidates(base: &Bm25, q: &str, g: &Genome, scratch: &mut Scratch) -> Vec<(u32, f64)> {
-    let mut list = base.search_titled(q, MAX_CANDIDATES, g.title, scratch);
+    let cover = g.tmatch == TMATCHES[1];
+    let mut list = base.search_titled_by(q, MAX_CANDIDATES, g.title, cover, scratch);
     list.truncate(g.pool.clamp(1, MAX_CANDIDATES));
     if g.near > 0 {
         let qt = index::query_tokens(q, base.groups);
         let docs: Vec<u32> = list.iter().map(|c| c.0).collect();
         for d in index::neighbor_docs(base.index, &docs, g.near) {
-            let (body, ttl) = base.index.doc_parts(&qt, base.params, d);
-            list.push((d, body + g.title * ttl));
+            let (body, ttl, ttl_cov) = base.index.doc_parts3(&qt, base.params, d);
+            list.push((d, body + g.title * if cover { ttl_cov } else { ttl }));
         }
     }
     list
@@ -331,6 +332,9 @@ pub struct CoreReport {
     /// 現任和挑戰者在 B 半一題一題比（第 10 節）
     #[serde(default)]
     pub paired: Option<index::Paired>,
+    /// 現任和挑戰者在 B 半每種題型各自一題一題比（第 14 節「不能顧此失彼」）
+    #[serde(default)]
+    pub kinds: Vec<index::KindPair>,
     /// 答案在 BM25 前 3、20、50、100 段裡的題數（第 12 節，只記錄）
     #[serde(default)]
     pub reach: Vec<Reach>,
@@ -421,18 +425,18 @@ pub struct Trial {
     pub won: bool,
 }
 
-/// 一題準備好的資料（第 13 節）：四種標題加權各自的前 100 段，加上每種的前 20 個的前一段、後一段；
-/// 每一段的特徵只算一次，配方要看的時候再照它的段數、鄰段、標題加權組出候選（和 [`candidates`] 一樣的方法）
+/// 一題準備好的資料（第 13 節）：四種標題加權各自的前 100 段（第 14 節再加「覆蓋」的三種，見 [`list_index`]），加上每種的前 20 個的前一段、後一段；
+/// 每一段的特徵只算一次，配方要看的時候再照它的段數、鄰段、標題加權、標題比對組出候選（和 [`candidates`] 一樣的方法）
 struct Prepped {
     /// 用得到的段落，一段一列
     docs: Vec<u32>,
     /// 每一列和候選清單無關的特徵（[`N_FEAT`] 個一列，攤平）
     x: Vec<f64>,
-    /// 每一列自己的分數兩部分（BM25、章節標題），補上的鄰段用
-    parts: Vec<(f64, f64)>,
+    /// 每一列自己的分數三部分（BM25、章節標題、「覆蓋」的章節標題），補上的鄰段用
+    parts: Vec<(f64, f64, f64)>,
     /// （段落編號, 列），照段落編號排好
     by_doc: Vec<(u32, u32)>,
-    /// 每種標題加權（[`TITLES`] 的順序）的前 100 段：（列, 分數），分數含回饋的加減分
+    /// 每種標題加權、標題比對（[`list_index`] 的順序）的前 100 段：（列, 分數），分數含回饋的加減分
     lists: Vec<Vec<(u32, f64)>>,
     /// 答案在哪一列（不在任何候選裡是 None）
     answer: Option<u32>,
@@ -454,6 +458,17 @@ fn title_index(t: f64) -> usize {
     TITLES.iter().position(|x| *x == t).unwrap_or(0)
 }
 
+/// 準備好的候選清單的順序（第 14 節）：先是 BM25 標題比對的四種標題加權（[`TITLES`] 的順序），
+/// 再是「覆蓋」的三種（標題加權不是 0 的；是 0 時兩種一樣，用 BM25 的）
+fn list_combos() -> Vec<(f64, bool)> {
+    TITLES.iter().map(|&w| (w, false)).chain(TITLES.iter().skip(1).map(|&w| (w, true))).collect()
+}
+
+fn list_index(g: &Genome) -> usize {
+    let ti = title_index(g.title);
+    if g.tmatch == TMATCHES[1] && ti > 0 { TITLES.len() + ti - 1 } else { ti }
+}
+
 impl Prepped {
     fn empty() -> Self {
         Prepped { docs: Vec::new(), x: Vec::new(), parts: Vec::new(), by_doc: Vec::new(), lists: Vec::new(), answer: None, hard: true, a2: false }
@@ -465,7 +480,7 @@ impl Prepped {
 
     /// 照配方組出候選（和 [`candidates`] 一樣的方法）
     fn cands_for(&self, ix: &Index, g: &Genome) -> Pick {
-        let Some(list) = self.lists.get(title_index(g.title)) else {
+        let Some(list) = self.lists.get(list_index(g)) else {
             return Pick { rows: Vec::new(), docs: Vec::new(), scores: Vec::new(), pos: None };
         };
         let k = g.pool.clamp(1, MAX_CANDIDATES).min(list.len());
@@ -478,10 +493,10 @@ impl Prepped {
                     debug_assert!(false, "鄰段 {d} 沒有準備到");
                     continue;
                 };
-                let (body, ttl) = self.parts[r as usize];
+                let (body, ttl, ttl_cov) = self.parts[r as usize];
                 rows.push(r);
                 docs.push(d);
-                scores.push(body + g.title * ttl);
+                scores.push(body + g.title * if g.tmatch == TMATCHES[1] { ttl_cov } else { ttl });
             }
         }
         let pos = self.answer.and_then(|a| rows.iter().position(|r| *r == a));
@@ -503,25 +518,26 @@ fn rank_of(ix: &Index, core: &Core, p: &Prepped) -> Option<usize> {
     order(&core.scores(&p.features(ix, &pk))).iter().position(|i| *i == pos)
 }
 
-/// 一題的候選資料（第 13 節）：四種標題加權各找前 100 段，再準備每種前 20 個的前一段、後一段；還沒找答案
+/// 一題的候選資料（第 13 節）：每種標題加權、標題比對（[`list_combos`]，第 14 節起 7 種）各找前 100 段，再準備每種前 20 個的前一段、後一段；還沒找答案
 fn gather(base: &Bm25, books: &[Arc<Book>], q: &str, scratch: &mut Scratch) -> Prepped {
     let ix = base.index;
     let qc = QueryCtx::new(q, base.groups);
     let pre = QueryPre::new(ix, &qc);
     let qt = index::query_tokens(q, base.groups);
-    let mut p = Prepped { lists: Vec::with_capacity(TITLES.len()), hard: false, ..Prepped::empty() };
+    let combos = list_combos();
+    let mut p = Prepped { lists: Vec::with_capacity(combos.len()), hard: false, ..Prepped::empty() };
     let mut seen: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut add = |p: &mut Prepped, d: u32| -> u32 {
         *seen.entry(d).or_insert_with(|| {
             let r = p.docs.len() as u32;
             p.docs.push(d);
             p.x.extend(passage_features(ix, books, &qc, &pre, d));
-            p.parts.push(ix.doc_parts(&qt, base.params, d));
+            p.parts.push(ix.doc_parts3(&qt, base.params, d));
             r
         })
     };
-    for &w in &TITLES {
-        let list = base.search_titled(q, MAX_CANDIDATES, w, scratch);
+    for &(w, cover) in &combos {
+        let list = base.search_titled_by(q, MAX_CANDIDATES, w, cover, scratch);
         let rows: Vec<(u32, f64)> = list.iter().map(|&(d, sc)| (add(&mut p, d), sc)).collect();
         // 前 20 個的前一段、後一段都先準備（不管在不在清單裡），哪個配方要補都有
         for &(d, _) in list.iter().take(NEAR_MAX) {
@@ -665,7 +681,9 @@ pub fn evolve(
     rep.low = low;
     rep.focus = if first { "第一步" } else { "排順序" }.to_string();
     rep.big = stuck >= STUCK_BIG;
-    let dir = Direction { focus: FIRST_STAGE.to_vec(), n_focus: if first { 2 } else { 1 }, big: rep.big };
+    // 第 14 節「一定試一次」：現任有標題加權、標題比對還是 BM25、這個改法還沒試過 → 第一個固定的突變只改標題比對
+    let try_cover = start.title != TITLES[0] && start.tmatch == TMATCHES[0] && stats(Op::TMatch).tried == 0;
+    let dir = Direction { focus: FIRST_STAGE.to_vec(), n_focus: if first { 2 } else { 1 }, big: rep.big, force: if try_cover { vec![Op::TMatch] } else { Vec::new() } };
     let pop = evolve::population_directed(&start, MUTANTS, seed, stats, elite, &[], &dir);
     let trained: Vec<(Mlp, Trial, usize, f64)> = evolve::par_map(&pop, |cand| {
         let (g, ops) = (&cand.genome, &cand.ops);
@@ -823,6 +841,29 @@ mod tests {
                 assert!((body + w * ttl - score).abs() < 1e-9, "一段自己的分數和找的時候一樣：{d} {score} {body} {ttl}");
             }
         }
+        // 第 14 節「覆蓋」：標題分數再乘上問題詞對上幾成。「其他」書裡的段落都沒有，不算份量，
+        // 所以第 3 章（標題「其他」）照 BM25 有標題分數，覆蓋時是 0；第 2 章（標題「風險」）全部對上，和 BM25 一樣
+        let qt2 = index::query_tokens("風險 其他", &[]);
+        assert!(ix.cover_total(&qt2) > 0.0);
+        let bm = base.search_titled_by("風險 其他", MAX_CANDIDATES, 1.0, false, &mut sc);
+        assert_eq!(bm, base.search_titled("風險 其他", MAX_CANDIDATES, 1.0, &mut sc), "BM25 標題比對和第 13 節一樣");
+        let cov = base.search_titled_by("風險 其他", MAX_CANDIDATES, 1.0, true, &mut sc);
+        assert_eq!(cov.len(), 60);
+        let (mut ch3_bm_boost, mut ch3_cov_boost) = (0, 0);
+        for &(d, score) in &cov {
+            let (body, ttl, ttl_cov) = ix.doc_parts3(&qt2, Params::default(), d);
+            assert!((body + ttl_cov - score).abs() < 1e-9, "覆蓋：一段自己的分數和找的時候一樣：{d} {score} {body} {ttl_cov}");
+            match ix.docs[d as usize].1 {
+                20..40 => assert!(ttl > 0.0 && (ttl_cov - ttl).abs() < 1e-9, "第 2 章全部對上：{ttl} {ttl_cov}"),
+                40..60 => {
+                    ch3_bm_boost += usize::from(ttl > 0.0);
+                    ch3_cov_boost += usize::from(ttl_cov > 0.0);
+                }
+                _ => assert!(ttl == 0.0 && ttl_cov == 0.0),
+            }
+        }
+        assert_eq!((ch3_bm_boost, ch3_cov_boost), (20, 0), "第 3 章：BM25 有標題分數、覆蓋沒有");
+        assert_eq!(base.search_titled_by("風險", MAX_CANDIDATES, 0.0, true, &mut sc), plain, "標題加權 0 時兩種一樣");
         // 每個配方：準備好的資料組出來的候選、特徵，和大腦、關卡用的方法一模一樣
         let want = ix.by_key[&("p".to_string(), 33)];
         let mut p = gather(&base, &books, "風險", &mut sc);
@@ -831,8 +872,8 @@ mod tests {
         let qc = QueryCtx::new("風險", &[]);
         for pool in evolve::POOLS {
             for near in evolve::NEARS {
-                for title in TITLES {
-                    let g = Genome { pool, near, title, ..default_genome() };
+                for (title, tmatch) in TITLES.into_iter().flat_map(|t| TMATCHES.into_iter().map(move |m| (t, m))) {
+                    let g = Genome { pool, near, title, tmatch, ..default_genome() };
                     let live = candidates(&base, "風險", &g, &mut sc);
                     let pk = p.cands_for(&ix, &g);
                     assert_eq!(pk.docs, live.iter().map(|c| c.0).collect::<Vec<_>>(), "{}", g.describe());

@@ -24,8 +24,11 @@ pub const POOLS: [usize; 3] = [20, 50, 100];
 pub const NEARS: [usize; 4] = [0, 5, 10, 20];
 /// 章節標題的加權（第 13 節「標題加權」）。只有「排順序」的工作用得到
 pub const TITLES: [f64; 4] = [0.0, 0.5, 1.0, 2.0];
-/// 只改第一步（找候選）的改法（第 13 節）
-pub const FIRST_STAGE: [Op; 3] = [Op::Pool, Op::Near, Op::Title];
+/// 章節標題怎麼比對（第 14 節「標題比對」）：0＝標題的 BM25 分數（第 13 節），1＝「覆蓋」：再乘上問題詞對上幾成。
+/// 只有「排順序」的工作用得到，而且只在標題加權不是 0 時有差別
+pub const TMATCHES: [u8; 2] = [0, 1];
+/// 只改第一步（找候選）的改法（第 13 節；第 14 節加「標題比對」）
+pub const FIRST_STAGE: [Op; 4] = [Op::Pool, Op::Near, Op::Title, Op::TMatch];
 
 /// 一個配方（基因）：網路長什麼樣子、怎麼訓練
 #[derive(Debug, Clone, PartialEq)]
@@ -49,13 +52,15 @@ pub struct Genome {
     pub near: usize,
     /// 章節標題的加權（第 13 節；沒有記的算 0）。不改網路的形狀
     pub title: f64,
+    /// 章節標題怎麼比對（第 14 節；沒有記的算 0＝BM25）。不改網路的形狀
+    pub tmatch: u8,
 }
 
 impl Genome {
     /// 一個工作的預設配方：一層隱藏層、全部特徵
     #[allow(clippy::too_many_arguments)]
     pub fn new(n_feat: usize, hidden: usize, act: Act, lr: f64, epochs: usize, wd: f64, hard: f64, seed: u64) -> Self {
-        Self { hidden: vec![hidden], act, lr, epochs, wd, hard, mask: vec![true; n_feat], seed, pool: POOLS[0], near: NEARS[0], title: TITLES[0] }
+        Self { hidden: vec![hidden], act, lr, epochs, wd, hard, mask: vec![true; n_feat], seed, pool: POOLS[0], near: NEARS[0], title: TITLES[0], tmatch: TMATCHES[0] }
     }
 
     /// 用幾個特徵
@@ -90,7 +95,7 @@ impl Genome {
 
     /// 存檔用的文字，例如 `hidden=12;act=tanh;lr=0.01;epochs=300;wd=0.0001;hard=2;mask=1111111111;seed=20261209`。
     /// 候選數不是預設的 20 才寫 `;pool=100`，所以第 12 節以前存的配方文字不變，舊的程式也讀得懂；
-    /// 鄰段、標題加權（第 13 節）也一樣，不是 0 才寫 `;near=10`、`;title=0.5`
+    /// 鄰段、標題加權（第 13 節）也一樣，不是 0 才寫 `;near=10`、`;title=0.5`；標題比對（第 14 節）是覆蓋才寫 `;tmatch=1`
     pub fn to_text(&self) -> String {
         let hidden: Vec<String> = self.hidden.iter().map(usize::to_string).collect();
         let mask: String = self.mask.iter().map(|m| if *m { '1' } else { '0' }).collect();
@@ -100,6 +105,9 @@ impl Genome {
         }
         if self.title != TITLES[0] {
             pool.push_str(&format!(";title={}", self.title));
+        }
+        if self.tmatch != TMATCHES[0] {
+            pool.push_str(&format!(";tmatch={}", self.tmatch));
         }
         format!(
             "hidden={};act={};lr={};epochs={};wd={};hard={};mask={mask};seed={}{pool}",
@@ -116,7 +124,7 @@ impl Genome {
     /// 讀回 [`Genome::to_text`] 的文字。特徵開關比 `n_feat` 少的（工作後來加了特徵），後面補「不用」；比較多就不收
     pub fn from_text(s: &str, n_feat: usize) -> Option<Self> {
         let mut g =
-            Genome { hidden: Vec::new(), act: Act::Tanh, lr: 0.0, epochs: 0, wd: 0.0, hard: 1.0, mask: Vec::new(), seed: 0, pool: POOLS[0], near: NEARS[0], title: TITLES[0] };
+            Genome { hidden: Vec::new(), act: Act::Tanh, lr: 0.0, epochs: 0, wd: 0.0, hard: 1.0, mask: Vec::new(), seed: 0, pool: POOLS[0], near: NEARS[0], title: TITLES[0], tmatch: TMATCHES[0] };
         for part in s.split(';') {
             let (k, v) = part.split_once('=')?;
             match k {
@@ -131,6 +139,7 @@ impl Genome {
                 "pool" => g.pool = v.parse().ok()?,
                 "near" => g.near = v.parse().ok()?,
                 "title" => g.title = v.parse().ok()?,
+                "tmatch" => g.tmatch = v.parse().ok()?,
                 _ => return None,
             }
         }
@@ -145,12 +154,13 @@ impl Genome {
             && g.lr > 0.0
             && POOLS.contains(&g.pool)
             && NEARS.contains(&g.near)
-            && TITLES.contains(&g.title);
+            && TITLES.contains(&g.title)
+            && TMATCHES.contains(&g.tmatch);
         ok.then_some(g)
     }
 
     /// 人話，例如「隱藏層 12（tanh）、學習率 0.01、300 輪、權重衰減 0.0001、錯題 ×2、特徵 10 個」；
-    /// 候選數不是預設的 20 才寫（「、候選 100 段」）；鄰段、標題加權不是 0 才寫（第 13 節）
+    /// 候選數不是預設的 20 才寫（「、候選 100 段」）；鄰段、標題加權不是 0 才寫（第 13 節）；標題比對是覆蓋才寫（第 14 節）
     pub fn describe(&self) -> String {
         let hidden: Vec<String> = self.hidden.iter().map(usize::to_string).collect();
         let mut pool = if self.pool == POOLS[0] { String::new() } else { format!("、候選 {} 段", self.pool) };
@@ -159,6 +169,9 @@ impl Genome {
         }
         if self.title != TITLES[0] {
             pool.push_str(&format!("、標題加權 {}", self.title));
+        }
+        if self.tmatch != TMATCHES[0] {
+            pool.push_str(&format!("、標題比對 {}", tmatch_name(self.tmatch)));
         }
         format!(
             "隱藏層 {}（{}）、學習率 {}、{} 輪、權重衰減 {}、錯題 ×{}、特徵 {} 個{pool}",
@@ -210,12 +223,20 @@ impl Genome {
         if self.title != from.title {
             out.push(format!("標題加權 {} → {}", from.title, self.title));
         }
+        if self.tmatch != from.tmatch {
+            out.push(format!("標題比對 {} → {}", tmatch_name(from.tmatch), tmatch_name(self.tmatch)));
+        }
         // 換亂數一定要寫出來：第 10 節起換亂數就是從頭學，不寫的話「學習率 0.01 → 0.003」卻從頭學會看不懂
         if self.seed != from.seed {
             out.push("換一組初始亂數".to_string());
         }
         out.join("；")
     }
+}
+
+/// 標題比對的人話（第 14 節）
+pub fn tmatch_name(t: u8) -> &'static str {
+    if t == 1 { "覆蓋" } else { "BM25" }
 }
 
 /// 突變的種類
@@ -236,9 +257,11 @@ pub enum Op {
     Near,
     /// 章節標題的加權（第 13 節）
     Title,
+    /// 章節標題怎麼比對（第 14 節）
+    TMatch,
 }
 
-pub const OPS: [Op; 12] = [Op::Width, Op::Depth, Op::Act, Op::Lr, Op::Epochs, Op::Wd, Op::Hard, Op::Feature, Op::Seed, Op::Pool, Op::Near, Op::Title];
+pub const OPS: [Op; 13] = [Op::Width, Op::Depth, Op::Act, Op::Lr, Op::Epochs, Op::Wd, Op::Hard, Op::Feature, Op::Seed, Op::Pool, Op::Near, Op::Title, Op::TMatch];
 
 impl Op {
     /// 存檔用的代號
@@ -256,6 +279,7 @@ impl Op {
             Op::Pool => "pool",
             Op::Near => "near",
             Op::Title => "title",
+            Op::TMatch => "tmatch",
         }
     }
 
@@ -274,6 +298,7 @@ impl Op {
             Op::Pool => "候選段落數",
             Op::Near => "鄰段",
             Op::Title => "標題加權",
+            Op::TMatch => "標題比對",
         }
     }
 
@@ -350,6 +375,8 @@ pub fn apply(g: &mut Genome, op: Op, rng: &mut Rng) {
         Op::Pool => g.pool = step(&POOLS, g.pool, rng, dist_u),
         Op::Near => g.near = step(&NEARS, g.near, rng, dist_u),
         Op::Title => g.title = step(&TITLES, g.title, rng, dist_f),
+        // 第 14 節：只有兩種，直接換另一種（不抽亂數）
+        Op::TMatch => g.tmatch = if g.tmatch == TMATCHES[0] { TMATCHES[1] } else { TMATCHES[0] },
     }
 }
 
@@ -496,6 +523,10 @@ pub fn crossover(a: &Genome, b: &Genome, rng: &mut Rng) -> Genome {
     if pick() {
         g.title = b.title;
     }
+    // 第 14 節：兩邊不一樣才抽（一樣時不抽，其他工作、其他基因的亂數抽法完全不變）
+    if a.tmatch != b.tmatch && pick() {
+        g.tmatch = b.tmatch;
+    }
     let need = MIN_FEATURES.min(g.mask.len());
     for i in 0..g.mask.len() {
         if g.n_used() >= need {
@@ -526,12 +557,14 @@ pub fn population_without(base: &Genome, n: usize, seed: u64, stats: &dyn Fn(Op)
 }
 
 /// 這一輪往哪裡試（第 13 節）：`focus` 裡的改法固定出 `n_focus` 個「只改一個基因」的突變；
-/// `big`（卡住就放大）時一般突變一次改 2 個或 3 個基因
+/// `big`（卡住就放大）時一般突變一次改 2 個或 3 個基因。
+/// `force`（第 14 節「一定試一次」）：固定的突變先用這些改法各做一個（照順序、不抽亂數的改法才放這裡），剩下的才照經驗挑
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Direction {
     pub focus: Vec<Op>,
     pub n_focus: usize,
     pub big: bool,
+    pub force: Vec<Op>,
 }
 
 /// 和 [`population_without`] 相同，再照 `dir` 決定方向：現任的配方、最多 2 個交配、
@@ -564,6 +597,18 @@ pub fn population_directed(
     if !allowed.is_empty() {
         let skip: Vec<Op> = OPS.into_iter().filter(|o| !allowed.contains(o)).collect();
         let (mut made, mut tries) = (0, 0);
+        // 第 14 節：一定要試的先做（只放不抽亂數的改法，所以 `force` 是空的時亂數的抽法和以前一樣）
+        for &op in dir.force.iter().filter(|o| allowed.contains(o)) {
+            if made >= dir.n_focus || out.len() >= n + 1 {
+                break;
+            }
+            let mut g = base.clone();
+            apply(&mut g, op, &mut rng);
+            if g != *base && out.iter().all(|c| c.genome != g) {
+                out.push(Candidate { genome: g, ops: vec![op], cross: false });
+                made += 1;
+            }
+        }
         while made < dir.n_focus && out.len() < n + 1 && tries < 50 {
             tries += 1;
             let op = pick_op(&mut rng, stats, &skip);
@@ -756,7 +801,7 @@ mod tests {
             g = mutate(&g, &mut rng, &none).0;
             assert!(g.hidden.len() <= 2 && g.hidden.iter().all(|h| WIDTHS.contains(h)), "{g:?}");
             assert!(LRS.contains(&g.lr) && EPOCHS.contains(&g.epochs) && WDS.contains(&g.wd) && HARDS.contains(&g.hard), "{g:?}");
-            assert!(POOLS.contains(&g.pool) && NEARS.contains(&g.near) && TITLES.contains(&g.title), "{g:?}");
+            assert!(POOLS.contains(&g.pool) && NEARS.contains(&g.near) && TITLES.contains(&g.title) && TMATCHES.contains(&g.tmatch), "{g:?}");
             assert!(g.n_used() >= MIN_FEATURES);
             assert_eq!(Genome::from_text(&g.to_text(), 10).as_ref(), Some(&g));
         }
@@ -772,13 +817,14 @@ mod tests {
         assert_eq!(Op::from_key("pool"), Some(Op::Pool));
         assert_eq!(Op::from_key("near"), Some(Op::Near));
         assert_eq!(Op::from_key("title"), Some(Op::Title));
+        assert_eq!(Op::from_key("tmatch"), Some(Op::TMatch));
         assert_eq!(OpStats::default().weight(), 0.5);
     }
 
     #[test]
     fn directed_populations_focus_and_grow_bolder() {
         let none = |_: Op| OpStats::default();
-        let first = Direction { focus: FIRST_STAGE.to_vec(), n_focus: 2, big: false };
+        let first = Direction { focus: FIRST_STAGE.to_vec(), n_focus: 2, ..Direction::default() };
         for seed in 0..40 {
             // 預設的方向和以前完全一樣
             assert_eq!(population_directed(&base(), 5, seed, &none, &[], &[], &Direction::default()), population(&base(), 5, seed, &none, &[]));
@@ -789,7 +835,7 @@ mod tests {
                 assert_eq!(c.ops.len(), 1, "固定的突變只改一個：{c:?}");
                 assert!(FIRST_STAGE.contains(&c.ops[0]), "只改第一步：{c:?}");
                 let g = &c.genome;
-                let same_rest = Genome { pool: base().pool, near: base().near, title: base().title, ..g.clone() } == base();
+                let same_rest = Genome { pool: base().pool, near: base().near, title: base().title, tmatch: base().tmatch, ..g.clone() } == base();
                 assert!(same_rest && g.continues(&base()), "其他基因都沒動、可以接著學：{}", g.describe());
             }
             assert_ne!(fixed[0].genome, fixed[1].genome);
@@ -799,6 +845,52 @@ mod tests {
             // 不用的改法也不會被固定挑到
             let never = population_directed(&base(), 5, seed, &none, &[], &[Op::Near, Op::Title], &first);
             assert!(never.iter().all(|c| c.genome.near == 0 && c.genome.title == 0.0), "{never:?}");
+        }
+    }
+
+    #[test]
+    fn heading_match_gene_is_quiet_by_default_and_tried_once() {
+        // 預設是 BM25：配方文字、人話都和第 13 節一樣；覆蓋才寫
+        let titled = Genome { pool: 100, title: 0.5, ..base() };
+        assert!(!titled.to_text().contains("tmatch") && !titled.describe().contains("標題比對"));
+        let cover = Genome { tmatch: 1, ..titled.clone() };
+        assert!(cover.to_text().ends_with(";pool=100;title=0.5;tmatch=1"), "{}", cover.to_text());
+        assert_eq!(Genome::from_text(&cover.to_text(), 10).as_ref(), Some(&cover));
+        assert!(Genome::from_text(&format!("{};tmatch=2", base().to_text()), 10).is_none(), "標題比對不在選項裡");
+        assert!(cover.describe().ends_with("、標題加權 0.5、標題比對 覆蓋"), "{}", cover.describe());
+        assert_eq!(cover.diff(&titled), "標題比對 BM25 → 覆蓋");
+        assert!(cover.continues(&titled), "只改標題比對：可以接著學");
+        // 突變直接換另一種，不抽亂數
+        let mut r = Rng::new(5);
+        let mut g = titled.clone();
+        apply(&mut g, Op::TMatch, &mut r);
+        assert_eq!(g, cover);
+        assert_eq!(r.next_u64(), Rng::new(5).next_u64(), "沒有抽亂數");
+        // 交配：兩邊一樣時不抽（亂數用掉的次數和第 13 節一樣：6 個基因＋10 個特徵＋3 個第一步）
+        let mate = Genome { lr: 0.03, ..titled.clone() };
+        let mut r1 = Rng::new(9);
+        let c1 = crossover(&titled, &mate, &mut r1);
+        let mut r0 = Rng::new(9);
+        for _ in 0..(6 + 10 + 3) {
+            r0.uniform();
+        }
+        assert_eq!(r1.next_u64(), r0.next_u64(), "一樣時不多抽");
+        // 兩邊不一樣：多抽一次，前面的基因抽到的一樣
+        let mut r2 = Rng::new(9);
+        let c2 = crossover(&titled, &Genome { tmatch: 1, ..mate.clone() }, &mut r2);
+        assert_eq!(Genome { tmatch: 0, ..c2.clone() }, c1);
+        // 一定試一次：固定的第一步突變第一個就是「只改標題比對」；其他照舊
+        let none = |_: Op| OpStats::default();
+        let forced = Direction { focus: FIRST_STAGE.to_vec(), n_focus: 2, force: vec![Op::TMatch], ..Direction::default() };
+        for seed in 0..20 {
+            let p = population_directed(&titled, 5, seed, &none, &[], &[], &forced);
+            assert_eq!(p.len(), 6);
+            assert_eq!(p[1], Candidate { genome: cover.clone(), ops: vec![Op::TMatch], cross: false }, "{p:?}");
+            assert_eq!(p[2].ops.len(), 1);
+            assert!(FIRST_STAGE.contains(&p[2].ops[0]) && p[2].genome != cover);
+            // 不用這個改法的工作：不會被固定、也不會被抽到
+            let never = population_directed(&titled, 5, seed, &none, &[], &[Op::TMatch], &forced);
+            assert!(never.iter().all(|c| c.genome.tmatch == 0), "{never:?}");
         }
     }
 
