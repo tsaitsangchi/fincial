@@ -64,10 +64,12 @@ VOL_BAND = 0.05
 TOP = 10
 CACHE = Path("data/warrants_candidates.pkl")
 LIST_OUT = Path("data/warrants_by_stock.json")
+OFF_CACHE = Path("data/warrants_official.pkl")  # 官方收盤資料＋上櫃權證另外查的報價（--cached、--relist 沿用，不必再連線）
 # 權證代號 → 標的股票代號：官方直接給代號（使用者 2026-12-03 要求重新檢查每檔股票的權證）。只用名稱對會漏掉或對錯：
 # 同名的新舊代號（億豐 8464／9915）、改名（緯軟→緯致、大宇資→光聚晶電）、全名（勤凱科技）、名稱後的 *（寶雅*）
 MI_INDEX = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date={d}&type={t}&response=json"  # 上市權證每日收盤行情：0999 認購、0999P 認售
 TPEX_ISSUE = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_issue"  # 上櫃權證發行基本資料
+TPEX_DAILY = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_daily_quts"  # 上櫃權證收盤行情日報表（成交量、收盤價；沒有買賣價）
 # 重設型：備註寫明掛牌（上市、上櫃）當天重設的，上市後就和一般型一樣（最新履約價就是重設後的）；2026-12-02 的 3,998 檔一般型重設型都是
 RESET_AT_LISTING = ("掛牌日生效", "上市當日生效", "上櫃當日生效", "上市買賣日生效", "上櫃買賣日生效", "上市日生效", "上櫃日生效")
 OK = "ok"
@@ -102,25 +104,116 @@ def get_json(url: str, timeout: int = 180):
             time.sleep(5)
 
 
-def underlying_codes(data_date: str) -> dict[str, str]:
+def mi_index_tables(data_date: str) -> list[dict]:
+    """證交所每日收盤行情裡的權證表（0999 認購、0999P 認售），標的代號和全部上市權證的收盤資料都從這裡來。抓不到的那一類是空的。"""
+    out: list[dict] = []
+    for t in ("0999", "0999P"):
+        try:
+            out += get_json(MI_INDEX.format(d=data_date.replace("-", ""), t=t), timeout=60).get("tables", [])
+        except Exception as e:  # noqa: BLE001
+            print(f"  上市權證的每日收盤行情抓不到（{t}）：{e}；標的代號改用名稱對，這一類的清單沒有收盤資料", flush=True)
+        time.sleep(3)
+    return out
+
+
+def underlying_codes(data_date: str, tables: list[dict] | None = None) -> dict[str, str]:
     """權證代號 → 標的代號。上市：證交所每日收盤行情（認購、認售權證）；上櫃：櫃買中心的權證發行基本資料。
     抓不到的部分就是空的，那些權證改用名稱對。"""
     out: dict[str, str] = {}
-    for t in ("0999", "0999P"):
-        try:
-            for tb in get_json(MI_INDEX.format(d=data_date.replace("-", ""), t=t), timeout=60).get("tables", []):
-                f = tb.get("fields") or []
-                if "證券代號" in f and "標的代號" in f:
-                    i, k = f.index("證券代號"), f.index("標的代號")
-                    out.update({r[i].strip(): r[k].strip() for r in tb.get("data", []) if len(r) > max(i, k)})
-        except Exception as e:  # noqa: BLE001
-            print(f"  上市權證的標的代號抓不到（{t}）：{e}；這部分改用名稱對", flush=True)
-        time.sleep(3)
+    for tb in mi_index_tables(data_date) if tables is None else tables:
+        f = tb.get("fields") or []
+        if "證券代號" in f and "標的代號" in f:
+            i, k = f.index("證券代號"), f.index("標的代號")
+            out.update({r[i].strip(): r[k].strip() for r in tb.get("data", []) if len(r) > max(i, k)})
     try:
         out.update({x["Code"].strip(): x["UnderlyingStockCode"].strip() for x in get_json(TPEX_ISSUE)})
     except Exception as e:  # noqa: BLE001
         print(f"  上櫃權證的標的代號抓不到：{e}；這部分改用名稱對", flush=True)
     return out
+
+
+def _price(v) -> float | None:
+    """官方表格裡的數字（「1,234.5」）；空的、「--」、0 都當成沒有"""
+    try:
+        x = float(str(v).replace(",", "").strip())
+    except ValueError:
+        return None
+    return x if x > 0 else None
+
+
+def official_close(data_date: str, tables: list[dict]) -> dict[str, dict]:
+    """每檔權證當天的官方收盤資料（使用者 2026-12-14 要求「權證的資料還是沒有齊全，再重新查詢個股權證資料」）：
+    - 上市：證交所每日收盤行情：最後揭示的買價、賣價、掛單張數，成交張數、收盤價，每一檔都有。
+    - 上櫃：櫃買中心權證收盤行情日報表：成交張數、收盤價（這份沒有買賣價）。
+    日期不是 data_date 的不用。2026-12-11 對照即時報價收盤後的報價：上市權證的買價 3,888、賣價 3,793、委買 3,888、委賣 3,793、
+    成交 4,872 檔全部相同；上櫃的成交 971 檔全部相同。所以清單裡沒去抓即時報價的權證，用這份補齊。"""
+    out: dict[str, dict] = {}
+    for tb in tables:
+        f = tb.get("fields") or []
+        if not all(k in f for k in ("證券代號", "最後揭示買價", "最後揭示賣價", "成交股數")):
+            continue
+        ix = {k: i for i, k in enumerate(f)}
+        get = lambda r, k: r[ix[k]] if k in ix and len(r) > ix[k] else None  # noqa: E731
+        for r in tb.get("data", []):
+            vol = _price(get(r, "成交股數"))
+            out[str(get(r, "證券代號")).strip()] = {
+                "bid": _price(get(r, "最後揭示買價")), "ask": _price(get(r, "最後揭示賣價")),
+                "bid_size": _price(get(r, "最後揭示買量")), "ask_size": _price(get(r, "最後揭示賣量")),
+                "volume": vol / 1000 if vol else 0.0, "close": _price(get(r, "收盤價"))}
+    roc_date = f"{int(data_date[:4]) - 1911}{data_date[5:7]}{data_date[8:10]}"
+    try:
+        n = 0
+        for x in get_json(TPEX_DAILY):
+            if str(x.get("Date", "")).strip() != roc_date:
+                continue
+            vol = _price(x.get("TradeVol."))
+            out.setdefault(str(x.get("Code", "")).strip(), {}).update({"volume": vol / 1000 if vol else 0.0, "close": _price(x.get("Close"))})
+            n += 1
+        if not n:
+            print(f"  櫃買中心的權證收盤行情不是 {data_date} 的，上櫃權證的清單沒有收盤資料", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"  上櫃權證的收盤行情抓不到：{e}；上櫃權證的清單沒有收盤資料", flush=True)
+    return out
+
+
+def otc_list_quotes(allw: pd.DataFrame, q: dict, ex_of: dict, quote_date: str, off: dict[str, dict]) -> bool:
+    """上櫃權證的官方收盤資料沒有買賣價：清單裡其他還在交易的上櫃權證（沒通過前面條件、還沒查過的，約 4 千檔、2–3 分鐘）也查一次
+    即時報價（收盤後是當天最後的報價），只補進 off 的買價、賣價、委買委賣張數；日期不是 quote_date 的不用。只給清單用，不存資料庫。"""
+    rest = sorted(c for c in set(allw["權證代號"]) if ex_of.get(c) == "otc" and c not in q)
+    try:
+        got = quotes(rest, ex_of)
+    except Exception as e:  # noqa: BLE001
+        print(f"  上櫃權證清單的報價抓不到：{e}；這些權證的清單沒有買賣價", flush=True)
+        return False
+    n = 0
+    for c, v in got.items():
+        if v.get("date") != quote_date:
+            continue
+        add = {k: v[k] for k in ("bid", "ask", "bid_size", "ask_size") if v.get(k) is not None}
+        if add:
+            off.setdefault(c, {}).update(add)
+            n += 1
+    print(f"  上櫃權證清單：另外查了 {len(rest):,} 檔的報價，{n:,} 檔有買價或賣價", flush=True)
+    return True
+
+
+def load_official(quote_date: str) -> tuple[dict | None, bool | None]:
+    """上次存的官方收盤資料（同一個報價日期才用）"""
+    if OFF_CACHE.exists():
+        d, off, otc = pd.read_pickle(OFF_CACHE)
+        if d == quote_date:
+            return off, otc
+    return None, None
+
+
+def fill_official(allw: pd.DataFrame, off: dict[str, dict]) -> pd.DataFrame:
+    """全部權證清單用的報價：即時報價沒有的（沒通過前面條件、沒有去抓的）用官方的收盤資料補，再加上收盤價。
+    兩邊都有的時候一樣（見 official_close）。只給清單用，不影響算機率。"""
+    allw = allw.copy()
+    for k in ("bid", "ask", "volume", "bid_size", "ask_size", "close"):
+        o = allw["權證代號"].map(lambda c, k=k: off.get(c, {}).get(k))
+        allw[k] = allw[k].where(allw[k].notna(), o) if k in allw.columns else o
+    return allw
 
 
 def map_underlying(basic: pd.DataFrame, con, codes: dict[str, str]) -> pd.Series:
@@ -731,10 +824,10 @@ def _num(x, d: int = 2):
     return None if x is None or pd.isna(x) else round(float(x), d)
 
 
-LIST_FIELDS = ["代號", "名稱", "認購", "履約價", "最後交易日", "價內外", "買價", "賣價", "成交張數", "原因"]
+LIST_FIELDS = ["代號", "名稱", "認購", "履約價", "最後交易日", "價內外", "買價", "賣價", "成交張數", "原因", "收盤價"]
 
 
-def stock_lists(allw: pd.DataFrame, as_of: str | None, stock_names: dict) -> dict:
+def stock_lists(allw: pd.DataFrame, as_of: str | None, stock_names: dict, otc_quotes: bool | None = None) -> dict:
     """每檔股票還在交易的全部權證：檔數和各原因的檔數（放進 warrants_top.json）；逐檔清單另存 LIST_OUT（頁面一次只讀一檔）。"""
     order = {k: i for i, k in enumerate(REASONS)}
     counts, rows = {}, {}
@@ -745,14 +838,16 @@ def stock_lists(allw: pd.DataFrame, as_of: str | None, stock_names: dict) -> dic
                        "puts": int(len(g) - g["call"].sum()), "model": bool(g["in_model"].eq(True).any()),
                        "counts": {k: int(n) for k, n in g["reason"].value_counts().items()}}
         rows[sid] = [[r.權證代號, r.權證簡稱, int(r.call), _num(r.K), str(r.last_day.date()), _num(r.money, 4),
-                      _num(r.bid), _num(r.ask), _num(r.volume, 0), r.reason] for r in g.itertuples()]
-    LIST_OUT.write_text(json.dumps({"as_of": as_of, "reasons": REASONS, "fields": LIST_FIELDS, "stocks": rows},
+                      _num(r.bid), _num(r.ask), _num(r.volume, 0), r.reason, _num(getattr(r, "close", None))] for r in g.itertuples()]
+    # otc_quotes：清單裡的上櫃權證有沒有另外查買賣價（官方收盤資料沒有；沒查的話頁面要說）
+    LIST_OUT.write_text(json.dumps({"as_of": as_of, "reasons": REASONS, "fields": LIST_FIELDS, "otc_quotes": otc_quotes, "stocks": rows},
                                    ensure_ascii=False, separators=(",", ":")))
     print(f"已寫入 {LIST_OUT}：{len(rows)} 檔股票、{sum(len(v) for v in rows.values()):,} 檔權證", flush=True)
     return counts
 
 
-def finish(con, allw: pd.DataFrame, spot: dict, vol: dict, quote_date, stock_names: dict) -> dict:
+def finish(con, allw: pd.DataFrame, spot: dict, vol: dict, quote_date, stock_names: dict, off: dict | None = None,
+           otc_quotes: bool | None = None) -> dict:
     """算機率（跨式、方向型、每檔股票的前 5 名）只用選股範圍內、符合條件的權證；每檔股票的全部權證和原因另外整理（頁面的權證清單）。"""
     full = "reason" in allw.columns  # 2026-12-03 以前的暫存只有符合條件的權證，沒有全部的清單
     if not full:
@@ -762,7 +857,7 @@ def finish(con, allw: pd.DataFrame, spot: dict, vol: dict, quote_date, stock_nam
     out = score(con, w, spot, vol, quote_date, stock_names)
     out["directional"] = directional(w, spot, vol, stock_names)
     out["reasons"] = REASONS
-    out["by_stock"] = stock_lists(allw, out["as_of"], stock_names) if full else None
+    out["by_stock"] = stock_lists(fill_official(allw, off) if off else allw, out["as_of"], stock_names, otc_quotes) if full else None
     return out
 
 
@@ -770,10 +865,24 @@ def main() -> None:
     con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
     # 代號 → 名稱（同名的新舊代號各自保留，例如億豐 8464／9915）
     stock_names = dict(con.execute("SELECT stock_id, name FROM securities WHERE market IN ('twse', 'tpex')").fetchall())
+    if "--relist" in sys.argv and CACHE.exists():
+        # 重新查詢每檔股票的全部權證（使用者 2026-12-14 要求）：沿用上次的權證和原因，只重抓官方的收盤資料補齊清單；
+        # 不連即時報價、不改機率、不動紙上交易和資料庫，只重寫 LIST_OUT
+        allw, spot, vol, quote_date = pd.read_pickle(CACHE)
+        qd = f"{quote_date[:4]}-{quote_date[4:6]}-{quote_date[6:]}"
+        off = official_close(qd, mi_index_tables(qd))
+        old, otc = load_official(quote_date)
+        for c, v in (old or {}).items():  # 每日更新另外查的上櫃權證買賣價（官方資料沒有）留著
+            for k in ("bid", "ask", "bid_size", "ask_size"):
+                if v.get(k) is not None and off.get(c, {}).get(k) is None:
+                    off.setdefault(c, {})[k] = v[k]
+        pd.to_pickle((quote_date, off, bool(otc)), OFF_CACHE)
+        stock_lists(fill_official(allw, off), qd, stock_names, bool(otc))
+        return
     if "--cached" in sys.argv and CACHE.exists():  # 重算機率時沿用上次抓的報價（不再連線證交所，也不更新紙上交易）
         allw, spot, vol, quote_date = pd.read_pickle(CACHE)
         paper, dir_summary = paper_summary(con), dir_paper_summary(con)
-        out = finish(con, allw, spot, vol, quote_date, stock_names)
+        out = finish(con, allw, spot, vol, quote_date, stock_names, *load_official(quote_date))
         out["paper"], out["directional_paper"] = paper, dir_summary
         OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1, default=str))
         return
@@ -787,7 +896,8 @@ def main() -> None:
     basic = pd.concat([pd.DataFrame(get_json(url)).assign(ex=ex) for ex, url in BASIC.items()], ignore_index=True)
     market = dict(con.execute("SELECT stock_id, market FROM securities").fetchall())
     ex_of = {**dict(zip(basic["權證代號"], basic["ex"])), **{s: "otc" if m == "tpex" else "tse" for s, m in market.items()}}
-    basic["stock_id"] = map_underlying(basic, con, underlying_codes(data_date))
+    mi_tables = mi_index_tables(data_date)
+    basic["stock_id"] = map_underlying(basic, con, underlying_codes(data_date, mi_tables))
     db = sqlite3.connect(s1.DB, timeout=120)
     db.executescript(SCHEMA)
     add_columns(db)
@@ -861,7 +971,10 @@ def main() -> None:
     pd.to_pickle((allw, spot, vol, quote_date), CACHE)
     print(f"有買賣報價、價差 ≤ {MAX_SPREAD:.0%}、當天成交 ≥ {MIN_VOLUME} 張、買賣各掛 ≥ {MIN_DEPTH} 張："
           f"{int(((allw['reason'] == OK) & allw['in_model'].eq(True)).sum()):,} 檔（選股範圍內，算機率用）", flush=True)
-    out = finish(con, allw, spot, vol, quote_date, stock_names)
+    off = official_close(qd, mi_tables if qd == data_date else mi_index_tables(qd))
+    otc = otc_list_quotes(allw, q, ex_of, quote_date, off)
+    pd.to_pickle((quote_date, off, otc), OFF_CACHE)
+    out = finish(con, allw, spot, vol, quote_date, stock_names, off, otc)
     for m in paper_update(db, qd, q, out["top"]):
         print(m)
     print(dir_paper_update(db, qd, q, spot, out["directional"].get("top", [])))

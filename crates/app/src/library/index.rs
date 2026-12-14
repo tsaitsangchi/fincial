@@ -92,7 +92,19 @@ pub struct Index {
     pub by_key: HashMap<(String, u32), u32>,
     /// 每本書重點詞斷出來的詞（AI 核心第 15 個特徵用；建索引時算一次，不用每題重算）
     pub book_terms: Vec<HashSet<String>>,
+    /// 第 13 節「標題加權」：每段在哪一章（全書庫的章節編號；不在任何一章是 [`NO_CHAPTER`]）
+    pub ch_of: Vec<u32>,
+    /// 每一章（全書庫編號）的段落編號範圍：第一段、最後一段的下一段（沒有段落的章是空的範圍）
+    pub ch_docs: Vec<(u32, u32)>,
+    /// 章節標題（去掉編號）的詞 →（章節編號, 次數），章節編號由小到大
+    pub title_postings: HashMap<String, Vec<(u32, u16)>, FastHash>,
+    /// 每一章標題有幾個詞、平均幾個詞
+    pub title_lens: Vec<u32>,
+    pub title_avg: f64,
 }
+
+/// 不在任何一章的段落（第 13 節）
+pub const NO_CHAPTER: u32 = u32::MAX;
 
 impl Index {
     pub fn build(books: &[Arc<Book>]) -> Self {
@@ -119,6 +131,21 @@ impl Index {
             });
             for (k, (b, slot)) in chunk.iter().zip(slots).enumerate() {
                 let bi = w * wave + k;
+                // 第 13 節：這本書的章節標題（去掉編號）也建一個小索引，每一章當一篇
+                let ch_base = ix.ch_docs.len() as u32;
+                for (ci, c) in b.chapters.iter().enumerate() {
+                    let toks = tokens(&strip_numbering(&c.title));
+                    let mut tf: HashMap<String, u16> = HashMap::new();
+                    for t in &toks {
+                        let e = tf.entry(t.clone()).or_default();
+                        *e = e.saturating_add(1);
+                    }
+                    for (t, n) in tf {
+                        ix.title_postings.entry(t).or_default().push((ch_base + ci as u32, n));
+                    }
+                    ix.title_lens.push(toks.len() as u32);
+                    ix.ch_docs.push((u32::MAX, 0));
+                }
                 let parts = slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
                 for (pi, (len, tf)) in parts.into_iter().enumerate() {
                     let d = ix.docs.len() as u32;
@@ -129,11 +156,26 @@ impl Index {
                     for (t, n) in tf {
                         ix.postings.entry(t).or_default().push((d, n));
                     }
+                    let c = b.passages.get(pi).map_or(NO_CHAPTER, |p| p.ch);
+                    if (c as usize) < b.chapters.len() {
+                        let cid = ch_base + c;
+                        ix.ch_of.push(cid);
+                        let r = &mut ix.ch_docs[cid as usize];
+                        r.0 = r.0.min(d);
+                        r.1 = r.1.max(d + 1);
+                    } else {
+                        ix.ch_of.push(NO_CHAPTER);
+                    }
                 }
             }
         }
         ix.avg_len = if ix.docs.is_empty() { 1.0 } else { (total as f64 / ix.docs.len() as f64).max(1.0) };
         ix.book_terms = books.iter().map(|b| b.terms.iter().flat_map(|t| tokens(&t.term)).collect()).collect();
+        ix.title_avg = if ix.title_lens.is_empty() { 1.0 } else { (ix.title_lens.iter().map(|x| f64::from(*x)).sum::<f64>() / ix.title_lens.len() as f64).max(1.0) };
+        for v in ix.title_postings.values_mut() {
+            v.shrink_to_fit();
+        }
+        ix.title_postings.shrink_to_fit();
         // 每個詞的段落表照實際大小收好：一路加上去時表會多留空間（最多一倍）
         for v in ix.postings.values_mut() {
             v.shrink_to_fit();
@@ -193,6 +235,85 @@ impl Index {
     }
 
     pub fn top(&self, q: &[(String, f64)], p: Params, k: usize, scratch: &mut Scratch) -> Vec<(u32, f64)> {
+        self.add_body(q, p, scratch);
+        self.collect(k, scratch)
+    }
+
+    /// 第 13 節：BM25 分數＋`title` ×（這一段所在章節標題的 BM25 分數），前 `k` 段。`title` 是 0 時和 [`Index::top`] 完全一樣
+    pub fn top_titled(&self, q: &[(String, f64)], p: Params, title: f64, k: usize, scratch: &mut Scratch) -> Vec<(u32, f64)> {
+        if title == 0.0 {
+            return self.top(q, p, k, scratch);
+        }
+        self.add_body(q, p, scratch);
+        for (c, s) in self.chapter_scores(q, p) {
+            let (a, b) = self.ch_docs[c as usize];
+            for d in a..b {
+                if self.ch_of[d as usize] != c {
+                    continue;
+                }
+                let slot = &mut scratch.scores[d as usize];
+                if *slot == 0.0 {
+                    scratch.touched.push(d);
+                }
+                *slot += title * s;
+            }
+        }
+        self.collect(k, scratch)
+    }
+
+    /// 章節標題的 IDF（章節當一篇）
+    fn title_idf(&self, t: &str) -> f64 {
+        let n = self.title_lens.len() as f64;
+        let df = self.title_postings.get(t).map_or(0, Vec::len) as f64;
+        (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+    }
+
+    fn title_part(&self, w: f64, idf: f64, tf: u16, len: u32, p: Params) -> f64 {
+        let tf = f64::from(tf);
+        let len = f64::from(len);
+        w * idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * len / self.title_avg))
+    }
+
+    /// 每一章標題的 BM25 分數（只列有分數的章）；每章照問題詞的順序加總
+    fn chapter_scores(&self, q: &[(String, f64)], p: Params) -> Vec<(u32, f64)> {
+        let mut out: HashMap<u32, f64> = HashMap::new();
+        for (t, w) in q {
+            let Some(post) = self.title_postings.get(t) else { continue };
+            let idf = self.title_idf(t);
+            for &(c, tf) in post {
+                *out.entry(c).or_insert(0.0) += self.title_part(*w, idf, tf, self.title_lens[c as usize], p);
+            }
+        }
+        let mut v: Vec<(u32, f64)> = out.into_iter().collect();
+        v.sort_by_key(|x| x.0);
+        v
+    }
+
+    /// 第 13 節：一段自己的分數兩部分（BM25、所在章節標題的 BM25），補上的鄰段用；算法和 [`Index::top_titled`] 一樣
+    pub fn doc_parts(&self, q: &[(String, f64)], p: Params, d: u32) -> (f64, f64) {
+        let mut body = 0.0;
+        for (t, w) in q {
+            let Some(post) = self.postings.get(t) else { continue };
+            let Ok(i) = post.binary_search_by_key(&d, |x| x.0) else { continue };
+            let idf = self.idf(t);
+            let tf = post[i].1 as f64;
+            let len = self.lens[d as usize] as f64;
+            body += w * idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * len / self.avg_len));
+        }
+        let c = self.ch_of.get(d as usize).copied().unwrap_or(NO_CHAPTER);
+        let mut ttl = 0.0;
+        if c != NO_CHAPTER {
+            for (t, w) in q {
+                let Some(post) = self.title_postings.get(t) else { continue };
+                let Ok(i) = post.binary_search_by_key(&c, |x| x.0) else { continue };
+                ttl += self.title_part(*w, self.title_idf(t), post[i].1, self.title_lens[c as usize], p);
+            }
+        }
+        (body, ttl)
+    }
+
+    /// 問題詞的 BM25 分數加進計分空間
+    fn add_body(&self, q: &[(String, f64)], p: Params, scratch: &mut Scratch) {
         if scratch.scores.len() != self.docs.len() {
             scratch.scores = vec![0.0; self.docs.len()];
             scratch.touched.clear();
@@ -211,6 +332,10 @@ impl Index {
                 *slot += s;
             }
         }
+    }
+
+    /// 計分空間裡分數最高的 `k` 段（一樣高照段落編號），再把計分空間清乾淨
+    fn collect(&self, k: usize, scratch: &mut Scratch) -> Vec<(u32, f64)> {
         let mut hits: Vec<(u32, f64)> = scratch.touched.iter().map(|&d| (d, scratch.scores[d as usize])).collect();
         for &d in &scratch.touched {
             scratch.scores[d as usize] = 0.0;
@@ -349,8 +474,15 @@ impl Retriever for Bm25<'_> {
     }
 
     fn search(&self, q: &str, k: usize, scratch: &mut Scratch) -> Vec<(u32, f64)> {
+        self.search_titled(q, k, 0.0, scratch)
+    }
+}
+
+impl Bm25<'_> {
+    /// 第 13 節：BM25（加上 `title` × 章節標題的分數）前 `k` 段，回饋的加減分照舊。`title` 是 0 時和 [`Retriever::search`] 完全一樣
+    pub fn search_titled(&self, q: &str, k: usize, title: f64, scratch: &mut Scratch) -> Vec<(u32, f64)> {
         let qt = query_tokens(q, self.groups);
-        let mut hits = self.index.top(&qt, self.params, if self.boosts.is_empty() { k } else { k.max(30) }, scratch);
+        let mut hits = self.index.top_titled(&qt, self.params, title, if self.boosts.is_empty() { k } else { k.max(30) }, scratch);
         if !self.boosts.is_empty() {
             let base: Vec<String> = tokens(&clean_query(q));
             for b in self.boosts.iter().filter(|b| similar(&base, &b.q)) {
@@ -365,6 +497,21 @@ impl Retriever for Bm25<'_> {
         }
         hits
     }
+}
+
+/// 第 13 節「鄰段」：`list` 的前 `near` 個依序補上同一本書的前一段、後一段（`list` 裡已經有的、補過的不重複）
+pub fn neighbor_docs(ix: &Index, list: &[u32], near: usize) -> Vec<u32> {
+    let mut seen: HashSet<u32> = list.iter().copied().collect();
+    let mut out = Vec::new();
+    for &d in list.iter().take(near) {
+        let bi = ix.docs[d as usize].0;
+        for x in [d.checked_sub(1), d.checked_add(1)].into_iter().flatten() {
+            if (x as usize) < ix.docs.len() && ix.docs[x as usize].0 == bi && seen.insert(x) {
+                out.push(x);
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- 自我測驗

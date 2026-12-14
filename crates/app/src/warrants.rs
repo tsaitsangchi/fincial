@@ -31,7 +31,8 @@ pub fn warrant_list(path: &Path, id: &str) -> Result<serde_json::Value> {
 /// 從已經讀好的整份權證清單取出一檔（網頁版伺服器把整份留在記憶體裡，不用每次重讀 2MB 的檔案）。
 pub fn warrant_list_in(v: &serde_json::Value, id: &str) -> serde_json::Value {
     let rows = v.get("stocks").and_then(|s| s.get(id)).cloned().unwrap_or_else(|| serde_json::json!([]));
-    serde_json::json!({ "as_of": v.get("as_of").cloned(), "reasons": v.get("reasons").cloned(), "rows": rows })
+    // otc_quotes：上櫃權證有沒有另外查買賣價（ml/warrants.py；2026-12-14 以前的檔案沒有這一項）
+    serde_json::json!({ "as_of": v.get("as_of").cloned(), "reasons": v.get("reasons").cloned(), "otc_quotes": v.get("otc_quotes").cloned(), "rows": rows })
 }
 
 #[cfg(test)]
@@ -49,9 +50,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fincial_warrant_list_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(WARRANT_LIST_FILE);
-        std::fs::write(&file, r#"{"as_of": "2026-12-02", "reasons": {"ok": "符合條件"}, "stocks": {"3017": [["043363", "x", 1]], "2330": []}}"#).unwrap();
+        std::fs::write(&file, r#"{"as_of": "2026-12-02", "reasons": {"ok": "符合條件"}, "otc_quotes": false, "stocks": {"3017": [["043363", "x", 1]], "2330": []}}"#).unwrap();
         let v = warrant_list(&file, "3017").unwrap();
         assert_eq!(v["as_of"], "2026-12-02");
+        assert_eq!(v["otc_quotes"], false);
         assert_eq!(v["rows"][0][0], "043363");
         assert_eq!(warrant_list(&file, "9999").unwrap()["rows"].as_array().map(Vec::len), Some(0));
         assert!(warrant_list(&dir.join("none.json"), "3017").unwrap()["rows"].is_null());

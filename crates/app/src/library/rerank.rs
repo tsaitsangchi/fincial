@@ -12,12 +12,15 @@
 //!
 //! 看幾段（第 12 節）：每題先找 BM25 前 100 段，配方決定看前 20、50 還是 100 段；每一圈固定試一個只改段數的配方。
 //! A2 全部的題目都算（答案不在看的段落裡算 0），看的段數不同的配方才能公平比。
+//!
+//! 自動再進化（第 13 節）：第一步（找候選）也是配方的一部分：鄰段（前幾個候選補上前後段）、標題加權（章節標題的分數）。
+//! 每一圈先在 A2 量「答案沒找到」和「找到但沒排第一」哪個多，多出固定的突變往那邊試；連續 3 圈沒換代，突變一次改 2～3 個基因。
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use fincial_nn::evolve::{self, Candidate, Genome, Op, OpStats, POOLS};
-use fincial_nn::{Act, Group, Mlp, Rng, TrainConfig};
+use fincial_nn::evolve::{self, Direction, FIRST_STAGE, Genome, Op, OpStats, TITLES};
+use fincial_nn::{Act, Group, Mlp, TrainConfig};
 use serde::{Deserialize, Serialize};
 
 use super::Book;
@@ -38,8 +41,10 @@ pub const CANDIDATES: usize = 20;
 pub const MAX_CANDIDATES: usize = 100;
 /// 第 16 個特徵（前一段或後一段也在候選裡）的位置：看的段數不同時要重算
 const NEIGHBOR: usize = 15;
-/// 「只改候選段落數」的突變用的亂數（第 12 節；和配方的亂數分開，不影響其他突變）
-const POOL_SEED: u64 = 0x5EED_0012;
+/// 鄰段最多補前幾個候選的前後段（[`evolve::NEARS`] 的最大值；第 13 節）
+const NEAR_MAX: usize = 20;
+/// 連續幾圈沒換代就放大突變（第 13 節）
+pub const STUCK_BIG: usize = 3;
 /// 每一圈記錄答案在 BM25 前幾段裡（第 12 節，只記錄）
 pub const REACH_AT: [usize; 4] = [3, 20, 50, 100];
 pub const EPOCHS: usize = 300;
@@ -78,6 +83,11 @@ impl Core {
         self.genome.pool.clamp(1, MAX_CANDIDATES)
     }
 
+    /// 最多幾個候選（第 13 節：段數＋鄰段每個最多補 2 段）；考試排名次時看這麼多個
+    pub fn list_len(&self) -> usize {
+        self.pool() + 2 * self.genome.near.min(self.pool())
+    }
+
     /// 一組候選的分數（只用配方選的特徵）
     pub fn scores(&self, x: &[Vec<f64>]) -> Vec<f64> {
         let picked: Vec<Vec<f64>> = x.iter().map(|v| self.genome.pick(v)).collect();
@@ -112,60 +122,85 @@ impl QueryCtx {
     }
 }
 
+/// 每題算一次的東西（第 10 節的特徵用）：問題詞的 IDF、加總、最罕見的詞
+struct QueryPre<'a> {
+    idf: Vec<f64>,
+    idf_sum: f64,
+    rarest: Option<&'a str>,
+}
+
+impl<'a> QueryPre<'a> {
+    fn new(ix: &Index, qc: &'a QueryCtx) -> Self {
+        let idf: Vec<f64> = qc.base.iter().map(|t| ix.idf(t)).collect();
+        let idf_sum: f64 = idf.iter().sum();
+        let rarest = qc.base.iter().zip(&idf).max_by(|a, b| a.1.total_cmp(b.1)).map(|(t, _)| t.as_str());
+        Self { idf, idf_sum, rarest }
+    }
+}
+
+/// 一段的 16 個特徵裡和候選清單無關的 13 個（第 13 節拆開：每段只算一次）。
+/// 第 1 個（分數比最高分）、第 2 個（名次）、第 16 個（前後段在不在候選裡）先放 0，由 [`set_list_features`] 照清單填
+fn passage_features(ix: &Index, books: &[Arc<Book>], qc: &QueryCtx, pre: &QueryPre, d: u32) -> Vec<f64> {
+    let (bi, pi) = ix.docs[d as usize];
+    let b = &books[bi as usize];
+    let pi = pi as usize;
+    let p = &b.passages[pi];
+    let toks: HashSet<String> = tokens(&p.text).into_iter().collect();
+    let share = |ts: &[String]| if ts.is_empty() { 0.0 } else { ts.iter().filter(|t| toks.contains(*t)).count() as f64 / ts.len() as f64 };
+    let defs: Vec<&str> = b.definitions.iter().filter(|x| x.passage == pi).map(|x| x.term.as_str()).collect();
+    let def_in_q = defs.iter().any(|t| index::contains_term(&qc.folded, &fold_str(t)));
+    let prefix: String = p.text.chars().take(40).collect();
+    let first_hit = qc.first.as_ref().is_some_and(|f| tokens(&prefix).contains(f));
+    let ch = p.ch as usize;
+    let start = b.chapters.get(ch).map_or(0, |c| c.first.min(pi));
+    let end = b.chapters.get(ch + 1).map_or(b.passages.len(), |c| c.first).max(pi + 1);
+    let flag = |x: bool| if x { 1.0 } else { 0.0 };
+    let idf_share = if pre.idf_sum > 0.0 { qc.base.iter().zip(&pre.idf).filter(|(t, _)| toks.contains(*t)).map(|(_, w)| w).sum::<f64>() / pre.idf_sum } else { 0.0 };
+    let phrase = qc.folded.chars().count() >= 2 && index::contains_term(&fold_str(&p.text), &qc.folded);
+    let title: HashSet<String> = b.chapters.get(ch).map(|c| tokens(&c.title).into_iter().collect()).unwrap_or_default();
+    let title_share = if qc.base.is_empty() { 0.0 } else { qc.base.iter().filter(|t| title.contains(*t)).count() as f64 / qc.base.len() as f64 };
+    let no_terms = HashSet::new();
+    let bt = ix.book_terms.get(bi as usize).unwrap_or(&no_terms);
+    let topic = if qc.base.is_empty() { 0.0 } else { qc.base.iter().filter(|t| bt.contains(*t)).count() as f64 / qc.base.len() as f64 };
+    vec![
+        0.0,
+        0.0,
+        share(&qc.base),
+        share(&qc.alias),
+        flag(!defs.is_empty()),
+        flag(def_in_q),
+        flag(qc.define),
+        (1.0 + ix.lens[d as usize] as f64).ln() / 1001f64.ln(),
+        flag(first_hit),
+        (pi - start) as f64 / (end - start) as f64,
+        idf_share,
+        flag(pre.rarest.is_some_and(|t| toks.contains(t))),
+        flag(phrase),
+        title_share,
+        topic,
+        0.0,
+    ]
+}
+
+/// 照候選清單填第 1、2、16 個特徵：分數比最高分、名次、前一段或後一段也在候選裡
+fn set_list_features(ix: &Index, rows: &mut [Vec<f64>], docs: &[u32], scores: &[f64]) {
+    let max = scores.iter().copied().fold(0.0, f64::max);
+    let near = neighbors(ix, docs);
+    for (rank, v) in rows.iter_mut().enumerate() {
+        v[0] = if max > 0.0 { scores[rank] / max } else { 0.0 };
+        v[1] = 1.0 / (1.0 + rank as f64);
+        v[NEIGHBOR] = near[rank];
+    }
+}
+
 /// 每個候選段落的 16 個特徵（順序和說明照事先登記的第 7 節、第 10 節）
 pub fn features(ix: &Index, books: &[Arc<Book>], qc: &QueryCtx, cands: &[(u32, f64)]) -> Vec<Vec<f64>> {
-    let max = cands.iter().map(|c| c.1).fold(0.0, f64::max);
-    // 第 10 節的特徵要用的：問題詞的 IDF、最罕見的詞、候選段落的編號
-    let idf: Vec<f64> = qc.base.iter().map(|t| ix.idf(t)).collect();
-    let idf_sum: f64 = idf.iter().sum();
-    let rarest = qc.base.iter().zip(&idf).max_by(|a, b| a.1.total_cmp(b.1)).map(|(t, _)| t.as_str());
+    let pre = QueryPre::new(ix, qc);
+    let mut rows: Vec<Vec<f64>> = cands.iter().map(|c| passage_features(ix, books, qc, &pre, c.0)).collect();
     let docs: Vec<u32> = cands.iter().map(|c| c.0).collect();
-    let near = neighbors(ix, &docs);
-    let no_terms = HashSet::new();
-    cands
-        .iter()
-        .enumerate()
-        .map(|(rank, &(d, score))| {
-            let (bi, pi) = ix.docs[d as usize];
-            let b = &books[bi as usize];
-            let pi = pi as usize;
-            let p = &b.passages[pi];
-            let toks: HashSet<String> = tokens(&p.text).into_iter().collect();
-            let share = |ts: &[String]| if ts.is_empty() { 0.0 } else { ts.iter().filter(|t| toks.contains(*t)).count() as f64 / ts.len() as f64 };
-            let defs: Vec<&str> = b.definitions.iter().filter(|x| x.passage == pi).map(|x| x.term.as_str()).collect();
-            let def_in_q = defs.iter().any(|t| index::contains_term(&qc.folded, &fold_str(t)));
-            let prefix: String = p.text.chars().take(40).collect();
-            let first_hit = qc.first.as_ref().is_some_and(|f| tokens(&prefix).contains(f));
-            let ch = p.ch as usize;
-            let start = b.chapters.get(ch).map_or(0, |c| c.first.min(pi));
-            let end = b.chapters.get(ch + 1).map_or(b.passages.len(), |c| c.first).max(pi + 1);
-            let flag = |x: bool| if x { 1.0 } else { 0.0 };
-            let idf_share = if idf_sum > 0.0 { qc.base.iter().zip(&idf).filter(|(t, _)| toks.contains(*t)).map(|(_, w)| w).sum::<f64>() / idf_sum } else { 0.0 };
-            let phrase = qc.folded.chars().count() >= 2 && index::contains_term(&fold_str(&p.text), &qc.folded);
-            let title: HashSet<String> = b.chapters.get(ch).map(|c| tokens(&c.title).into_iter().collect()).unwrap_or_default();
-            let title_share = if qc.base.is_empty() { 0.0 } else { qc.base.iter().filter(|t| title.contains(*t)).count() as f64 / qc.base.len() as f64 };
-            let bt = ix.book_terms.get(bi as usize).unwrap_or(&no_terms);
-            let topic = if qc.base.is_empty() { 0.0 } else { qc.base.iter().filter(|t| bt.contains(*t)).count() as f64 / qc.base.len() as f64 };
-            vec![
-                if max > 0.0 { score / max } else { 0.0 },
-                1.0 / (1.0 + rank as f64),
-                share(&qc.base),
-                share(&qc.alias),
-                flag(!defs.is_empty()),
-                flag(def_in_q),
-                flag(qc.define),
-                (1.0 + ix.lens[d as usize] as f64).ln() / 1001f64.ln(),
-                flag(first_hit),
-                (pi - start) as f64 / (end - start) as f64,
-                idf_share,
-                flag(rarest.is_some_and(|t| toks.contains(t))),
-                flag(phrase),
-                title_share,
-                topic,
-                near[rank],
-            ]
-        })
-        .collect()
+    let scores: Vec<f64> = cands.iter().map(|c| c.1).collect();
+    set_list_features(ix, &mut rows, &docs, &scores);
+    rows
 }
 
 /// 第 16 個特徵：每個候選的前一段或後一段（同一本書）是不是也在候選裡
@@ -180,7 +215,24 @@ fn neighbors(ix: &Index, docs: &[u32]) -> Vec<f64> {
         .collect()
 }
 
-/// BM25 找前面幾段（段數照採用的配方，第 12 節），AI 核心重新排
+/// 一個配方的候選段落（第 13 節；大腦回答、關卡、訓練都是這個方法）：
+/// BM25（加上標題加權）前 100 段、回饋的加減分照舊，取前「段數」段，再補前「鄰段」個的前一段、後一段
+/// （補上的分數照 BM25＋標題加權算，不加回饋）
+pub fn candidates(base: &Bm25, q: &str, g: &Genome, scratch: &mut Scratch) -> Vec<(u32, f64)> {
+    let mut list = base.search_titled(q, MAX_CANDIDATES, g.title, scratch);
+    list.truncate(g.pool.clamp(1, MAX_CANDIDATES));
+    if g.near > 0 {
+        let qt = index::query_tokens(q, base.groups);
+        let docs: Vec<u32> = list.iter().map(|c| c.0).collect();
+        for d in index::neighbor_docs(base.index, &docs, g.near) {
+            let (body, ttl) = base.index.doc_parts(&qt, base.params, d);
+            list.push((d, body + g.title * ttl));
+        }
+    }
+    list
+}
+
+/// 照採用的配方找候選（段數、鄰段、標題加權；第 12、13 節），AI 核心重新排
 pub struct Reranker<'a> {
     pub base: Bm25<'a>,
     pub core: &'a Core,
@@ -193,7 +245,7 @@ impl Retriever for Reranker<'_> {
     }
 
     fn search(&self, q: &str, k: usize, scratch: &mut Scratch) -> Vec<(u32, f64)> {
-        let cands = self.base.search(q, self.core.pool(), scratch);
+        let cands = candidates(&self.base, q, &self.core.genome, scratch);
         if cands.len() < 2 {
             return cands.into_iter().take(k).collect();
         }
@@ -282,6 +334,19 @@ pub struct CoreReport {
     /// 答案在 BM25 前 3、20、50、100 段裡的題數（第 12 節，只記錄）
     #[serde(default)]
     pub reach: Vec<Reach>,
+    /// 第 13 節（只記錄）：A2 用現任的配方，答案不在候選裡的比例、在候選裡但沒排第一的比例
+    #[serde(default)]
+    pub miss: f64,
+    #[serde(default)]
+    pub low: f64,
+    /// 這一圈的重點：「第一步」或「排順序」（第 13 節）
+    #[serde(default)]
+    pub focus: String,
+    /// 這一圈以前連續幾圈沒換代、這一圈有沒有放大突變（第 13 節）
+    #[serde(default)]
+    pub stuck: usize,
+    #[serde(default)]
+    pub big: bool,
 }
 
 /// 一種題目的答案在 BM25 前幾段裡（第 12 節，只記錄，不拿來決定任何事）
@@ -348,86 +413,174 @@ pub struct Trial {
     #[serde(default)]
     pub a2_top1: f64,
     pub a2_mrr: f64,
+    /// A2 有幾成題目的答案在這個配方的候選裡（第 13 節，只記錄）
+    #[serde(default)]
+    pub a2_reach: f64,
     pub loss_last: f64,
     /// 這一輪的第一名（挑戰者）
     pub won: bool,
 }
 
-/// 一題準備好的資料（第 12 節）：BM25 前 100 段的特徵和編號、答案是第幾個、現任（沒有就用 BM25）有沒有答錯、是不是 A2
+/// 一題準備好的資料（第 13 節）：四種標題加權各自的前 100 段，加上每種的前 20 個的前一段、後一段；
+/// 每一段的特徵只算一次，配方要看的時候再照它的段數、鄰段、標題加權組出候選（和 [`candidates`] 一樣的方法）
 struct Prepped {
-    /// 每個候選的 16 個特徵（第 16 個照 100 段算；答案不在前 100 段的是空的）
-    x: Vec<Vec<f64>>,
+    /// 用得到的段落，一段一列
     docs: Vec<u32>,
-    /// 答案是第幾個候選（不在前 100 段是 None）
-    pos: Option<usize>,
+    /// 每一列和候選清單無關的特徵（[`N_FEAT`] 個一列，攤平）
+    x: Vec<f64>,
+    /// 每一列自己的分數兩部分（BM25、章節標題），補上的鄰段用
+    parts: Vec<(f64, f64)>,
+    /// （段落編號, 列），照段落編號排好
+    by_doc: Vec<(u32, u32)>,
+    /// 每種標題加權（[`TITLES`] 的順序）的前 100 段：（列, 分數），分數含回饋的加減分
+    lists: Vec<Vec<(u32, f64)>>,
+    /// 答案在哪一列（不在任何候選裡是 None）
+    answer: Option<u32>,
+    /// 現任（沒有就用 BM25）答錯：答案不在現任的候選裡，或沒排進前 3
     hard: bool,
     a2: bool,
 }
 
-/// 只看前 `k` 段時的特徵：前 k 個候選，第 16 個特徵照 k 段重算（其他 15 個和段數無關）
-fn view(ix: &Index, p: &Prepped, k: usize) -> Vec<Vec<f64>> {
-    let k = k.min(p.x.len());
-    let near = neighbors(ix, &p.docs[..k]);
-    p.x[..k]
-        .iter()
-        .zip(near)
-        .map(|(v, n)| {
-            let mut v = v.clone();
-            v[NEIGHBOR] = n;
-            v
-        })
-        .collect()
+/// 一個配方從一題準備好的資料裡看到的候選
+struct Pick {
+    rows: Vec<u32>,
+    docs: Vec<u32>,
+    scores: Vec<f64>,
+    /// 答案是第幾個候選（不在裡面是 None）
+    pos: Option<usize>,
 }
 
-/// 答案在這個 AI 核心看的段落裡的話，它排第幾（0 起）；不在裡面是 None
+fn title_index(t: f64) -> usize {
+    TITLES.iter().position(|x| *x == t).unwrap_or(0)
+}
+
+impl Prepped {
+    fn empty() -> Self {
+        Prepped { docs: Vec::new(), x: Vec::new(), parts: Vec::new(), by_doc: Vec::new(), lists: Vec::new(), answer: None, hard: true, a2: false }
+    }
+
+    fn row_of(&self, d: u32) -> Option<u32> {
+        self.by_doc.binary_search_by_key(&d, |x| x.0).ok().map(|i| self.by_doc[i].1)
+    }
+
+    /// 照配方組出候選（和 [`candidates`] 一樣的方法）
+    fn cands_for(&self, ix: &Index, g: &Genome) -> Pick {
+        let Some(list) = self.lists.get(title_index(g.title)) else {
+            return Pick { rows: Vec::new(), docs: Vec::new(), scores: Vec::new(), pos: None };
+        };
+        let k = g.pool.clamp(1, MAX_CANDIDATES).min(list.len());
+        let mut rows: Vec<u32> = list[..k].iter().map(|c| c.0).collect();
+        let mut docs: Vec<u32> = rows.iter().map(|r| self.docs[*r as usize]).collect();
+        let mut scores: Vec<f64> = list[..k].iter().map(|c| c.1).collect();
+        if g.near > 0 {
+            for d in index::neighbor_docs(ix, &docs, g.near) {
+                let Some(r) = self.row_of(d) else {
+                    debug_assert!(false, "鄰段 {d} 沒有準備到");
+                    continue;
+                };
+                let (body, ttl) = self.parts[r as usize];
+                rows.push(r);
+                docs.push(d);
+                scores.push(body + g.title * ttl);
+            }
+        }
+        let pos = self.answer.and_then(|a| rows.iter().position(|r| *r == a));
+        Pick { rows, docs, scores, pos }
+    }
+
+    /// 候選的 16 個特徵
+    fn features(&self, ix: &Index, pk: &Pick) -> Vec<Vec<f64>> {
+        let mut x: Vec<Vec<f64>> = pk.rows.iter().map(|r| self.x[*r as usize * N_FEAT..(*r as usize + 1) * N_FEAT].to_vec()).collect();
+        set_list_features(ix, &mut x, &pk.docs, &pk.scores);
+        x
+    }
+}
+
+/// 答案在這個 AI 核心看的候選裡的話，它排第幾（0 起）；不在裡面是 None
 fn rank_of(ix: &Index, core: &Core, p: &Prepped) -> Option<usize> {
-    let pos = p.pos.filter(|x| *x < core.pool())?;
-    order(&core.scores(&view(ix, p, core.pool()))).iter().position(|i| *i == pos)
+    let pk = p.cands_for(ix, &core.genome);
+    let pos = pk.pos?;
+    order(&core.scores(&p.features(ix, &pk))).iter().position(|i| *i == pos)
 }
 
-/// 第 12 節：6 個配方裡固定 1 個「只改候選段落數」的突變（從現任的值隨機挑另一個值）。
-/// 已經有一樣的配方就不用換；沒有就換掉最後一個一般的突變，總數不變
-fn with_pool_mutant(mut pop: Vec<Candidate>, start: &Genome, seed: u64) -> Vec<Candidate> {
-    let others: Vec<usize> = POOLS.iter().copied().filter(|v| *v != start.pool).collect();
-    if others.is_empty() {
-        return pop;
-    }
-    let mut rng = Rng::new(seed ^ POOL_SEED);
-    let g = Genome { pool: others[(rng.next_u64() % others.len() as u64) as usize], ..start.clone() };
-    if pop.iter().any(|c| c.genome == g) {
-        return pop;
-    }
-    let c = Candidate { genome: g, ops: vec![Op::Pool], cross: false };
-    match (1..pop.len()).rev().find(|i| !pop[*i].cross) {
-        Some(i) => pop[i] = c,
-        None => pop.push(c),
-    }
-    pop
-}
-
-enum Prep {
-    /// 答案不在題庫的段落裡（不算）
-    Missing,
-    Ok(Prepped),
-}
-
-/// 一題 A 半題目的資料（第 12 節：找 BM25 前 100 段；答案不在裡面的也留著，A2 的算 0 分）
-fn prep(base: &Bm25, books: &[Arc<Book>], q: &Question, champion: Option<&Core>, scratch: &mut Scratch) -> Prep {
-    let Some(&want) = base.index.by_key.get(&(q.book.clone(), q.passage)) else { return Prep::Missing };
-    let a2 = index::fnv(&q.q) % 5 == 0;
-    let cands = base.search(&q.q, MAX_CANDIDATES, scratch);
-    let Some(pos) = cands.iter().position(|c| c.0 == want) else {
-        return Prep::Ok(Prepped { x: Vec::new(), docs: Vec::new(), pos: None, hard: true, a2 });
+/// 一題的候選資料（第 13 節）：四種標題加權各找前 100 段，再準備每種前 20 個的前一段、後一段；還沒找答案
+fn gather(base: &Bm25, books: &[Arc<Book>], q: &str, scratch: &mut Scratch) -> Prepped {
+    let ix = base.index;
+    let qc = QueryCtx::new(q, base.groups);
+    let pre = QueryPre::new(ix, &qc);
+    let qt = index::query_tokens(q, base.groups);
+    let mut p = Prepped { lists: Vec::with_capacity(TITLES.len()), hard: false, ..Prepped::empty() };
+    let mut seen: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut add = |p: &mut Prepped, d: u32| -> u32 {
+        *seen.entry(d).or_insert_with(|| {
+            let r = p.docs.len() as u32;
+            p.docs.push(d);
+            p.x.extend(passage_features(ix, books, &qc, &pre, d));
+            p.parts.push(ix.doc_parts(&qt, base.params, d));
+            r
+        })
     };
-    let qc = QueryCtx::new(&q.q, base.groups);
-    let x = features(base.index, books, &qc, &cands);
-    let mut p = Prepped { x, docs: cands.iter().map(|c| c.0).collect(), pos: Some(pos), hard: false, a2 };
-    // 現任答錯：答案不在現任看的段落裡，或不在它排的前 3 名（沒有現任就看 BM25 的前 3 名）
+    for &w in &TITLES {
+        let list = base.search_titled(q, MAX_CANDIDATES, w, scratch);
+        let rows: Vec<(u32, f64)> = list.iter().map(|&(d, sc)| (add(&mut p, d), sc)).collect();
+        // 前 20 個的前一段、後一段都先準備（不管在不在清單裡），哪個配方要補都有
+        for &(d, _) in list.iter().take(NEAR_MAX) {
+            let bi = ix.docs[d as usize].0;
+            for x in [d.checked_sub(1), d.checked_add(1)].into_iter().flatten() {
+                if (x as usize) < ix.docs.len() && ix.docs[x as usize].0 == bi {
+                    add(&mut p, x);
+                }
+            }
+        }
+        p.lists.push(rows);
+    }
+    let mut by_doc: Vec<(u32, u32)> = seen.into_iter().collect();
+    by_doc.sort_unstable();
+    p.by_doc = by_doc;
+    p.docs.shrink_to_fit();
+    p.x.shrink_to_fit();
+    p.parts.shrink_to_fit();
+    p
+}
+
+/// 一題 A 半題目的資料（答案不在題庫的段落裡是 None）。答案不在任何候選裡的也留著（空的），A2 的算 0 分
+fn prep(base: &Bm25, books: &[Arc<Book>], q: &Question, champion: Option<&Core>, scratch: &mut Scratch) -> Option<Prepped> {
+    let &want = base.index.by_key.get(&(q.book.clone(), q.passage))?;
+    let a2 = index::fnv(&q.q) % 5 == 0;
+    let mut p = gather(base, books, &q.q, scratch);
+    p.a2 = a2;
+    p.answer = p.row_of(want);
+    if p.answer.is_none() {
+        return Some(Prepped { a2, ..Prepped::empty() });
+    }
+    // 現任答錯：答案不在現任的候選裡，或沒排進前 3（沒有現任就看預設配方的 BM25 順序）
     p.hard = match champion {
         Some(c) => rank_of(base.index, c, &p).is_none_or(|r| r >= 3),
-        None => pos >= 3,
+        None => p.cands_for(base.index, &default_genome()).pos.is_none_or(|x| x >= 3),
     };
-    Prep::Ok(p)
+    Some(p)
+}
+
+/// 第 13 節「自己找卡點」：A2 用現任的配方（沒有現任用預設配方、BM25 的順序），
+/// 答案不在候選裡（沒找到）、在候選裡但沒排第一（排太後面）各幾成
+fn bottleneck(ix: &Index, champion: Option<&Core>, a2: &[&Prepped]) -> (f64, f64) {
+    let (mut miss, mut low) = (0usize, 0usize);
+    for p in a2 {
+        let rank = match champion {
+            Some(c) => {
+                let pk = p.cands_for(ix, &c.genome);
+                if pk.pos.is_none() { None } else { Some(rank_of(ix, c, p)) }
+            }
+            None => p.cands_for(ix, &default_genome()).pos.map(Some),
+        };
+        match rank {
+            None => miss += 1,
+            Some(r) if r != Some(0) => low += 1,
+            Some(_) => {}
+        }
+    }
+    let n = a2.len().max(1) as f64;
+    (miss as f64 / n, low as f64 / n)
 }
 
 /// 這一輪自我進化的結果
@@ -456,12 +609,13 @@ pub fn evolve(
     stats: &dyn Fn(Op) -> OpStats,
     elite: &[Genome],
     seed: u64,
+    stuck: usize,
 ) -> Evolved {
-    let mut rep = CoreReport { job: JOB.into(), name: JOB_NAME.into(), warm: champion.is_some(), ..Default::default() };
+    let mut rep = CoreReport { job: JOB.into(), name: JOB_NAME.into(), warm: champion.is_some(), stuck, ..Default::default() };
     rep.reach = reach(base, quiz);
     let a_half: Vec<&Question> = quiz.iter().filter(|q| q.half == 0).collect();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
-    let parts: Vec<Vec<Prep>> = std::thread::scope(|s| {
+    let parts: Vec<Vec<Option<Prepped>>> = std::thread::scope(|s| {
         let handles: Vec<_> = a_half
             .chunks(a_half.len().div_ceil(threads).max(1))
             .map(|qs| {
@@ -474,14 +628,12 @@ pub fn evolve(
         handles.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
     });
     let mut data: Vec<Prepped> = Vec::new();
-    for p in parts.into_iter().flatten() {
-        if let Prep::Ok(x) = p {
-            rep.skipped += usize::from(x.pos.is_none());
-            data.push(x);
-        }
+    for x in parts.into_iter().flatten().flatten() {
+        rep.skipped += usize::from(x.answer.is_none());
+        data.push(x);
     }
-    rep.groups = data.iter().filter(|p| p.pos.is_some()).count();
-    rep.hard = data.iter().filter(|p| p.pos.is_some() && p.hard).count();
+    rep.groups = data.iter().filter(|p| p.answer.is_some()).count();
+    rep.hard = data.iter().filter(|p| p.answer.is_some() && p.hard).count();
     rep.a2_n = data.iter().filter(|p| p.a2).count();
     let b_answers: HashSet<(&str, u32)> = quiz.iter().filter(|q| q.half == 1).map(|q| (q.book.as_str(), q.passage)).collect();
     let mut sc = Scratch::default();
@@ -491,11 +643,12 @@ pub fn evolve(
             continue;
         }
         let Some(&want) = base.index.by_key.get(&(h.book.clone(), h.passage)) else { continue };
-        let cands = base.search(&h.q, MAX_CANDIDATES, &mut sc);
-        let Some(pos) = cands.iter().position(|c| c.0 == want) else { continue };
-        let qc = QueryCtx::new(&h.q, base.groups);
-        let docs = cands.iter().map(|c| c.0).collect();
-        data.push(Prepped { x: features(base.index, books, &qc, &cands), docs, pos: Some(pos), hard: false, a2: false });
+        let mut p = gather(base, books, &h.q, &mut sc);
+        p.answer = p.row_of(want);
+        if p.answer.is_none() {
+            continue;
+        }
+        data.push(p);
         rep.feedback += 1;
     }
     if rep.groups < MIN_TRAIN {
@@ -503,9 +656,17 @@ pub fn evolve(
         return Evolved { core: None, report: rep, ops: Vec::new(), cross: Vec::new() };
     }
     let start = champion.map_or_else(default_genome, |c| c.genome.clone());
-    let pop = with_pool_mutant(evolve::population(&start, MUTANTS, seed, stats, elite), &start, seed);
     let (a1, a2): (Vec<&Prepped>, Vec<&Prepped>) = data.iter().partition(|p| !p.a2);
     let ix = base.index;
+    // 第 13 節：先找卡點，決定固定的突變往哪裡試；連續 3 圈沒換代就放大
+    let (miss, low) = bottleneck(ix, champion, &a2);
+    let first = miss >= low;
+    rep.miss = miss;
+    rep.low = low;
+    rep.focus = if first { "第一步" } else { "排順序" }.to_string();
+    rep.big = stuck >= STUCK_BIG;
+    let dir = Direction { focus: FIRST_STAGE.to_vec(), n_focus: if first { 2 } else { 1 }, big: rep.big };
+    let pop = evolve::population_directed(&start, MUTANTS, seed, stats, elite, &[], &dir);
     let trained: Vec<(Mlp, Trial, usize, f64)> = evolve::par_map(&pop, |cand| {
         let (g, ops) = (&cand.genome, &cand.ops);
         // 接著學：形狀、亂數都一樣就從現任的權重；只加特徵、加寬就從現任長大（第 11 節）；其他從頭學
@@ -517,21 +678,22 @@ pub fn evolve(
             (None, Some(n)) => n,
             (None, None) => g.new_net(),
         };
-        // 這個配方看幾段（第 12 節）：只用答案在這幾段裡的題目訓練
-        let k = g.pool.clamp(1, MAX_CANDIDATES);
+        // 這個配方的候選（第 12、13 節）：只用答案在候選裡的題目訓練
         let groups: Vec<Group> = a1
             .iter()
             .filter_map(|p| {
-                let pos = p.pos.filter(|x| *x < k)?;
-                Some(Group { x: view(ix, p, k).iter().map(|v| g.pick(v)).collect(), pos, w: if p.hard { g.hard } else { 1.0 } })
+                let pk = p.cands_for(ix, g);
+                let pos = pk.pos?;
+                Some(Group { x: p.features(ix, &pk).iter().map(|v| g.pick(v)).collect(), pos, w: if p.hard { g.hard } else { 1.0 } })
             })
             .collect();
         let hist = fincial_nn::train_listwise(&mut net, &groups, TrainConfig { epochs: g.epochs, lr: g.lr, wd: g.wd });
         drop(groups);
         let core = Core { net, genome: g.clone() };
-        let (mut hits, mut top1, mut rr) = (0usize, 0usize, 0.0);
-        // A2 全部算：答案不在這個配方看的段落裡算 0 分（第 12 節）
+        let (mut hits, mut top1, mut rr, mut seen) = (0usize, 0usize, 0.0, 0usize);
+        // A2 全部算：答案不在這個配方的候選裡算 0 分（第 12 節）
         for p in &a2 {
+            seen += usize::from(p.cands_for(ix, g).pos.is_some());
             let rank = rank_of(ix, &core, p);
             hits += usize::from(rank.is_some_and(|r| r < 3));
             top1 += usize::from(rank == Some(0));
@@ -549,6 +711,7 @@ pub fn evolve(
             weights: core.net.n_params(),
             a2: hits as f64 / n,
             a2_mrr: rr / n,
+            a2_reach: seen as f64 / n,
             loss_last: hist.last().copied().unwrap_or_default(),
             won: false,
         };
@@ -629,41 +792,65 @@ mod tests {
         assert!(asks_definition("What is the margin of safety?") && !asks_definition("somewhat isolated"));
     }
 
+    /// 一本 60 段的書：每段都提到「風險」，第 2 章的標題也有「風險」
+    fn risk_book() -> Vec<Arc<Book>> {
+        let passages: Vec<Passage> =
+            (0..60).map(|i| Passage { ch: (i / 20) as u32, page: 0, text: format!("風險第{i}段，{}", "談風險。".repeat(i % 5 + 1)) }).collect();
+        let chapters = vec![
+            Chapter { title: "一、總論".into(), first: 0 },
+            Chapter { title: "二、風險".into(), first: 20 },
+            Chapter { title: "三、其他".into(), first: 40 },
+        ];
+        vec![Arc::new(Book { id: "p".into(), title: "p".into(), chapters, passages, ..Default::default() })]
+    }
+
     #[test]
-    fn each_recipe_sees_its_own_number_of_passages() {
-        // 一本書 60 段都提到同一個詞：BM25 的候選夠多
-        let passages: Vec<Passage> = (0..60).map(|i| Passage { ch: 0, page: 0, text: format!("風險第{i}段，{}", "談風險。".repeat(i % 5 + 1)) }).collect();
-        let books = vec![Arc::new(Book { id: "p".into(), title: "p".into(), chapters: vec![Chapter { title: "一".into(), first: 0 }], passages, ..Default::default() })];
+    fn each_recipe_sees_its_own_candidates() {
+        let books = risk_book();
         let ix = Index::build(&books);
-        let base = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[] };
         let mut sc = Scratch::default();
-        let cands = base.search("風險", MAX_CANDIDATES, &mut sc);
-        assert_eq!(cands.len(), 60);
-        let qc = QueryCtx::new("風險", &[]);
-        let p = Prepped { x: features(&ix, &books, &qc, &cands), docs: cands.iter().map(|c| c.0).collect(), pos: Some(0), hard: false, a2: false };
-        for k in [1, 2, 20, 50, 60] {
-            assert_eq!(view(&ix, &p, k), features(&ix, &books, &qc, &cands[..k]), "只看前 {k} 段：和直接算一樣");
-        }
-        // 大腦、搜尋照配方看幾段
-        for pool in POOLS {
-            let core = Core { net: default_genome().new_net(), genome: Genome { pool, ..default_genome() } };
-            let rr = Reranker { base: Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[] }, core: &core, books: &books };
-            assert_eq!(rr.search("風險", MAX_CANDIDATES, &mut sc).len(), pool.min(60));
-            // 答案排在第 30 個候選：看 20 段的看不到（算 0 分），看 50、100 段的看得到
-            let far = Prepped { pos: Some(30), ..Prepped { x: p.x.clone(), docs: p.docs.clone(), pos: None, hard: false, a2: false } };
-            assert_eq!(rank_of(&ix, &core, &far).is_some(), pool > 30);
-        }
-        assert_eq!(*POOLS.last().unwrap(), MAX_CANDIDATES);
-        // 每一圈固定 1 個只改段數的突變，總數不變
-        let none = |_: Op| OpStats::default();
-        for seed in 0..20 {
-            for start in [default_genome(), Genome { pool: 100, ..default_genome() }] {
-                let pop = with_pool_mutant(evolve::population(&start, MUTANTS, seed, &none, &[]), &start, seed);
-                assert_eq!(pop.len(), 1 + MUTANTS);
-                assert_eq!(pop[0].genome, start, "第一個還是現任的配方");
-                assert!(pop.iter().any(|c| c.genome.pool != start.pool && Genome { pool: start.pool, ..c.genome.clone() } == start), "{pop:?}");
+        let base = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[] };
+        // 標題加權：第 2 章的段落分數多加「標題加權 × 章節標題的分數」，0 的時候和 BM25 一模一樣
+        let plain = base.search("風險", MAX_CANDIDATES, &mut sc);
+        assert_eq!(plain.len(), 60);
+        assert_eq!(base.search_titled("風險", MAX_CANDIDATES, 0.0, &mut sc), plain);
+        let titled = base.search_titled("風險", MAX_CANDIDATES, 1.0, &mut sc);
+        assert!(titled.iter().take(20).all(|c| (20..40).contains(&ix.docs[c.0 as usize].1)), "第 2 章排前面：{titled:?}");
+        let qt = index::query_tokens("風險", &[]);
+        for (w, list) in [(0.0, &plain), (1.0, &titled)] {
+            for &(d, score) in list.iter() {
+                let (body, ttl) = ix.doc_parts(&qt, Params::default(), d);
+                assert!((body + w * ttl - score).abs() < 1e-9, "一段自己的分數和找的時候一樣：{d} {score} {body} {ttl}");
             }
         }
+        // 每個配方：準備好的資料組出來的候選、特徵，和大腦、關卡用的方法一模一樣
+        let want = ix.by_key[&("p".to_string(), 33)];
+        let mut p = gather(&base, &books, "風險", &mut sc);
+        p.answer = p.row_of(want);
+        assert!(p.answer.is_some());
+        let qc = QueryCtx::new("風險", &[]);
+        for pool in evolve::POOLS {
+            for near in evolve::NEARS {
+                for title in TITLES {
+                    let g = Genome { pool, near, title, ..default_genome() };
+                    let live = candidates(&base, "風險", &g, &mut sc);
+                    let pk = p.cands_for(&ix, &g);
+                    assert_eq!(pk.docs, live.iter().map(|c| c.0).collect::<Vec<_>>(), "{}", g.describe());
+                    assert_eq!(p.features(&ix, &pk), features(&ix, &books, &qc, &live), "{}", g.describe());
+                    let core = Core { net: g.new_net(), genome: g.clone() };
+                    assert!(live.len() <= core.list_len());
+                    let rr = Reranker { base: Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[] }, core: &core, books: &books };
+                    let got = rr.search("風險", core.list_len(), &mut sc);
+                    assert_eq!(got.len(), live.len());
+                    assert_eq!(rank_of(&ix, &core, &p), got.iter().position(|h| h.0 == want), "訓練時的名次和關卡一樣：{}", g.describe());
+                }
+            }
+        }
+        // 鄰段：前幾個候選補上前一段、後一段，不重複、不跨書
+        let docs: Vec<u32> = plain.iter().take(3).map(|c| c.0).collect();
+        let extra = index::neighbor_docs(&ix, &docs, 2);
+        assert!(extra.iter().all(|d| !docs.contains(d)) && extra.len() <= 4, "{docs:?} {extra:?}");
+        assert!(index::neighbor_docs(&ix, &[0], 1) == vec![1], "第一段沒有前一段");
     }
 
     #[test]
@@ -688,14 +875,17 @@ mod tests {
         let base = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[] };
         let mut sc = Scratch::default();
         let none = |_: Op| OpStats::default();
-        let ev = evolve(&base, &books, &quiz, None, &[], &none, &[], 7);
-        let again = evolve(&base, &books, &quiz, None, &[], &none, &[], 7);
+        let ev = evolve(&base, &books, &quiz, None, &[], &none, &[], 7, 0);
+        let again = evolve(&base, &books, &quiz, None, &[], &none, &[], 7, 0);
         assert_eq!(ev.core, again.core, "同樣的題目、同樣的種子，結果一樣");
         assert_eq!(ev.report.population, again.report.population);
         let rep = ev.report;
         assert_eq!(rep.population.len(), 1 + MUTANTS, "預設配方＋5 個突變：{:?}", rep.population);
-        // 第 12 節：固定有只改段數的突變；A 半每題都算到；答案在前幾段的紀錄加得起來
-        assert!(rep.population.iter().any(|t| t.ops == ["pool"]), "{:?}", rep.population);
+        // 第 13 節：先找卡點；固定有只改第一步（段數、鄰段、標題加權其中一個）的突變；A 半每題都算到；答案在前幾段的紀錄加得起來
+        assert!(rep.miss + rep.low <= 1.0 + 1e-9 && ["第一步", "排順序"].contains(&rep.focus.as_str()), "{rep:?}");
+        let fixed = rep.population.iter().filter(|t| t.ops.len() == 1 && ["pool", "near", "title"].contains(&t.ops[0].as_str())).count();
+        assert!(fixed >= if rep.focus == "第一步" { 2 } else { 1 }, "{:?}", rep.population);
+        assert!(!rep.big && rep.population.iter().all(|t| (0.0..=1.0).contains(&t.a2_reach)));
         assert_eq!(rep.groups + rep.skipped, quiz.iter().filter(|q| q.half == 0).count());
         let all = rep.reach.iter().find(|r| r.kind == "全部").expect("全部");
         assert_eq!(all.n, quiz.len());
@@ -718,7 +908,7 @@ mod tests {
         let b_q = quiz.iter().find(|q| q.half == 1).unwrap();
         let helpful = vec![Helpful { q: b_q.q.clone(), book: b_q.book.clone(), passage: b_q.passage }];
         let elite = vec![Genome { hidden: vec![24], lr: 0.03, ..default_genome() }];
-        let ev2 = evolve(&base, &books, &quiz, Some(&core), &helpful, &none, &elite, 8);
+        let ev2 = evolve(&base, &books, &quiz, Some(&core), &helpful, &none, &elite, 8, 0);
         let rep2 = ev2.report;
         assert!(ev2.core.is_some() && rep2.feedback == 0 && rep2.feedback_skipped == 1, "{rep2:?}");
         assert!(rep2.population[0].warm, "現任的配方從現任的權重接著訓練");
@@ -746,5 +936,9 @@ mod tests {
         }
         assert!(rep2.population.iter().any(|t| t.cross) && !ev2.cross.is_empty(), "名人堂有配方就交配");
         assert!(rep2.hard < rep.hard, "第一代答錯的比 BM25 少：{} vs {}", rep2.hard, rep.hard);
+        // 卡住就放大（第 13 節）：連續 3 圈沒換代，一般突變一次改 2～3 個基因
+        let ev3 = evolve(&base, &books, &quiz, Some(&core), &[], &none, &[], 9, STUCK_BIG);
+        assert!(ev3.report.big && ev3.report.stuck == STUCK_BIG);
+        assert!(ev3.ops.iter().any(|(o, _)| o.len() >= 2), "{:?}", ev3.ops);
     }
 }

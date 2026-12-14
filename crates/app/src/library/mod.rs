@@ -28,7 +28,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{Local, NaiveDate, NaiveDateTime};
+use chrono::{Local, NaiveDate, NaiveDateTime, Timelike};
 use fincial_nn::Mlp;
 use fincial_nn::evolve::{self, Genome};
 use fincial_storage::SqliteStorage;
@@ -975,6 +975,96 @@ fn run_round(dir: &Path, titles: &[String], earlier: usize) {
     }
 }
 
+/// 第 13 節：每天自動跑一圈的時段（本地時間 02:00–05:59）和原因
+const DAILY_HOURS: std::ops::Range<u32> = 2..6;
+pub const DAILY_TRIGGER: &str = "自動：每天一圈";
+
+/// 該不該自動跑每天一圈：在時段裡、排隊的書都讀完、今天還沒有開始過任何一圈（每晚的工作、每 100 本、手動的都算）
+fn daily_due(hour: u32, today: &str, queue_empty: bool, rounds: &[Round]) -> bool {
+    DAILY_HOURS.contains(&hour) && queue_empty && !rounds.iter().rev().any(|r| r.at.starts_with(today))
+}
+
+/// 背景工作每分鐘看一次：到了就跑每天一圈。別的程式正在跑一圈就等下一分鐘再看；一天只試一次
+fn daily_round(dir: &Path) {
+    static TRIED: Mutex<String> = Mutex::new(String::new());
+    let now = Local::now();
+    if !DAILY_HOURS.contains(&now.hour()) {
+        return;
+    }
+    let today = now.format("%Y-%m-%d").to_string();
+    if *TRIED.lock().unwrap_or_else(PoisonError::into_inner) == today {
+        return;
+    }
+    let queue_empty = !load_catalog(dir).books.iter().any(|m| matches!(m.status, Status::Queued | Status::Reading));
+    if !daily_due(now.hour(), &today, queue_empty, &load_state(dir).rounds) {
+        return;
+    }
+    let Some(mark) = mark_round(dir, false) else { return };
+    // 拿到記號以後再看一次：別的程式可能剛跑完、剛存好
+    if !daily_due(Local::now().hour(), &today, queue_empty, &load_state(dir).rounds) {
+        return;
+    }
+    *TRIED.lock().unwrap_or_else(PoisonError::into_inner) = today;
+    let store = SqliteStorage::open(dir.join("fincial.db")).ok();
+    if let Err(e) = round_marked(dir, store.as_ref(), DAILY_TRIGGER, mark) {
+        eprintln!("書庫：每天一圈失敗：{e:#}");
+    }
+}
+
+/// 正在跑的一圈：記號檔寫程式編號和開始時間。同時只跑一圈（網頁版、桌面程式、每晚的工作是不同的程式），
+/// 不然兩圈各自存檔，後存的會蓋掉先存的（例如蓋掉剛換上的新一代）
+const ROUND_FILE: &str = ".round";
+/// 等別的程式跑完最多等這麼久；記號檔超過這麼久算是當掉留下的
+const ROUND_WAIT: Duration = Duration::from_secs(4 * 3600);
+const ROUND_STALE: Duration = Duration::from_secs(6 * 3600);
+
+struct RoundMark(PathBuf);
+
+impl Drop for RoundMark {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// 拿「正在跑一圈」的記號；`wait` 是 false 時別人在跑就直接放棄
+fn mark_round(dir: &Path, wait: bool) -> Option<RoundMark> {
+    let path = lib_dir(dir).join(ROUND_FILE);
+    let _ = fs::create_dir_all(lib_dir(dir));
+    let start = Instant::now();
+    loop {
+        if let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&path) {
+            let _ = write!(f, "{}\n{}\n", std::process::id(), now_text());
+            return Some(RoundMark(path));
+        }
+        let dead = file_pid(&path).is_some_and(|p| p != std::process::id() && pid_alive(p) == Some(false));
+        let old = fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > ROUND_STALE);
+        if dead || old {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if !wait || start.elapsed() > ROUND_WAIT {
+            return None;
+        }
+        std::thread::sleep(Duration::from_secs(20));
+    }
+}
+
+/// 第 13 節「卡住就放大」：之前連續幾圈訓練了挑戰者卻沒換代（沒訓練的圈不算、也不打斷）
+fn stuck_rounds(rounds: &[Round]) -> usize {
+    let mut n = 0;
+    for r in rounds.iter().rev() {
+        let Some(c) = r.core.iter().find(|c| c.job == rerank::JOB) else { continue };
+        if !c.trained {
+            continue;
+        }
+        if c.adopted {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
 /// 背景讀書的工作（網頁伺服器和桌面程式啟動時呼叫；只會啟動一次）
 pub fn start_worker(dir: PathBuf) {
     if WORKER.set(()).is_err() {
@@ -994,6 +1084,8 @@ pub fn start_worker(dir: PathBuf) {
         .spawn(move || {
             loop {
                 run_queue(&dir);
+                // 第 13 節：每天自動跑一圈（本地時間 02:00–05:59、排隊的書都讀完、今天還沒開始過任何一圈）
+                daily_round(&dir);
                 // 排隊的書都讀完了：書庫的檔案改過的話（剛讀完書、跑完一圈、每晚的閉環），記憶體裡的那份在背景先換新
                 refresh_if_loaded(&dir);
                 let (m, cv) = &*WAKE;
@@ -1213,6 +1305,13 @@ fn pct(x: f64) -> String {
 
 /// 一輪閉環：感知（出題）→ 決策（A 半挑設定、B 半關卡；新對照詞、回饋加減分）→ 行動（採用、記錄）→ 規則登記和檢驗
 pub fn round(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Result<Round> {
+    let Some(mark) = mark_round(dir, true) else {
+        bail!("另一圈還在跑（等了 {} 小時），這一圈不跑", ROUND_WAIT.as_secs() / 3600)
+    };
+    round_marked(dir, store, trigger, mark)
+}
+
+fn round_marked(dir: &Path, store: Option<&SqliteStorage>, trigger: &str, _mark: RoundMark) -> Result<Round> {
     let r = round_inner(dir, store, trigger);
     release_free_memory();
     r
@@ -1347,7 +1446,9 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         let stats = |o: evolve::Op| ops_now.get(o.key()).map_or_else(evolve::OpStats::default, |v| evolve::OpStats { tried: v[0], wins: v[1] });
         let seed = index::fnv(&format!("{}|{}|{}", state.core_gen, quiz.len(), lib.books.len()));
         let elite: Vec<Genome> = state.elite.iter().filter_map(|t| Genome::from_text(t, rerank::N_FEAT)).collect();
-        let ev = rerank::evolve(&base, &lib.books, &quiz, champion.as_ref().map(|c| &c.0), &helpful, &stats, &elite, seed);
+        // 第 13 節：之前連續幾圈沒換代（3 圈以上就放大突變）
+        let stuck = stuck_rounds(&state.rounds);
+        let ev = rerank::evolve(&base, &lib.books, &quiz, champion.as_ref().map(|c| &c.0), &helpful, &stats, &elite, seed, stuck);
         for (ops, won) in &ev.ops {
             for o in ops {
                 let e = state.evo_ops.entry(o.key().to_string()).or_insert([0, 0]);
@@ -1371,9 +1472,9 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         }
         rep.parent = champion.as_ref().filter(|_| rep.trained).map(|c| c.1);
         // 現任、挑戰者各考一次（每題記名次：算 recall@3，也拿來一題一題比）
-        // 各用自己看的段數（第 12 節）；答案不在裡面的算 0
-        let champ_r = champion.as_ref().map(|(c, _)| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &quiz, c.pool()));
-        let chall_r = net.as_ref().map(|c| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &quiz, c.pool()));
+        // 各用自己的候選（第 12、13 節：段數＋補上的鄰段）；答案不在裡面的算 0
+        let champ_r = champion.as_ref().map(|(c, _)| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &quiz, c.list_len()));
+        let chall_r = net.as_ref().map(|c| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &quiz, c.list_len()));
         let champ_s = champ_r.as_ref().map(|r| index::score_from_ranks(&quiz, r));
         let chall_s = chall_r.as_ref().map(|r| index::score_from_ranks(&quiz, r));
         let paired = match (&champ_r, &chall_r) {
@@ -1992,6 +2093,12 @@ pub fn catalog_value(dir: &Path) -> Value {
             },
             // 每題看 BM25 的前幾段（第 12 節；還沒上線是預設的 20）
             "pool": core_model(&st).map_or(rerank::CANDIDATES, |(c, _)| c.pool()),
+            // 第 13 節：第一步的鄰段、標題加權（還沒上線是 0）；連續幾圈沒換代、幾圈就放大突變
+            "near": core_model(&st).map_or(0, |(c, _)| c.genome.near),
+            "title": core_model(&st).map_or(0.0, |(c, _)| c.genome.title),
+            "stuck": stuck_rounds(&st.rounds),
+            "stuck_big": rerank::STUCK_BIG,
+            "daily": DAILY_TRIGGER,
             "jobs": [{"job": rerank::JOB, "name": rerank::JOB_NAME, "on": st.core.contains_key(rerank::JOB)}],
             // 自我進化（第 9 節）：每一輪試幾個突變、家譜（新的在前）、每種突變的經驗
             "mutants": rerank::MUTANTS,
@@ -2319,7 +2426,8 @@ mod tests {
         let r2 = round(&dir, None, "第二輪").unwrap();
         let c2 = &r2.core[0];
         eprintln!("第一輪：{}\n第二輪：{}", r1.decisions.join("；"), r2.decisions.join("；"));
-        assert!(c2.warm && c2.parent == Some(1) && c2.b_champion.is_some(), "{c2:?}");
+        // 現任的配方從第 1 代的權重接著學（第一名是哪個配方看 A2；這裡每個配方都全對，權重少的贏，不一定是接著學的）
+        assert!(c2.population[0].warm && c2.parent == Some(1) && c2.b_champion.is_some(), "{c2:?}");
         assert!(c2.hard < c1.hard, "第 1 代答錯的比 BM25 少：{} vs {}", c2.hard, c1.hard);
         assert!(c2.generation >= 1 && (c2.used == "現任" || (c2.used == "挑戰者" && c2.generation == 2)), "{c2:?}");
         assert_eq!(load_state(&dir).core_gen, c2.generation.max(1));
@@ -2626,4 +2734,34 @@ mod tests {
         assert!(load_catalog(&dir).books.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn daily_round_runs_once_in_the_night_and_one_round_at_a_time() {
+        let at = |s: &str| Round { at: s.into(), ..Default::default() };
+        let rounds = vec![at("2026-12-12 00:48")];
+        assert!(daily_due(2, "2026-12-13", true, &rounds), "星期天 02:00：今天還沒跑過");
+        assert!(daily_due(5, "2026-12-13", true, &rounds));
+        assert!(!daily_due(1, "2026-12-13", true, &rounds) && !daily_due(6, "2026-12-13", true, &rounds), "時段以外不跑");
+        assert!(!daily_due(2, "2026-12-13", false, &rounds), "還有書在排隊");
+        assert!(!daily_due(3, "2026-12-12", true, &rounds), "每晚的工作 00:48 已經跑過");
+        // 連續沒換代的圈數：沒訓練的圈不算也不打斷，換代就停
+        let core = |trained: bool, adopted: bool| CoreReport { job: rerank::JOB.into(), trained, adopted, ..Default::default() };
+        let r = |c: CoreReport| Round { core: vec![c], ..Default::default() };
+        let rs = vec![r(core(true, false)), r(core(true, true)), r(core(true, false)), r(core(false, false)), r(core(true, false))];
+        assert_eq!(stuck_rounds(&rs), 2);
+        assert_eq!(stuck_rounds(&rs[..2]), 0);
+        assert_eq!(stuck_rounds(&[]), 0);
+        // 同時只跑一圈：有人在跑，不等的直接放棄；跑完（記號放掉）就可以
+        let dir = std::env::temp_dir().join(format!("fincial-round-mark-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let first = mark_round(&dir, false).expect("第一個拿得到");
+        assert!(mark_round(&dir, false).is_none(), "別人在跑");
+        drop(first);
+        assert!(mark_round(&dir, false).is_some(), "跑完就可以");
+        // 當掉留下的記號（程式已經不在了）不算
+        fs::write(lib_dir(&dir).join(ROUND_FILE), "999999999\n2026-12-13 02:00\n").unwrap();
+        assert!(mark_round(&dir, false).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

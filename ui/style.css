@@ -223,6 +223,21 @@ td.warn { color: var(--warn); }
 .cc-legend .sw.now { border-color: var(--text); }
 .cc-legend .sw.band { height: 10px; border: none; background: var(--muted); opacity: .35; }
 .cc-legend .sw.confirm { border-top: 2px dashed var(--warn); }
+/* 虛線走勢（2026-12-14 起，只畫未來）：上漲虛線紅、下跌虛線綠（台股習慣），粗細照機會 */
+.cc .dash-up, .dash-spark .dash-up { stroke: var(--rise); stroke-dasharray: 7 5; stroke-linecap: round; fill: none; }
+.cc .dash-down, .dash-spark .dash-down { stroke: var(--fall); stroke-dasharray: 7 5; stroke-linecap: round; fill: none; }
+.dash-spark .dash-up, .dash-spark .dash-down { stroke-dasharray: 4 3; }
+.cc .dash-end.up { fill: var(--rise); }
+.cc .dash-end.down { fill: var(--fall); }
+.cc-legend .sw.dash-up { border-top: 3px dashed var(--rise); }
+.cc-legend .sw.dash-down { border-top: 3px dashed var(--fall); }
+.dash-cell { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+svg.dash-spark, .cc svg.dash-spark { display: block; width: 92px; min-width: 0; height: 32px; margin: 0; flex: none; }
+.dash-spark .dash-base { stroke: var(--border); stroke-width: 1; }
+.dash-spark .dash-dot { fill: var(--text); }
+.dash-val { display: inline-flex; flex-direction: column; font-size: 11.5px; line-height: 1.25; font-variant-numeric: tabular-nums; }
+.dash-val .up-text { color: var(--rise); }
+.dash-val .down-text { color: var(--fall); }
 /* 燈號歷程（已經發生的事，使用者 2026-12-04 要求保留）：每格一個交易日，紅色系畫在上半、綠色系畫在下半、灰在中間，重算的日子淡色 */
 svg.lh-strip, .cc svg.lh-strip { display: block; width: 100%; min-width: 0; max-width: 300px; height: auto; margin: 0; }
 svg.lh-strip.big, .cc svg.lh-strip.big { max-width: 480px; margin: 4px 0 2px; }

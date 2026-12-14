@@ -738,7 +738,7 @@ function directionTop(lights, ids, up) {
 }
 
 // src：名單來自權證的方向型名單時是 { pool }（各邊有符合條件權證的檔數），自己排時是 null
-function directionTable(title, rows, up, lights, beatName, base, src = null) {
+function directionTable(title, rows, up, lights, beatName, base, src = null, cc = null) {
   const wrap = document.createElement("div");
   const h = document.createElement("h3");
   const kind = up ? "認購" : "認售";
@@ -758,7 +758,8 @@ function directionTable(title, rows, up, lights, beatName, base, src = null) {
   const table = document.createElement("table");
   table.className = "stocks";
   const head = document.createElement("thead");
-  head.innerHTML = `<tr><th>代號</th><th>名稱</th>`
+  const withDash = !!cc?.stocks;
+  head.innerHTML = `<tr><th>代號</th><th>名稱</th>${withDash ? `<th title="${DASH_TH_TIP}">${DASH_TH}</th>` : ""}`
     + `<th class="num" title="方向機率：接下來 20 個交易日後比現在${up ? "高" : "低"}的機會（有歷史驗證）">一個月後${up ? "上漲" : "下跌"}的機會</th>`
     + (src ? `<th class="num" title="權證分頁方向型名單上這檔的${kind}權證：放 15 個交易日賺錢的可行機率（不押方向，只看權證貴不貴，只供參考）">${kind}權證可行機率</th>` : "")
     + `<th class="num">${beatName}（一個月）</th>`
@@ -768,7 +769,9 @@ function directionTable(title, rows, up, lights, beatName, base, src = null) {
     const x = lights?.get(r.id);
     const tr = document.createElement("tr");
     const beat = x?.prob?.beat;
-    tr.append(cell(r.id), cell(x?.name ?? r.w?.stock_name ?? ""), cell(r.v == null ? "—" : pct(r.v), "num"));
+    tr.append(cell(r.id), cell(x?.name ?? r.w?.stock_name ?? ""));
+    if (withDash) tr.append(cell(dashCell(cc, r.id, x)));
+    tr.append(cell(r.v == null ? "—" : pct(r.v), "num"));
     if (src) tr.append(cell(r.w?.feasibility == null ? "—" : pct(r.w.feasibility), "num"));
     tr.append(cell(beat == null ? "—" : pct(up ? beat : 1 - beat), "num"), cell(lightText(x, up ? "看多" : "看空")));
     return tr;
@@ -868,7 +871,7 @@ function calShort(c) {
   return "還沒有紀錄";
 }
 
-function directionCard(d, lights, uni = null, w = null, n5 = null, stl = null) {
+function directionCard(d, lights, uni = null, w = null, n5 = null, stl = null, cc = null) {
   const card = document.createElement("div");
   card.className = "card advice";
   const h = document.createElement("h2");
@@ -950,7 +953,7 @@ function directionCard(d, lights, uni = null, w = null, n5 = null, stl = null) {
     tables.className = "grid2 one-col";
     const src = fromW ? { pool: { 看多: wd.calls_pool, 看空: wd.puts_pool } } : null;
     const b = fromW ? wd.base ?? stl?.light_base : stl?.light_base;
-    tables.append(directionTable("做多", longs, true, lights, win, b, src), directionTable("做空", shorts, false, lights, lose, b, src));
+    tables.append(directionTable("做多", longs, true, lights, win, b, src, cc), directionTable("做空", shorts, false, lights, lose, b, src, cc));
     card.append(tables);
   } else if (d.long.length) {
     const tables = document.createElement("div");
@@ -1034,9 +1037,11 @@ function reviewCard(r) {
 
 async function loadAdvice() {
   // 權證：做多、做空名單直接用權證的方向型名單（使用者 2026-12-04 要求「操作建議的做多與做空應與權證的個股一致」）
-  const [r, review, stl, w, n5] = await Promise.all([load("advice"), load("live_review").catch(() => ({})),
-    load("stock_turning").catch(() => ({})), load("warrants").catch(() => ({})), load("next5").catch(() => ({}))]);
-  const key = changed("advice", [r, review, stl, w, n5]);
+  // 線圖資料：做多、做空名單的虛線走勢用（2026-12-14 起）；讀不到就不畫那一欄
+  const [r, review, stl, w, n5, cc] = await Promise.all([load("advice"), load("live_review").catch(() => ({})),
+    load("stock_turning").catch(() => ({})), load("warrants").catch(() => ({})), load("next5").catch(() => ({})),
+    load("chart_compare").catch(() => ({}))]);
+  const key = changed("advice", [r, review, stl, w, n5, cc]);
   if (!key) return;
   $("advice-asof").textContent = r.as_of ? `資料到 ${r.as_of}` : "";
   if (!r.strategies.length) {
@@ -1046,7 +1051,7 @@ async function loadAdvice() {
     return;
   }
   const uni = new Set((stl?.stocks ?? []).map((x) => x.stock_id));  // 選股範圍的股票（不含自選清單的 ETF）
-  const top = r.direction ? [directionCard(r.direction, lightMap(stl), uni, w, n5, stl)] : [];
+  const top = r.direction ? [directionCard(r.direction, lightMap(stl), uni, w, n5, stl, cc)] : [];
   if (r.ledger?.kinds?.length) top.push(ledgerCard(r.ledger));
   if (review?.items?.length) top.push(reviewCard(review));
   const main = r.strategies.filter((s) => !isLow(s));
@@ -1686,11 +1691,82 @@ function niceTicks(lo, hi, n = 4) {
   return out;
 }
 
+// ---------------------------------------------------------------- 虛線走勢（未來的方向；使用者 2026-12-14 要求「股市預測改為使用虛線來表示個股未來的方向走勢」）
+// 每檔兩條虛線，從今天的價格出發，畫到第 20 個交易日（一個月，和頁面上的上漲、下跌機會同一個期間）：
+// - 紅色的上漲虛線到「上漲時一般會到的價位」，綠色的下跌虛線到「下跌時一般會到的價位」：風險模型的範圍以現在價格為中心、
+//   上下對稱（有歷史驗證），上漲那一半的中間正好是深色範圍（一半的機會）的上緣，下跌那一半的中間是下緣。
+// - 線的粗細和旁邊的數字是一個月後上漲、下跌的機會（方向機率，有歷史驗證）：機會越高線越粗。
+// - 只用未來的機會和範圍，不放過去的例子（12-09 起的要求照舊；12-04 到 12-08 的虛線是過去最像的一段，已經拿掉）。
+const DASH_DAY = 20;
+// 一般股票的範圍是風險模型（有歷史驗證）；自選清單的 ETF 是 200 種走法的範圍（僅供參考）
+function futureDash(c, x) {
+  if (!c?.band?.q75 || !c?.band?.q25 || !c.close?.length) return null;
+  const now = c.close[c.close.length - 1];
+  const up = x?.prob?.up ?? null;
+  return {
+    now, up, upAt: c.band.q75[DASH_DAY], downAt: c.band.q25[DASH_DAY],
+    chanceOk: String(x?.prob?.up_label ?? "有歷史驗證").startsWith("有歷史驗證"),
+    rangeOk: c.band_source === "風險模型",
+  };
+}
+// 機會 → 線的粗細：50% 是 2.6、65% 是 3.8、35% 是 1.4（沒有機會的畫一樣粗）
+const dashWidth = (p) => (p == null ? 2 : 1 + 8 * Math.max(0, p - 0.3));
+const dashTip = (id, fd) => `${id} 的虛線走勢（接下來一個月，20 個交易日）：`
+  + `上漲虛線到 ${priceFmt(fd.upAt)}（${chg1(fd.upAt / fd.now - 1)}），漲的機會 ${pct(fd.up)}；`
+  + `下跌虛線到 ${priceFmt(fd.downAt)}（${chg1(fd.downAt / fd.now - 1)}），跌的機會 ${fd.up == null ? "—" : pct(1 - fd.up)}`
+  + `${fd.chanceOk ? "（機會有歷史驗證）" : "（機會僅供參考）"}。終點是上漲或下跌時一般會到的價位（${fd.rangeOk ? "風險模型的範圍，有歷史驗證" : "模型的範圍，僅供參考"}），不是目標價；線越粗機會越高。`;
+const SPARK_W = 92, SPARK_H = 32;
+// 小圖的上下：±15%（每檔用同一個比例，漲跌幅度大的股票虛線張得比較開）
+const SPARK_TOP = 0.15;
+const DASH_TH = "虛線走勢（一個月）";
+const DASH_TH_TIP = "從今天的價格畫到 20 個交易日後：紅色上漲虛線到上漲時一般會到的價位、綠色下跌虛線到下跌時一般會到的價位（風險模型的範圍）；"
+  + "線的粗細和數字是一個月後上漲、下跌的機會（有歷史驗證），越粗機會越高。只用未來的機會，不是目標價。";
+// 小圖（表格裡一格）：同一份線圖資料裡同一檔只畫一次，之後複製
+const dashMemo = new WeakMap();
+function dashCell(cc, id, x) {
+  let memo = dashMemo.get(cc ?? dashMemo);
+  if (!memo) dashMemo.set(cc ?? dashMemo, (memo = new Map()));
+  const key = `${id}|${x?.prob?.up ?? ""}`;
+  let el = memo.get(key);
+  if (!el) memo.set(key, (el = drawDashCell(cc?.stocks?.[id], id, x)));
+  return el.cloneNode(true);
+}
+
+function drawDashCell(c, id, x) {
+  const wrap = document.createElement("span");
+  wrap.className = "dash-cell";
+  const fd = futureDash(c, x);
+  if (!fd) {
+    wrap.textContent = "—";
+    wrap.title = "不在線圖的範圍，沒有虛線";
+    return wrap;
+  }
+  const tip = dashTip(id, fd);
+  const X = (d) => 3 + (d * (SPARK_W - 8)) / DASH_DAY;
+  const Y = (r) => SPARK_H / 2 - (Math.max(-SPARK_TOP, Math.min(SPARK_TOP, r)) / SPARK_TOP) * (SPARK_H / 2 - 3);
+  const svg = svgEl("svg", { class: "dash-spark", viewBox: `0 0 ${SPARK_W} ${SPARK_H}`, width: SPARK_W, height: SPARK_H, role: "img", "aria-label": tip });
+  svg.append(svgEl("title", {}, tip),
+    svgEl("line", { class: "dash-base", x1: X(0), x2: X(DASH_DAY), y1: Y(0), y2: Y(0) }),
+    svgEl("line", { class: "dash-up", x1: X(0), y1: Y(0), x2: X(DASH_DAY), y2: Y(fd.upAt / fd.now - 1), "stroke-width": dashWidth(fd.up).toFixed(2) }),
+    svgEl("line", { class: "dash-down", x1: X(0), y1: Y(0), x2: X(DASH_DAY), y2: Y(fd.downAt / fd.now - 1),
+      "stroke-width": dashWidth(fd.up == null ? null : 1 - fd.up).toFixed(2) }),
+    svgEl("circle", { class: "dash-dot", cx: X(0), cy: Y(0), r: 2 }));
+  const val = document.createElement("span");
+  val.className = "dash-val";
+  const ref = fd.chanceOk ? "" : "*";
+  val.append(Object.assign(document.createElement("span"), { className: "up-text", textContent: `漲 ${pct(fd.up)}${ref}` }),
+    Object.assign(document.createElement("span"), { className: "down-text", textContent: `跌 ${fd.up == null ? "—" : pct(1 - fd.up)}${ref}` }));
+  wrap.title = tip;
+  wrap.append(svg, val);
+  return wrap;
+}
+
 function compareSvg(c, id, x) {
   const W = 760, H = 330, L = 58, R = 128, T = 22, B = 30;
   const sx = (d) => L + ((d + 60) / 90) * (W - L - R);
   // 2026-12-09 起（使用者要求「未來資訊裡面不要包含過去資訊」）：圖上只畫現在的位置（最近 60 個交易日、確認轉向的價位）
-  // 和接下來的機會、範圍（灰色範圍、第 20 天漲跌的機會）。過去最像的線圖、兩條虛線、四種走勢的中間走法（都是過去的例子）不畫。
+  // 和接下來的機會、範圍（灰色範圍、虛線走勢）。過去最像的線圖、過去例子的兩條虛線、四種走勢的中間走法（都是過去的例子）不畫。
+  // 2026-12-14 起虛線回來，但只畫未來：上漲、下跌虛線照一個月後的機會和風險模型的範圍畫（futureDash）。
   const ys = [...c.close, ...c.band.q10, ...c.band.q90];
   let lo = Math.min(...ys), hi = Math.max(...ys);
   const span = hi - lo || hi * 0.1;
@@ -1704,7 +1780,7 @@ function compareSvg(c, id, x) {
   const days = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
 
   const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img",
-    "aria-label": `${id} 最近 60 個交易日的線圖，以及接下來 30 個交易日的範圍和第 20 天漲跌的機會` });
+    "aria-label": `${id} 最近 60 個交易日的線圖，以及接下來 30 個交易日的範圍和虛線走勢（第 20 天上漲、下跌的機會）` });
   svg.append(svgEl("rect", { x: sx(0), y: T, width: sx(30) - sx(0), height: H - T - B, class: "future" }));
   for (const v of niceTicks(lo, hi)) {
     svg.append(svgEl("line", { x1: L, x2: W - R, y1: sy(v), y2: sy(v), class: "grid" }),
@@ -1726,15 +1802,24 @@ function compareSvg(c, id, x) {
       svgEl("text", { x: L + 4, y: sy(c.confirm) - 4, class: "confirm-label" }, `確認${c.from_high ? "轉成上漲" : "轉成下跌"} ${priceFmt(c.confirm)}`));
   }
   svg.append(line(days(-60, 0), c.close, "now"));
-  // 第 20 天：頁面上的上漲／下跌機會（和其他分頁相同）
-  const up = x?.prob?.up;
-  if (up != null) {
-    const note = String(x.prob.up_label ?? "有歷史驗證").startsWith("有歷史驗證") ? "" : "（僅供參考）";
-    const top = sy(c.band.q90[20]), bottom = sy(c.band.q10[20]);
+  // 虛線走勢（2026-12-14 起）：上漲虛線、下跌虛線從今天畫到第 20 天，粗細和數字是一個月後上漲、下跌的機會（和其他分頁相同）
+  const fd = futureDash(c, x);
+  if (fd) {
+    const note = fd.chanceOk ? "" : "（僅供參考）";
+    const top = sy(c.band.q90[DASH_DAY]), bottom = sy(c.band.q10[DASH_DAY]);
     const y1 = Math.max(T + 12, top - 8), y2 = Math.min(H - B - 6, bottom + 16);
-    svg.append(svgEl("line", { x1: sx(20), x2: sx(20), y1: top, y2: bottom, class: "mark" }),
-      svgEl("text", { x: sx(20) - 4, y: y1, "text-anchor": "end", class: "branch-label up-text" }, `第 20 天漲的機會 ${pct(up)}${note}`),
-      svgEl("text", { x: sx(20) - 4, y: y2, "text-anchor": "end", class: "branch-label down-text" }, `跌的機會 ${pct(1 - up)}${note}`));
+    const y0 = sy(fd.now), yUp = sy(fd.upAt), yDown = sy(fd.downAt);
+    svg.append(svgEl("title", {}, dashTip(id, fd)),
+      svgEl("line", { x1: sx(DASH_DAY), x2: sx(DASH_DAY), y1: top, y2: bottom, class: "mark" }),
+      svgEl("line", { x1: sx(0), y1: y0, x2: sx(DASH_DAY), y2: yUp, class: "dash-up", "stroke-width": (1.4 * dashWidth(fd.up)).toFixed(2) }),
+      svgEl("line", { x1: sx(0), y1: y0, x2: sx(DASH_DAY), y2: yDown, class: "dash-down",
+        "stroke-width": (1.4 * dashWidth(fd.up == null ? null : 1 - fd.up)).toFixed(2) }),
+      svgEl("circle", { cx: sx(DASH_DAY), cy: yUp, r: 3.2, class: "dash-end up" }),
+      svgEl("circle", { cx: sx(DASH_DAY), cy: yDown, r: 3.2, class: "dash-end down" }),
+      svgEl("text", { x: sx(DASH_DAY) - 4, y: y1, "text-anchor": "end", class: "branch-label up-text" },
+        `上漲虛線 ${priceFmt(fd.upAt)}：漲的機會 ${pct(fd.up)}${note}`),
+      svgEl("text", { x: sx(DASH_DAY) - 4, y: y2, "text-anchor": "end", class: "branch-label down-text" },
+        `下跌虛線 ${priceFmt(fd.downAt)}：跌的機會 ${fd.up == null ? "—" : pct(1 - fd.up)}${note}`));
   }
   // 第 30 天範圍的上下緣（八成）寫在右邊
   const labels = [
@@ -2115,9 +2200,19 @@ function chartBody(cc, id, stl) {
       + `八成的機會在 ${priceFmt(c.band.q10[30])}–${priceFmt(c.band.q90[30])} 之間（淺色）；現在 ${priceFmt(now)}。`
       + (riskBand ? "範圍以現在價格為中心、上下對稱，不猜漲跌；漲跌請看上面的上漲機會。" : ""),
   }));
+  const fd = futureDash(c, x);
+  if (fd) {
+    out.push(Object.assign(document.createElement("p"), {
+      className: "small",
+      textContent: `虛線走勢（接下來一個月）：紅色上漲虛線到 ${priceFmt(fd.upAt)}（${chg1(fd.upAt / fd.now - 1)}），漲的機會 ${pct(fd.up)}；`
+        + `綠色下跌虛線到 ${priceFmt(fd.downAt)}（${chg1(fd.downAt / fd.now - 1)}），跌的機會 ${fd.up == null ? "—" : pct(1 - fd.up)}`
+        + `（機會${fd.chanceOk ? "有歷史驗證" : "僅供參考"}）。線越粗機會越高；終點是上漲或下跌時一般會到的價位（${fd.rangeOk ? "風險模型的範圍，有歷史驗證" : "模型的範圍，僅供參考"}），不是目標價。`,
+    }));
+  }
   const legend = document.createElement("div");
   legend.className = "cc-legend";
   for (const [cls, t] of [["now", "這檔股票最近 60 個交易日"],
+    ["dash-up", "上漲虛線：上漲時一般會到的價位，越粗漲的機會越高"], ["dash-down", "下跌虛線：下跌時一般會到的價位，越粗跌的機會越高"],
     ["band", riskBand ? "灰色範圍（風險模型）：深色是一半的機會，淺色是八成" : "灰色範圍（模型）：深色是一半的機會，淺色是八成"],
     ...(c.confirm ? [["confirm", "確認轉向的價位"]] : [])]) {
     const item = document.createElement("span");
@@ -2173,7 +2268,8 @@ function warrantCountText(b, reasons) {
 function warrantListBody(r, reasons) {
   const small = (t) => Object.assign(document.createElement("p"), { className: "muted small", textContent: t });
   if (!r?.rows) return [small("還沒有權證清單：等今晚的每日更新跑完就會出現。")];
-  // 每列：代號、名稱、認購（1）／認售（0）、履約價、最後交易日、價內外、買價、賣價、成交張數、原因（ml/warrants.py 的 LIST_FIELDS）
+  // 每列：代號、名稱、認購（1）／認售（0）、履約價、最後交易日、價內外、買價、賣價、成交張數、原因、收盤價（ml/warrants.py 的 LIST_FIELDS；
+  // 收盤價 2026-12-14 起才有，舊檔案沒有）
   const groups = new Map(Object.keys(reasons).map((k) => [k, []]));
   for (const row of r.rows) {
     if (!groups.has(row[9])) groups.set(row[9], []);
@@ -2192,9 +2288,10 @@ function warrantListBody(r, reasons) {
       const g = document.createElement("details");
       g.open = Boolean(q) || k === "ok";
       g.append(Object.assign(document.createElement("summary"), { textContent: `${reasons[k] ?? k}：${nf(hit.length)} 檔` }),
-        simpleTable([["權證"], ["類型"], ["履約價", "num"], ["價內外", "num"], ["最後交易日"], ["買價", "num"], ["賣價", "num"], ["成交（張）", "num"]],
+        simpleTable([["權證"], ["類型"], ["履約價", "num"], ["價內外", "num"], ["最後交易日"], ["買價", "num"], ["賣價", "num"], ["收盤價", "num"],
+          ["成交（張）", "num"]],
           hit.map((x) => [[`${x[0]} ${x[1]}`], [x[2] ? "認購" : "認售"], [priceFmt(x[3]), "num"], [x[5] == null ? "—" : moneyText(x[5]), "num"],
-            [x[4]], [fix(x[6]), "num"], [fix(x[7]), "num"], [x[8] == null ? "—" : nf(x[8]), "num"]])));
+            [x[4]], [fix(x[6]), "num"], [fix(x[7]), "num"], [fix(x[10]), "num"], [x[8] == null ? "—" : nf(x[8]), "num"]])));
       parts.push(g);
     }
     holder.replaceChildren(...(parts.length ? parts
@@ -2203,7 +2300,10 @@ function warrantListBody(r, reasons) {
   search.addEventListener("input", draw);
   draw();
   return [small(`資料日期 ${r.as_of ?? "—"}，來源是證交所、櫃買中心的權證資料，標的照官方的股票代號對。每檔只寫第一個不符合的條件`
-    + "（照分組的順序檢查）；買價、賣價、成交只有通過前面條件的才去抓。"), search, holder];
+    + "（照分組的順序檢查）。" + (r.otc_quotes == null ? "買價、賣價、成交只有通過前面條件的才去抓。"
+      : "買價、賣價、收盤價、成交是那天收盤的資料，每一檔都查："
+        + (r.otc_quotes ? "" : "上櫃權證的官方收盤資料沒有買價、賣價，這次還沒另外查（下一次每日更新會補上）；")
+        + "「—」表示收盤時沒有人掛買單或賣單、那天沒有成交，或是還沒開始交易。")), search, holder];
 }
 
 // 全部權證的清單：打開才向伺服器要這一檔（大型權證股有上千檔）
@@ -2430,8 +2530,8 @@ async function loadStockLights() {
     retDate: x.position.ret_date, retPrice: x.position.ret_price, retDays: x.position.ret_days,
   }, r.as_of) : "—");
   cards.push(summaryCard("每檔股票：上漲、下跌、轉折的機會與現在的位置", [
-    simpleTable([["代號"], ["名稱"], ["接下來：燈號（和平常比）"], ["接下來一個月：轉折（確認轉向）"], ["接下來一週：轉折（確認轉向）", "num"], ["接下來一個月：上漲（比現在高）", "num"], ["接下來一個月：下跌（比現在低）", "num"], ["接下來一個月：跑贏大盤", "num"], ["現在：位置與確認價位"]],
-      r.stocks.map((x) => [[x.stock_id], [x.name], [lightEl(x)], [turnCell(x)], [turn5Cell(x), "num"], [upCell(x), "num"], [downCell(x), "num"], [probCell(x.prob?.beat), "num"],
+    simpleTable([["代號"], ["名稱"], ["接下來：燈號（和平常比）"], [`接下來：${DASH_TH}`], ["接下來一個月：轉折（確認轉向）"], ["接下來一週：轉折（確認轉向）", "num"], ["接下來一個月：上漲（比現在高）", "num"], ["接下來一個月：下跌（比現在低）", "num"], ["接下來一個月：跑贏大盤", "num"], ["現在：位置與確認價位"]],
+      r.stocks.map((x) => [[x.stock_id], [x.name], [lightEl(x)], [dashCell(cc, x.stock_id, x)], [turnCell(x)], [turn5Cell(x), "num"], [upCell(x), "num"], [downCell(x), "num"], [probCell(x.prob?.beat), "num"],
         [position(x)]])),
     Object.assign(document.createElement("p"), {
       className: "muted small",
@@ -2968,6 +3068,7 @@ function renderLibLoop(v) {
   const core = (s.core_last ?? [])[0];
   const metric = (label, value, hint) => el("div", {}, el("div", { className: "label", textContent: label }), el("div", { className: "value", textContent: value }), hint ? el("div", { className: "hint", textContent: hint }) : null);
   const last = s.last_round;
+  const c0 = v.core ?? {};
   const kids = [el("div", { className: "metrics" },
     metric("讀完的書", `${s.read ?? 0}`, `共 ${s.total ?? 0} 份；排隊或讀取中 ${s.waiting ?? 0}`),
     metric("B 半答對率", last ? libPct(last.after?.b ? last.after.b.hit / Math.max(1, last.after.b.n) : null) : "—", last ? `答案在前 3 段；${last.questions} 題（A、B 各一半）` : "還沒有考過"),
@@ -2977,7 +3078,7 @@ function renderLibLoop(v) {
   kids.push(el("p", { className: "muted small", textContent:
     "感知：讀出文字、切章節段落、找重點詞、名詞解釋、中外文對照、規則句。決策：自己出題（A 半挑設定、B 半決定採不採用）；AI 核心每一輪從上一代接著學、上一代答錯的題目加重，B 半贏了 BM25、而且一題一題比統計上站得住地比上一代好（t ≥ 2）才換上去；規則先登記再檢驗。行動：採用過關的，大腦用書庫回答；你的回饋和改問的說法變成下一輪的資料。" }));
   kids.push(el("p", { className: "muted small", textContent:
-    "自我進化：每一輪除了現任的配方，還會變出 5 個新配方：突變（改網路大小、層數、學習率、訓練輪數、用哪些特徵…），或和名人堂（最近幾輪的第一名）交配。只加特徵、加寬的，從現任的網路長大再接著學（一開始答案和現任一模一樣），不用從頭追。先用 A 半的一部分（A2）照平均倒數名次挑出最好的一個，再去 B 半過關卡。哪種改法比較常贏會記下來，下次比較常試。第 12 節起，配方也決定每題看 BM25 的前 20、50 還是 100 段，每一輪固定試一個只改段數的配方。" }));
+    "自我進化：每一輪除了現任的配方，還會變出 5 個新配方：突變（改網路大小、層數、學習率、訓練輪數、用哪些特徵…），或和名人堂（最近幾輪的第一名）交配。只加特徵、加寬的，從現任的網路長大再接著學（一開始答案和現任一模一樣），不用從頭追。先用 A 半的一部分（A2）照平均倒數名次挑出最好的一個，再去 B 半過關卡。哪種改法比較常贏會記下來，下次比較常試。第 12 節起，配方也決定每題看 BM25 的前 20、50 還是 100 段。第 13 節起是自動再進化：第一步（找候選）也會進化——鄰段（前幾個候選補上前一段、後一段）、標題加權（章節標題也算分）；每一輪先看答錯的題目卡在哪（答案沒找到，還是找到了沒排第一），多試那一邊；連續 ${c0.stuck_big ?? 3} 輪沒換代，突變一次改 2～3 個；每天 02:00–05:59 自己跑一圈（當天還沒跑過才跑），不用下指令。" }));
   const c = v.core ?? {};
   kids.push(el("h3", { textContent: "AI 核心" }), el("p", { className: "small", textContent: `${c.engine ?? ""}；${c.shape ?? ""}。` }));
   if (core?.population?.length) {
@@ -2986,12 +3087,19 @@ function renderLibLoop(v) {
       el("td", { textContent: t.grown ? "長大接著學" : t.warm ? "接著學" : "從頭學" }),
       el("td", { textContent: t.a2_mrr == null ? "—" : t.a2_mrr.toFixed(4) }),
       el("td", { textContent: libPct(t.a2) }),
+      el("td", { textContent: t.a2_reach == null ? "—" : libPct(t.a2_reach) }),
       el("td", { textContent: t.won ? "第一名（挑戰者）" : "" })));
     kids.push(el("h3", { textContent: `自我進化：這一輪試的 ${core.population.length} 個配方` }),
       el("p", { className: "muted small", textContent: `A2 ${core.a2_n ?? 0} 題挑選：平均倒數名次（答案排第 1 得 1 分、第 2 得 1/2…）高的贏；挑戰者的配方：${core.genome || "—"}` }),
       el("div", { className: "table-wrap" }, el("table", {},
-        el("thead", {}, el("tr", {}, ...["改了什麼", "怎麼學", "A2 平均倒數名次", "A2 答案在前 3 段", ""].map((x) => el("th", { textContent: x })))),
+        el("thead", {}, el("tr", {}, ...["改了什麼", "怎麼學", "A2 平均倒數名次", "A2 答案在前 3 段", "看得到答案", ""].map((x) => el("th", { textContent: x })))),
         el("tbody", {}, ...rows))));
+    // 第 13 節：這一輪的卡點和方向
+    if (core.focus) {
+      const why = core.focus === "第一步" ? "答案沒找到的比較多，多試改第一步的配方" : "答案找到了但沒排第一的比較多，一般的突變多一點";
+      kids.push(el("p", { className: "muted small", textContent:
+        `這一輪的卡點（A2，用現任的配方）：答案沒找到 ${libPct(core.miss)}、找到了沒排第一 ${libPct(core.low)} → ${why}。之前連續 ${core.stuck ?? 0} 輪沒換代${core.big ? "，這一輪放大突變（一次改 2～3 個）" : ""}。` }));
+    }
   }
   if (core?.reach?.length) {
     const at = [3, 20, 50, 100];
@@ -2999,7 +3107,7 @@ function renderLibLoop(v) {
       el("td", { textContent: r.kind }), el("td", { className: "num", textContent: `${r.n}` }),
       ...r.at.map((x) => el("td", { className: "num", textContent: libPct(r.n ? x / r.n : null) }))));
     kids.push(el("h3", { textContent: "答案在 BM25 先找的前幾段裡（只記錄）" }),
-      el("p", { className: "muted small", textContent: `AI 核心只看得到 BM25 先找出來的段落，答案不在裡面的題目它怎麼排都找不到。現在每題看前 ${c.pool ?? 20} 段。` }),
+      el("p", { className: "muted small", textContent: `AI 核心只看得到 BM25 先找出來的段落，答案不在裡面的題目它怎麼排都找不到。現在每題看前 ${c.pool ?? 20} 段${c.near ? `，前 ${c.near} 段補上前後段` : ""}${c.title ? `，章節標題加權 ${c.title}` : ""}（這張表是只用 BM25 的位置）。` }),
       el("div", { className: "table-wrap" }, el("table", {},
         el("thead", {}, el("tr", {}, ...["題型", "題數", ...at.map((k) => `前 ${k} 段`)].map((x, i) => el("th", { className: i ? "num" : "", textContent: x })))),
         el("tbody", {}, ...rows))));
