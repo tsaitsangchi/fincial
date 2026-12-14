@@ -286,9 +286,11 @@ pub fn band(v20: f64, t: usize, q: f64) -> f64 {
     z * v20 * (t as f64 / 20.0).sqrt()
 }
 
-/// 現在的直線虛線第 `t` 天（1–20）的位置：從今天直線畫到灰色範圍第 20 天的 25%、75%
-pub fn line(v20: f64, t: usize, q: f64) -> f64 {
-    band(v20, DIR_DAY, q) * t as f64 / DIR_DAY as f64
+/// 現在的直線虛線第 `t` 天（1–20）的位置（÷ m 的對數報酬）：頁面的價格軸是直的，
+/// 線從今天的價格直線畫到灰色範圍第 20 天的 25%、75%
+pub fn line(v20: f64, m: f64, t: usize, q: f64) -> f64 {
+    let end = (band(v20, DIR_DAY, q) * m).exp() - 1.0;
+    (1.0 + end * t as f64 / DIR_DAY as f64).ln() / m
 }
 
 #[cfg(test)]
@@ -437,6 +439,9 @@ mod tests {
         assert_eq!(pinball(0.25, -1.0, 0.0), 0.75);
         assert_eq!(pinball(0.75, 2.0, 1.0), 0.75);
         assert!((band(1.0, 20, 0.75) - Z75).abs() < 1e-15 && (band(2.0, 5, 0.25) + Z75).abs() < 1e-15);
-        assert!((line(1.0, 10, 0.75) - Z75 / 2.0).abs() < 1e-15 && (line(1.0, 20, 0.25) - band(1.0, 20, 0.25)).abs() < 1e-15);
+        assert!((line(1.0, 0.1, 20, 0.25) - band(1.0, 20, 0.25)).abs() < 1e-12, "第 20 天就是灰色範圍");
+        let half = (1.0 + ((Z75 * 0.1).exp() - 1.0) / 2.0).ln() / 0.1;
+        assert!((line(1.0, 0.1, 10, 0.75) - half).abs() < 1e-12, "價格上的一半，不是對數的一半");
+        assert!(line(1.0, 0.1, 10, 0.75) > Z75 / 2.0, "價格直線在對數上比較高（指數是凸的）");
     }
 }
