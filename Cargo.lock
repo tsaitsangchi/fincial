@@ -397,6 +397,7 @@ dependencies = [
  "fincial-nn",
  "fincial-storage",
  "flate2",
+ "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",

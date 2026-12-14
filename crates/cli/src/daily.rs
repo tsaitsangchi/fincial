@@ -171,6 +171,10 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         log.line(&format!("--- 風險報告：{}", report.display()));
     }
 
+    // 形狀比對的圖庫（Rust，crates/app/src/shape.rs；頁面上個股一個月方向、四種走勢、比較圖用，ml/shape_analog.py 讀）：
+    // 超過 30 天才重建，放在個股拐點燈號之前
+    fincial(&mut log, "形狀比對圖庫", &["shape-library"], None);
+
     // 紙上交易（研究用、需要 Python）：先算今天的大盤方向機率（操作建議頁使用），
     // 再依各策略版本的規則產生當天名單並評估已完成的部位
     if let Some(py) = &opts.python {

@@ -77,6 +77,25 @@ enum Command {
     },
     /// 建立個股面板：選股範圍內每檔、每日的特徵與 10／20／40 日標籤（寫入 stock_panel 資料表）
     StockFeatures,
+    /// 形狀比對的圖庫（頁面上個股一個月方向、四種走勢、比較圖用；crates/app/src/shape.rs）：寫到資料庫旁的
+    /// shape_library.json／.bin，ml/shape_analog.py 讀。圖庫超過 30 天才重建（和以前 Python 的快取一樣）
+    ShapeLibrary {
+        /// 不管多新都重建
+        #[arg(long)]
+        force: bool,
+        /// 只用這一天（含）以前的價格（預設全部）；圖庫的日期也記這一天
+        #[arg(long)]
+        as_of: Option<NaiveDate>,
+        /// 「第幾天第一次轉向」用這一天（含）以前的價格（換成 Rust 時重現舊圖庫用；預設同 --as-of）
+        #[arg(long)]
+        t30_as_of: Option<NaiveDate>,
+        /// 圖庫的日期（過 30 天重建；預設同 --as-of，沒有就是今天）
+        #[arg(long)]
+        built: Option<NaiveDate>,
+        /// 寫到這個資料夾（預設：資料庫旁）
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// 每日風險報告：讀取 risk_models 的係數計算風險，寫入 risk_predictions
     Risk {
         /// 使用指定的模型版本（預設為最新訓練的版本）
@@ -306,6 +325,51 @@ enum SyncCommand {
     },
 }
 
+/// 形狀比對的圖庫（`fincial shape-library`）
+fn shape_library(
+    db: &std::path::Path,
+    force: bool,
+    as_of: Option<NaiveDate>,
+    t30_as_of: Option<NaiveDate>,
+    built: Option<NaiveDate>,
+    out: Option<PathBuf>,
+) -> Result<()> {
+    use fincial_app::shape;
+    let dir = out.unwrap_or_else(|| db.parent().map_or_else(|| PathBuf::from("."), PathBuf::from));
+    let today = taiwan_today();
+    if !force {
+        if let Some(b) = shape::library_built(&dir) {
+            let age = (today - b).num_days();
+            if age <= shape::LIB_MAX_AGE {
+                println!("形狀比對圖庫還新（{b} 建的，{age} 天前），不重建");
+                return Ok(());
+            }
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let mut rows = shape::library_rows(shape::build_as_of(db, as_of)?);
+    if let Some(d) = t30_as_of {
+        let t30: std::collections::HashMap<(NaiveDate, String), f64> =
+            shape::build_as_of(db, Some(d))?.into_iter().map(|s| ((s.date, s.sid), s.t30)).collect();
+        for r in &mut rows {
+            r.t30 = t30.get(&(r.date, r.sid.clone())).copied().unwrap_or(f64::NAN);
+        }
+    }
+    let built = built.or(as_of).unwrap_or(today);
+    shape::write_library(&dir, built, &rows)?;
+    let stocks = rows.iter().map(|r| r.sid.as_str()).collect::<std::collections::HashSet<_>>().len();
+    let (first, last) = (rows.first().map(|r| r.date), rows.last().map(|r| r.date));
+    println!(
+        "形狀比對圖庫（Rust）：{} 個例子、{stocks} 檔（{}～{}），圖庫日期 {built}，{:.0} 秒，寫到 {}",
+        rows.len(),
+        first.map_or("—".into(), |d| d.to_string()),
+        last.map_or("—".into(), |d| d.to_string()),
+        t0.elapsed().as_secs_f64(),
+        dir.display()
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     restore_sigpipe();
@@ -350,6 +414,7 @@ async fn main() -> Result<()> {
         }
         Command::Universe { size, pool, window } => stocks::build_universe(&mut store, size, pool, window)?,
         Command::StockFeatures => stocks::build_stock_panel(&mut store)?,
+        Command::ShapeLibrary { force, as_of, t30_as_of, built, out } => shape_library(&cli.db, force, as_of, t30_as_of, built, out)?,
         Command::Risk { model_version, date, catch_up, json } => risk::report(&mut store, model_version.as_deref(), date, catch_up, json)?,
         Command::Decide { target_vol, holdings, json } => decide::report(&store, target_vol, &holdings, json)?,
         Command::MarketFeatures { horizons, csv } => market_features(&mut store, &horizons, csv.as_deref())?,

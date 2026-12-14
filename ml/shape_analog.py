@@ -12,6 +12,7 @@ docs/preregistration/turn_30.md），圖庫的 t30 記每個例子第幾天第�
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -22,7 +23,9 @@ from sklearn.neighbors import NearestNeighbors
 sys.path.insert(0, "ml")
 import shape_analog_check as sac  # noqa: E402
 
-LIB = Path("data/shape_library.pkl")
+LIB = Path("data/shape_library.pkl")  # 以前 Python 自己建的圖庫（Rust 的圖庫沒有或太舊時才用）
+# Rust 建的圖庫（每晚的 fincial shape-library，crates/app/src/shape.rs；使用者 2026-12-14「此系統以rust為主」）
+RS_META, RS_BIN = Path("data/shape_library.json"), Path("data/shape_library.bin")
 FEATS = [f"x{i}" for i in range(sac.LOOK // sac.STEP)] + ["trend", "gap"]
 N_SHOW = 8  # 比較圖上畫出的最像例子（docs/preregistration/chart_compare.md）
 QS = (0.10, 0.25, 0.50, 0.75, 0.90)
@@ -39,6 +42,23 @@ def shape_of(c: np.ndarray, sig: float, state: float, confirm: float) -> list[fl
     return list((lc[k - sac.LOOK:k:sac.STEP] - lc[k]) / m) + [3.0 * state, float(np.log(confirm / c[k]) / m)]
 
 
+def rust_library(meta_path: Path = RS_META, bin_path: Path = RS_BIN):
+    """Rust 建的圖庫：(圖庫日期, X, y, up, meta)，格式和以前存的一樣。沒有、或數字檔的大小不對是 None。"""
+    if not (meta_path.exists() and bin_path.exists()):
+        return None
+    meta = json.loads(meta_path.read_text())
+    cols = meta["cols"]
+    a = np.fromfile(bin_path, dtype="<f8")
+    if a.size != meta["rows"] * len(cols):
+        return None
+    a = a.reshape(meta["rows"], len(cols))
+    ix = {c: i for i, c in enumerate(cols)}
+    m = {"sid": np.array(meta["sid"], dtype=str), "date": np.array(meta["date"], dtype=str),
+         "fwd": a[:, [ix[f"f{j}"] for j in range(1, sac.FWD + 1)]].astype(np.float32),
+         "y5": a[:, ix["y5"]].copy(), "t30": a[:, ix["t30"]].copy()}
+    return pd.Timestamp(meta["built"]), a[:, [ix[f] for f in FEATS]], a[:, ix["y"]].copy(), a[:, ix["up20"]].copy(), m
+
+
 def library() -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
     """圖庫：形狀、20 個交易日內有沒有確認轉向、20 個交易日後有沒有上漲，
     以及畫比較圖用的資料：哪一檔、哪一天、之後 20 個交易日每天的走勢（÷ 平常的漲跌幅度）。"""
@@ -46,6 +66,11 @@ def library() -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
     if _CACHE is not None:
         return _CACHE
     today = pd.Timestamp.today().normalize()
+    rs = rust_library()
+    if rs is not None and (today - rs[0]).days <= 30:
+        _CACHE = rs[1:]
+        return _CACHE
+    print("形狀比對圖庫：沒有 Rust 建的圖庫（或超過 30 天），改用 Python 建；每晚的 fincial shape-library 要先跑", file=sys.stderr)
     if LIB.exists():
         saved = pd.read_pickle(LIB)
         if len(saved) == 5 and saved[4]["fwd"].shape[1] == sac.FWD and "y5" in saved[4] and (today - saved[0]).days <= 30:
