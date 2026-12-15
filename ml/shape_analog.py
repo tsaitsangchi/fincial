@@ -176,6 +176,7 @@ def chart(latest: float, move20: float, close: list[float], start: str, nearest:
     過去例子的走勢 ÷ 它當時平常的漲跌幅度 × 這檔股票現在平常的漲跌幅度。
     - close：這檔股票最近 61 個收盤（60 個交易日前到今天）。
     - band：最像的 200 個例子之後第 0–30 個交易日的百分位（200 種可能的走法）。
+    - dash：band 的 25%、75% 另存一份，畫虛線用（2026-12-15 起；一般股票的 band 會換成風險模型的範圍，dash 不換）。
     - matches：最像的 8 個例子（30 天都已知；同一檔相隔不到 30 天的只取最像的一個），back 是第 −60、−57…−3、0 天，fwd 是第 1–30 天。
     - scenarios：四種走勢各占幾成（原始比例，用 curves 校正後調回 100%），以及每種走勢每天的中間值。
     - own：這檔股票自己過去最像的兩段（own_segments，之後漲的一段、跌的一段），同樣換算成現在的價格；
@@ -221,5 +222,7 @@ def chart(latest: float, move20: float, close: list[float], start: str, nearest:
                 "back": to_price(s["back"]), "fwd": to_price(s["fwd"]),
                 "as_close": None if lim is None else bool(s["dist"] <= lim)}
                for s in (own or [])]
-    return {"start": start, "close": [_sig5(v) for v in close], "band": band, "matches": shown, "scenarios": scenarios,
+    # 虛線（使用者 2026-12-15）：最像的 200 個之後第 0–30 天的 25%、75%（band 之後可能換成風險模型的，這份不換）
+    dash = {"q25": band["q25"], "q75": band["q75"]}
+    return {"start": start, "close": [_sig5(v) for v in close], "band": band, "dash": dash, "matches": shown, "scenarios": scenarios,
             "own": own_out, "own_in_examples": int((meta["sid"][nearest] == sid).sum()) if sid else 0}

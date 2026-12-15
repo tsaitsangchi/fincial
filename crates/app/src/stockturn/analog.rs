@@ -1,5 +1,6 @@
 //! 形狀比對（ml/shape_analog.py 的 predict／chart／turn_curve／library_info）：用 Rust 建的圖庫
-//! （data/shape_library.json／.bin，`fincial shape-library`）找最像的 200 個過去例子，算機會、灰色範圍、四種走勢、比較圖。
+//! （data/shape_library.json／.bin，`fincial shape-library`）找最像的 200 個過去例子，算機會、灰色範圍、四種走勢、比較圖，
+//! 以及虛線（最像的 200 個之後 30 天的走勢的 25%、75%；2026-12-15 起）。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -248,10 +249,46 @@ impl Library {
                      "back" => to_price(&s.back), "fwd" => to_price(&s.fwd), "as_close" => lim.map(|l| s.dist <= l)}
             })
             .collect();
+        // 虛線（使用者 2026-12-15「改直接拿最像的 200 張之後 30 天的走勢」「虛線也要照最像的走勢畫」）：
+        // 最像的 200 個例子之後第 0–30 天的 25%、75%（和上面的 band 同一份；一般股票的 band 之後會換成風險模型的，這份不換）
+        let dash = jo! {"q25" => band.get("q25").clone(), "q75" => band.get("q75").clone()};
         jo! {
-            "start" => start, "close" => close.iter().map(|v| pd::sig5(*v)).collect::<Vec<_>>(), "band" => band,
+            "start" => start, "close" => close.iter().map(|v| pd::sig5(*v)).collect::<Vec<_>>(), "band" => band, "dash" => dash,
             "matches" => shown, "scenarios" => scenarios, "own" => own_out,
             "own_in_examples" => if sid.is_empty() { 0 } else { near.iter().filter(|&&i| self.sid[i] == sid).count() },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dash_is_the_200_chart_spread_from_today() {
+        // 三個例子，第 j 天分別走 −j／10、0、+j／10（÷ m）；第 30 天的 25%、75% 是 −1.5、+1.5
+        let fwd: Vec<[f64; FWD]> = [-1.0, 0.0, 1.0].iter().map(|s| std::array::from_fn(|j| s * (j + 1) as f64 / 10.0)).collect();
+        let n = fwd.len();
+        let day = NaiveDate::from_ymd_opt(2020, 1, 1).expect("日期");
+        let lib = Library {
+            x: vec![[0.0; DIM]; n],
+            y: vec![0.0; n],
+            up: vec![0.0; n],
+            y5: vec![0.0; n],
+            t30: vec![31.0; n],
+            fwd,
+            sid: vec!["A".into(); n],
+            date: vec![day; n],
+            xw: vec![[0.0; DIM]; n],
+        };
+        let c = lib.chart(100.0, 0.1, &[100.0], "2026-01-01", &[0, 1, 2], &HashMap::new(), &J::Null, "B", &[], &[0.0; DIM]);
+        let (q25, q75) = (c.at(&["dash", "q25"]).f64s(), c.at(&["dash", "q75"]).f64s());
+        assert_eq!((q25.len(), q75.len()), (FWD + 1, FWD + 1));
+        assert_eq!((q25[0], q75[0]), (100.0, 100.0), "從今天的價格出發");
+        assert_eq!(q25, c.at(&["band", "q25"]).f64s(), "和比較圖的 200 種走法同一份");
+        assert!((q75[FWD] - 100.0 * 0.15f64.exp()).abs() < 0.01, "{}", q75[FWD]);
+        assert!((q25[FWD] - 100.0 * (-0.15f64).exp()).abs() < 0.01, "{}", q25[FWD]);
+        let keys: Vec<&str> = c.entries().iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(&keys[..4], ["start", "close", "band", "dash"], "和 Python 的順序一樣");
     }
 }

@@ -224,8 +224,8 @@ td.warn { color: var(--warn); }
 .cc-legend .sw.band { height: 10px; border: none; background: var(--muted); opacity: .35; }
 .cc-legend .sw.confirm { border-top: 2px dashed var(--warn); }
 /* 虛線走勢（2026-12-14 起，只畫未來）：上漲虛線紅、下跌虛線綠（台股習慣），粗細照機會 */
-.cc .dash-up, .dash-spark .dash-up { stroke: var(--rise); stroke-dasharray: 7 5; stroke-linecap: round; fill: none; }
-.cc .dash-down, .dash-spark .dash-down { stroke: var(--fall); stroke-dasharray: 7 5; stroke-linecap: round; fill: none; }
+.cc .dash-up, .dash-spark .dash-up { stroke: var(--rise); stroke-dasharray: 7 5; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+.cc .dash-down, .dash-spark .dash-down { stroke: var(--fall); stroke-dasharray: 7 5; stroke-linecap: round; stroke-linejoin: round; fill: none; }
 .dash-spark .dash-up, .dash-spark .dash-down { stroke-dasharray: 4 3; }
 .cc .dash-end.up { fill: var(--rise); }
 .cc .dash-end.down { fill: var(--fall); }

@@ -49,13 +49,17 @@ const LIGHTS: &[&str] = &["深紅", "紅", "淺紅", "灰", "淺綠", "綠", "�
 /// 和平常差多少（和頁面的 LIGHT_DEGREE 相同）
 const LIGHT_DEGREE: &[(&str, &str)] = &[("深紅", "高很多"), ("紅", "高不少"), ("淺紅", "高一些"), ("淺綠", "高一些"), ("綠", "高不少"), ("深綠", "高很多")];
 const CHANCE_NOTE: &str = "這是機會，不是買賣建議";
-/// 問到虛線時先說一聲。2026-12-14 起的虛線是接下來一個月的方向（使用者要求「股市預測改為使用虛線來表示個股未來的方向走勢」；
-/// 頁面 app.js futureDash）：粗細就是上漲、下跌的機會，所以照虛線排就是照機會排。
+/// 問到虛線時先說一聲。2026-12-14 起的虛線是接下來的方向（使用者要求「股市預測改為使用虛線來表示個股未來的方向走勢」；
+/// 頁面 app.js futureDash）：粗細就是一個月後上漲、下跌的機會，所以照虛線排就是照機會排。
+/// 2026-12-15 起照最像的 200 張線圖之後 30 天的走勢畫（使用者「改直接拿最像的 200 張之後 30 天的走勢」「虛線也要照最像的走勢畫」）。
 /// 2026-12-09 以前的虛線是這檔自己過去最像的一段（過去的走勢），使用者要求「不要再有未來資訊裡面包含過去資訊」後不用了
-const DASH_NOW: &str = "虛線是接下來一個月的方向（2026-12-14 起）：紅色上漲虛線、綠色下跌虛線，線越粗，往那個方向的機會越高，\
-                        所以照虛線排就是照接下來的機會排（有歷史驗證）；虛線的終點是上漲或下跌時一般會到的價位，不是目標價。";
+const DASH_NOW: &str = "虛線是接下來 30 個交易日的走勢（2026-12-15 起照最像的 200 張線圖之後的走勢畫）：紅色上漲虛線、綠色下跌虛線，\
+                        線越粗，往那個方向的機會越高（一個月後上漲、下跌的機會，有歷史驗證），所以照虛線排就是照接下來的機會排；\
+                        虛線的位置只當參考，不是目標價。";
 /// 虛線畫到第幾個交易日（和頁面 app.js 的 DASH_DAY 相同）
-const DASH_DAY: usize = 20;
+const DASH_DAY: usize = 30;
+/// 虛線的位置檢驗過的結果（docs/preregistration/stock_path_daily.md 的「不重新比對」）
+const DASH_CHECK: &str = "2021 年起檢驗，實際有 48.8% 落在兩條虛線中間（應該是一半），但沒有比灰色範圍準";
 /// 問題裡聽得懂的燈號說法；「紅燈」「紅、綠燈」「灰燈」另外看「燈」字前面的字（[`light_words`]）。
 /// 不收「灰色」（「灰色範圍」是比較圖的風險範圍）
 const LIGHT_WORDS: &[(&str, &str)] = &[("深紅", "深紅"), ("淺紅", "淺紅"), ("淡紅", "淺紅"), ("深綠", "深綠"), ("淺綠", "淺綠"), ("淡綠", "淺綠"), ("灰的", "灰")];
@@ -1032,19 +1036,21 @@ impl Brain {
             let c = label(&p["up_label"], VERIFIED);
             next = next.fact("一個月（20 個交易日）後上漲的機會", pct(up), c).fact("一個月後下跌的機會", pct(1.0 - up), c);
         }
-        // 虛線走勢（2026-12-14 起，和頁面 app.js futureDash 相同）：從今天的價格畫到第 20 個交易日，
-        // 上漲虛線到範圍的 75%、下跌虛線到 25%；粗細是上面的機會
+        // 虛線走勢（2026-12-15 起，和頁面 app.js futureDash 相同）：照最像的 200 張線圖之後 30 個交易日的走勢畫，
+        // 上漲虛線是每天的 75%、下跌虛線是 25%（chart_compare.json 的 dash）；粗細是上面的機會。位置只當參考
         let cd = &self.cc["stocks"][id];
         if let (Some(now), Some(hi), Some(lo)) = (
             cd["close"].as_array().and_then(|a| a.last()).and_then(num).filter(|v| *v > 0.0),
-            num(&cd["band"]["q75"][DASH_DAY]),
-            num(&cd["band"]["q25"][DASH_DAY]),
+            num(&cd["dash"]["q75"][DASH_DAY]),
+            num(&cd["dash"]["q25"][DASH_DAY]),
         ) {
-            let src = if cd["band_source"] == "風險模型" { VERIFIED } else { REFERENCE };
             next = next
-                .fact("上漲虛線：一個月後到", format!("{}（{}）", price(hi), signed_pct1(hi / now - 1.0)), src)
-                .fact("下跌虛線：一個月後到", format!("{}（{}）", price(lo), signed_pct1(lo / now - 1.0)), src)
-                .line("虛線的終點是上漲或下跌時一般會到的價位，不是目標價；線越粗，往那個方向的機會越高。");
+                .fact("上漲虛線：30 個交易日後到", format!("{}（{}）", price(hi), signed_pct1(hi / now - 1.0)), REFERENCE)
+                .fact("下跌虛線：30 個交易日後到", format!("{}（{}）", price(lo), signed_pct1(lo / now - 1.0)), REFERENCE)
+                .line(format!(
+                    "虛線照最像的 200 張線圖之後 30 天的走勢畫：上漲虛線上面、下跌虛線下面各有四分之一的例子，中間是一半。\
+                     {DASH_CHECK}，所以位置只當參考，不是目標價；線越粗，往那個方向的機會越高。"
+                ));
         }
         if let Some(v) = num(&p["up30"]) {
             next = next.fact("30 個交易日後比現在高的機會", pct(v), label(&p["up30_label"], VERIFIED));
@@ -2287,7 +2293,7 @@ const GLOSSARY: &[(&[&str], &str, &str)] = &[
     (
         &["上漲虛線", "下跌虛線", "虛線"],
         "虛線（上漲虛線、下跌虛線）",
-        "2026-12-14 起，比較圖、個股燈號表和做多、做空名單上，從今天的價格畫到一個月後（20 個交易日）的兩條虛線，表示接下來的方向：紅色上漲虛線畫到上漲時一般會到的價位，綠色下跌虛線畫到下跌時一般會到的價位（風險模型的範圍，有歷史驗證）；線越粗，往那個方向的機會越高（一個月後上漲、下跌的機會，有歷史驗證）。終點不是目標價。2026-12-09 以前的虛線是這檔自己過去最像的一段，那是過去的走勢，已經不用。",
+        "比較圖、個股燈號表和做多、做空名單上，從今天的價格出發的兩條虛線，表示接下來的方向。2026-12-15 起照最像的 200 張線圖之後 30 個交易日的走勢畫：每一天，紅色上漲虛線上面、綠色下跌虛線下面各有四分之一的例子，中間是一半（2021 年起檢驗，實際 48.8% 落在中間，但沒有比灰色範圍準，位置只當參考）；線越粗，往那個方向的機會越高（一個月後上漲、下跌的機會，有歷史驗證）。終點不是目標價。2026-12-14 那一天的虛線是直線，畫到第 20 天、終點是風險模型範圍的 75%、25%；2026-12-09 以前的虛線是這檔自己過去最像的一段，那是過去的走勢，已經不用。",
     ),
     (
         &["灰色範圍"],
@@ -3794,19 +3800,21 @@ mod tests {
         assert_eq!(dash_words(&normalize("红色的虚线")).0, "上漲虛線");
         let g = ask("紅色虛線是什麼意思");
         assert_eq!(g.kind, "glossary");
-        assert!(g.headline.contains("2026-12-14 起"), "{}", g.headline);
-        // 個股的回答：虛線畫到哪裡（有範圍才說；範圍是風險模型的才算有歷史驗證）
+        assert!(g.headline.contains("2026-12-15 起"), "{}", g.headline);
+        // 個股的回答：虛線畫到哪裡（照最像的 200 張之後的走勢，第 30 天；位置只當參考；沒有虛線的資料就不說）
         let mut b = brain();
         let q = |a: f64| json!(vec![a; 31]);
-        b.cc["stocks"]["2330"]["band"] = json!({"q25": q(92.0), "q75": q(107.0)});
+        b.cc["stocks"]["2330"]["dash"] = json!({"q25": q(92.0), "q75": q(107.0)});
+        b.cc["stocks"]["2330"]["band"] = json!({"q25": q(95.0), "q75": q(105.0)});
         b.cc["stocks"]["2330"]["band_source"] = json!("風險模型");
         let r = b.ask("2330", &BrainCtx::default());
         let facts: Vec<&Fact> = r.sections.iter().flat_map(|s| &s.facts).collect();
-        let up = facts.iter().find(|f| f.label == "上漲虛線：一個月後到").expect("上漲虛線");
-        assert_eq!((up.value.as_str(), up.check.as_str()), ("107（+7.0%）", VERIFIED));
-        let down = facts.iter().find(|f| f.label == "下跌虛線：一個月後到").expect("下跌虛線");
+        let up = facts.iter().find(|f| f.label == "上漲虛線：30 個交易日後到").expect("上漲虛線");
+        assert_eq!((up.value.as_str(), up.check.as_str()), ("107（+7.0%）", REFERENCE));
+        let down = facts.iter().find(|f| f.label == "下跌虛線：30 個交易日後到").expect("下跌虛線");
         assert_eq!(down.value, "92.00（-8.0%）");
-        assert!(!ask("2330").sections.iter().flat_map(|s| &s.facts).any(|f| f.label.contains("虛線")), "沒有範圍就不說");
+        assert!(r.sections.iter().flat_map(|s| &s.lines).any(|l| l.contains("48.8%")), "要說位置只當參考");
+        assert!(!ask("2330").sections.iter().flat_map(|s| &s.facts).any(|f| f.label.contains("虛線")), "沒有虛線的資料就不說");
     }
 
     #[test]

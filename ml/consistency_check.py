@@ -591,6 +591,10 @@ def ranges(st: dict, cc: dict, pt: dict, w: dict) -> dict:
         q = [(c.get("band") or {}).get(k) for k in ("q10", "q25", "q50", "q75", "q90")]
         if all(q) and any(not all(a <= b + 1e-9 for a, b in zip(col, col[1:])) for col in zip(*q) if None not in col):
             bad.append(f"線圖比對 {sid}：灰色範圍的上下順序錯了")
+        # 虛線（2026-12-15 起照最像的 200 張之後 30 天的走勢畫）：每天上漲虛線不能比下跌虛線低
+        dq = [(c.get("dash") or {}).get(k) for k in ("q25", "q75")]
+        if all(dq) and any(a is not None and b is not None and a > b + 1e-9 for a, b in zip(*dq)):
+            bad.append(f"線圖比對 {sid}：虛線的上下順序錯了")
     d = pt.get("direction") or {}
     for h, m in (d.get("market") or {}).items():
         chk(f"大盤 {h} 日上漲", m.get("up"))

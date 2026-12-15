@@ -1696,35 +1696,39 @@ function niceTicks(lo, hi, n = 4) {
 }
 
 // ---------------------------------------------------------------- 虛線走勢（未來的方向；使用者 2026-12-14 要求「股市預測改為使用虛線來表示個股未來的方向走勢」）
-// 每檔兩條虛線，從今天的價格出發，畫到第 20 個交易日（一個月，和頁面上的上漲、下跌機會同一個期間）：
-// - 紅色的上漲虛線到「上漲時一般會到的價位」，綠色的下跌虛線到「下跌時一般會到的價位」：風險模型的範圍以現在價格為中心、
-//   上下對稱（有歷史驗證），上漲那一半的中間正好是深色範圍（一半的機會）的上緣，下跌那一半的中間是下緣。
+// 2026-12-15 起（使用者「改直接拿最像的 200 張之後 30 天的走勢」「虛線也要照最像的走勢畫」）：每檔兩條虛線從今天的價格出發，
+// 照最像的 200 張線圖之後 30 個交易日的走勢畫（chart_compare.json 的 dash，每晚的個股轉折算）：
+// - 每一天，紅色上漲虛線上面有四分之一的例子、綠色下跌虛線下面有四分之一，中間是一半（每天的 75%、25%）。
+//   2021 年起檢驗（docs/preregistration/stock_path_daily.md 的「不重新比對」）：實際 48.8% 落在中間，但沒有比灰色範圍準，位置只當參考。
 // - 線的粗細和旁邊的數字是一個月後上漲、下跌的機會（方向機率，有歷史驗證）：機會越高線越粗。
-// - 只用未來的機會和範圍，不放過去的例子（12-09 起的要求照舊；12-04 到 12-08 的虛線是過去最像的一段，已經拿掉）。
-const DASH_DAY = 20;
-// 一般股票的範圍是風險模型（有歷史驗證）；自選清單的 ETF 是 200 種走法的範圍（僅供參考）
+// - 頁面不畫那 200 張過去的線圖本身（12-09 起的要求照舊），只畫它們之後走勢的範圍。
+// 12-14 的虛線是直線：畫到第 20 天，終點是風險模型範圍的 75%、25%。
+const DASH_DAY = 30;
+const DASH_CHECK = "2021 年起檢驗，實際有 48.8% 落在兩條虛線中間（應該是一半），但沒有比灰色範圍準";
 function futureDash(c, x) {
-  if (!c?.band?.q75 || !c?.band?.q25 || !c.close?.length) return null;
+  const d = c?.dash;
+  if (!d?.q75?.length || !d?.q25?.length || !c.close?.length) return null;
   const now = c.close[c.close.length - 1];
   const up = x?.prob?.up ?? null;
+  const last = Math.min(DASH_DAY, d.q75.length - 1, d.q25.length - 1);
   return {
-    now, up, upAt: c.band.q75[DASH_DAY], downAt: c.band.q25[DASH_DAY],
+    now, up, last, upPath: d.q75.slice(0, last + 1), downPath: d.q25.slice(0, last + 1), upAt: d.q75[last], downAt: d.q25[last],
     chanceOk: String(x?.prob?.up_label ?? "有歷史驗證").startsWith("有歷史驗證"),
-    rangeOk: c.band_source === "風險模型",
   };
 }
 // 機會 → 線的粗細：50% 是 2.6、65% 是 3.8、35% 是 1.4（沒有機會的畫一樣粗）
 const dashWidth = (p) => (p == null ? 2 : 1 + 8 * Math.max(0, p - 0.3));
-const dashTip = (id, fd) => `${id} 的虛線走勢（接下來一個月，20 個交易日）：`
-  + `上漲虛線到 ${priceFmt(fd.upAt)}（${chg1(fd.upAt / fd.now - 1)}），漲的機會 ${pct(fd.up)}；`
-  + `下跌虛線到 ${priceFmt(fd.downAt)}（${chg1(fd.downAt / fd.now - 1)}），跌的機會 ${fd.up == null ? "—" : pct(1 - fd.up)}`
-  + `${fd.chanceOk ? "（機會有歷史驗證）" : "（機會僅供參考）"}。終點是上漲或下跌時一般會到的價位（${fd.rangeOk ? "風險模型的範圍，有歷史驗證" : "模型的範圍，僅供參考"}），不是目標價；線越粗機會越高。`;
+const dashTip = (id, fd) => `${id} 的虛線走勢（接下來 ${fd.last} 個交易日，照最像的 200 張線圖之後的走勢畫）：`
+  + `上漲虛線到 ${priceFmt(fd.upAt)}（${chg1(fd.upAt / fd.now - 1)}）、下跌虛線到 ${priceFmt(fd.downAt)}（${chg1(fd.downAt / fd.now - 1)}），`
+  + `一半的例子在兩條中間；一個月後漲的機會 ${pct(fd.up)}、跌的機會 ${fd.up == null ? "—" : pct(1 - fd.up)}`
+  + `${fd.chanceOk ? "（有歷史驗證）" : "（僅供參考）"}，線越粗機會越高。虛線的位置只當參考（${DASH_CHECK}），不是目標價。`;
 const SPARK_W = 92, SPARK_H = 32;
-// 小圖的上下：±15%（每檔用同一個比例，漲跌幅度大的股票虛線張得比較開）
-const SPARK_TOP = 0.15;
-const DASH_TH = "虛線走勢（一個月）";
-const DASH_TH_TIP = "從今天的價格畫到 20 個交易日後：紅色上漲虛線到上漲時一般會到的價位、綠色下跌虛線到下跌時一般會到的價位（風險模型的範圍）；"
-  + "線的粗細和數字是一個月後上漲、下跌的機會（有歷史驗證），越粗機會越高。只用未來的機會，不是目標價。";
+// 小圖的上下：±40%（每檔用同一個比例，漲跌幅度大的股票虛線張得比較開；超出的畫在邊上）。
+// 2026-12-15 改成 30 天的走勢後，12-14 的資料有 83 檔的上漲虛線超過 +15%，±40% 時全部畫得下
+const SPARK_TOP = 0.40;
+const DASH_TH = "虛線走勢（30 天）";
+const DASH_TH_TIP = "照最像的 200 張線圖之後 30 個交易日的走勢畫：紅色上漲虛線上面、綠色下跌虛線下面各有四分之一的例子，中間是一半；"
+  + "線的粗細和數字是一個月後上漲、下跌的機會（有歷史驗證），越粗機會越高。虛線的位置只當參考，不是目標價。";
 // 小圖（表格裡一格）：同一份線圖資料裡同一檔只畫一次，之後複製
 const dashMemo = new WeakMap();
 function dashCell(cc, id, x) {
@@ -1746,14 +1750,14 @@ function drawDashCell(c, id, x) {
     return wrap;
   }
   const tip = dashTip(id, fd);
-  const X = (d) => 3 + (d * (SPARK_W - 8)) / DASH_DAY;
+  const X = (d) => 3 + (d * (SPARK_W - 8)) / fd.last;
   const Y = (r) => SPARK_H / 2 - (Math.max(-SPARK_TOP, Math.min(SPARK_TOP, r)) / SPARK_TOP) * (SPARK_H / 2 - 3);
+  const pts = (path) => path.map((v, d) => `${X(d).toFixed(1)},${Y(v / fd.now - 1).toFixed(1)}`).join(" ");
   const svg = svgEl("svg", { class: "dash-spark", viewBox: `0 0 ${SPARK_W} ${SPARK_H}`, width: SPARK_W, height: SPARK_H, role: "img", "aria-label": tip });
   svg.append(svgEl("title", {}, tip),
-    svgEl("line", { class: "dash-base", x1: X(0), x2: X(DASH_DAY), y1: Y(0), y2: Y(0) }),
-    svgEl("line", { class: "dash-up", x1: X(0), y1: Y(0), x2: X(DASH_DAY), y2: Y(fd.upAt / fd.now - 1), "stroke-width": dashWidth(fd.up).toFixed(2) }),
-    svgEl("line", { class: "dash-down", x1: X(0), y1: Y(0), x2: X(DASH_DAY), y2: Y(fd.downAt / fd.now - 1),
-      "stroke-width": dashWidth(fd.up == null ? null : 1 - fd.up).toFixed(2) }),
+    svgEl("line", { class: "dash-base", x1: X(0), x2: X(fd.last), y1: Y(0), y2: Y(0) }),
+    svgEl("polyline", { class: "dash-up", points: pts(fd.upPath), "stroke-width": dashWidth(fd.up).toFixed(2) }),
+    svgEl("polyline", { class: "dash-down", points: pts(fd.downPath), "stroke-width": dashWidth(fd.up == null ? null : 1 - fd.up).toFixed(2) }),
     svgEl("circle", { class: "dash-dot", cx: X(0), cy: Y(0), r: 2 }));
   const val = document.createElement("span");
   val.className = "dash-val";
@@ -1770,8 +1774,8 @@ function compareSvg(c, id, x) {
   const sx = (d) => L + ((d + 60) / 90) * (W - L - R);
   // 2026-12-09 起（使用者要求「未來資訊裡面不要包含過去資訊」）：圖上只畫現在的位置（最近 60 個交易日、確認轉向的價位）
   // 和接下來的機會、範圍（灰色範圍、虛線走勢）。過去最像的線圖、過去例子的兩條虛線、四種走勢的中間走法（都是過去的例子）不畫。
-  // 2026-12-14 起虛線回來，但只畫未來：上漲、下跌虛線照一個月後的機會和風險模型的範圍畫（futureDash）。
-  const ys = [...c.close, ...c.band.q10, ...c.band.q90];
+  // 2026-12-14 起虛線回來，但只畫未來；12-15 起照最像的 200 張之後 30 天的走勢畫（futureDash），粗細是一個月後的機會。
+  const ys = [...c.close, ...c.band.q10, ...c.band.q90, ...(c.dash?.q25 ?? []), ...(c.dash?.q75 ?? [])].filter(Number.isFinite);
   let lo = Math.min(...ys), hi = Math.max(...ys);
   const span = hi - lo || hi * 0.1;
   const showConfirm = c.confirm >= lo - 0.25 * span && c.confirm <= hi + 0.25 * span;
@@ -1784,7 +1788,7 @@ function compareSvg(c, id, x) {
   const days = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
 
   const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img",
-    "aria-label": `${id} 最近 60 個交易日的線圖，以及接下來 30 個交易日的範圍和虛線走勢（第 20 天上漲、下跌的機會）` });
+    "aria-label": `${id} 最近 60 個交易日的線圖，以及接下來 30 個交易日的範圍和虛線走勢（照最像的 200 張線圖之後的走勢畫，粗細是一個月後上漲、下跌的機會）` });
   svg.append(svgEl("rect", { x: sx(0), y: T, width: sx(30) - sx(0), height: H - T - B, class: "future" }));
   for (const v of niceTicks(lo, hi)) {
     svg.append(svgEl("line", { x1: L, x2: W - R, y1: sy(v), y2: sy(v), class: "grid" }),
@@ -1806,24 +1810,22 @@ function compareSvg(c, id, x) {
       svgEl("text", { x: L + 4, y: sy(c.confirm) - 4, class: "confirm-label" }, `確認${c.from_high ? "轉成上漲" : "轉成下跌"} ${priceFmt(c.confirm)}`));
   }
   svg.append(line(days(-60, 0), c.close, "now"));
-  // 虛線走勢（2026-12-14 起）：上漲虛線、下跌虛線從今天畫到第 20 天，粗細和數字是一個月後上漲、下跌的機會（和其他分頁相同）
+  // 虛線走勢（2026-12-15 起）：照最像的 200 張之後 30 天的走勢畫，粗細和數字是一個月後上漲、下跌的機會（和其他分頁相同）
   const fd = futureDash(c, x);
   if (fd) {
     const note = fd.chanceOk ? "" : "（僅供參考）";
-    const top = sy(c.band.q90[DASH_DAY]), bottom = sy(c.band.q10[DASH_DAY]);
+    const n = fd.last;
+    const top = sy(Math.max(c.band.q90[n], fd.upAt)), bottom = sy(Math.min(c.band.q10[n], fd.downAt));
     const y1 = Math.max(T + 12, top - 8), y2 = Math.min(H - B - 6, bottom + 16);
-    const y0 = sy(fd.now), yUp = sy(fd.upAt), yDown = sy(fd.downAt);
     svg.append(svgEl("title", {}, dashTip(id, fd)),
-      svgEl("line", { x1: sx(DASH_DAY), x2: sx(DASH_DAY), y1: top, y2: bottom, class: "mark" }),
-      svgEl("line", { x1: sx(0), y1: y0, x2: sx(DASH_DAY), y2: yUp, class: "dash-up", "stroke-width": (1.4 * dashWidth(fd.up)).toFixed(2) }),
-      svgEl("line", { x1: sx(0), y1: y0, x2: sx(DASH_DAY), y2: yDown, class: "dash-down",
-        "stroke-width": (1.4 * dashWidth(fd.up == null ? null : 1 - fd.up)).toFixed(2) }),
-      svgEl("circle", { cx: sx(DASH_DAY), cy: yUp, r: 3.2, class: "dash-end up" }),
-      svgEl("circle", { cx: sx(DASH_DAY), cy: yDown, r: 3.2, class: "dash-end down" }),
-      svgEl("text", { x: sx(DASH_DAY) - 4, y: y1, "text-anchor": "end", class: "branch-label up-text" },
-        `上漲虛線 ${priceFmt(fd.upAt)}：漲的機會 ${pct(fd.up)}${note}`),
-      svgEl("text", { x: sx(DASH_DAY) - 4, y: y2, "text-anchor": "end", class: "branch-label down-text" },
-        `下跌虛線 ${priceFmt(fd.downAt)}：跌的機會 ${fd.up == null ? "—" : pct(1 - fd.up)}${note}`));
+      line(days(0, n), fd.upPath, "dash-up", { "stroke-width": (1.4 * dashWidth(fd.up)).toFixed(2) }),
+      line(days(0, n), fd.downPath, "dash-down", { "stroke-width": (1.4 * dashWidth(fd.up == null ? null : 1 - fd.up)).toFixed(2) }),
+      svgEl("circle", { cx: sx(n), cy: sy(fd.upAt), r: 3.2, class: "dash-end up" }),
+      svgEl("circle", { cx: sx(n), cy: sy(fd.downAt), r: 3.2, class: "dash-end down" }),
+      svgEl("text", { x: sx(n) - 4, y: y1, "text-anchor": "end", class: "branch-label up-text" },
+        `上漲虛線 ${priceFmt(fd.upAt)}；一個月後漲的機會 ${pct(fd.up)}${note}`),
+      svgEl("text", { x: sx(n) - 4, y: y2, "text-anchor": "end", class: "branch-label down-text" },
+        `下跌虛線 ${priceFmt(fd.downAt)}；一個月後跌的機會 ${fd.up == null ? "—" : pct(1 - fd.up)}${note}`));
   }
   // 第 30 天範圍的上下緣（八成）寫在右邊
   const labels = [
@@ -2208,15 +2210,17 @@ function chartBody(cc, id, stl) {
   if (fd) {
     out.push(Object.assign(document.createElement("p"), {
       className: "small",
-      textContent: `虛線走勢（接下來一個月）：紅色上漲虛線到 ${priceFmt(fd.upAt)}（${chg1(fd.upAt / fd.now - 1)}），漲的機會 ${pct(fd.up)}；`
-        + `綠色下跌虛線到 ${priceFmt(fd.downAt)}（${chg1(fd.downAt / fd.now - 1)}），跌的機會 ${fd.up == null ? "—" : pct(1 - fd.up)}`
-        + `（機會${fd.chanceOk ? "有歷史驗證" : "僅供參考"}）。線越粗機會越高；終點是上漲或下跌時一般會到的價位（${fd.rangeOk ? "風險模型的範圍，有歷史驗證" : "模型的範圍，僅供參考"}），不是目標價。`,
+      textContent: `虛線走勢（接下來 ${fd.last} 個交易日，照最像的 200 張線圖之後的走勢畫）：`
+        + `紅色上漲虛線到 ${priceFmt(fd.upAt)}（${chg1(fd.upAt / fd.now - 1)}）、綠色下跌虛線到 ${priceFmt(fd.downAt)}（${chg1(fd.downAt / fd.now - 1)}）；`
+        + "每一天，上漲虛線上面、下跌虛線下面各有四分之一的例子，中間是一半。"
+        + `一個月後漲的機會 ${pct(fd.up)}、跌的機會 ${fd.up == null ? "—" : pct(1 - fd.up)}（${fd.chanceOk ? "有歷史驗證" : "僅供參考"}），線越粗機會越高。`
+        + `虛線的位置只當參考：${DASH_CHECK}；終點不是目標價。`,
     }));
   }
   const legend = document.createElement("div");
   legend.className = "cc-legend";
   for (const [cls, t] of [["now", "這檔股票最近 60 個交易日"],
-    ["dash-up", "上漲虛線：上漲時一般會到的價位，越粗漲的機會越高"], ["dash-down", "下跌虛線：下跌時一般會到的價位，越粗跌的機會越高"],
+    ["dash-up", "上漲虛線：最像的 200 張走得比較好的那一邊，越粗漲的機會越高"], ["dash-down", "下跌虛線：走得比較差的那一邊，越粗跌的機會越高"],
     ["band", riskBand ? "灰色範圍（風險模型）：深色是一半的機會，淺色是八成" : "灰色範圍（模型）：深色是一半的機會，淺色是八成"],
     ...(c.confirm ? [["confirm", "確認轉向的價位"]] : [])]) {
     const item = document.createElement("span");

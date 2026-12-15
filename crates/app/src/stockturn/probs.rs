@@ -336,6 +336,11 @@ fn mirror(x: &mut Item, u: &Item, charts: &mut J, gap: f64, gap30: f64) {
     );
     cx.set("band", band);
     cx.set("band_source", if cu.has("band_source") { cu.get("band_source").clone() } else { "模擬走法".into() });
+    // 虛線也反過來（標的的 25% 是反向 ETF 的 75%）
+    let dash = J::Obj(
+        cu.get("dash").entries().iter().map(|(k, v)| (format!("q{}", 100 - k[1..].parse::<i64>().unwrap_or(0)), flip_path(v))).collect(),
+    );
+    cx.set("dash", dash);
     let sc: Vec<J> = cu
         .get("scenarios")
         .arr()

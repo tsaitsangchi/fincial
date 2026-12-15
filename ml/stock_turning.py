@@ -148,6 +148,7 @@ def mirror(x: dict, u: dict, charts: dict, gap: float, gap30: float = 0.0) -> No
 
     cx["band"] = {f"q{100 - int(k[1:])}": flip(v) for k, v in cu["band"].items()}
     cx["band_source"] = cu.get("band_source", "模擬走法")
+    cx["dash"] = {f"q{100 - int(k[1:])}": flip(v) for k, v in cu.get("dash", {}).items()}  # 虛線也反過來
     # 標的一路跌 = 反向 ETF 一路漲；標的先跌後漲 = 反向 ETF 先漲後跌（四種走勢的順序剛好倒過來）
     cx["scenarios"] = [{**s, "name": sa.SCEN[j], "path": flip(s["path"]) if s["path"] else None}
                        for j, s in enumerate(reversed(cu["scenarios"]))]
