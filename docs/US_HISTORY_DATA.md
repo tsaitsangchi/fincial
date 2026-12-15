@@ -162,7 +162,7 @@ cargo run --release -p fincial-cli --example us_history_check -- --shiller data/
 
 ## 還沒做的
 
-- 拿長空頭（1929、1937、1973、2000、2008 年）來比較：用道瓊每天的收盤價，要先寫好方法再跑。
+- ~~拿長空頭（1929、1937、1973、2000、2008 年）來比較~~：2026-12-15 做了，見 `docs/preregistration/dow_crash_check.md`（大跌預警三項都過；範圍偏窄，兩項沒過）。
 - 放進資料庫之前要先：
-  - 道瓊照上面的結論接起來（1992 年起 FinMind）。2026-12-09 已下載 FinMind 的道瓊，還沒接、還沒放進資料庫。
+  - 道瓊已照上面的結論接成 `data/world/dow_daily_1885.csv`（2026-12-14，1992 年起 FinMind），還沒放進資料庫。
   - S&P 的 8 個怪值要修，或改用道瓊。

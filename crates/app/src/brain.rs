@@ -1360,7 +1360,9 @@ impl Brain {
                     format!("{}（平常 {}）{}", pct(p), num(&d["big_down"]["base"]).map_or("—".into(), pct), if out { "，比驗證過的都高" } else { "" }),
                     VERIFIED,
                 )
-                .line("這是比「跌超過 3%」更少見的大跌，用另一個有歷史驗證的模型算。");
+                .line("這是比「跌超過 3%」更少見的大跌，用另一個有歷史驗證的模型算。")
+                // 美股 1900 年以來的檢查（docs/preregistration/dow_crash_check.md，2026-12-15）
+                .line("美股 1900 年以來用只看價格的同一種算法檢查過：整體比平常準；慢慢跌的空頭（1937、1974、2008）跌最兇之前，機會已經是平常的 2～3 倍；但像 1987、2020 那樣從平靜突然崩的，事前不會升高。");
         }
 
         // 接下來一個月正常的漲跌幅度：風險模型（和頁面相同；2026-12-09 起不照最近三個月算）
@@ -1370,7 +1372,9 @@ impl Brain {
             let points = num(&t["swing"]["最新"]).map(|l| format!("（約 {} 點）", thousands((l * m).round() as i64))).unwrap_or_default();
             normal = normal.fact("一個月上下約", format!("{}{points}", pct(m)), VERIFIED).line(
                 "風險模型算的（和「今日風險」分頁相同）。在這個範圍內的漲跌都算正常，不代表轉向；這是幅度，不是方向。",
-            );
+            )
+            // 美股 1900 年以來的檢查（docs/preregistration/dow_crash_check.md，2026-12-15）
+            .line("美股 1900 年以來用只看價格的同一種算法檢查：該有一半落在 25%～75% 的範圍，實際只有 43%，大跌時 39%；所以實際漲跌超出範圍的時候比算的多。");
         }
         // 燈號（2026-12-08 起只說接下來的機會，和頁面的 marketLight 相同）；0050、00631L 的燈號跟著它，00632R 反過來
         let light = Section::new("燈號")

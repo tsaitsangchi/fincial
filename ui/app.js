@@ -147,6 +147,9 @@ function fillStocks(tbody, list) {
 }
 
 // 一年的漲跌幅度（年化波動）→ 一個月大約上下幾 %（大約三分之二的時候，一個月的漲跌會在這個範圍內）
+// 美股 1900 年以來的檢查（docs/preregistration/dow_crash_check.md，2026-12-15）：只加說明，機率和範圍不改
+const US_DOWN_NOTE = "美股 1900 年以來的檢查：像 1987、2020 那樣突然的崩盤，事前不會升高";
+const US_RANGE_NOTE = "美股 1900 年以來用同一種算法檢查，範圍常常偏窄，大跌時更窄";
 const monthly = (v) => (v == null || Number.isNaN(v) ? "—" : `${(v * Math.sqrt(20 / 252) * 100).toFixed(0)}%`);
 // 比較的白話：正數寫「多 x%」、負數寫「少 x%」
 const moreLess = (x, digits = 2) => (x == null || Number.isNaN(x) ? "—" : `${x >= 0 ? "多" : "少"} ${pct(Math.abs(x), digits)}`);
@@ -405,7 +408,8 @@ async function loadRisk() {
   state.textContent = STATE_LABEL[m.state] ?? m.state;
   state.className = `badge ${m.state}`;
   $("m-vol").textContent = monthly(m.pred_vol);
-  $("m-past").textContent = `最近一個月實際約上下 ${monthly(m.past_vol)}；平常約上下 4–6%`;
+  // 美股 1900 年以來的檢查（docs/preregistration/dow_crash_check.md）：同一種大盤波動算法的範圍偏窄
+  $("m-past").textContent = `最近一個月實際約上下 ${monthly(m.past_vol)}；平常約上下 4–6%；${US_RANGE_NOTE}`;
   // 兩週後漲超過 3%：和今日重點、操作建議同一個數字（照上線結果自動校正過的話是調整後的）；日期不同或讀不到時用風險模型的紀錄
   const bu = adv?.direction?.big_up;
   $("m-up").textContent = pct(bu?.p != null && bu.date === r.market_date ? bu.p : m.p_up);
@@ -415,7 +419,7 @@ async function loadRisk() {
   if (bd?.p != null) {
     const high = bd.calib_max != null && bd.p > bd.calib_max ? "；比過去驗證過的都高，實際可能比較低" : "";
     $("m-down").textContent = pct(bd.p);
-    $("m-down-hint").textContent = `有歷史驗證（大跌模型）；平常約 ${pct(bd.base)}${high}${bd.date && bd.date !== r.market_date ? `（${bd.date} 的資料）` : ""}`;
+    $("m-down-hint").textContent = `有歷史驗證（大跌模型）；平常約 ${pct(bd.base)}${high}${bd.date && bd.date !== r.market_date ? `（${bd.date} 的資料）` : ""}；${US_DOWN_NOTE}`;
   } else {
     $("m-down").textContent = pct(m.p_down);
     $("m-down-hint").textContent = "大跌模型今天沒有資料，暫時顯示風險模型的數字（沒有通過驗證，僅供參考）";
