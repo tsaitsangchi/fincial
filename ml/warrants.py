@@ -3,6 +3,8 @@
 資料（證交所官方，免費）
 - 權證條件：證交所 t187ap37_L（上市）與櫃買中心 mopsfin_t187ap37_O（上櫃）權證基本資料：類型、履約價、行使比例、最後交易日、標的
 - 報價：mis.twse.com.tw（最佳一檔買價／賣價；每次最多 50 檔，每次間隔 2 秒）
+- 清單用的收盤資料：證交所每日收盤行情（上市權證的買賣價、成交、收盤價，和上市股票的收盤價）、櫃買中心權證收盤行情日報表（成交、收盤價）
+  與上櫃收盤行情 tpex_mainboard_daily_close_quotes（上櫃權證的最後買價、賣價，和上櫃股票的收盤價；2026-12-15 起，取代一檔一檔查即時報價）
 
 機率怎麼算（權證沒有免費的歷史報價，無法直接回測，所以是模型推算）
 - 標的未來 H（15）個交易日的漲跌：歷史上風險模型預測波動與標的目前預測波動相近（±5 個百分點）的所有個股日（2015 起，walk-forward），
@@ -16,6 +18,8 @@
 當天成交 ≥ 10 張、最佳買賣價各掛 ≥ 10 張。
 標的：照官方給的股票代號對（上市看證交所每日收盤行情，上櫃看櫃買中心的權證發行資料），沒有代號的才用名稱。
 每檔股票（選股範圍內和比較圖上的）還在交易的全部權證、第一個不符合的條件，寫入 data/warrants_by_stock.json（使用者 2026-12-03 要求）。
+2026-12-15 起其他標的（上市櫃股票、ETF、臺股指數）的權證也全部列出（使用者要求「重新查詢完整的權証資料，好像很多權証都不存在」）：
+只列出、不抓即時報價、不算機率（list_only）；資料日期那天官方收盤資料還沒有的（剛發行、還沒開始交易）標成「還沒開始交易」（mark_listing）。
 組合：同一標的的認購＋認售（跨式／勒式，張數比讓 Delta 中性：股價小幅變動時兩邊盈虧互抵）；每檔標的取最好的一組，依可行機率、再依平均報酬排序，取前 10。
 方向型（2026-12-09 起，使用者要求「改照方向機率」）：和操作建議的做多、做空名單同樣的挑法——紅色系燈號的股票裡一個月後上漲的機會
 最高的買認購、綠色系燈號的股票裡一個月後下跌的機會最高的買認售，各前 10 檔；見 directional()。
@@ -70,12 +74,17 @@ OFF_CACHE = Path("data/warrants_official.pkl")  # 官方收盤資料＋上櫃權
 MI_INDEX = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date={d}&type={t}&response=json"  # 上市權證每日收盤行情：0999 認購、0999P 認售
 TPEX_ISSUE = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_issue"  # 上櫃權證發行基本資料
 TPEX_DAILY = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_daily_quts"  # 上櫃權證收盤行情日報表（成交量、收盤價；沒有買賣價）
+# 上櫃收盤行情（全部上櫃證券，含權證）：上櫃權證的最後買價、賣價，上櫃股票的收盤價（2026-12-15 起）。
+# 2026-12-14 的 4,752 檔上櫃權證和即時報價收盤後的報價比：買價 4,023 檔、賣價 3,738 檔都有的全部相同，沒有一檔不同
+TPEX_CLOSE = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
+INDEX_IDS = {"IX0001": "TAIEX"}  # 指數權證的標的代號 → 資料庫裡的代號（臺股指數＝加權指數），算價內外用
 # 重設型：備註寫明掛牌（上市、上櫃）當天重設的，上市後就和一般型一樣（最新履約價就是重設後的）；2026-12-02 的 3,998 檔一般型重設型都是
 RESET_AT_LISTING = ("掛牌日生效", "上市當日生效", "上櫃當日生效", "上市買賣日生效", "上櫃買賣日生效", "上市日生效", "上櫃日生效")
 OK = "ok"
 # 每檔權證記第一個不符合的條件（照這個順序檢查）；頁面也照這個順序分組
 REASONS = {
     OK: "符合條件",
+    "listing": "還沒開始交易（剛發行：資料日期那天的官方收盤資料還沒有它）",
     "kind": "牛熊證等其他類型（有上下限價格，算法不同，不評估）",
     "days": f"快到期（離最後交易日不到 {MIN_DAYS} 天）",
     "data": "資料不完整（沒有股價或履約價）",
@@ -85,6 +94,8 @@ REASONS = {
     "volume": f"當天成交不到 {MIN_VOLUME} 張",
     "depth": f"買價或賣價掛單不到 {MIN_DEPTH} 張",
     "iv": "算不出價格裡的漲跌幅度",
+    "other": "標的不在選股範圍（只列出收盤資料，不算可行機率）",
+    "late": "重新查詢時才查到的新權證（還沒評估，下一次每日更新才評估）",
 }
 
 
@@ -141,11 +152,31 @@ def _price(v) -> float | None:
     return x if x > 0 else None
 
 
-def official_close(data_date: str, tables: list[dict]) -> dict[str, dict]:
+def roc_str(data_date: str) -> str:
+    """2026-12-14 → 1151214（官方資料的民國日期）"""
+    return f"{int(data_date[:4]) - 1911}{data_date[5:7]}{data_date[8:10]}"
+
+
+_TPEX_CLOSE: list | None = None
+
+
+def tpex_close_rows() -> list[dict]:
+    """櫃買中心的上櫃收盤行情（一次抓全部；權證的買賣價、標的的收盤價都用，同一次執行只抓一次）。抓不到時是空的。"""
+    global _TPEX_CLOSE
+    if _TPEX_CLOSE is None:
+        try:
+            _TPEX_CLOSE = get_json(TPEX_CLOSE)
+        except Exception as e:  # noqa: BLE001
+            print(f"  櫃買中心的上櫃收盤行情抓不到：{e}", flush=True)
+            _TPEX_CLOSE = []
+    return _TPEX_CLOSE
+
+
+def official_close(data_date: str, tables: list[dict]) -> tuple[dict[str, dict], bool]:
     """每檔權證當天的官方收盤資料（使用者 2026-12-14 要求「權證的資料還是沒有齊全，再重新查詢個股權證資料」）：
     - 上市：證交所每日收盤行情：最後揭示的買價、賣價、掛單張數，成交張數、收盤價，每一檔都有。
-    - 上櫃：櫃買中心權證收盤行情日報表：成交張數、收盤價（這份沒有買賣價）。
-    日期不是 data_date 的不用。2026-12-11 對照即時報價收盤後的報價：上市權證的買價 3,888、賣價 3,793、委買 3,888、委賣 3,793、
+    - 上櫃：櫃買中心權證收盤行情日報表：成交張數、收盤價；買價、賣價用上櫃收盤行情（最後買價、賣價，2026-12-15 起；沒有掛單張數）。
+    日期不是 data_date 的不用。回傳（每檔的資料, 上櫃權證有沒有買賣價）。2026-12-11 對照即時報價收盤後的報價：上市權證的買價 3,888、賣價 3,793、委買 3,888、委賣 3,793、
     成交 4,872 檔全部相同；上櫃的成交 971 檔全部相同。所以清單裡沒去抓即時報價的權證，用這份補齊。"""
     out: dict[str, dict] = {}
     for tb in tables:
@@ -160,20 +191,80 @@ def official_close(data_date: str, tables: list[dict]) -> dict[str, dict]:
                 "bid": _price(get(r, "最後揭示買價")), "ask": _price(get(r, "最後揭示賣價")),
                 "bid_size": _price(get(r, "最後揭示買量")), "ask_size": _price(get(r, "最後揭示賣量")),
                 "volume": vol / 1000 if vol else 0.0, "close": _price(get(r, "收盤價"))}
-    roc_date = f"{int(data_date[:4]) - 1911}{data_date[5:7]}{data_date[8:10]}"
+    roc_date = roc_str(data_date)
+    otc: set[str] = set()
     try:
-        n = 0
         for x in get_json(TPEX_DAILY):
             if str(x.get("Date", "")).strip() != roc_date:
                 continue
             vol = _price(x.get("TradeVol."))
-            out.setdefault(str(x.get("Code", "")).strip(), {}).update({"volume": vol / 1000 if vol else 0.0, "close": _price(x.get("Close"))})
-            n += 1
-        if not n:
+            code = str(x.get("Code", "")).strip()
+            out.setdefault(code, {}).update({"volume": vol / 1000 if vol else 0.0, "close": _price(x.get("Close"))})
+            otc.add(code)
+        if not otc:
             print(f"  櫃買中心的權證收盤行情不是 {data_date} 的，上櫃權證的清單沒有收盤資料", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"  上櫃權證的收盤行情抓不到：{e}；上櫃權證的清單沒有收盤資料", flush=True)
+    n = 0
+    for x in tpex_close_rows():
+        code = str(x.get("SecuritiesCompanyCode", "")).strip()
+        if str(x.get("Date", "")).strip() != roc_date or code not in otc:
+            continue
+        out[code].update({"bid": _price(x.get("LatestBidPrice")), "ask": _price(x.get("LatesAskPrice", x.get("LatestAskPrice")))})
+        n += 1
+    if otc and not n:
+        print(f"  上櫃收盤行情沒有 {data_date} 的上櫃權證買賣價", flush=True)
+    return out, n > 0
+
+
+def under_close(data_date: str, con) -> dict[str, float]:
+    """每個標的那天的收盤價（只給「只列出」的權證算價內外，不影響算機率）：上市股票、ETF 用證交所每日收盤行情（全部，不含權證），
+    上櫃股票用櫃買中心的上櫃收盤行情，臺股指數用資料庫的加權指數。日期不是 data_date 的不用；抓不到的那一類是空的（那些權證記「資料不完整」）。"""
+    out: dict[str, float] = {}
+    try:
+        for tb in get_json(MI_INDEX.format(d=data_date.replace("-", ""), t="ALLBUT0999"), timeout=90).get("tables", []):
+            f = tb.get("fields") or []
+            if "證券代號" in f and "收盤價" in f:
+                i, k = f.index("證券代號"), f.index("收盤價")
+                out.update({str(r[i]).strip(): p for r in tb.get("data", []) if len(r) > max(i, k) and (p := _price(r[k]))})
+    except Exception as e:  # noqa: BLE001
+        print(f"  上市股票的每日收盤行情抓不到：{e}；以上市股票為標的、只列出的權證算不出價內外", flush=True)
+    time.sleep(3)
+    roc_date = roc_str(data_date)
+    for x in tpex_close_rows():
+        if str(x.get("Date", "")).strip() == roc_date and (p := _price(x.get("Close"))):
+            out.setdefault(str(x.get("SecuritiesCompanyCode", "")).strip(), p)
+    for code, sid in INDEX_IDS.items():
+        row = con.execute("SELECT close FROM daily_bars WHERE stock_id = ? AND date = ?", (sid, data_date)).fetchone()
+        if row and row[0]:
+            out[code] = float(row[0])
     return out
+
+
+def list_only(rows: pd.DataFrame, under: dict[str, float], today: pd.Timestamp, rest: str = "other") -> pd.DataFrame:
+    """只列出的權證（2026-12-15 起：選股範圍和比較圖以外的標的；使用者要求「重新查詢完整的權証資料」）：不抓即時報價、不算機率。
+    每檔記第一個不符合的：類型、快到期、沒有股價或履約價、價內外（用官方收盤價），其他的記 rest（標的不在選股範圍）。
+    還沒開始交易的之後由 mark_listing 標出來。"""
+    rows = rows.copy()
+    rows["in_model"] = False
+    rows["S"] = rows["stock_id"].map(under)
+    rows["money"] = np.where(rows["call"], rows["S"] / rows["K"] - 1, rows["K"] / rows["S"] - 1)
+    bad = [~kind_ok(rows), (rows["last_day"] - today).dt.days < MIN_DAYS,
+           rows["S"].isna() | ~rows["K"].gt(0) | ~rows["ratio"].gt(0), rows["money"].abs() > MAX_MONEY]
+    rows["reason"] = np.select([b.to_numpy(dtype=bool) for b in bad], ["kind", "days", "data", "money"], default=rest).astype(object)
+    return rows
+
+
+def mark_listing(lst: pd.DataFrame, off: dict[str, dict] | None) -> pd.DataFrame:
+    """資料日期那天官方收盤資料裡沒有的權證（剛發行、還沒開始交易；使用者 2026-12-15 說「好像很多權証都不存在」）改記「還沒開始交易」。
+    只改不符合條件的（符合條件的都有那天的報價）。某個市場清單裡的權證，官方資料查得到的不到一半（那個市場的官方資料沒抓到）時，那個市場不改。"""
+    if not off or "ex" not in lst.columns:
+        return lst
+    lst = lst.copy()
+    found = lst["權證代號"].isin(set(off))
+    ok_ex = {ex for ex, g in found.groupby(lst["ex"]) if g.mean() >= 0.5}
+    lst.loc[~found & lst["ex"].isin(ok_ex) & (lst["reason"] != OK), "reason"] = "listing"
+    return lst
 
 
 def otc_list_quotes(allw: pd.DataFrame, q: dict, ex_of: dict, quote_date: str, off: dict[str, dict]) -> bool:
@@ -726,6 +817,19 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
                         key=lambda sid: (-round(chance(sid, call), 4), -chance(sid, call, 1), sid))
         pools[side] = len(ranked)
         top += [pick(sid, call) for sid in ranked[:TOP]]  # 權證貴不貴不影響（2026-12-07 起）
+    # 參考（2026-12-15，使用者問「為什麼没有對應的認售權証?請修正」）：一邊的色系一檔都沒有時（例如沒有綠色系燈號的股票），
+    # 另外列灰燈的股票裡往那個方向的機會最高的 10 檔，和它們那一邊可行機率最高的權證（挑法和名單相同，只是不限色系）。
+    # 不是名單：灰燈的機會和平常差不多，沒有驗證過的優勢；不放進 top、不做紙上交易，頁面和大腦標「只供參考」
+    reference = {}
+    for call, side in ((True, "看多"), (False, "看空")):
+        if pools[side]:
+            continue
+        gray = sorted((sid for sid, sides in sides_of.items() if call in sides and sid in ups and lights.get(sid) == 0),
+                      key=lambda sid: (-round(chance(sid, call), 4), -chance(sid, call, 1), sid))
+        reference[side] = [pick(sid, call) for sid in gray[:TOP]]
+        for c in reference[side]:
+            print(f"  參考（灰燈）｜{side}｜一個月往這個方向的機會 {c['chance']:.1%}｜可行 {c['feasibility']:.0%}｜"
+                  f"{c['stock_id']} {c['stock_name']}｜{c['leg']['code']} {c['leg']['name']}（賣價 {c['leg']['ask']}）")
     for c in top:
         print(f"  方向型｜{c['side']}｜一個月往這個方向的機會 {c['chance']:.1%}｜可行 {c['feasibility']:.0%}｜獲利 {c['p_win']:.0%}｜"
               f"平均 {c['mean']:+.1%}｜{c['stock_id']} {c['stock_name']}｜{c['leg']['code']} {c['leg']['name']}"
@@ -734,6 +838,7 @@ def directional(w: pd.DataFrame, spot: dict, vol: dict, stock_names: dict) -> di
             for side, call, top_side in (("看多", True, [c for c in top if c["side"] == "看多"]), ("看空", False, [c for c in top if c["side"] == "看空"]))
             if top_side}
     return {"rule": DIR_RULE, "horizon_days": DIR_HORIZON, "base": base, "stocks": len(sides_of), "top": top, "each": each,
+            "reference": reference,
             # 和第一名同分的股票有幾檔（校正後最高 65%，常常很多檔同分；同分照原始比例排，沒有驗證過）
             "ties": ties,
             # 候選：紅色系、有符合條件的認購（看多）／綠色系、有符合條件的認售（看空）的股票數
@@ -828,21 +933,26 @@ LIST_FIELDS = ["代號", "名稱", "認購", "履約價", "最後交易日", "�
 
 
 def stock_lists(allw: pd.DataFrame, as_of: str | None, stock_names: dict, otc_quotes: bool | None = None) -> dict:
-    """每檔股票還在交易的全部權證：檔數和各原因的檔數（放進 warrants_top.json）；逐檔清單另存 LIST_OUT（頁面一次只讀一檔）。"""
+    """每個標的還在交易的全部權證：檔數和各原因的檔數（放進 warrants_top.json）；逐檔清單另存 LIST_OUT（頁面一次只讀一檔）。
+    2026-12-15 起所有標的都有（選股範圍和比較圖以外的只列出）；names 是每個標的的名稱（頁面的「查權證」用代號或名稱找）。"""
     order = {k: i for i, k in enumerate(REASONS)}
-    counts, rows = {}, {}
-    for sid in sorted(set(allw["stock_id"].dropna()) | chart_stocks()):
-        g = allw[allw["stock_id"] == sid]
+    mapped = allw.dropna(subset=["stock_id"])
+    labels = mapped.groupby("stock_id")["標的證券/指數"].first().astype(str).str.strip()
+    groups = dict(tuple(mapped.groupby("stock_id")))
+    counts, rows, names = {}, {}, {}
+    for sid in sorted(set(groups) | chart_stocks()):
+        g = groups.get(sid, allw.iloc[0:0])
         g = g.iloc[np.lexsort((g["權證代號"].to_numpy(), g["reason"].map(order).to_numpy()))]
-        counts[sid] = {"name": stock_names.get(sid, ""), "total": int(len(g)), "calls": int(g["call"].sum()),
+        names[sid] = stock_names.get(sid) or labels.get(sid, "")
+        counts[sid] = {"name": names[sid], "total": int(len(g)), "calls": int(g["call"].sum()),
                        "puts": int(len(g) - g["call"].sum()), "model": bool(g["in_model"].eq(True).any()),
                        "counts": {k: int(n) for k, n in g["reason"].value_counts().items()}}
         rows[sid] = [[r.權證代號, r.權證簡稱, int(r.call), _num(r.K), str(r.last_day.date()), _num(r.money, 4),
                       _num(r.bid), _num(r.ask), _num(r.volume, 0), r.reason, _num(getattr(r, "close", None))] for r in g.itertuples()]
     # otc_quotes：清單裡的上櫃權證有沒有另外查買賣價（官方收盤資料沒有；沒查的話頁面要說）
-    LIST_OUT.write_text(json.dumps({"as_of": as_of, "reasons": REASONS, "fields": LIST_FIELDS, "otc_quotes": otc_quotes, "stocks": rows},
+    LIST_OUT.write_text(json.dumps({"as_of": as_of, "reasons": REASONS, "fields": LIST_FIELDS, "otc_quotes": otc_quotes, "names": names, "stocks": rows},
                                    ensure_ascii=False, separators=(",", ":")))
-    print(f"已寫入 {LIST_OUT}：{len(rows)} 檔股票、{sum(len(v) for v in rows.values()):,} 檔權證", flush=True)
+    print(f"已寫入 {LIST_OUT}：{len(rows)} 個標的、{sum(len(v) for v in rows.values()):,} 檔權證", flush=True)
     return counts
 
 
@@ -857,8 +967,19 @@ def finish(con, allw: pd.DataFrame, spot: dict, vol: dict, quote_date, stock_nam
     out = score(con, w, spot, vol, quote_date, stock_names)
     out["directional"] = directional(w, spot, vol, stock_names)
     out["reasons"] = REASONS
-    out["by_stock"] = stock_lists(fill_official(allw, off) if off else allw, out["as_of"], stock_names, otc_quotes) if full else None
+    out["by_stock"] = stock_lists(mark_listing(fill_official(allw, off), off) if off else allw, out["as_of"], stock_names, otc_quotes) if full else None
     return out
+
+
+def load_basic(con, data_date: str, mi_tables: list[dict]) -> pd.DataFrame:
+    """上市、上櫃的權證基本資料，加上標的代號（map_underlying）、認購或認售、最新履約價、行使比例（每一單位權證換幾股）、最後交易日。"""
+    basic = pd.concat([pd.DataFrame(get_json(url)).assign(ex=ex) for ex, url in BASIC.items()], ignore_index=True)
+    basic["stock_id"] = map_underlying(basic, con, underlying_codes(data_date, mi_tables))
+    basic["call"] = basic["權證類型"] == "認購"
+    basic["K"] = pd.to_numeric(basic["最新履約價格(元)/履約指數"], errors="coerce")
+    basic["ratio"] = pd.to_numeric(basic["最新標的履約配發數量(每仟單位權證)"], errors="coerce") / 1000
+    basic["last_day"] = basic["最後交易日"].map(roc)
+    return basic
 
 
 def main() -> None:
@@ -866,18 +987,38 @@ def main() -> None:
     # 代號 → 名稱（同名的新舊代號各自保留，例如億豐 8464／9915）
     stock_names = dict(con.execute("SELECT stock_id, name FROM securities WHERE market IN ('twse', 'tpex')").fetchall())
     if "--relist" in sys.argv and CACHE.exists():
-        # 重新查詢每檔股票的全部權證（使用者 2026-12-14 要求）：沿用上次的權證和原因，只重抓官方的收盤資料補齊清單；
-        # 不連即時報價、不改機率、不動紙上交易和資料庫，只重寫 LIST_OUT
+        # 重新查詢全部權證（使用者 2026-12-14「再重新查詢個股權證資料」、12-15「再重新查詢完整的權証資料」）：重抓權證基本資料和
+        # 那天的官方收盤資料。選股範圍和比較圖上、上次評估過的沿用上次的條件和報價（不改機率），已經不在官方資料的拿掉；
+        # 其他標的的、上次還沒有的新權證只列出。不連即時報價、不動紙上交易和資料庫；重寫清單、warrants_top.json 的每檔檔數和暫存
         allw, spot, vol, quote_date = pd.read_pickle(CACHE)
         qd = f"{quote_date[:4]}-{quote_date[4:6]}-{quote_date[6:]}"
-        off = official_close(qd, mi_index_tables(qd))
-        old, otc = load_official(quote_date)
-        for c, v in (old or {}).items():  # 每日更新另外查的上櫃權證買賣價（官方資料沒有）留著
+        mi = mi_index_tables(qd)
+        basic = load_basic(con, qd, mi)
+        off, otc = official_close(qd, mi)
+        old, old_otc = load_official(quote_date)
+        for c, v in (old or {}).items():  # 之前另外查的上櫃權證買賣價（上櫃收盤行情沒有的）留著
             for k in ("bid", "ask", "bid_size", "ask_size"):
                 if v.get(k) is not None and off.get(c, {}).get(k) is None:
                     off.setdefault(c, {})[k] = v[k]
-        pd.to_pickle((quote_date, off, bool(otc)), OFF_CACHE)
-        stock_lists(fill_official(allw, off), qd, stock_names, bool(otc))
+        otc = otc or bool(old_otc)
+        today = pd.Timestamp(date.today())
+        alive = basic[basic["last_day"] >= today]
+        known = allw[(allw["in_model"].eq(True) | allw["stock_id"].isin(chart_stocks())) & allw["權證代號"].isin(set(alive["權證代號"]))]
+        new = alive[~alive["權證代號"].isin(set(known["權證代號"])) & alive["stock_id"].notna()]
+        scope_ids = set(known["stock_id"]) | chart_stocks()
+        under = under_close(qd, con)
+        late = list_only(new[new["stock_id"].isin(scope_ids)], under, today, rest="late")
+        rest = list_only(new[~new["stock_id"].isin(scope_ids)], under, today)
+        full = pd.concat([known, late, rest], ignore_index=True)
+        pd.to_pickle((quote_date, off, otc), OFF_CACHE)
+        pd.to_pickle((full, spot, vol, quote_date), CACHE)
+        counts = stock_lists(mark_listing(fill_official(full, off), off), qd, stock_names, otc)
+        if OUT.exists():
+            out = json.loads(OUT.read_text())
+            out["by_stock"] = counts
+            OUT.write_text(json.dumps(out, ensure_ascii=False, indent=1, default=str))
+        print(f"重新查詢 {qd}：選股範圍和比較圖上的 {len(known):,} 檔沿用上次的條件；新查到的 {len(late):,} 檔；"
+              f"其他標的的 {len(rest):,} 檔（{rest['stock_id'].nunique()} 個標的）", flush=True)
         return
     if "--cached" in sys.argv and CACHE.exists():  # 重算機率時沿用上次抓的報價（不再連線證交所，也不更新紙上交易）
         allw, spot, vol, quote_date = pd.read_pickle(CACHE)
@@ -893,11 +1034,10 @@ def main() -> None:
                            "ORDER BY model_version", (pred_date,)).fetchall())
     data_date, = con.execute("SELECT MAX(date) FROM daily_bars WHERE stock_id = 'TAIEX'").fetchone()
 
-    basic = pd.concat([pd.DataFrame(get_json(url)).assign(ex=ex) for ex, url in BASIC.items()], ignore_index=True)
+    mi_tables = mi_index_tables(data_date)
+    basic = load_basic(con, data_date, mi_tables)
     market = dict(con.execute("SELECT stock_id, market FROM securities").fetchall())
     ex_of = {**dict(zip(basic["權證代號"], basic["ex"])), **{s: "otc" if m == "tpex" else "tse" for s, m in market.items()}}
-    mi_tables = mi_index_tables(data_date)
-    basic["stock_id"] = map_underlying(basic, con, underlying_codes(data_date, mi_tables))
     db = sqlite3.connect(s1.DB, timeout=120)
     db.executescript(SCHEMA)
     add_columns(db)
@@ -906,15 +1046,15 @@ def main() -> None:
         if c not in cols:
             db.execute(f"ALTER TABLE warrant_quotes ADD COLUMN {c} REAL")
     open_codes = {c for row in db.execute("SELECT call_code, put_code FROM warrant_paper WHERE status IN ('待進場', '持有中')") for c in row}
-    basic["call"] = basic["權證類型"] == "認購"
-    basic["K"] = pd.to_numeric(basic["最新履約價格(元)/履約指數"], errors="coerce")
-    basic["ratio"] = pd.to_numeric(basic["最新標的履約配發數量(每仟單位權證)"], errors="coerce") / 1000
-    basic["last_day"] = basic["最後交易日"].map(roc)
     held = basic[basic["權證代號"].isin(open_codes)].copy()  # 紙上交易持有中的權證：即使不再符合篩選也要報價
     today = pd.Timestamp(date.today())
     model_ids = universe & set(vol)  # 只有這些算機率（要有風險模型的預測波動）
     # 每檔股票還在交易的全部權證（選股範圍內的，和比較圖上的，含自選清單的 ETF）；每檔記第一個不符合的條件（REASONS 的順序）
-    allw = basic[basic["stock_id"].isin(model_ids | chart_stocks()) & (basic["last_day"] >= today)].copy()
+    alive = basic[basic["last_day"] >= today]
+    scope = alive["stock_id"].isin(model_ids | chart_stocks())
+    allw = alive[scope].copy()
+    # 其他標的的權證（2026-12-15 起，使用者要求「重新查詢完整的權証資料」）：只列出，最後補上收盤資料和條件（list_only）
+    others = alive[~scope & alive["stock_id"].notna()].copy()
     allw["in_model"] = allw["stock_id"].isin(model_ids)
     allw["reason"] = None
     allw.loc[~kind_ok(allw), "reason"] = "kind"
@@ -968,12 +1108,16 @@ def main() -> None:
     lw = allq[allq["權證代號"].isin(w["權證代號"])].copy()
     lw["reason"] = liquidity_reason(lw)
     allw = pd.concat([allw[allw["reason"].notna()], lw], ignore_index=True)
-    pd.to_pickle((allw, spot, vol, quote_date), CACHE)
     print(f"有買賣報價、價差 ≤ {MAX_SPREAD:.0%}、當天成交 ≥ {MIN_VOLUME} 張、買賣各掛 ≥ {MIN_DEPTH} 張："
           f"{int(((allw['reason'] == OK) & allw['in_model'].eq(True)).sum()):,} 檔（選股範圍內，算機率用）", flush=True)
-    off = official_close(qd, mi_tables if qd == data_date else mi_index_tables(qd))
-    otc = otc_list_quotes(allw, q, ex_of, quote_date, off)
+    off, otc = official_close(qd, mi_tables if qd == data_date else mi_index_tables(qd))
+    if not otc:  # 上櫃收盤行情沒有買賣價時，照舊另外查即時報價（只查選股範圍和比較圖上的上櫃權證）
+        otc = otc_list_quotes(allw, q, ex_of, quote_date, off)
     pd.to_pickle((quote_date, off, otc), OFF_CACHE)
+    others = list_only(others, under_close(qd, con), today)
+    print(f"其他標的的權證 {len(others):,} 檔（{others['stock_id'].nunique()} 個標的）：只列出收盤資料，不算機率", flush=True)
+    allw = pd.concat([allw, others], ignore_index=True)
+    pd.to_pickle((allw, spot, vol, quote_date), CACHE)
     out = finish(con, allw, spot, vol, quote_date, stock_names, off, otc)
     for m in paper_update(db, qd, q, out["top"]):
         print(m)

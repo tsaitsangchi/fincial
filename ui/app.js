@@ -742,7 +742,22 @@ function directionTop(lights, ids, up) {
 }
 
 // src：名單來自權證的方向型名單時是 { pool }（各邊有符合條件權證的檔數），自己排時是 null
-function directionTable(title, rows, up, lights, beatName, base, src = null, cc = null) {
+// 每檔對應的權證（做多、做空名單和灰燈的參考共用）：items 是權證分頁方向型名單的項目（directional.top、reference）
+function legTable(items, lights, chanceName = null) {
+  const cols = [["股票"], ...(chanceName ? [["燈號"], [chanceName, "num"]] : []), ["權證"], ["履約價", "num"], ["價內外", "num"], ["到期"],
+    ["買進價", "num"], ["成交（張）", "num"], ["可行機率", "num"]];
+  return simpleTable(cols, items.map((w) => {
+    const l = w.leg ?? {};
+    const x = lights?.get(w.stock_id);
+    return [[`${w.stock_id} ${x?.name ?? w.stock_name ?? ""}`],
+      ...(chanceName ? [[x?.light ?? "—"], [w.chance == null ? "—" : pct(w.chance), "num"]] : []),
+      [`${l.code ?? ""} ${l.name ?? ""}`], [priceFmt(l.strike), "num"], [l.moneyness == null ? "—" : moneyText(l.moneyness), "num"],
+      [l.last_day ?? "—"], [l.ask == null ? "—" : l.ask.toFixed(2), "num"], [l.volume == null ? "—" : fmtNum(Math.round(l.volume)), "num"],
+      [w.feasibility == null ? "—" : pct(w.feasibility), "num"]];
+  }));
+}
+
+function directionTable(title, rows, up, lights, beatName, base, src = null, cc = null, uni = null) {
   const wrap = document.createElement("div");
   const h = document.createElement("h3");
   const kind = up ? "認購" : "認售";
@@ -750,12 +765,38 @@ function directionTable(title, rows, up, lights, beatName, base, src = null, cc 
   const same = src ? `和權證的${up ? "看好" : "不看好"}名單相同` : "";
   if (!rows.length) {
     const pool = src?.pool?.[up ? "看多" : "看空"];
-    const why = !up && !(lights && [...lights.values()].some((x) => LIGHT_SIDE[x.light] === -1))
-      ? "今天沒有：沒有綠色系燈號的股票（每檔一個月後下跌的機會都沒有比平常高多少），所以沒有做空的股票。"
-      : pool === 0 ? `今天沒有：${fam}燈號的股票都沒有符合條件的${kind}權證，所以沒有${title}的股票。`
+    // 個股（選股範圍）有沒有這一邊的燈號；自選清單的 ETF 跟著大盤燈號（00632R 反過來），不放進名單，另外說
+    // （2026-12-15 修正：以前 00632R 是綠的時候，頁面說成「綠色系燈號的股票都沒有符合條件的認售權證」，好像權證不存在；大腦本來就分開說）
+    const side = up ? 1 : -1;
+    const inUni = (id) => !uni?.size || uni.has(id);
+    const sameSide = lights ? [...lights.entries()].filter(([, x]) => LIGHT_SIDE[x.light] === side) : [];
+    const etfs = sameSide.filter(([id]) => !inUni(id)).map(([id, x]) => `${id} ${x.name ?? ""}`.trim());
+    // 參考（2026-12-15，使用者問「為什麼没有對應的認售權証?請修正」）：這一邊的色系一檔都沒有時，權證步驟另外列灰燈的股票裡
+    // 往這個方向的機會最高的 10 檔和它們的權證（directional.reference；不是名單、不做紙上交易）
+    const ref = src?.reference?.[up ? "看多" : "看空"] ?? [];
+    const dir = up ? "上漲" : "下跌";
+    const why = !sameSide.some(([id]) => inUni(id))
+      ? `今天沒有：個股沒有一檔是${fam}燈號（每檔一個月後${dir}的機會都沒有比平常高多少），所以沒有${title}的股票`
+        + (ref.length ? `；下面另外列出灰燈的股票裡，一個月後${dir}的機會最高的 ${ref.length} 檔和它們的${kind}權證，只供參考。` : `，也就沒有對應的${kind}權證。`)
+        + (etfs.length ? `${fam}燈號只有自選清單的 ${etfs.join("、")}（跟著大盤燈號），ETF 不放進名單。` : "")
+      : pool === 0 ? `今天沒有：${fam}燈號的股票，${kind}權證都不符合條件（到期太近、履約價離現價太遠、成交或掛單太少，或買賣價差太大），所以沒有${title}的股票。`
+        + (ref.length ? `下面另外列出灰燈的股票裡，一個月後${dir}的機會最高的 ${ref.length} 檔和它們的${kind}權證，只供參考。` : "")
       : `今天沒有符合條件的股票。`;
     h.textContent = same ? `${title}（${same}）` : title;
     wrap.append(h, Object.assign(document.createElement("p"), { className: "muted", textContent: why }));
+    if (ref.length) {
+      const ch = ref.map((w) => w.chance).filter((v) => v != null);
+      const lo = Math.min(...ch), hi = Math.max(...ch);
+      const range = !ch.length ? "—" : pct(lo) === pct(hi) ? pct(lo) : `${pct(lo)}–${pct(hi)}`;
+      const usual = base == null ? "" : `，平常約 ${pct(up ? base : 1 - base)}`;
+      wrap.append(Object.assign(document.createElement("h4"), {
+        textContent: `參考：灰燈的股票裡，一個月後${dir}的機會最高的 ${ref.length} 檔和它們的${kind}權證（不是${title}名單${src.as_of ? `；${src.as_of} 收盤的報價` : ""}）`,
+      }), legTable(ref, lights, `一個月後${dir}的機會`), Object.assign(document.createElement("p"), {
+        className: "muted small",
+        textContent: `這幾檔是灰燈：一個月後${dir}的機會 ${range}${usual}，和平常差不多，沒有驗證過的優勢，所以不放進${title}名單、也不做紙上交易。`
+          + `挑法和名單相同（機會一樣時照校正前的原始比例，再照代號），每檔列${kind}權證裡可行機率最高的一檔；可行機率只看權證本身貴不貴，不押方向。不是投資建議。`,
+      }));
+    }
     return wrap;
   }
   h.textContent = `${title}（${same ? `${same}：` : ""}${fam}燈號的股票裡，一個月後${up ? "上漲" : "下跌"}的機會最高的 ${rows.length} 檔）`;
@@ -794,6 +835,19 @@ function directionTable(title, rows, up, lights, beatName, base, src = null, cc 
       + `（其他的${kind}權證都到期太近、履約價離現價太遠、成交或掛單太少，或買賣價差太大）。`);
   }
   if (notes.length) wrap.append(Object.assign(document.createElement("p"), { className: "muted small", textContent: notes.join("") }));
+  // 對應的權證（使用者 2026-12-15 要求「操作建議要列出做多與做空對應的權証」）：每檔就是權證分頁方向型名單上的那一檔
+  // （這檔同一邊可行機率最高的；權證貴不貴不影響挑哪幾檔股票）
+  const legs = src ? rows.filter((r) => r.w?.leg) : [];
+  if (legs.length) {
+    const as = src.as_of ? `（${src.as_of} 收盤的報價）` : "";
+    wrap.append(Object.assign(document.createElement("h4"), { textContent: `對應的${kind}權證${as}` }),
+      legTable(legs.map((r) => ({ ...r.w, stock_id: r.w.stock_id ?? r.id })), lights),
+      Object.assign(document.createElement("p"), {
+        className: "muted small",
+        textContent: `每檔列的是同一邊${kind}權證裡可行機率最高的一檔（和權證分頁的方向型名單相同）。買進價是那天收盤的最佳委賣價（一單位，一張是 1,000 單位）；`
+          + `可行機率只看權證本身貴不貴，不押方向，只供參考。每檔可行機率最高的 5 檔在「個股燈號」線圖下方，全部的權證在「權證」分頁的「查權證」。不是投資建議。`,
+      }));
+  }
   return wrap;
 }
 
@@ -924,7 +978,7 @@ function directionCard(d, lights, uni = null, w = null, n5 = null, stl = null, c
   if (fromW) {
     const stale = wd.light_as_of && stl?.as_of && wd.light_as_of !== stl.as_of ? `權證名單是照 ${wd.light_as_of} 的燈號挑的（個股燈號已經是 ${stl.as_of} 的）。` : "";
     pairs.push(["做多、做空名單", `和權證（放 ${w.horizon ?? 15} 個交易日）的方向型名單是同一批股票（你要求的，2026-12-04 起）：`
-      + "做多＝看好、買認購的股票，做空＝不看好、買認售的股票。" + how
+      + "做多＝看好、買認購的股票，做空＝不看好、買認售的股票；每檔對應的權證列在名單下面。" + how
       + `沒有符合條件權證的股票跳過、往下遞補（權證貴不貴不影響，你要求的，2026-12-07 起：只看方向），`
       + `所以可能不到 ${DIR_N} 檔（今天做多 ${longs.length} 檔、做空 ${shorts.length} 檔）。` + stale + strat]);
   } else if (lit) {
@@ -955,9 +1009,9 @@ function directionCard(d, lights, uni = null, w = null, n5 = null, stl = null, c
   if (lit) {
     const tables = document.createElement("div");
     tables.className = "grid2 one-col";
-    const src = fromW ? { pool: { 看多: wd.calls_pool, 看空: wd.puts_pool } } : null;
+    const src = fromW ? { pool: { 看多: wd.calls_pool, 看空: wd.puts_pool }, as_of: w.as_of, reference: wd.reference ?? {} } : null;
     const b = fromW ? wd.base ?? stl?.light_base : stl?.light_base;
-    tables.append(directionTable("做多", longs, true, lights, win, b, src, cc), directionTable("做空", shorts, false, lights, lose, b, src, cc));
+    tables.append(directionTable("做多", longs, true, lights, win, b, src, cc, uni), directionTable("做空", shorts, false, lights, lose, b, src, cc, uni));
     card.append(tables);
   } else if (d.long.length) {
     const tables = document.createElement("div");
@@ -1283,12 +1337,12 @@ async function loadWarrants() {
     ? `報價日期 ${r.as_of}；比較了 ${r.stocks} 檔股票的 ${fmtNum(r.pairs)} 種組合（權證 ${fmtNum(r.candidates)} 檔）；假設買進後放 ${r.horizon} 個交易日`
     : "";
   if (!r.top || !r.top.length) {
-    $("warrants-list").replaceChildren(Object.assign(document.createElement("p"), {
-      className: "muted", textContent: "還沒有權證資料：等今晚的每日更新跑完就會出現。",
+    $("warrants-list").replaceChildren(warrantLookupCard(), Object.assign(document.createElement("p"), {
+      className: "muted", textContent: "還沒有權證組合：等今晚的每日更新跑完就會出現。",
     }));
     return;
   }
-  const cards = [];
+  const cards = [warrantLookupCard()];
   if (r.top[0].feasibility < 0.8) {
     cards.push(Object.assign(document.createElement("p"), {
       className: "card muted",
@@ -2277,13 +2331,14 @@ const WARRANT_LIQ = ["quote", "spread", "volume", "depth", "iv"]; // 成交、�
 function warrantCountText(b, reasons) {
   const n = (k) => b.counts?.[k] ?? 0;
   const parts = [[reasons.days ?? "快到期", n("days")], [reasons.money ?? "價內外太多", n("money")],
-    ["成交、掛單太少或沒有報價", WARRANT_LIQ.reduce((s, k) => s + n(k), 0)], ["牛熊證等其他類型", n("kind")], ["資料不完整", n("data")]]
+    ["成交、掛單太少或沒有報價", WARRANT_LIQ.reduce((s, k) => s + n(k), 0)], ["牛熊證等其他類型", n("kind")], ["資料不完整", n("data")],
+    ["剛發行、還沒開始交易", n("listing")]]
     .filter(([, v]) => v > 0).map(([t, v]) => `${t}${t.endsWith("）") ? "" : " "}${nf(v)} 檔`);
   return `還在交易的有 ${nf(b.total)} 檔（認購 ${nf(b.calls)}、認售 ${nf(b.puts)}），符合條件的 ${nf(n("ok"))} 檔`
     + (parts.length ? `；其他的不符合：${parts.join("、")}` : "") + "。";
 }
 
-function warrantListBody(r, reasons) {
+function warrantListBody(r, reasons, preset = "") {
   const small = (t) => Object.assign(document.createElement("p"), { className: "muted small", textContent: t });
   if (!r?.rows) return [small("還沒有權證清單：等今晚的每日更新跑完就會出現。")];
   // 每列：代號、名稱、認購（1）／認售（0）、履約價、最後交易日、價內外、買價、賣價、成交張數、原因、收盤價（ml/warrants.py 的 LIST_FIELDS；
@@ -2293,10 +2348,12 @@ function warrantListBody(r, reasons) {
     if (!groups.has(row[9])) groups.set(row[9], []);
     groups.get(row[9]).push(row);
   }
-  const search = Object.assign(document.createElement("input"), { type: "search", placeholder: "搜尋權證代號或名稱，例如 043363" });
+  const search = Object.assign(document.createElement("input"), { type: "search", placeholder: "搜尋權證代號或名稱，例如 043363", value: preset });
   search.setAttribute("aria-label", "搜尋這檔股票的權證");
   const holder = document.createElement("div");
   const fix = (v) => (v == null ? "—" : v.toFixed(2));
+  // 預設打開的一組：符合條件的；選股範圍以外的標的沒有，打開「只列出」的那一組（2026-12-15 起清單有全部標的）
+  const first = groups.get("ok")?.length ? "ok" : groups.get("other")?.length ? "other" : null;
   const draw = () => {
     const q = search.value.trim();
     const parts = [];
@@ -2304,7 +2361,7 @@ function warrantListBody(r, reasons) {
       const hit = q ? rows.filter((x) => x[0].includes(q) || x[1].includes(q)) : rows;
       if (!hit.length) continue;
       const g = document.createElement("details");
-      g.open = Boolean(q) || k === "ok";
+      g.open = Boolean(q) || k === first;
       g.append(Object.assign(document.createElement("summary"), { textContent: `${reasons[k] ?? k}：${nf(hit.length)} 檔` }),
         simpleTable([["權證"], ["類型"], ["履約價", "num"], ["價內外", "num"], ["最後交易日"], ["買價", "num"], ["賣價", "num"], ["收盤價", "num"],
           ["成交（張）", "num"]],
@@ -2321,7 +2378,64 @@ function warrantListBody(r, reasons) {
     + "（照分組的順序檢查）。" + (r.otc_quotes == null ? "買價、賣價、成交只有通過前面條件的才去抓。"
       : "買價、賣價、收盤價、成交是那天收盤的資料，每一檔都查："
         + (r.otc_quotes ? "" : "上櫃權證的官方收盤資料沒有買價、賣價，這次還沒另外查（下一次每日更新會補上）；")
-        + "「—」表示收盤時沒有人掛買單或賣單、那天沒有成交，或是還沒開始交易。")), search, holder];
+        + "「—」表示收盤時沒有人掛買單或賣單，或那天沒有成交；剛發行、那天還沒開始交易的，放在「還沒開始交易」那一組。")), search, holder];
+}
+
+// 查權證（使用者 2026-12-15 要求「重新查詢完整的權証資料，好像很多權証都不存在」）：清單從這天起有全部標的
+// （上市櫃股票、ETF、臺股指數）的權證；輸入股票代號、名稱或權證代號，列出那個標的全部還在交易的權證（伺服器 warrant_list 找）。
+// 只建一次，資料更新重畫分頁時沿用（打到一半的字不會不見）
+let warrantLookupEl = null;
+function warrantLookupCard() {
+  if (warrantLookupEl) return warrantLookupEl;
+  const para = (t, cls = "muted small") => Object.assign(document.createElement("p"), { className: cls, textContent: t });
+  const card = document.createElement("div");
+  card.className = "card";
+  const form = document.createElement("form");
+  form.className = "hold-form";
+  const input = Object.assign(document.createElement("input"), { type: "search", className: "grow", placeholder: "例如 2330、宜鼎、IX0001、043363" });
+  input.setAttribute("aria-label", "查權證：股票代號、名稱或權證代號");
+  const out = document.createElement("div");
+  const run = async (q) => {
+    if (!q) return;
+    out.replaceChildren(para("查詢中…"));
+    try {
+      const r = await invoke("warrant_list", { id: q });
+      if (!r?.rows) {
+        out.replaceChildren(para("還沒有權證清單：等今晚的每日更新跑完就會出現。"));
+      } else if (!r.stock_id && r.candidates?.length) {
+        const pick = para(`「${q}」對到好幾個標的，選一個：`, "small");
+        for (const [id, name] of r.candidates) {
+          const b = Object.assign(document.createElement("button"), { type: "button", textContent: `${id} ${name}` });
+          b.addEventListener("click", () => {
+            input.value = id;
+            run(id);
+          });
+          pick.append(" ", b);
+        }
+        out.replaceChildren(pick);
+      } else if (!r.stock_id) {
+        out.replaceChildren(para(`找不到「${q}」：可能代號或名稱打錯、已經到期，或是 ${r.as_of ?? "資料日期"} 之後才發行的權證。`));
+      } else {
+        const h = Object.assign(document.createElement("h3"), {
+          textContent: `${r.stock_id}${r.name ? ` ${r.name}` : ""}：還在交易的權證 ${nf(r.rows.length)} 檔${r.match ? `（${r.match} 是這個標的的權證）` : ""}`,
+        });
+        out.replaceChildren(h, ...warrantListBody(r, r.reasons ?? {}, r.match ?? ""));
+      }
+    } catch (err) {
+      out.replaceChildren(para(`查不到：${err}`));
+    }
+  };
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    run(input.value.trim());
+  });
+  form.append(input, Object.assign(document.createElement("button"), { type: "submit", className: "primary", textContent: "查詢" }));
+  card.append(Object.assign(document.createElement("h2"), { textContent: "查權證：所有還在交易的權證" }),
+    para("輸入股票代號或名稱（例如 2330、宜鼎、IX0001 臺股指數），或權證代號（例如 043363），列出那個標的全部還在交易的權證，"
+      + "包括剛發行、還沒開始交易的。資料是證交所、櫃買中心那天收盤的官方資料。選股範圍以外的標的只列出，不算可行機率。"),
+    form, out);
+  warrantLookupEl = card;
+  return card;
 }
 
 // 全部權證的清單：打開才向伺服器要這一檔（大型權證股有上千檔）

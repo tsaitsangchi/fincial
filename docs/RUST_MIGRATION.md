@@ -63,7 +63,7 @@
 | 實際結果檢討 | `ml/live_review.py` | 332 | |
 | 一致性檢查 | `ml/consistency_check.py` | 645 | |
 | 紙上交易 | `ml/paper_trade.py` | 832 | |
-| 權證組合 | `ml/warrants.py` | 1,095 | 要上網抓證交所、櫃買中心的資料 |
+| 權證組合 | `ml/warrants.py` | 1,225 | 要上網抓證交所、櫃買中心的資料；2026-12-15 起列出全部標的的權證（約 5.4 萬檔） |
 | 每月重訓 | `ml/stock_direction.py`、`ml/big_down.py`、`ml/free_turning.py` | 376、102、422 | 用到 scikit-learn 的邏輯迴歸（Rust 已經有對得上的版本） |
 
 ## AI 核心的股票檢驗

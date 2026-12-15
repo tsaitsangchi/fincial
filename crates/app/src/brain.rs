@@ -23,7 +23,7 @@ use serde_json::Value;
 
 use crate::health::CONSISTENCY_FILE;
 use crate::next5::NEXT5_FILE;
-use crate::{ADVICE_FILE, CHART_COMPARE_FILE, STATUS_FILE, STOCK_TURNING_FILE, TURNING_FILE, WARRANTS_FILE};
+use crate::{ADVICE_FILE, CHART_COMPARE_FILE, STATUS_FILE, STOCK_TURNING_FILE, TURNING_FILE, WARRANT_LIST_FILE, WARRANTS_FILE};
 
 /// 大腦學到的知識（資料庫旁）。
 pub const BRAIN_FILE: &str = "brain.json";
@@ -952,8 +952,9 @@ impl Brain {
         }
         let bare = strip_filler(q);
         for (name, id, on_page) in &self.names {
-            // 只在證券清單裡、兩個字的名稱（例如「大同」「全新」）容易和一般用語混淆：整句只有這個名稱時才算
-            if !on_page && name.chars().count() < 3 && bare != *name {
+            // 只在證券清單裡、兩個字的名稱（例如「大同」「全新」）容易和一般用語混淆：整句只有這個名稱時才算；
+            // 2026-12-15 起名稱後面只接權證的字（「宜鼎權證」「中鋼的認購權證」）也算：選股範圍以外的股票也查得到權證
+            if !on_page && name.chars().count() < 3 && bare != *name && !only_warrant_words(&bare.replacen(name.as_str(), "", 1)) {
                 continue;
             }
             let mut start = 0;
@@ -1018,7 +1019,7 @@ impl Brain {
     }
 
     fn stock(&self, id: &str, q: &str) -> BrainReply {
-        let Some(x) = self.entry(id) else { return self.not_covered(id) };
+        let Some(x) = self.entry(id) else { return self.not_covered(id, q) };
         let name = x["name"].as_str().unwrap_or("");
         let light = x["light"].as_str().unwrap_or("—");
         let p = &x["prob"];
@@ -1197,6 +1198,10 @@ impl Brain {
         let base = format!("不在今天的操作建議（權證）名單：{light}算{who}（買{kind}）那一邊");
         // 權證貴不貴不影響名單（使用者 2026-12-07 要求「不考慮權證偏貴，只要方向對就是好的」）
         let best = d["each"][id][if side == "看多" { "calls" } else { "puts" }].as_array().and_then(|a| a.first()).and_then(|w| num(&w["feasibility"]));
+        // ETF（自選清單的）沒有風險模型、不在選股範圍：名單只挑選股範圍的股票，不是因為沒有權證
+        if best.is_none() && self.wt["by_stock"][id]["model"].as_bool() == Some(false) {
+            return format!("{base}，但名單只挑選股範圍的股票（這檔沒有風險模型，ETF 沒有），所以不放進名單。");
+        }
         match best {
             None if d["each"].is_object() => format!("{base}，但沒有符合條件的{kind}權證。"),
             None => format!("{base}。"),
@@ -1212,6 +1217,13 @@ impl Brain {
             return (vec![Section::new("權證").line("還沒有今天的權證資料（每晚的每日更新會產生）。")], vec!["還沒有資料".into()]);
         }
         let e = &d["each"][id];
+        // 沒有算可行機率的（ETF 沒有風險模型）：從全部權證的清單列出，不要說成「沒有符合條件的權證」
+        if e.is_null()
+            && self.wt["by_stock"][id]["model"].as_bool() == Some(false)
+            && let Some(x) = self.listed_warrants(id, side, "這檔沒有風險模型（ETF 沒有），不算可行機率")
+        {
+            return x;
+        }
         let as_of = self.wt["as_of"].as_str().unwrap_or("");
         let (mut secs, mut summary) = (Vec::new(), Vec::new());
         for (s, key, n_key, kind) in [("看空", "puts", "n_puts", "認售"), ("看多", "calls", "n_calls", "認購")] {
@@ -1253,7 +1265,71 @@ impl Brain {
         (secs, summary)
     }
 
-    fn not_covered(&self, id: &str) -> BrainReply {
+    /// 沒有算可行機率的標的（ETF、選股範圍以外的股票）：從全部權證的清單（`warrants_by_stock.json`；2026-12-15 起所有標的都有，
+    /// 使用者要求「重新查詢完整的權証資料」）列出還在交易的檔數，和每一邊成交最多的 5 檔。讀不到清單或這檔沒有權證時是 None。
+    fn listed_warrants(&self, id: &str, side: Option<&str>, why: &str) -> Option<(Vec<Section>, Vec<String>)> {
+        let dir = self.dir.as_ref()?;
+        let v = crate::warrants::warrant_list(&dir.join(WARRANT_LIST_FILE), id).ok()?;
+        // 每列：代號、名稱、認購（1）／認售（0）、履約價、最後交易日、價內外、買價、賣價、成交張數、原因、收盤價（ml/warrants.py 的 LIST_FIELDS）
+        let rows: Vec<&Value> = v["rows"].as_array()?.iter().collect();
+        if rows.is_empty() || v["stock_id"].as_str() != Some(id) {
+            return None;
+        }
+        let as_of = v["as_of"].as_str().unwrap_or("");
+        let (mut secs, mut summary) = (Vec::new(), Vec::new());
+        for (s, call, kind) in [("看空", 0, "認售"), ("看多", 1, "認購")] {
+            if side.is_some_and(|x| x != s) {
+                continue;
+            }
+            let mine: Vec<&Value> = rows.iter().copied().filter(|r| r[2].as_i64() == Some(call)).collect();
+            let waiting = mine.iter().filter(|r| r[9].as_str() == Some("listing")).count();
+            let mut trading: Vec<&Value> = mine.iter().copied().filter(|r| r[9].as_str() != Some("listing")).collect();
+            // 價內外 25% 以內、離到期 40 天以上的先列（符合條件的、只列出的那一組），再照成交張數：成交最多的常是快歸零的 0.01 元權證
+            let rank = |r: &Value| match r[9].as_str() {
+                Some("ok" | "other") => 0,
+                _ => 1,
+            };
+            trading.sort_by(|a, b| {
+                rank(a).cmp(&rank(b)).then(num(&b[8]).unwrap_or(0.0).total_cmp(&num(&a[8]).unwrap_or(0.0))).then(a[0].as_str().cmp(&b[0].as_str()))
+            });
+            if mine.is_empty() {
+                secs.push(Section::new(format!("{kind}權證（{as_of} 的資料）")).line(format!("目前沒有以這檔為標的、還在交易的{kind}權證。")));
+                summary.push(format!("沒有還在交易的{kind}權證"));
+                continue;
+            }
+            let top: Vec<&Value> = trading.into_iter().take(5).collect();
+            let mut sec = Section::new(format!(
+                "{kind}權證：還在交易的 {} 檔裡，成交最多的 {} 檔（價內外 25% 以內、離到期 40 天以上的先列；{as_of} 的資料；{why}）",
+                mine.len(),
+                top.len()
+            ));
+            for r in &top {
+                let about: Vec<String> = [
+                    r[0].as_str().map(|c| format!("代號 {c}")),
+                    num(&r[3]).map(|k| format!("履約價 {}", price(k))),
+                    r[4].as_str().map(|d| format!("到期 {d}")),
+                    num(&r[7]).map(|a| format!("賣價 {a:.2} 元")),
+                    num(&r[10]).map(|c| format!("收盤 {c:.2} 元")),
+                    Some(format!("成交 {} 張", num(&r[8]).map_or("—".into(), |n| format!("{n:.0}")))),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                sec = sec.fact(r[1].as_str().unwrap_or("—"), about.join("、"), "");
+            }
+            if waiting > 0 {
+                sec = sec.line(format!("另外 {waiting} 檔剛發行、資料那天還沒開始交易。"));
+            }
+            secs.push(sec);
+            summary.push(format!("還在交易的{kind}權證 {} 檔", mine.len()));
+        }
+        if let Some(last) = secs.last_mut() {
+            last.lines.push("全部的清單在「權證」分頁的「查權證」：輸入股票代號、名稱或權證代號就查得到。賣價、收盤是資料那天收盤的官方資料。".into());
+        }
+        Some((secs, summary))
+    }
+
+    fn not_covered(&self, id: &str, q: &str) -> BrainReply {
         let mut s = Section::new("");
         let headline = match self.k.stocks.iter().find(|s| s.id == id) {
             Some(info) => {
@@ -1265,7 +1341,19 @@ impl Brain {
             }
             None => format!("找不到代號 {id}。"),
         };
-        let mut r = BrainReply::new("stock", headline).section(s).suggest(&["選股範圍是什麼意思", "大盤現在怎樣"]);
+        let mut r = BrainReply::new("stock", headline.clone()).section(s).suggest(&["選股範圍是什麼意思", "大盤現在怎樣"]);
+        // 問到權證：選股範圍以外的股票也查得到全部的權證（2026-12-15 起），只是沒有算可行機率
+        if asks_warrant(q) {
+            match self.listed_warrants(id, side_of(q), "不在選股範圍，不算可行機率") {
+                Some((secs, summary)) => {
+                    r.headline = format!("{headline} 權證（{}）：{}。", self.wt["as_of"].as_str().unwrap_or(""), summary.join("；"));
+                    for sec in secs {
+                        r = r.section(sec);
+                    }
+                }
+                None => r = r.section(Section::new("權證").line("目前沒有以這檔為標的、還在交易的權證，或今天的權證清單還沒產生。")),
+            }
+        }
         r.ctx.stock = Some(id.to_string());
         r
     }
@@ -1483,19 +1571,66 @@ impl Brain {
             };
             let (stocks_lit, watch_lit) = (lit("stocks"), lit("watch"));
             let (color, than) = if s == "看多" { ("紅色系燈號", "高") } else { ("綠色系燈號", "低") };
+            // 參考（2026-12-15，使用者問「為什麼没有對應的認售權証?請修正」）：這一邊的色系一檔都沒有時，權證步驟另外列灰燈的股票裡
+            // 往這個方向的機會最高的 10 檔和它們的權證（directional.reference；不是名單、不做紙上交易，和頁面相同）
+            let refs: Vec<&Value> = if all.is_empty() { d["reference"][s].as_array().map(|a| a.iter().collect()).unwrap_or_default() } else { Vec::new() };
+            let more = if refs.is_empty() {
+                String::new()
+            } else {
+                format!("下面另外列灰燈的股票裡，一個月後{word}的機會最高的 {} 檔和它們的{}權證，只供參考。", refs.len(), kind(s))
+            };
             if all.is_empty() && rule && stocks_lit.is_empty() {
                 sec = sec.line(if watch_lit.is_empty() {
-                    format!("今天沒有：沒有一檔股票是{color}（一個月後上漲的機會都沒有比平常{than}）。")
-                } else {
+                    format!("今天沒有：沒有一檔股票是{color}（一個月後上漲的機會都沒有比平常{than}）。{more}")
+                } else if refs.is_empty() {
                     format!(
                         "今天沒有：個股沒有一檔是{color}（一個月後上漲的機會都沒有比平常{than}）；{color}只有自選清單的 {}（跟著大盤燈號），沒有符合條件的{}權證。",
                         watch_lit.join("、"),
                         kind(s)
                     )
+                } else {
+                    format!(
+                        "今天沒有：個股沒有一檔是{color}（一個月後上漲的機會都沒有比平常{than}）；{color}只有自選清單的 {}（跟著大盤燈號），ETF 不放進名單。{more}",
+                        watch_lit.join("、")
+                    )
                 });
             } else if all.is_empty() {
-                sec = sec.line(format!("今天沒有：{trend}股票都沒有符合條件的{}權證。", kind(s)));
-            } else {
+                sec = sec.line(format!("今天沒有：{trend}股票都沒有符合條件的{}權證。{more}", kind(s)));
+            }
+            if !refs.is_empty() {
+                let mut ch = Vec::new();
+                for c in refs.iter().take(limit) {
+                    let id = c["stock_id"].as_str().unwrap_or("");
+                    let leg = &c["leg"];
+                    let p = num(&c["chance"]);
+                    ch.extend(p);
+                    sec = sec.fact(
+                        format!("參考 {id} {}", c["stock_name"].as_str().unwrap_or("")),
+                        format!(
+                            "一個月後{word}的機會 {}；燈號 {}；{}權證 {}（代號 {}、履約價 {}、到期 {}、賣價 {} 元），可行機率 {}",
+                            p.map_or("—".into(), pct),
+                            self.entry(id).map_or_else(|| "—".to_string(), light_of),
+                            kind(s),
+                            leg["name"].as_str().unwrap_or("—"),
+                            leg["code"].as_str().unwrap_or("—"),
+                            num(&leg["strike"]).map_or("—".into(), price),
+                            leg["last_day"].as_str().unwrap_or("—"),
+                            num(&leg["ask"]).map_or("—".into(), |a| format!("{a:.2}")),
+                            num(&c["feasibility"]).map_or("—".into(), pct)
+                        ),
+                        REFERENCE,
+                    );
+                }
+                if let (Some(lo), Some(hi)) = (ch.iter().copied().reduce(f64::min), ch.iter().copied().reduce(f64::max)) {
+                    let range = if pct(lo) == pct(hi) { pct(lo) } else { format!("{}–{}", pct(lo), pct(hi)) };
+                    let usual = num(&d["base"]).map_or(String::new(), |b| format!("，平常約 {}", pct(if s == "看多" { b } else { 1.0 - b })));
+                    sec = sec.line(format!(
+                        "參考的這幾檔是灰燈：一個月後{word}的機會 {range}{usual}，和平常差不多，沒有驗證過的優勢，所以不放進名單、也不做紙上交易。每檔列{}權證裡可行機率最高的一檔；可行機率只看權證本身貴不貴，不押方向。",
+                        kind(s)
+                    ));
+                }
+            }
+            if !all.is_empty() {
                 if rows.len() > limit {
                     sec = sec.line(format!("只列前 {limit} 檔；共 {} 檔。", rows.len()));
                 }
@@ -2668,6 +2803,18 @@ fn asks_warrant(q: &str) -> bool {
     has_any(q, WARRANT_WORDS) || contains_word(q, "PUT") || contains_word(q, "CALL")
 }
 
+/// 去掉股票名稱以後只剩問權證的字（「權證」「認購權證」「的認售權證有哪些」）：短的股票名稱這時也當成股票
+fn only_warrant_words(rest: &str) -> bool {
+    if !asks_warrant(rest) {
+        return false;
+    }
+    let mut s = rest.to_string();
+    for w in ["權證", "認購", "認售", "買權", "賣權", "PUT", "CALL", "有哪些", "有什麼", "全部", "列出", "查詢", "查"] {
+        s = s.replace(w, "");
+    }
+    s.is_empty()
+}
+
 /// 問題裡當條件的部分（燈號、權證、天數）：(種類, 問題裡的寫法)；回答沒用上的要說，並記下來
 fn conditions(q: &str) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
@@ -3649,6 +3796,22 @@ mod tests {
     }
 
     #[test]
+    fn empty_short_side_lists_gray_reference_puts() {
+        let mut b = brain();
+        b.wt["directional"]["top"] = json!([]);
+        b.wt["directional"]["base"] = json!(0.54);
+        b.wt["directional"]["reference"] = json!({"看空": [
+            {"stock_id": "2317", "stock_name": "鴻海", "side": "看空", "chance": 0.485, "feasibility": 0.04,
+             "leg": {"code": "04864T", "name": "鴻海台新64售06", "strike": 200.0, "last_day": "2027-04-20", "ask": 2.84}}]});
+        let r = b.ask("不看好的認售權證", &BrainCtx::default());
+        let lines: Vec<&String> = r.sections.iter().flat_map(|s| &s.lines).collect();
+        assert!(lines.iter().any(|l| l.contains("下面另外列灰燈的股票裡，一個月後比現在低的機會最高的 1 檔和它們的認售權證，只供參考。")), "{lines:?}");
+        let f = r.sections.iter().flat_map(|s| &s.facts).find(|f| f.label == "參考 2317 鴻海").expect("參考的那一檔");
+        assert!(f.value.starts_with("一個月後比現在低的機會 49%") && f.value.contains("認售權證 鴻海台新64售06（代號 04864T、履約價 200、到期 2027-04-20、賣價 2.84 元），可行機率 4%"), "{}", f.value);
+        assert!(lines.iter().any(|l| l.starts_with("參考的這幾檔是灰燈：一個月後比現在低的機會 49%，平常約 46%，和平常差不多")), "{lines:?}");
+    }
+
+    #[test]
     fn routes_other_questions() {
         assert_eq!(ask("").kind, "help");
         assert_eq!(ask("你會回答什麼").kind, "help");
@@ -3727,6 +3890,42 @@ mod tests {
         assert!(ask("權證組合是什麼").headline.starts_with("權證組合：同一檔股票的認購和認售一起買"));
         assert_eq!((top_n("前十大"), top_n("TOP 3"), top_n("前 5 名")), (Some(10), Some(3), Some(5)));
         assert_eq!((top_n("目前一週內"), top_n("前一天"), top_n("STOP 5")), (None, None, None));
+    }
+
+    #[test]
+    fn warrants_of_stocks_outside_the_universe_come_from_the_full_list() {
+        let dir = std::env::temp_dir().join(format!("fincial_brain_wlist_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(WARRANT_LIST_FILE),
+            r#"{"as_of": "2026-12-14", "names": {"2002": "中鋼"}, "stocks": {"2002": [
+                ["070101", "中鋼凱基63購01", 1, 30.0, "2027-03-10", -0.05, 0.5, 0.51, 12, "other", 0.5],
+                ["070102", "中鋼元大64購02", 1, 28.0, "2027-04-10", 0.02, 0.8, 0.82, 40, "other", 0.81],
+                ["070103", "中鋼中信6C購01", 1, 32.0, "2027-12-10", null, null, null, null, "listing", null],
+                ["070104", "中鋼凱基63購09", 1, 60.0, "2027-03-10", -0.5, 0.01, 0.01, 900, "money", 0.01]]}}"#,
+        )
+        .unwrap();
+        let mut b = brain();
+        b.dir = Some(dir.clone());
+        let r = b.ask("中鋼的認購權證", &BrainCtx::default());
+        assert!(r.headline.contains("不在系統每天看的選股範圍") && r.headline.contains("還在交易的認購權證 4 檔"), "{}", r.headline);
+        let sec = r.sections.iter().find(|s| s.title.starts_with("認購權證：還在交易的 4 檔裡，成交最多的 3 檔（價內外 25% 以內")).expect("認購的段落");
+        // 價內外 25% 以內、離到期 40 天以上的先列，再照成交：成交 900 張的價外 50% 排最後；還沒開始交易的不列，另外說
+        let order: Vec<&str> = sec.facts.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(order, ["中鋼元大64購02", "中鋼凱基63購01", "中鋼凱基63購09"]);
+        assert!(sec.facts[0].value.starts_with("代號 070102、履約價 28.00、到期 2027-04-10、賣價 0.82 元、收盤 0.81 元、成交 40 張"), "{}", sec.facts[0].value);
+        assert!(sec.lines.iter().any(|l| l == "另外 1 檔剛發行、資料那天還沒開始交易。"));
+        assert!(sec.lines.iter().any(|l| l.contains("「查權證」")));
+        // 沒問權證時照舊只說不在選股範圍
+        assert_eq!(b.ask("中鋼", &BrainCtx::default()).sections.len(), 1);
+        // 用代號問也一樣
+        assert!(b.ask("2002 認購權證", &BrainCtx::default()).headline.contains("還在交易的認購權證 4 檔"));
+        // 兩個字的名稱後面接的不是權證的字：照舊不當成股票
+        assert!(!only_warrant_words("名單") && !only_warrant_words("") && only_warrant_words("認售權證有哪些"));
+        // 清單裡沒有的股票：說沒有
+        let r = b.ask("大同的權證", &BrainCtx::default());
+        assert!(r.sections.iter().flat_map(|s| &s.lines).any(|l| l.starts_with("目前沒有以這檔為標的、還在交易的權證")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

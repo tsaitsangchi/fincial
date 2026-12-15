@@ -301,11 +301,19 @@ def warrant_direction(st: dict, w: dict) -> dict:
         for c in dd.get("top") or []:  # 名單上寫的機會就是個股燈號的機會
             if c["side"] == side and c["stock_id"] in ups and abs(c.get("chance", -1) - chance(c["stock_id"], up)) > SAME:
                 bad.append(f"{c['stock_id']} {c.get('stock_name', '')}：權證寫 {pc(c.get('chance'))}、個股燈號換算 {pc(chance(c['stock_id'], up))}")
+        # 參考（2026-12-15 起）：這一邊的名單是空的才列，灰燈的股票照同樣的排法（不限色系）前 10 檔
+        ref = [c["stock_id"] for c in (dd.get("reference") or {}).get(side) or []]
+        gray = [sid for sid, e in each.items() if e.get(key) and sid in ups and side_of.get(sid) == 0]
+        want_ref = sorted(gray, key=lambda sid: (-round(chance(sid, up), 4), -chance(sid, up, 1), sid))[:10] if not want else []
+        if ref != want_ref:
+            bad.append(f"{side}的參考（灰燈）：權證寫 {'、'.join(ref) or '沒有'}；應該是 {'、'.join(want_ref) or '沒有'}")
     if bad:
         return result(name, BAD, "方向型權證的股票或機會和照方向機率、燈號重排的不同。", bad)
     n = len(dd.get("top") or [])
+    nref = sum(len(v or []) for v in (dd.get("reference") or {}).values())
+    more = f"一邊是空的，另外列的灰燈參考 {nref} 檔也照同樣的排法重排過，相同。" if nref else ""
     return result(name, OK, f"方向型權證 {n} 檔和照一個月的方向機率、燈號重排的完全相同（沒有符合條件權證的股票跳過，"
-                            "權證貴不貴不影響；操作建議的做多、做空直接用這份名單）。")
+                            f"權證貴不貴不影響；操作建議的做多、做空直接用這份名單）。{more}")
 
 
 def warrant_coverage(st: dict, w: dict) -> dict:

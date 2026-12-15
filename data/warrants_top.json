@@ -11612,6 +11612,400 @@
     "n_puts": 3
    }
   },
+  "reference": {
+   "看空": [
+    {
+     "expiry": {
+      "days": 79,
+      "h": 90,
+      "blocks": 35,
+      "vol": 0.49734463441399046,
+      "feasibility": 0.68,
+      "mean": 0.03873775136643852,
+      "median": -0.042257826931383136,
+      "p_win": 0.4861160278104247
+     },
+     "stock_id": "2317",
+     "stock_name": "鴻海",
+     "side": "看空",
+     "chance": 0.48459169734435414,
+     "chance_raw": 0.5900000000000001,
+     "chance_base": 0.4608347627215552,
+     "spot": 209.0,
+     "pred_vol": 0.40730784031978323,
+     "feasibility": 0.042,
+     "mean": -0.023037405252039646,
+     "p_win": 0.4384377232674446,
+     "candidates": 3,
+     "leg": {
+      "code": "04864T",
+      "name": "鴻海台新64售06",
+      "type": "認售",
+      "strike": 235.0,
+      "ratio": 0.07,
+      "last_day": "2027-04-09",
+      "bid": 2.79,
+      "ask": 2.84,
+      "iv_ask": 0.5323040786376169,
+      "moneyness": 0.12440191387559807,
+      "volume": 54.0,
+      "bid_size": 25.0,
+      "ask_size": 10.0
+     }
+    },
+    {
+     "expiry": {
+      "days": 276,
+      "h": 250,
+      "blocks": 11,
+      "vol": 0.7075747687776508,
+      "feasibility": 0.141,
+      "mean": -0.08767964071836104,
+      "median": -0.14858684020630564,
+      "p_win": 0.4541998992868862
+     },
+     "stock_id": "3231",
+     "stock_name": "緯創",
+     "side": "看空",
+     "chance": 0.48459169734435414,
+     "chance_raw": 0.575,
+     "chance_base": 0.4608347627215552,
+     "spot": 146.5,
+     "pred_vol": 0.4593325511898454,
+     "feasibility": 0.0,
+     "mean": -0.04150091930403341,
+     "p_win": 0.3466455377957915,
+     "candidates": 5,
+     "leg": {
+      "code": "05068T",
+      "name": "緯創群益71售01",
+      "type": "認售",
+      "strike": 150.0,
+      "ratio": 0.02,
+      "last_day": "2028-01-19",
+      "bid": 0.96,
+      "ask": 0.99,
+      "iv_ask": 0.8222267882273575,
+      "moneyness": 0.023890784982935065,
+      "volume": 59.0,
+      "bid_size": 150.0,
+      "ask_size": 100.0
+     }
+    },
+    {
+     "expiry": {
+      "days": 69,
+      "h": 60,
+      "blocks": 47,
+      "vol": 0.4748618712358525,
+      "feasibility": 0.0,
+      "mean": -0.7104066341018271,
+      "median": -1.0,
+      "p_win": 0.10091029881548073
+     },
+     "stock_id": "2603",
+     "stock_name": "長榮",
+     "side": "看空",
+     "chance": 0.48459169734435414,
+     "chance_raw": 0.55,
+     "chance_base": 0.4608347627215552,
+     "spot": 251.5,
+     "pred_vol": 0.4083997686715124,
+     "feasibility": 0.0,
+     "mean": -0.13627112594952528,
+     "p_win": 0.2945783217077655,
+     "candidates": 1,
+     "leg": {
+      "code": "04321T",
+      "name": "長榮國票63售02",
+      "type": "認售",
+      "strike": 200.0,
+      "ratio": 0.04,
+      "last_day": "2027-03-25",
+      "bid": 0.51,
+      "ask": 0.52,
+      "iv_ask": 0.7024326530854141,
+      "moneyness": -0.20477137176938365,
+      "volume": 40.0,
+      "bid_size": 25.0,
+      "ask_size": 10.0
+     }
+    },
+    {
+     "expiry": {
+      "days": 88,
+      "h": 90,
+      "blocks": 34,
+      "vol": 0.7832284030176074,
+      "feasibility": 0.0,
+      "mean": -0.2888495031046193,
+      "median": -0.27753856328118665,
+      "p_win": 0.4101218535977942
+     },
+     "stock_id": "3006",
+     "stock_name": "晶豪科",
+     "side": "看空",
+     "chance": 0.48459169734435414,
+     "chance_raw": 0.5449999999999999,
+     "chance_base": 0.4608347627215552,
+     "spot": 169.5,
+     "pred_vol": 0.7043767576089135,
+     "feasibility": 0.001,
+     "mean": -0.047443041471228055,
+     "p_win": 0.43555284056200366,
+     "candidates": 4,
+     "leg": {
+      "code": "05027T",
+      "name": "晶豪科凱基64售06",
+      "type": "認售",
+      "strike": 180.0,
+      "ratio": 0.06,
+      "last_day": "2027-04-22",
+      "bid": 2.88,
+      "ask": 2.89,
+      "iv_ask": 1.0675169731523255,
+      "moneyness": 0.06194690265486735,
+      "volume": 130.0,
+      "bid_size": 100.0,
+      "ask_size": 10.0
+     }
+    },
+    {
+     "expiry": {
+      "days": 103,
+      "h": 90,
+      "blocks": 35,
+      "vol": 0.44313564366856245,
+      "feasibility": 0.0,
+      "mean": -0.3541493277860689,
+      "median": -0.4611621285172066,
+      "p_win": 0.2925486569665795
+     },
+     "stock_id": "2357",
+     "stock_name": "華碩",
+     "side": "看空",
+     "chance": 0.48459169734435414,
+     "chance_raw": 0.54,
+     "chance_base": 0.4608347627215552,
+     "spot": 742.0,
+     "pred_vol": 0.361388835653552,
+     "feasibility": 0.0,
+     "mean": -0.0506109272155828,
+     "p_win": 0.3678614867281963,
+     "candidates": 2,
+     "leg": {
+      "code": "05335T",
+      "name": "華碩國票65售02",
+      "type": "認售",
+      "strike": 800.0,
+      "ratio": 0.015,
+      "last_day": "2027-05-13",
+      "bid": 2.58,
+      "ask": 2.61,
+      "iv_ask": 0.752274005642972,
+      "moneyness": 0.07816711590296488,
+      "volume": 10.0,
+      "bid_size": 25.0,
+      "ask_size": 10.0
+     }
+    },
+    {
+     "expiry": {
+      "days": 102,
+      "h": 90,
+      "blocks": 28,
+      "vol": 0.792690385589233,
+      "feasibility": 0.001,
+      "mean": -0.4549474036331014,
+      "median": -0.9240190822395644,
+      "p_win": 0.30132095680114246
+     },
+     "stock_id": "6278",
+     "stock_name": "台表科",
+     "side": "看空",
+     "chance": 0.48459169734435414,
+     "chance_raw": 0.54,
+     "chance_base": 0.4608347627215552,
+     "spot": 163.0,
+     "pred_vol": 0.7819632767314231,
+     "feasibility": 0.0,
+     "mean": -0.07792694874208436,
+     "p_win": 0.39809580481999407,
+     "candidates": 1,
+     "leg": {
+      "code": "04506T",
+      "name": "台表科國票65售02",
+      "type": "認售",
+      "strike": 140.0,
+      "ratio": 0.03,
+      "last_day": "2027-05-12",
+      "bid": 0.83,
+      "ask": 0.85,
+      "iv_ask": 1.0397596068650232,
+      "moneyness": -0.14110429447852757,
+      "volume": 14.0,
+      "bid_size": 25.0,
+      "ask_size": 10.0
+     }
+    },
+    {
+     "expiry": {
+      "days": 65,
+      "h": 60,
+      "blocks": 34,
+      "vol": 0.7200144580589973,
+      "feasibility": 0.0,
+      "mean": -0.30501819656360185,
+      "median": -0.4220795148807879,
+      "p_win": 0.3727238944630249
+     },
+     "stock_id": "3443",
+     "stock_name": "創意",
+     "side": "看空",
+     "chance": 0.48459169734435414,
+     "chance_raw": 0.5349999999999999,
+     "chance_base": 0.4608347627215552,
+     "spot": 5985.0,
+     "pred_vol": 0.8509145977533019,
+     "feasibility": 0.159,
+     "mean": -0.03345208940268436,
+     "p_win": 0.4356573014221297,
+     "candidates": 5,
+     "leg": {
+      "code": "04679T",
+      "name": "創意國票63售01",
+      "type": "認售",
+      "strike": 6400.0,
+      "ratio": 0.001,
+      "last_day": "2027-03-19",
+      "bid": 1.51,
+      "ask": 1.52,
+      "iv_ask": 1.0646536701697207,
+      "moneyness": 0.0693400167084377,
+      "volume": 1928.0,
+      "bid_size": 25.0,
+      "ask_size": 10.0
+     }
+    },
+    {
+     "expiry": {
+      "days": 58,
+      "h": 60,
+      "blocks": 29,
+      "vol": 0.6576996549368618,
+      "feasibility": 0.012,
+      "mean": -0.46238649651350466,
+      "median": -1.0,
+      "p_win": 0.1682964487905301
+     },
+     "stock_id": "1815",
+     "stock_name": "富喬",
+     "side": "看空",
+     "chance": 0.48459169734435414,
+     "chance_raw": 0.525,
+     "chance_base": 0.4608347627215552,
+     "spot": 99.1,
+     "pred_vol": 0.8747049507849234,
+     "feasibility": 0.14,
+     "mean": -0.07043102570807949,
+     "p_win": 0.37964302942595274,
+     "candidates": 5,
+     "leg": {
+      "code": "73036U",
+      "name": "富喬國票63售02",
+      "type": "認售",
+      "strike": 75.91,
+      "ratio": 0.105,
+      "last_day": "2027-03-09",
+      "bid": 0.7,
+      "ask": 0.71,
+      "iv_ask": 0.958684632263043,
+      "moneyness": -0.23400605449041367,
+      "volume": 603.0,
+      "bid_size": 25.0,
+      "ask_size": 10.0
+     }
+    },
+    {
+     "expiry": {
+      "days": 169,
+      "h": 180,
+      "blocks": 15,
+      "vol": 0.45545453337553005,
+      "feasibility": 0.529,
+      "mean": 0.02059536441112743,
+      "median": -0.14635581698896416,
+      "p_win": 0.45842842676420353
+     },
+     "stock_id": "2330",
+     "stock_name": "台積電",
+     "side": "看空",
+     "chance": 0.48459169734435414,
+     "chance_raw": 0.52,
+     "chance_base": 0.4608347627215552,
+     "spot": 2050.0,
+     "pred_vol": 0.34210944365678086,
+     "feasibility": 0.003,
+     "mean": -0.0224205693675776,
+     "p_win": 0.4299235961723908,
+     "candidates": 16,
+     "leg": {
+      "code": "04215T",
+      "name": "台積電富邦68售01",
+      "type": "認售",
+      "strike": 2187.17,
+      "ratio": 0.002,
+      "last_day": "2027-08-17",
+      "bid": 0.79,
+      "ask": 0.8,
+      "iv_ask": 0.4959967425028083,
+      "moneyness": 0.06691219512195135,
+      "volume": 50.0,
+      "bid_size": 30.0,
+      "ask_size": 28.0
+     }
+    },
+    {
+     "expiry": {
+      "days": 69,
+      "h": 60,
+      "blocks": 46,
+      "vol": 0.7477431711155121,
+      "feasibility": 0.046,
+      "mean": -0.11551988783474776,
+      "median": -0.11208501367366885,
+      "p_win": 0.46694565744784083
+     },
+     "stock_id": "2409",
+     "stock_name": "友達",
+     "side": "看空",
+     "chance": 0.48459169734435414,
+     "chance_raw": 0.52,
+     "chance_base": 0.4608347627215552,
+     "spot": 21.7,
+     "pred_vol": 0.6680072902402312,
+     "feasibility": 0.013,
+     "mean": -0.039958210736219926,
+     "p_win": 0.45964125560538116,
+     "candidates": 6,
+     "leg": {
+      "code": "04717T",
+      "name": "友達凱基63售13",
+      "type": "認售",
+      "strike": 24.0,
+      "ratio": 0.6,
+      "last_day": "2027-03-25",
+      "bid": 3.07,
+      "ask": 3.09,
+      "iv_ask": 0.8373514820376724,
+      "moneyness": 0.10599078341013835,
+      "volume": 225.0,
+      "bid_size": 10.0,
+      "ask_size": 10.0
+     }
+    }
+   ]
+  },
   "ties": {
    "看多": 5
   },
@@ -11624,6 +12018,7 @@
  },
  "reasons": {
   "ok": "符合條件",
+  "listing": "還沒開始交易（剛發行：資料日期那天的官方收盤資料還沒有它）",
   "kind": "牛熊證等其他類型（有上下限價格，算法不同，不評估）",
   "days": "快到期（離最後交易日不到 40 天）",
   "data": "資料不完整（沒有股價或履約價）",
@@ -11632,36 +12027,137 @@
   "spread": "買賣價差超過 5%",
   "volume": "當天成交不到 10 張",
   "depth": "買價或賣價掛單不到 10 張",
-  "iv": "算不出價格裡的漲跌幅度"
+  "iv": "算不出價格裡的漲跌幅度",
+  "other": "標的不在選股範圍（只列出收盤資料，不算可行機率）",
+  "late": "重新查詢時才查到的新權證（還沒評估，下一次每日更新才評估）"
  },
  "by_stock": {
+  "00400A": {
+   "name": "主動國泰動能高息",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 2,
+    "money": 1
+   }
+  },
+  "00403A": {
+   "name": "主動統一升級50",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "other": 1
+   }
+  },
+  "00405A": {
+   "name": "主動富邦台灣龍耀",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "other": 1
+   }
+  },
+  "00406A": {
+   "name": "主動中信台灣收益",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "other": 1
+   }
+  },
   "0050": {
    "name": "元大台灣50",
-   "total": 606,
-   "calls": 447,
+   "total": 607,
+   "calls": 448,
    "puts": 159,
    "model": false,
    "counts": {
-    "money": 246,
+    "money": 243,
     "volume": 94,
     "days": 91,
-    "quote": 69,
+    "quote": 68,
     "ok": 57,
-    "spread": 49
+    "spread": 49,
+    "listing": 5
+   }
+  },
+  "0052": {
+   "name": "富邦科技",
+   "total": 32,
+   "calls": 32,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "other": 8,
+    "days": 7
+   }
+  },
+  "0056": {
+   "name": "元大高股息",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 3,
+    "days": 1
+   }
+  },
+  "0061": {
+   "name": "元大寶滬深",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "listing": 1
+   }
+  },
+  "006204": {
+   "name": "永豐臺灣加權",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "006208": {
+   "name": "富邦台50",
+   "total": 2,
+   "calls": 1,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "other": 2
    }
   },
   "00631L": {
    "name": "元大台灣50正2",
-   "total": 543,
-   "calls": 419,
+   "total": 546,
+   "calls": 422,
    "puts": 124,
    "model": false,
    "counts": {
-    "money": 364,
+    "money": 359,
     "days": 79,
     "ok": 45,
     "volume": 31,
-    "quote": 15,
+    "quote": 12,
+    "listing": 11,
     "spread": 9
    }
   },
@@ -11679,6 +12175,684 @@
     "quote": 32,
     "spread": 28,
     "depth": 2
+   }
+  },
+  "00633L": {
+   "name": "富邦上証正2",
+   "total": 44,
+   "calls": 40,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "money": 19,
+    "other": 13,
+    "days": 12
+   }
+  },
+  "00635U": {
+   "name": "期元大S&P黃金",
+   "total": 94,
+   "calls": 88,
+   "puts": 6,
+   "model": false,
+   "counts": {
+    "money": 43,
+    "other": 26,
+    "days": 25
+   }
+  },
+  "00637L": {
+   "name": "元大滬深300正2",
+   "total": 95,
+   "calls": 90,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 36,
+    "other": 34,
+    "days": 24,
+    "listing": 1
+   }
+  },
+  "00640L": {
+   "name": "富邦日本正2",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4
+   }
+  },
+  "00641R": {
+   "name": "富邦日本反1",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "other": 1
+   }
+  },
+  "00642U": {
+   "name": "期元大S&P石油",
+   "total": 47,
+   "calls": 39,
+   "puts": 8,
+   "model": false,
+   "counts": {
+    "other": 21,
+    "money": 16,
+    "days": 9,
+    "listing": 1
+   }
+  },
+  "00647L": {
+   "name": "元大S&P500正2",
+   "total": 2,
+   "calls": 1,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 1,
+    "other": 1
+   }
+  },
+  "00648R": {
+   "name": "元大S&P500反1",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 5
+   }
+  },
+  "00650L": {
+   "name": "復華香港正2",
+   "total": 22,
+   "calls": 21,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "days": 9,
+    "money": 9,
+    "other": 4
+   }
+  },
+  "00651R": {
+   "name": "復華香港反1",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "other": 1
+   }
+  },
+  "00655L": {
+   "name": "國泰中國A50正2",
+   "total": 16,
+   "calls": 14,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "other": 6,
+    "days": 5,
+    "money": 4,
+    "listing": 1
+   }
+  },
+  "00662": {
+   "name": "富邦NASDAQ",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "money": 1,
+    "other": 1
+   }
+  },
+  "00663L": {
+   "name": "國泰臺灣加權正2",
+   "total": 64,
+   "calls": 53,
+   "puts": 11,
+   "model": false,
+   "counts": {
+    "money": 48,
+    "other": 10,
+    "listing": 3,
+    "days": 3
+   }
+  },
+  "00664R": {
+   "name": "國泰臺灣加權反1",
+   "total": 32,
+   "calls": 32,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 17,
+    "money": 9,
+    "days": 6
+   }
+  },
+  "00665L": {
+   "name": "富邦恒生國企正2",
+   "total": 15,
+   "calls": 15,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 6,
+    "other": 5,
+    "money": 4
+   }
+  },
+  "00669R": {
+   "name": "國泰美國道瓊反1",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 4,
+    "days": 1
+   }
+  },
+  "00670L": {
+   "name": "富邦NASDAQ正2",
+   "total": 17,
+   "calls": 16,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 7,
+    "other": 6,
+    "days": 4
+   }
+  },
+  "00673R": {
+   "name": "期元大S&P原油反1",
+   "total": 37,
+   "calls": 34,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "other": 26,
+    "money": 9,
+    "days": 2
+   }
+  },
+  "00674R": {
+   "name": "期元大S&P黃金反1",
+   "total": 11,
+   "calls": 10,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "days": 7,
+    "money": 2,
+    "other": 2
+   }
+  },
+  "00675L": {
+   "name": "富邦臺灣加權正2",
+   "total": 7,
+   "calls": 6,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 7
+   }
+  },
+  "00676R": {
+   "name": "富邦臺灣加權反1",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 2
+   }
+  },
+  "00679B": {
+   "name": "元大美債20年",
+   "total": 15,
+   "calls": 14,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "other": 11,
+    "days": 4
+   }
+  },
+  "00680L": {
+   "name": "元大美債20正2",
+   "total": 45,
+   "calls": 43,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "other": 29,
+    "days": 11,
+    "money": 3,
+    "listing": 2
+   }
+  },
+  "00681R": {
+   "name": "元大美債20反1",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "00683L": {
+   "name": "期元大美元指正2",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "other": 1
+   }
+  },
+  "00684R": {
+   "name": "期元大美元指反1",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "data": 2
+   }
+  },
+  "00685L": {
+   "name": "群益臺灣加權正2",
+   "total": 125,
+   "calls": 113,
+   "puts": 12,
+   "model": false,
+   "counts": {
+    "money": 89,
+    "other": 18,
+    "days": 17,
+    "listing": 1
+   }
+  },
+  "00688L": {
+   "name": "國泰20年美債正2",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 8,
+    "days": 2
+   }
+  },
+  "00693U": {
+   "name": "期街口S&P黃豆",
+   "total": 22,
+   "calls": 21,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "other": 9,
+    "days": 8,
+    "money": 5
+   }
+  },
+  "00706L": {
+   "name": "期元大S&P日圓正2",
+   "total": 15,
+   "calls": 15,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 8,
+    "other": 6,
+    "money": 1
+   }
+  },
+  "00708L": {
+   "name": "期元大S&P黃金正2",
+   "total": 131,
+   "calls": 123,
+   "puts": 8,
+   "model": false,
+   "counts": {
+    "money": 75,
+    "days": 37,
+    "other": 19
+   }
+  },
+  "00712": {
+   "name": "復華富時不動產",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2
+   }
+  },
+  "00715L": {
+   "name": "期街口布蘭特正2",
+   "total": 74,
+   "calls": 57,
+   "puts": 17,
+   "model": false,
+   "counts": {
+    "money": 39,
+    "other": 24,
+    "days": 11
+   }
+  },
+  "00738U": {
+   "name": "期元大道瓊白銀",
+   "total": 155,
+   "calls": 140,
+   "puts": 15,
+   "model": false,
+   "counts": {
+    "money": 89,
+    "days": 50,
+    "other": 16
+   }
+  },
+  "00753L": {
+   "name": "中信中國50正2",
+   "total": 22,
+   "calls": 22,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 8,
+    "other": 4,
+    "listing": 1
+   }
+  },
+  "00757": {
+   "name": "統一FANG+",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 2
+   }
+  },
+  "00763U": {
+   "name": "期街口道瓊銅",
+   "total": 23,
+   "calls": 21,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 11,
+    "days": 6,
+    "other": 5,
+    "listing": 1
+   }
+  },
+  "00830": {
+   "name": "國泰費城半導體",
+   "total": 63,
+   "calls": 56,
+   "puts": 7,
+   "model": false,
+   "counts": {
+    "money": 26,
+    "other": 24,
+    "days": 12,
+    "listing": 1
+   }
+  },
+  "00852L": {
+   "name": "國泰美國道瓊正2",
+   "total": 5,
+   "calls": 4,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "other": 2,
+    "days": 1
+   }
+  },
+  "00877": {
+   "name": "復華中國5G",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 1
+   }
+  },
+  "00878": {
+   "name": "國泰永續高股息",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "other": 1
+   }
+  },
+  "00881": {
+   "name": "國泰台灣科技龍頭",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4
+   }
+  },
+  "00882": {
+   "name": "中信中國高股息",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "00885": {
+   "name": "富邦越南",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 6,
+    "days": 3,
+    "money": 1
+   }
+  },
+  "00891": {
+   "name": "中信關鍵半導體",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 1,
+    "other": 1
+   }
+  },
+  "00919": {
+   "name": "群益台灣精選高息",
+   "total": 5,
+   "calls": 3,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "days": 3,
+    "money": 1,
+    "other": 1
+   }
+  },
+  "00929": {
+   "name": "復華台灣科技優息",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "other": 2
+   }
+  },
+  "00937B": {
+   "name": "群益ESG投等債20+",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "009816": {
+   "name": "凱基台灣TOP50",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "other": 2
+   }
+  },
+  "00981A": {
+   "name": "主動統一台股增長",
+   "total": 220,
+   "calls": 203,
+   "puts": 17,
+   "model": false,
+   "counts": {
+    "money": 137,
+    "other": 58,
+    "days": 23,
+    "listing": 2
+   }
+  },
+  "00982A": {
+   "name": "主動群益台灣強棒",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 3
+   }
+  },
+  "00991A": {
+   "name": "主動復華未來50",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "other": 2,
+    "days": 1
+   }
+  },
+  "00992A": {
+   "name": "主動群益科技創新",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5
+   }
+  },
+  "1101": {
+   "name": "台泥",
+   "total": 78,
+   "calls": 76,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 42,
+    "other": 30,
+    "days": 5,
+    "listing": 1
+   }
+  },
+  "1102": {
+   "name": "亞泥",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 1
+   }
+  },
+  "1210": {
+   "name": "大成",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "other": 1
+   }
+  },
+  "1215": {
+   "name": "卜蜂",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "1216": {
+   "name": "統一",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 3,
+    "other": 1
+   }
+  },
+  "1295": {
+   "name": "生合",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1
    }
   },
   "1301": {
@@ -11699,23 +12873,114 @@
   },
   "1303": {
    "name": "南亞",
-   "total": 556,
-   "calls": 526,
+   "total": 559,
+   "calls": 529,
    "puts": 30,
    "model": true,
    "counts": {
-    "money": 413,
+    "money": 411,
     "days": 42,
     "ok": 37,
-    "quote": 25,
+    "quote": 24,
     "volume": 20,
-    "spread": 19
+    "spread": 19,
+    "listing": 6
+   }
+  },
+  "1304": {
+   "name": "台聚",
+   "total": 14,
+   "calls": 13,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 4,
+    "other": 1
+   }
+  },
+  "1305": {
+   "name": "華夏",
+   "total": 8,
+   "calls": 8,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "days": 2
+   }
+  },
+  "1307": {
+   "name": "三芳",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 4,
+    "money": 1
+   }
+  },
+  "1308": {
+   "name": "亞聚",
+   "total": 5,
+   "calls": 4,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 1,
+    "other": 1
+   }
+  },
+  "1309": {
+   "name": "台達化",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "1312": {
+   "name": "國喬",
+   "total": 57,
+   "calls": 57,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 50,
+    "days": 7
+   }
+  },
+  "1313": {
+   "name": "聯成",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 1
+   }
+  },
+  "1319": {
+   "name": "東陽",
+   "total": 22,
+   "calls": 22,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 10,
+    "days": 8,
+    "other": 4
    }
   },
   "1326": {
    "name": "台化",
-   "total": 173,
-   "calls": 168,
+   "total": 174,
+   "calls": 169,
    "puts": 5,
    "model": true,
    "counts": {
@@ -11724,23 +12989,561 @@
     "volume": 26,
     "spread": 8,
     "ok": 7,
-    "quote": 2
+    "listing": 2,
+    "quote": 1
+   }
+  },
+  "1342": {
+   "name": "八貫",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "1402": {
+   "name": "遠東新",
+   "total": 16,
+   "calls": 16,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 5,
+    "money": 5,
+    "other": 5,
+    "listing": 1
+   }
+  },
+  "1409": {
+   "name": "新纖",
+   "total": 48,
+   "calls": 46,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 27,
+    "days": 12,
+    "other": 9
+   }
+  },
+  "1434": {
+   "name": "福懋",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5
+   }
+  },
+  "1444": {
+   "name": "力麗",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "1476": {
+   "name": "儒鴻",
+   "total": 34,
+   "calls": 34,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 27,
+    "days": 4,
+    "money": 3
+   }
+  },
+  "1477": {
+   "name": "聚陽",
+   "total": 29,
+   "calls": 29,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 21,
+    "days": 6,
+    "listing": 1,
+    "money": 1
+   }
+  },
+  "1503": {
+   "name": "士電",
+   "total": 67,
+   "calls": 65,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 40,
+    "days": 14,
+    "other": 12,
+    "listing": 1
+   }
+  },
+  "1504": {
+   "name": "東元",
+   "total": 70,
+   "calls": 69,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 44,
+    "days": 14,
+    "other": 12
+   }
+  },
+  "1513": {
+   "name": "中興電",
+   "total": 50,
+   "calls": 49,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 26,
+    "days": 15,
+    "other": 9
+   }
+  },
+  "1514": {
+   "name": "亞力",
+   "total": 28,
+   "calls": 28,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 16,
+    "days": 11,
+    "other": 1
+   }
+  },
+  "1519": {
+   "name": "華城",
+   "total": 186,
+   "calls": 182,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "money": 127,
+    "days": 36,
+    "other": 23
+   }
+  },
+  "1522": {
+   "name": "堤維西",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2
+   }
+  },
+  "1536": {
+   "name": "和大",
+   "total": 11,
+   "calls": 11,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 6,
+    "money": 5
+   }
+  },
+  "1560": {
+   "name": "中砂",
+   "total": 164,
+   "calls": 154,
+   "puts": 10,
+   "model": false,
+   "counts": {
+    "money": 94,
+    "other": 42,
+    "days": 27,
+    "listing": 1
+   }
+  },
+  "1563": {
+   "name": "巧新",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2
+   }
+  },
+  "1565": {
+   "name": "精華",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "1569": {
+   "name": "濱川",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "other": 2
+   }
+  },
+  "1580": {
+   "name": "新麥",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "1582": {
+   "name": "信錦",
+   "total": 24,
+   "calls": 24,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 16,
+    "days": 8
+   }
+  },
+  "1584": {
+   "name": "精剛",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 3
+   }
+  },
+  "1590": {
+   "name": "亞德客-KY",
+   "total": 56,
+   "calls": 56,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 39,
+    "days": 11,
+    "other": 5,
+    "listing": 1
+   }
+  },
+  "1595": {
+   "name": "川寶",
+   "total": 28,
+   "calls": 28,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 26,
+    "days": 2
+   }
+  },
+  "1597": {
+   "name": "直得",
+   "total": 39,
+   "calls": 38,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 27,
+    "days": 9,
+    "other": 3
+   }
+  },
+  "1605": {
+   "name": "華新",
+   "total": 114,
+   "calls": 114,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 77,
+    "days": 25,
+    "other": 11,
+    "listing": 1
+   }
+  },
+  "1608": {
+   "name": "華榮",
+   "total": 12,
+   "calls": 12,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "other": 2,
+    "days": 1
+   }
+  },
+  "1609": {
+   "name": "大亞",
+   "total": 28,
+   "calls": 27,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 19,
+    "days": 8,
+    "other": 1
+   }
+  },
+  "1612": {
+   "name": "宏泰",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3
+   }
+  },
+  "1618": {
+   "name": "合機",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 1,
+    "other": 1
+   }
+  },
+  "1623": {
+   "name": "大東電",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 1
+   }
+  },
+  "1708": {
+   "name": "東鹼",
+   "total": 16,
+   "calls": 16,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 9,
+    "money": 7
+   }
+  },
+  "1709": {
+   "name": "和益",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6
+   }
+  },
+  "1710": {
+   "name": "東聯",
+   "total": 27,
+   "calls": 27,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "days": 5,
+    "other": 5
+   }
+  },
+  "1711": {
+   "name": "永光",
+   "total": 67,
+   "calls": 66,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 48,
+    "days": 14,
+    "other": 4,
+    "listing": 1
+   }
+  },
+  "1714": {
+   "name": "和桐",
+   "total": 28,
+   "calls": 28,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 22,
+    "other": 4,
+    "days": 2
+   }
+  },
+  "1717": {
+   "name": "長興",
+   "total": 93,
+   "calls": 93,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 74,
+    "days": 17,
+    "other": 2
+   }
+  },
+  "1718": {
+   "name": "中纖",
+   "total": 27,
+   "calls": 27,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 25,
+    "days": 2
+   }
+  },
+  "1722": {
+   "name": "台肥",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4
+   }
+  },
+  "1723": {
+   "name": "中碳",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "days": 1
+   }
+  },
+  "1727": {
+   "name": "中華化",
+   "total": 41,
+   "calls": 41,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 32,
+    "days": 7,
+    "other": 2
+   }
+  },
+  "1773": {
+   "name": "勝一",
+   "total": 11,
+   "calls": 11,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 10,
+    "days": 1
+   }
+  },
+  "1784": {
+   "name": "訊聯",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 1
+   }
+  },
+  "1785": {
+   "name": "光洋科",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "listing": 6
+   }
+  },
+  "1786": {
+   "name": "科妍",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "1795": {
+   "name": "美時",
+   "total": 96,
+   "calls": 95,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 53,
+    "days": 26,
+    "other": 11,
+    "listing": 6
    }
   },
   "1802": {
    "name": "台玻",
-   "total": 195,
-   "calls": 187,
+   "total": 196,
+   "calls": 188,
    "puts": 8,
    "model": true,
    "counts": {
-    "money": 105,
+    "money": 103,
     "days": 32,
     "quote": 25,
     "ok": 13,
     "spread": 13,
     "volume": 6,
+    "listing": 3,
     "depth": 1
+   }
+  },
+  "1809": {
+   "name": "中釉",
+   "total": 15,
+   "calls": 15,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 11,
+    "days": 3,
+    "listing": 1
+   }
+  },
+  "1810": {
+   "name": "和成",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
    }
   },
   "1815": {
@@ -11750,18 +13553,123 @@
    "puts": 10,
    "model": true,
    "counts": {
-    "money": 151,
+    "money": 148,
     "days": 33,
     "ok": 27,
     "volume": 17,
-    "quote": 14,
-    "spread": 13
+    "spread": 13,
+    "quote": 12,
+    "listing": 5
+   }
+  },
+  "1905": {
+   "name": "華紙",
+   "total": 16,
+   "calls": 16,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 12,
+    "money": 4
+   }
+  },
+  "2002": {
+   "name": "中鋼",
+   "total": 49,
+   "calls": 49,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 24,
+    "other": 20,
+    "days": 5
+   }
+  },
+  "2006": {
+   "name": "東和鋼鐵",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "other": 1
+   }
+  },
+  "2009": {
+   "name": "第一銅",
+   "total": 22,
+   "calls": 22,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "days": 4,
+    "other": 1
+   }
+  },
+  "2027": {
+   "name": "大成鋼",
+   "total": 70,
+   "calls": 67,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "other": 34,
+    "money": 26,
+    "days": 10
+   }
+  },
+  "2030": {
+   "name": "彰源",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "other": 4
+   }
+  },
+  "2031": {
+   "name": "新光鋼",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 1,
+    "other": 1
+   }
+  },
+  "2034": {
+   "name": "允強",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "other": 1
+   }
+  },
+  "2049": {
+   "name": "上銀",
+   "total": 177,
+   "calls": 167,
+   "puts": 10,
+   "model": false,
+   "counts": {
+    "money": 97,
+    "other": 42,
+    "days": 38
    }
   },
   "2059": {
    "name": "川湖",
-   "total": 203,
-   "calls": 185,
+   "total": 206,
+   "calls": 188,
    "puts": 18,
    "model": true,
    "counts": {
@@ -11770,7 +13678,143 @@
     "volume": 16,
     "ok": 12,
     "days": 11,
-    "spread": 4
+    "spread": 4,
+    "listing": 3
+   }
+  },
+  "2061": {
+   "name": "風青",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5
+   }
+  },
+  "2072": {
+   "name": "世紀能源",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 1
+   }
+  },
+  "2101": {
+   "name": "南港",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 2
+   }
+  },
+  "2103": {
+   "name": "台橡",
+   "total": 23,
+   "calls": 23,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 15,
+    "days": 6,
+    "other": 2
+   }
+  },
+  "2104": {
+   "name": "國際中橡",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 1
+   }
+  },
+  "2105": {
+   "name": "正新",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 4,
+    "other": 1
+   }
+  },
+  "2108": {
+   "name": "南帝",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 2
+   }
+  },
+  "2201": {
+   "name": "裕隆",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "other": 3,
+    "days": 2
+   }
+  },
+  "2221": {
+   "name": "大甲",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 7,
+    "listing": 3
+   }
+  },
+  "2231": {
+   "name": "為升",
+   "total": 13,
+   "calls": 13,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 4
+   }
+  },
+  "2233": {
+   "name": "宇隆",
+   "total": 18,
+   "calls": 18,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 14,
+    "days": 3,
+    "listing": 1
+   }
+  },
+  "2236": {
+   "name": "百達-KY",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1
    }
   },
   "2301": {
@@ -11788,36 +13832,72 @@
     "spread": 6
    }
   },
+  "2302": {
+   "name": "麗正",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 8,
+    "days": 1
+   }
+  },
   "2303": {
    "name": "聯電",
-   "total": 558,
-   "calls": 530,
+   "total": 560,
+   "calls": 532,
    "puts": 28,
    "model": true,
    "counts": {
     "money": 411,
     "days": 74,
     "volume": 29,
-    "quote": 19,
     "ok": 18,
+    "quote": 18,
     "spread": 6,
+    "listing": 3,
     "depth": 1
+   }
+  },
+  "2305": {
+   "name": "全友",
+   "total": 24,
+   "calls": 24,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 22,
+    "other": 2
    }
   },
   "2308": {
    "name": "台達電",
-   "total": 585,
-   "calls": 570,
+   "total": 593,
+   "calls": 578,
    "puts": 15,
    "model": true,
    "counts": {
-    "money": 507,
+    "money": 503,
     "volume": 24,
     "ok": 17,
     "days": 17,
-    "quote": 9,
+    "listing": 15,
     "spread": 8,
+    "quote": 6,
     "depth": 3
+   }
+  },
+  "2312": {
+   "name": "金寶",
+   "total": 75,
+   "calls": 73,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 50,
+    "days": 19,
+    "other": 6
    }
   },
   "2313": {
@@ -11835,54 +13915,127 @@
     "depth": 2
    }
   },
+  "2316": {
+   "name": "楠梓電",
+   "total": 131,
+   "calls": 130,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 70,
+    "other": 36,
+    "days": 22,
+    "listing": 3
+   }
+  },
   "2317": {
    "name": "鴻海",
-   "total": 576,
-   "calls": 546,
+   "total": 579,
+   "calls": 549,
    "puts": 30,
    "model": true,
    "counts": {
-    "money": 281,
+    "money": 280,
     "days": 92,
     "volume": 65,
     "ok": 53,
-    "quote": 42,
     "spread": 41,
-    "kind": 1,
+    "quote": 39,
+    "listing": 8,
     "depth": 1
+   }
+  },
+  "2323": {
+   "name": "中環",
+   "total": 21,
+   "calls": 21,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 12,
+    "days": 5,
+    "other": 4
+   }
+  },
+  "2324": {
+   "name": "仁寶",
+   "total": 114,
+   "calls": 109,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 89,
+    "days": 15,
+    "other": 10
    }
   },
   "2327": {
    "name": "國巨*",
-   "total": 480,
-   "calls": 430,
+   "total": 484,
+   "calls": 434,
    "puts": 50,
    "model": true,
    "counts": {
-    "money": 362,
+    "money": 361,
     "days": 33,
     "quote": 31,
     "volume": 29,
     "ok": 15,
     "spread": 7,
+    "listing": 5,
     "depth": 3
+   }
+  },
+  "2328": {
+   "name": "廣宇",
+   "total": 53,
+   "calls": 53,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 39,
+    "days": 8,
+    "other": 6
+   }
+  },
+  "2329": {
+   "name": "華泰",
+   "total": 46,
+   "calls": 46,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 26,
+    "money": 20
    }
   },
   "2330": {
    "name": "台積電",
-   "total": 1362,
-   "calls": 1235,
+   "total": 1373,
+   "calls": 1246,
    "puts": 127,
    "model": true,
    "counts": {
-    "money": 564,
+    "money": 563,
     "days": 238,
     "ok": 168,
     "spread": 155,
-    "quote": 135,
+    "quote": 122,
     "volume": 95,
-    "depth": 6,
-    "kind": 1
+    "listing": 26,
+    "depth": 6
+   }
+  },
+  "2331": {
+   "name": "精英",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 4,
+    "other": 1
    }
   },
   "2337": {
@@ -11900,36 +14053,168 @@
     "spread": 1
    }
   },
+  "2338": {
+   "name": "光罩",
+   "total": 32,
+   "calls": 31,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 25,
+    "days": 6,
+    "other": 1
+   }
+  },
+  "2340": {
+   "name": "台亞",
+   "total": 72,
+   "calls": 68,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "money": 63,
+    "days": 5,
+    "other": 4
+   }
+  },
+  "2342": {
+   "name": "茂矽",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 10
+   }
+  },
   "2344": {
    "name": "華邦電",
-   "total": 550,
-   "calls": 498,
+   "total": 552,
+   "calls": 500,
    "puts": 52,
    "model": true,
    "counts": {
-    "money": 429,
+    "money": 427,
     "days": 56,
     "ok": 28,
     "volume": 17,
     "quote": 15,
+    "listing": 4,
     "spread": 4,
     "depth": 1
    }
   },
   "2345": {
    "name": "智邦",
-   "total": 450,
-   "calls": 426,
+   "total": 451,
+   "calls": 427,
    "puts": 24,
    "model": true,
    "counts": {
-    "money": 207,
+    "money": 204,
     "ok": 81,
     "days": 58,
     "spread": 39,
     "volume": 35,
-    "quote": 28,
+    "quote": 27,
+    "listing": 5,
     "depth": 2
+   }
+  },
+  "2347": {
+   "name": "聯強",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 3,
+    "money": 3,
+    "other": 1
+   }
+  },
+  "2348": {
+   "name": "海悅",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2
+   }
+  },
+  "2351": {
+   "name": "順德",
+   "total": 125,
+   "calls": 124,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 96,
+    "days": 28,
+    "other": 1
+   }
+  },
+  "2352": {
+   "name": "佳世達",
+   "total": 46,
+   "calls": 43,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 23,
+    "other": 12,
+    "days": 11
+   }
+  },
+  "2353": {
+   "name": "宏碁",
+   "total": 72,
+   "calls": 72,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 36,
+    "other": 25,
+    "days": 11
+   }
+  },
+  "2354": {
+   "name": "鴻準",
+   "total": 61,
+   "calls": 60,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 50,
+    "days": 6,
+    "other": 5
+   }
+  },
+  "2355": {
+   "name": "敬鵬",
+   "total": 89,
+   "calls": 89,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 47,
+    "money": 25,
+    "days": 9,
+    "listing": 8
+   }
+  },
+  "2356": {
+   "name": "英業達",
+   "total": 95,
+   "calls": 93,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 69,
+    "days": 20,
+    "other": 6
    }
   },
   "2357": {
@@ -11945,7 +14230,20 @@
     "spread": 6,
     "volume": 6,
     "ok": 4,
-    "kind": 1
+    "listing": 1
+   }
+  },
+  "2359": {
+   "name": "所羅門",
+   "total": 105,
+   "calls": 104,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 72,
+    "days": 17,
+    "listing": 9,
+    "other": 7
    }
   },
   "2360": {
@@ -11962,42 +14260,138 @@
     "ok": 1
    }
   },
+  "2363": {
+   "name": "矽統",
+   "total": 150,
+   "calls": 145,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 108,
+    "days": 33,
+    "other": 9
+   }
+  },
+  "2365": {
+   "name": "昆盈",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "2367": {
+   "name": "燿華",
+   "total": 74,
+   "calls": 74,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 42,
+    "days": 26,
+    "other": 6
+   }
+  },
   "2368": {
    "name": "金像電",
-   "total": 537,
-   "calls": 512,
+   "total": 547,
+   "calls": 522,
    "puts": 25,
    "model": true,
    "counts": {
-    "money": 441,
+    "money": 436,
     "days": 64,
+    "listing": 16,
     "ok": 10,
-    "quote": 10,
+    "quote": 9,
     "spread": 6,
     "volume": 5,
     "depth": 1
    }
   },
+  "2369": {
+   "name": "菱生",
+   "total": 45,
+   "calls": 45,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 24,
+    "money": 20,
+    "listing": 1
+   }
+  },
+  "2371": {
+   "name": "大同",
+   "total": 52,
+   "calls": 51,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 35,
+    "days": 11,
+    "other": 6
+   }
+  },
+  "2374": {
+   "name": "佳能",
+   "total": 34,
+   "calls": 33,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 18,
+    "days": 10,
+    "listing": 3,
+    "other": 3
+   }
+  },
+  "2375": {
+   "name": "凱美",
+   "total": 55,
+   "calls": 55,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 38,
+    "days": 16,
+    "other": 1
+   }
+  },
   "2376": {
    "name": "技嘉",
-   "total": 182,
-   "calls": 178,
+   "total": 183,
+   "calls": 179,
    "puts": 4,
    "model": true,
    "counts": {
-    "money": 145,
+    "money": 144,
     "days": 26,
     "ok": 5,
-    "quote": 2,
+    "listing": 4,
     "spread": 2,
     "volume": 1,
     "depth": 1
    }
   },
+  "2377": {
+   "name": "微星",
+   "total": 150,
+   "calls": 144,
+   "puts": 6,
+   "model": false,
+   "counts": {
+    "money": 102,
+    "other": 29,
+    "days": 19
+   }
+  },
   "2379": {
    "name": "瑞昱",
-   "total": 130,
-   "calls": 128,
+   "total": 132,
+   "calls": 130,
    "puts": 2,
    "model": true,
    "counts": {
@@ -12006,7 +14400,8 @@
     "ok": 21,
     "volume": 13,
     "quote": 6,
-    "spread": 3
+    "spread": 3,
+    "listing": 2
    }
   },
   "2382": {
@@ -12019,48 +14414,169 @@
   },
   "2383": {
    "name": "台光電",
-   "total": 355,
-   "calls": 337,
+   "total": 361,
+   "calls": 343,
    "puts": 18,
    "model": true,
    "counts": {
-    "money": 246,
+    "money": 237,
     "ok": 47,
-    "quote": 25,
+    "listing": 20,
+    "quote": 20,
     "volume": 19,
     "spread": 12,
     "days": 4,
     "depth": 2
    }
   },
+  "2385": {
+   "name": "群光",
+   "total": 15,
+   "calls": 14,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "other": 7,
+    "days": 4,
+    "money": 4
+   }
+  },
+  "2388": {
+   "name": "威盛",
+   "total": 56,
+   "calls": 55,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 31,
+    "days": 21,
+    "other": 4
+   }
+  },
+  "2392": {
+   "name": "正崴",
+   "total": 20,
+   "calls": 20,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "days": 3
+   }
+  },
+  "2393": {
+   "name": "億光",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 4,
+    "money": 2,
+    "days": 1
+   }
+  },
+  "2395": {
+   "name": "研華",
+   "total": 144,
+   "calls": 144,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 85,
+    "money": 35,
+    "days": 24
+   }
+  },
+  "2399": {
+   "name": "映泰",
+   "total": 8,
+   "calls": 8,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 3
+   }
+  },
+  "2401": {
+   "name": "凌陽",
+   "total": 25,
+   "calls": 25,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 18,
+    "money": 6,
+    "other": 1
+   }
+  },
+  "2402": {
+   "name": "毅嘉",
+   "total": 68,
+   "calls": 66,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 42,
+    "days": 25,
+    "other": 1
+   }
+  },
+  "2404": {
+   "name": "漢唐",
+   "total": 271,
+   "calls": 260,
+   "puts": 11,
+   "model": false,
+   "counts": {
+    "money": 151,
+    "days": 64,
+    "other": 55,
+    "listing": 1
+   }
+  },
+  "2406": {
+   "name": "國碩",
+   "total": 32,
+   "calls": 32,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 16,
+    "money": 16
+   }
+  },
   "2408": {
    "name": "南亞科",
-   "total": 778,
-   "calls": 695,
+   "total": 782,
+   "calls": 699,
    "puts": 83,
    "model": true,
    "counts": {
-    "money": 567,
+    "money": 565,
     "days": 101,
     "volume": 51,
     "ok": 33,
     "spread": 15,
-    "quote": 11
+    "quote": 11,
+    "listing": 6
    }
   },
   "2409": {
    "name": "友達",
-   "total": 485,
-   "calls": 459,
+   "total": 486,
+   "calls": 460,
    "puts": 26,
    "model": true,
    "counts": {
     "money": 346,
     "days": 90,
     "volume": 19,
-    "quote": 16,
+    "quote": 15,
     "ok": 10,
-    "spread": 4
+    "spread": 4,
+    "listing": 2
    }
   },
   "2412": {
@@ -12075,6 +14591,40 @@
     "spread": 1
    }
   },
+  "2419": {
+   "name": "仲琦",
+   "total": 15,
+   "calls": 15,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 12,
+    "days": 3
+   }
+  },
+  "2420": {
+   "name": "新巨",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 1
+   }
+  },
+  "2421": {
+   "name": "建準",
+   "total": 75,
+   "calls": 73,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 61,
+    "days": 7,
+    "other": 7
+   }
+  },
   "2426": {
    "name": "鼎元",
    "total": 24,
@@ -12082,38 +14632,99 @@
    "puts": 0,
    "model": true,
    "counts": {
-    "money": 22,
+    "money": 21,
     "ok": 1,
+    "listing": 1,
     "volume": 1
+   }
+  },
+  "2428": {
+   "name": "興勤",
+   "total": 64,
+   "calls": 64,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 49,
+    "days": 15
+   }
+  },
+  "2436": {
+   "name": "偉詮電",
+   "total": 53,
+   "calls": 52,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 34,
+    "days": 17,
+    "other": 2
+   }
+  },
+  "2439": {
+   "name": "美律",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "days": 3
+   }
+  },
+  "2441": {
+   "name": "超豐",
+   "total": 68,
+   "calls": 68,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 40,
+    "days": 24,
+    "other": 4
    }
   },
   "2449": {
    "name": "京元電子",
-   "total": 400,
-   "calls": 382,
+   "total": 407,
+   "calls": 389,
    "puts": 18,
    "model": true,
    "counts": {
     "money": 313,
     "days": 63,
     "ok": 14,
+    "listing": 7,
     "quote": 6,
     "volume": 4
    }
   },
+  "2451": {
+   "name": "創見",
+   "total": 84,
+   "calls": 80,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "money": 54,
+    "other": 16,
+    "days": 14
+   }
+  },
   "2454": {
    "name": "聯發科",
-   "total": 612,
-   "calls": 574,
+   "total": 615,
+   "calls": 577,
    "puts": 38,
    "model": true,
    "counts": {
-    "money": 371,
-    "quote": 51,
+    "money": 369,
     "ok": 49,
+    "quote": 48,
     "days": 47,
     "volume": 46,
     "spread": 43,
+    "listing": 8,
     "depth": 5
    }
   },
@@ -12128,17 +14739,191 @@
     "ok": 1
    }
   },
+  "2457": {
+   "name": "飛宏",
+   "total": 16,
+   "calls": 15,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 5,
+    "listing": 1,
+    "other": 1
+   }
+  },
+  "2458": {
+   "name": "義隆",
+   "total": 32,
+   "calls": 32,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 15,
+    "money": 13,
+    "other": 3,
+    "listing": 1
+   }
+  },
+  "2464": {
+   "name": "盟立",
+   "total": 177,
+   "calls": 169,
+   "puts": 8,
+   "model": false,
+   "counts": {
+    "money": 87,
+    "other": 73,
+    "days": 17
+   }
+  },
+  "2465": {
+   "name": "麗臺",
+   "total": 11,
+   "calls": 11,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 8,
+    "other": 2,
+    "listing": 1
+   }
+  },
+  "2467": {
+   "name": "志聖",
+   "total": 93,
+   "calls": 89,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "money": 76,
+    "days": 10,
+    "other": 7
+   }
+  },
+  "2472": {
+   "name": "立隆電",
+   "total": 126,
+   "calls": 122,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "money": 90,
+    "days": 31,
+    "other": 4,
+    "listing": 1
+   }
+  },
+  "2474": {
+   "name": "可成",
+   "total": 58,
+   "calls": 56,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "other": 27,
+    "days": 16,
+    "money": 14,
+    "listing": 1
+   }
+  },
+  "2476": {
+   "name": "鉅祥",
+   "total": 86,
+   "calls": 86,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 67,
+    "days": 17,
+    "other": 2
+   }
+  },
+  "2478": {
+   "name": "大毅",
+   "total": 67,
+   "calls": 67,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 61,
+    "days": 3,
+    "other": 2,
+    "listing": 1
+   }
+  },
+  "2480": {
+   "name": "敦陽科",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 5,
+    "days": 1
+   }
+  },
   "2481": {
    "name": "強茂",
-   "total": 223,
-   "calls": 220,
+   "total": 224,
+   "calls": 221,
    "puts": 3,
    "model": true,
    "counts": {
     "money": 183,
     "days": 36,
     "quote": 2,
-    "volume": 2
+    "volume": 2,
+    "listing": 1
+   }
+  },
+  "2484": {
+   "name": "希華",
+   "total": 73,
+   "calls": 72,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 60,
+    "days": 9,
+    "listing": 2,
+    "other": 2
+   }
+  },
+  "2485": {
+   "name": "兆赫",
+   "total": 45,
+   "calls": 45,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 30,
+    "days": 9,
+    "other": 6
+   }
+  },
+  "2486": {
+   "name": "一詮",
+   "total": 49,
+   "calls": 49,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 43,
+    "other": 5,
+    "listing": 1
+   }
+  },
+  "2489": {
+   "name": "瑞軒",
+   "total": 55,
+   "calls": 52,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 47,
+    "days": 6,
+    "other": 2
    }
   },
   "2492": {
@@ -12157,19 +14942,463 @@
     "depth": 1
    }
   },
+  "2493": {
+   "name": "揚博",
+   "total": 85,
+   "calls": 83,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 70,
+    "days": 12,
+    "other": 3
+   }
+  },
+  "2495": {
+   "name": "普安",
+   "total": 19,
+   "calls": 19,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 10,
+    "money": 9
+   }
+  },
+  "2497": {
+   "name": "怡利電",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 3,
+    "money": 2
+   }
+  },
+  "2498": {
+   "name": "宏達電",
+   "total": 69,
+   "calls": 69,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 47,
+    "days": 15,
+    "other": 7
+   }
+  },
+  "2501": {
+   "name": "國建",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "money": 1
+   }
+  },
+  "2515": {
+   "name": "中工",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 1
+   }
+  },
+  "2520": {
+   "name": "冠德",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 2
+   }
+  },
+  "2527": {
+   "name": "宏璟",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 2,
+    "other": 1
+   }
+  },
+  "2542": {
+   "name": "興富發",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 3,
+    "other": 3
+   }
+  },
+  "2543": {
+   "name": "皇昌",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6
+   }
+  },
+  "2548": {
+   "name": "華固",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 2,
+    "days": 1,
+    "money": 1
+   }
+  },
+  "2597": {
+   "name": "潤弘",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 1
+   }
+  },
   "2603": {
    "name": "長榮",
-   "total": 178,
-   "calls": 173,
+   "total": 179,
+   "calls": 174,
    "puts": 5,
    "model": true,
    "counts": {
-    "money": 51,
+    "money": 50,
     "volume": 39,
     "quote": 33,
     "ok": 22,
     "days": 20,
-    "spread": 13
+    "spread": 13,
+    "listing": 2
+   }
+  },
+  "2605": {
+   "name": "新興",
+   "total": 47,
+   "calls": 46,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 23,
+    "other": 13,
+    "days": 11
+   }
+  },
+  "2606": {
+   "name": "裕民",
+   "total": 33,
+   "calls": 32,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 16,
+    "other": 12,
+    "days": 5
+   }
+  },
+  "2609": {
+   "name": "陽明",
+   "total": 130,
+   "calls": 122,
+   "puts": 8,
+   "model": false,
+   "counts": {
+    "other": 70,
+    "money": 52,
+    "days": 7,
+    "listing": 1
+   }
+  },
+  "2610": {
+   "name": "華航",
+   "total": 53,
+   "calls": 53,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 22,
+    "days": 19,
+    "money": 9,
+    "listing": 3
+   }
+  },
+  "2612": {
+   "name": "中航",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3
+   }
+  },
+  "2615": {
+   "name": "萬海",
+   "total": 197,
+   "calls": 181,
+   "puts": 16,
+   "model": false,
+   "counts": {
+    "money": 112,
+    "other": 76,
+    "days": 6,
+    "listing": 3
+   }
+  },
+  "2617": {
+   "name": "台航",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "2618": {
+   "name": "長榮航",
+   "total": 61,
+   "calls": 61,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 29,
+    "days": 18,
+    "money": 13,
+    "listing": 1
+   }
+  },
+  "2630": {
+   "name": "亞航",
+   "total": 33,
+   "calls": 33,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 20,
+    "days": 11,
+    "other": 2
+   }
+  },
+  "2633": {
+   "name": "台灣高鐵",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 1
+   }
+  },
+  "2634": {
+   "name": "漢翔",
+   "total": 96,
+   "calls": 93,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 54,
+    "days": 30,
+    "other": 8,
+    "listing": 4
+   }
+  },
+  "2636": {
+   "name": "台驊控股",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 1
+   }
+  },
+  "2637": {
+   "name": "慧洋-KY",
+   "total": 41,
+   "calls": 41,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 23,
+    "other": 10,
+    "days": 8
+   }
+  },
+  "2641": {
+   "name": "正德",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "other": 1
+   }
+  },
+  "2645": {
+   "name": "長榮航太",
+   "total": 46,
+   "calls": 46,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 28,
+    "days": 12,
+    "other": 6
+   }
+  },
+  "2646": {
+   "name": "星宇航空",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 3,
+    "money": 2
+   }
+  },
+  "2727": {
+   "name": "王品",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "other": 1
+   }
+  },
+  "2731": {
+   "name": "雄獅",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 1
+   }
+  },
+  "2743": {
+   "name": "山富",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "2745": {
+   "name": "五福",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "2753": {
+   "name": "八方雲集",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1,
+    "other": 1
+   }
+  },
+  "2801": {
+   "name": "彰銀",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "listing": 1,
+    "money": 1
+   }
+  },
+  "2812": {
+   "name": "台中銀",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "2834": {
+   "name": "臺企銀",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "other": 2,
+    "days": 1
+   }
+  },
+  "2845": {
+   "name": "遠東銀",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "2851": {
+   "name": "中再保",
+   "total": 14,
+   "calls": 14,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "days": 4,
+    "other": 4
+   }
+  },
+  "2880": {
+   "name": "華南金",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "money": 1,
+    "other": 1
    }
   },
   "2881": {
@@ -12182,10 +15411,10 @@
     "money": 27,
     "days": 12,
     "spread": 8,
-    "quote": 5,
+    "listing": 5,
     "ok": 4,
     "volume": 3,
-    "kind": 1,
+    "quote": 1,
     "depth": 1
    }
   },
@@ -12202,21 +15431,96 @@
     "ok": 7,
     "volume": 6,
     "quote": 4,
-    "kind": 1
+    "listing": 1
+   }
+  },
+  "2883": {
+   "name": "凱基金",
+   "total": 41,
+   "calls": 41,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 20,
+    "days": 10,
+    "other": 10,
+    "listing": 1
+   }
+  },
+  "2884": {
+   "name": "玉山金",
+   "total": 38,
+   "calls": 33,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 20,
+    "other": 14,
+    "days": 3,
+    "listing": 1
+   }
+  },
+  "2885": {
+   "name": "元大金",
+   "total": 19,
+   "calls": 19,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 13,
+    "days": 4,
+    "other": 2
+   }
+  },
+  "2886": {
+   "name": "兆豐金",
+   "total": 14,
+   "calls": 14,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "other": 5,
+    "days": 3,
+    "listing": 1
    }
   },
   "2887": {
    "name": "台新新光金",
-   "total": 50,
-   "calls": 50,
+   "total": 51,
+   "calls": 51,
    "puts": 0,
    "model": true,
    "counts": {
     "money": 29,
     "days": 13,
     "ok": 4,
-    "kind": 2,
+    "listing": 3,
     "quote": 2
+   }
+  },
+  "2889": {
+   "name": "國票金",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "other": 1
+   }
+  },
+  "2890": {
+   "name": "永豐金",
+   "total": 26,
+   "calls": 26,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 14,
+    "days": 7,
+    "other": 3,
+    "listing": 2
    }
   },
   "2891": {
@@ -12231,7 +15535,78 @@
     "days": 5,
     "spread": 4,
     "ok": 1,
-    "kind": 1
+    "listing": 1
+   }
+  },
+  "2892": {
+   "name": "第一金",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "other": 3,
+    "days": 2,
+    "listing": 1
+   }
+  },
+  "2897": {
+   "name": "王道銀行",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 2,
+    "money": 1
+   }
+  },
+  "2912": {
+   "name": "統一超",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 4,
+    "other": 1
+   }
+  },
+  "3003": {
+   "name": "健和興",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "days": 4
+   }
+  },
+  "3004": {
+   "name": "豐達科",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 4,
+    "listing": 1,
+    "money": 1,
+    "other": 1
+   }
+  },
+  "3005": {
+   "name": "神基",
+   "total": 49,
+   "calls": 47,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 22,
+    "other": 14,
+    "days": 13
    }
   },
   "3006": {
@@ -12252,33 +15627,131 @@
   },
   "3008": {
    "name": "大立光",
-   "total": 610,
-   "calls": 559,
+   "total": 611,
+   "calls": 560,
    "puts": 51,
    "model": true,
    "counts": {
-    "money": 426,
+    "money": 425,
     "volume": 53,
     "days": 49,
     "ok": 37,
     "quote": 23,
-    "spread": 22
+    "spread": 22,
+    "listing": 2
+   }
+  },
+  "3010": {
+   "name": "華立",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2
+   }
+  },
+  "3013": {
+   "name": "晟銘電",
+   "total": 44,
+   "calls": 44,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 33,
+    "days": 10,
+    "other": 1
+   }
+  },
+  "3014": {
+   "name": "聯陽",
+   "total": 19,
+   "calls": 19,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 12,
+    "money": 6,
+    "other": 1
+   }
+  },
+  "3015": {
+   "name": "全漢",
+   "total": 9,
+   "calls": 8,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "days": 7,
+    "money": 2
+   }
+  },
+  "3016": {
+   "name": "嘉晶",
+   "total": 87,
+   "calls": 82,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 71,
+    "other": 10,
+    "days": 6
    }
   },
   "3017": {
    "name": "奇鋐",
-   "total": 599,
-   "calls": 573,
+   "total": 608,
+   "calls": 582,
    "puts": 26,
    "model": true,
    "counts": {
-    "money": 382,
+    "money": 381,
     "days": 90,
     "ok": 45,
-    "quote": 36,
+    "quote": 35,
     "volume": 25,
     "spread": 20,
+    "listing": 11,
     "depth": 1
+   }
+  },
+  "3019": {
+   "name": "亞光",
+   "total": 93,
+   "calls": 93,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 54,
+    "days": 27,
+    "other": 11,
+    "listing": 1
+   }
+  },
+  "3022": {
+   "name": "威強電",
+   "total": 20,
+   "calls": 20,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 6,
+    "other": 5
+   }
+  },
+  "3023": {
+   "name": "信邦",
+   "total": 28,
+   "calls": 26,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 10,
+    "other": 10,
+    "days": 6,
+    "listing": 2
    }
   },
   "3026": {
@@ -12296,19 +15769,230 @@
     "volume": 1
    }
   },
+  "3028": {
+   "name": "增你強",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 2,
+    "other": 1
+   }
+  },
+  "3029": {
+   "name": "零壹",
+   "total": 61,
+   "calls": 60,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "other": 50,
+    "money": 6,
+    "days": 3,
+    "listing": 2
+   }
+  },
+  "3030": {
+   "name": "德律",
+   "total": 146,
+   "calls": 141,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 106,
+    "days": 28,
+    "other": 12
+   }
+  },
+  "3032": {
+   "name": "偉訓",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "3033": {
+   "name": "威健",
+   "total": 23,
+   "calls": 22,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 18,
+    "days": 3,
+    "other": 2
+   }
+  },
+  "3034": {
+   "name": "聯詠",
+   "total": 128,
+   "calls": 124,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "money": 80,
+    "days": 24,
+    "other": 24
+   }
+  },
+  "3035": {
+   "name": "智原",
+   "total": 240,
+   "calls": 235,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 131,
+    "other": 64,
+    "days": 42,
+    "listing": 3
+   }
+  },
+  "3036": {
+   "name": "文曄",
+   "total": 133,
+   "calls": 133,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 87,
+    "other": 26,
+    "days": 20
+   }
+  },
   "3037": {
    "name": "欣興",
-   "total": 358,
-   "calls": 343,
+   "total": 362,
+   "calls": 347,
    "puts": 15,
    "model": true,
    "counts": {
-    "money": 267,
-    "quote": 24,
+    "money": 265,
     "days": 23,
+    "quote": 22,
     "ok": 21,
     "volume": 17,
+    "listing": 8,
     "spread": 6
+   }
+  },
+  "3042": {
+   "name": "晶技",
+   "total": 314,
+   "calls": 305,
+   "puts": 9,
+   "model": false,
+   "counts": {
+    "money": 249,
+    "days": 42,
+    "other": 23
+   }
+  },
+  "3044": {
+   "name": "健鼎",
+   "total": 137,
+   "calls": 134,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 63,
+    "other": 55,
+    "days": 16,
+    "listing": 3
+   }
+  },
+  "3048": {
+   "name": "益登",
+   "total": 28,
+   "calls": 28,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "days": 10,
+    "other": 1
+   }
+  },
+  "3049": {
+   "name": "精金",
+   "total": 26,
+   "calls": 26,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 22,
+    "other": 4
+   }
+  },
+  "3055": {
+   "name": "蔚華科",
+   "total": 16,
+   "calls": 16,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 6,
+    "money": 6,
+    "other": 3,
+    "listing": 1
+   }
+  },
+  "3056": {
+   "name": "富華新",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "3059": {
+   "name": "華晶科",
+   "total": 25,
+   "calls": 25,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 11,
+    "days": 10,
+    "other": 4
+   }
+  },
+  "3062": {
+   "name": "建漢",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 1
+   }
+  },
+  "3071": {
+   "name": "協禧",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "3078": {
+   "name": "僑威",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2
    }
   },
   "3081": {
@@ -12318,6 +16002,53 @@
    "puts": 0,
    "model": false,
    "counts": {}
+  },
+  "3086": {
+   "name": "華義*",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "3088": {
+   "name": "艾訊",
+   "total": 16,
+   "calls": 16,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 10,
+    "days": 5,
+    "other": 1
+   }
+  },
+  "3090": {
+   "name": "日電貿",
+   "total": 79,
+   "calls": 79,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 65,
+    "days": 11,
+    "other": 2,
+    "listing": 1
+   }
+  },
+  "3093": {
+   "name": "港建*",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "listing": 1,
+    "days": 1
+   }
   },
   "3105": {
    "name": "穩懋",
@@ -12335,6 +16066,108 @@
     "depth": 4
    }
   },
+  "3114": {
+   "name": "好德",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "3131": {
+   "name": "弘塑",
+   "total": 169,
+   "calls": 165,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "money": 147,
+    "days": 13,
+    "other": 9
+   }
+  },
+  "3135": {
+   "name": "凌航",
+   "total": 18,
+   "calls": 18,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 13,
+    "days": 4,
+    "other": 1
+   }
+  },
+  "3138": {
+   "name": "耀登",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 3
+   }
+  },
+  "3141": {
+   "name": "晶宏",
+   "total": 30,
+   "calls": 29,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 23,
+    "days": 6,
+    "other": 1
+   }
+  },
+  "3147": {
+   "name": "大綜",
+   "total": 72,
+   "calls": 72,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 46,
+    "money": 25,
+    "days": 1
+   }
+  },
+  "3152": {
+   "name": "璟德",
+   "total": 14,
+   "calls": 14,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 8,
+    "days": 6
+   }
+  },
+  "3162": {
+   "name": "精確",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 1
+   }
+  },
+  "3163": {
+   "name": "波若威",
+   "total": 62,
+   "calls": 62,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 48,
+    "other": 8,
+    "listing": 6
+   }
+  },
   "3167": {
    "name": "大量",
    "total": 12,
@@ -12344,6 +16177,27 @@
    "counts": {
     "money": 7,
     "days": 5
+   }
+  },
+  "3169": {
+   "name": "亞信",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 7,
+    "days": 2
+   }
+  },
+  "3178": {
+   "name": "公準",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
    }
   },
   "3189": {
@@ -12360,10 +16214,133 @@
     "volume": 3
    }
   },
+  "3205": {
+   "name": "佰研",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "3207": {
+   "name": "耀勝",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2
+   }
+  },
+  "3209": {
+   "name": "全科",
+   "total": 8,
+   "calls": 8,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 5,
+    "money": 3
+   }
+  },
+  "3211": {
+   "name": "順達",
+   "total": 217,
+   "calls": 211,
+   "puts": 6,
+   "model": false,
+   "counts": {
+    "money": 181,
+    "days": 31,
+    "other": 4,
+    "listing": 1
+   }
+  },
+  "3213": {
+   "name": "茂訊",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5
+   }
+  },
+  "3217": {
+   "name": "優群",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "days": 3
+   }
+  },
+  "3218": {
+   "name": "大學光",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "other": 1
+   }
+  },
+  "3219": {
+   "name": "倚強科",
+   "total": 46,
+   "calls": 44,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 39,
+    "other": 7
+   }
+  },
+  "3221": {
+   "name": "台嘉碩",
+   "total": 32,
+   "calls": 32,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 15,
+    "money": 12,
+    "listing": 4,
+    "other": 1
+   }
+  },
+  "3227": {
+   "name": "原相",
+   "total": 38,
+   "calls": 38,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 18,
+    "other": 12,
+    "money": 8
+   }
+  },
+  "3228": {
+   "name": "金麗科",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2
+   }
+  },
   "3231": {
    "name": "緯創",
-   "total": 357,
-   "calls": 338,
+   "total": 359,
+   "calls": 340,
    "puts": 19,
    "model": true,
    "counts": {
@@ -12371,8 +16348,21 @@
     "days": 48,
     "volume": 29,
     "ok": 22,
-    "quote": 20,
-    "spread": 15
+    "quote": 19,
+    "spread": 15,
+    "listing": 3
+   }
+  },
+  "3236": {
+   "name": "千如",
+   "total": 20,
+   "calls": 19,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "days": 2,
+    "other": 1
    }
   },
   "3260": {
@@ -12382,11 +16372,12 @@
    "puts": 22,
    "model": true,
    "counts": {
-    "money": 239,
+    "money": 238,
     "days": 50,
     "volume": 22,
     "ok": 16,
-    "quote": 6,
+    "quote": 5,
+    "listing": 2,
     "spread": 2,
     "depth": 2
    }
@@ -12398,12 +16389,130 @@
    "puts": 8,
    "model": true,
    "counts": {
-    "money": 170,
+    "money": 169,
     "days": 23,
     "ok": 9,
     "volume": 7,
     "quote": 3,
+    "listing": 1,
     "spread": 1
+   }
+  },
+  "3265": {
+   "name": "台星科",
+   "total": 80,
+   "calls": 77,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 64,
+    "days": 10,
+    "other": 5,
+    "listing": 1
+   }
+  },
+  "3284": {
+   "name": "太普高",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "3289": {
+   "name": "宜特",
+   "total": 53,
+   "calls": 51,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 34,
+    "days": 15,
+    "other": 3,
+    "listing": 1
+   }
+  },
+  "3290": {
+   "name": "東浦",
+   "total": 19,
+   "calls": 19,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 11,
+    "money": 8
+   }
+  },
+  "3293": {
+   "name": "鈊象",
+   "total": 136,
+   "calls": 132,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "other": 93,
+    "days": 22,
+    "money": 20,
+    "listing": 1
+   }
+  },
+  "3303": {
+   "name": "岱稜",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "money": 1
+   }
+  },
+  "3305": {
+   "name": "昇貿",
+   "total": 69,
+   "calls": 69,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 34,
+    "other": 21,
+    "days": 13,
+    "listing": 1
+   }
+  },
+  "3312": {
+   "name": "弘憶股",
+   "total": 15,
+   "calls": 15,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 5,
+    "other": 1
+   }
+  },
+  "3317": {
+   "name": "尼克森",
+   "total": 14,
+   "calls": 14,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 10,
+    "days": 4
+   }
+  },
+  "3323": {
+   "name": "加百裕",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
    }
   },
   "3324": {
@@ -12413,12 +16522,45 @@
    "puts": 25,
    "model": true,
    "counts": {
-    "money": 335,
+    "money": 333,
     "days": 55,
     "ok": 24,
-    "quote": 21,
+    "quote": 17,
     "volume": 15,
+    "listing": 6,
     "spread": 6
+   }
+  },
+  "3357": {
+   "name": "臺慶科",
+   "total": 99,
+   "calls": 97,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 58,
+    "days": 33,
+    "other": 8
+   }
+  },
+  "3362": {
+   "name": "先進光",
+   "total": 15,
+   "calls": 15,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 15
+   }
+  },
+  "3363": {
+   "name": "上詮",
+   "total": 21,
+   "calls": 19,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 21
    }
   },
   "3374": {
@@ -12434,20 +16576,112 @@
     "spread": 4
    }
   },
+  "3376": {
+   "name": "新日興",
+   "total": 121,
+   "calls": 119,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 98,
+    "days": 22,
+    "other": 1
+   }
+  },
+  "3380": {
+   "name": "明泰",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 1
+   }
+  },
+  "3388": {
+   "name": "崇越電",
+   "total": 19,
+   "calls": 19,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 16,
+    "days": 3
+   }
+  },
+  "3402": {
+   "name": "漢科",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 2
+   }
+  },
   "3406": {
    "name": "玉晶光",
-   "total": 320,
-   "calls": 293,
+   "total": 321,
+   "calls": 294,
    "puts": 27,
    "model": true,
    "counts": {
     "money": 226,
     "days": 35,
-    "quote": 24,
+    "quote": 23,
     "volume": 17,
     "spread": 9,
     "ok": 8,
+    "listing": 2,
     "depth": 1
+   }
+  },
+  "3413": {
+   "name": "京鼎",
+   "total": 55,
+   "calls": 52,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 33,
+    "days": 17,
+    "other": 4,
+    "listing": 1
+   }
+  },
+  "3416": {
+   "name": "融程電",
+   "total": 12,
+   "calls": 11,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "days": 5,
+    "other": 1
+   }
+  },
+  "3430": {
+   "name": "奇鈦科",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 3
+   }
+  },
+  "3438": {
+   "name": "類比科",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
    }
   },
   "3443": {
@@ -12466,19 +16700,54 @@
     "depth": 3
    }
   },
+  "3444": {
+   "name": "利機",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 2
+   }
+  },
   "3450": {
    "name": "聯鈞",
-   "total": 56,
-   "calls": 56,
+   "total": 58,
+   "calls": 58,
    "puts": 0,
    "model": true,
    "counts": {
-    "money": 33,
+    "money": 32,
     "days": 11,
     "volume": 6,
+    "listing": 3,
     "spread": 3,
     "ok": 2,
     "quote": 1
+   }
+  },
+  "3455": {
+   "name": "由田",
+   "total": 20,
+   "calls": 20,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 14,
+    "days": 4,
+    "other": 2
+   }
+  },
+  "3479": {
+   "name": "安勤",
+   "total": 13,
+   "calls": 13,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 11,
+    "days": 2
    }
   },
   "3481": {
@@ -12496,6 +16765,38 @@
     "volume": 3
    }
   },
+  "3483": {
+   "name": "力致",
+   "total": 15,
+   "calls": 15,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 13,
+    "days": 2
+   }
+  },
+  "3484": {
+   "name": "崧騰",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "3485": {
+   "name": "敘豐",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 1
+   }
+  },
   "3491": {
    "name": "昇達科",
    "total": 77,
@@ -12510,6 +16811,52 @@
     "depth": 2,
     "days": 1,
     "volume": 1
+   }
+  },
+  "3498": {
+   "name": "陽程",
+   "total": 118,
+   "calls": 115,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 77,
+    "other": 24,
+    "days": 15,
+    "listing": 2
+   }
+  },
+  "3504": {
+   "name": "揚明光",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9
+   }
+  },
+  "3515": {
+   "name": "華擎",
+   "total": 21,
+   "calls": 20,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 14,
+    "days": 5,
+    "other": 2
+   }
+  },
+  "3526": {
+   "name": "凡甲",
+   "total": 13,
+   "calls": 13,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 7,
+    "days": 6
    }
   },
   "3529": {
@@ -12556,6 +16903,233 @@
     "quote": 3
    }
   },
+  "3535": {
+   "name": "晶彩科",
+   "total": 12,
+   "calls": 12,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 11,
+    "days": 1
+   }
+  },
+  "3537": {
+   "name": "堡達",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 5,
+    "money": 4
+   }
+  },
+  "3543": {
+   "name": "州巧",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4
+   }
+  },
+  "3545": {
+   "name": "敦泰",
+   "total": 11,
+   "calls": 11,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 8,
+    "days": 3
+   }
+  },
+  "3546": {
+   "name": "宇峻",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 1
+   }
+  },
+  "3548": {
+   "name": "兆利",
+   "total": 11,
+   "calls": 11,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 10,
+    "days": 1
+   }
+  },
+  "3551": {
+   "name": "世禾",
+   "total": 21,
+   "calls": 21,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 12,
+    "days": 7,
+    "other": 2
+   }
+  },
+  "3552": {
+   "name": "同致",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 1
+   }
+  },
+  "3555": {
+   "name": "博士旺",
+   "total": 12,
+   "calls": 12,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "days": 4,
+    "other": 2
+   }
+  },
+  "3556": {
+   "name": "禾瑞亞",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 2
+   }
+  },
+  "3558": {
+   "name": "神準",
+   "total": 14,
+   "calls": 14,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 10,
+    "other": 3,
+    "days": 1
+   }
+  },
+  "3563": {
+   "name": "牧德",
+   "total": 143,
+   "calls": 138,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 106,
+    "days": 26,
+    "other": 11
+   }
+  },
+  "3577": {
+   "name": "泓格",
+   "total": 20,
+   "calls": 20,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "days": 3
+   }
+  },
+  "3580": {
+   "name": "友威科",
+   "total": 34,
+   "calls": 34,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 34
+   }
+  },
+  "3581": {
+   "name": "博磊",
+   "total": 16,
+   "calls": 16,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 11,
+    "other": 4,
+    "listing": 1
+   }
+  },
+  "3583": {
+   "name": "辛耘",
+   "total": 133,
+   "calls": 131,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 109,
+    "days": 17,
+    "other": 7
+   }
+  },
+  "3587": {
+   "name": "閎康",
+   "total": 39,
+   "calls": 38,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 29,
+    "days": 9,
+    "other": 1
+   }
+  },
+  "3592": {
+   "name": "瑞鼎",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 7,
+    "days": 2
+   }
+  },
+  "3594": {
+   "name": "磐儀",
+   "total": 15,
+   "calls": 15,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 11,
+    "days": 3,
+    "other": 1
+   }
+  },
+  "3596": {
+   "name": "智易",
+   "total": 16,
+   "calls": 16,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 4,
+    "other": 3
+   }
+  },
   "3605": {
    "name": "宏致",
    "total": 140,
@@ -12572,6 +17146,38 @@
     "depth": 1
    }
   },
+  "3615": {
+   "name": "安可",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2
+   }
+  },
+  "3617": {
+   "name": "碩天",
+   "total": 26,
+   "calls": 25,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 18,
+    "days": 5,
+    "other": 3
+   }
+  },
+  "3622": {
+   "name": "洋華",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
   "3624": {
    "name": "光頡",
    "total": 140,
@@ -12584,6 +17190,38 @@
     "quote": 8,
     "days": 5,
     "spread": 2
+   }
+  },
+  "3628": {
+   "name": "盈正",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "3630": {
+   "name": "新鉅科",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1
+   }
+  },
+  "3645": {
+   "name": "達邁",
+   "total": 19,
+   "calls": 19,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 13,
+    "days": 6
    }
   },
   "3653": {
@@ -12604,64 +17242,1009 @@
   },
   "3661": {
    "name": "世芯-KY",
-   "total": 566,
-   "calls": 549,
+   "total": 570,
+   "calls": 553,
    "puts": 17,
    "model": true,
    "counts": {
-    "money": 152,
+    "money": 150,
     "ok": 129,
-    "quote": 98,
+    "quote": 93,
     "volume": 74,
     "spread": 62,
     "days": 44,
+    "listing": 11,
     "depth": 7
+   }
+  },
+  "3663": {
+   "name": "鑫科",
+   "total": 15,
+   "calls": 15,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 10,
+    "days": 5
    }
   },
   "3665": {
    "name": "貿聯-KY",
-   "total": 411,
-   "calls": 406,
+   "total": 420,
+   "calls": 415,
    "puts": 5,
    "model": true,
    "counts": {
-    "money": 316,
+    "money": 315,
     "days": 50,
     "ok": 19,
     "quote": 16,
+    "listing": 10,
     "volume": 7,
     "spread": 2,
     "depth": 1
    }
   },
+  "3673": {
+   "name": "TPK-KY",
+   "total": 88,
+   "calls": 87,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 69,
+    "days": 15,
+    "other": 3,
+    "listing": 1
+   }
+  },
+  "3675": {
+   "name": "德微",
+   "total": 73,
+   "calls": 72,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 61,
+    "days": 9,
+    "other": 3
+   }
+  },
+  "3680": {
+   "name": "家登",
+   "total": 122,
+   "calls": 118,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "money": 63,
+    "days": 35,
+    "other": 24
+   }
+  },
+  "3689": {
+   "name": "湧德",
+   "total": 29,
+   "calls": 29,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 15,
+    "money": 12,
+    "other": 2
+   }
+  },
+  "3691": {
+   "name": "碩禾",
+   "total": 25,
+   "calls": 25,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 20,
+    "days": 3,
+    "other": 2
+   }
+  },
+  "3693": {
+   "name": "營邦",
+   "total": 145,
+   "calls": 145,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 115,
+    "days": 18,
+    "other": 12
+   }
+  },
+  "3694": {
+   "name": "海華",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "money": 1
+   }
+  },
+  "3701": {
+   "name": "大眾控",
+   "total": 32,
+   "calls": 32,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 18,
+    "other": 10,
+    "listing": 4
+   }
+  },
+  "3702": {
+   "name": "大聯大",
+   "total": 47,
+   "calls": 46,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 37,
+    "days": 6,
+    "other": 3,
+    "listing": 1
+   }
+  },
+  "3704": {
+   "name": "合勤控",
+   "total": 21,
+   "calls": 21,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 10,
+    "money": 7,
+    "listing": 4
+   }
+  },
+  "3705": {
+   "name": "永信",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "3706": {
+   "name": "神達",
+   "total": 96,
+   "calls": 96,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 64,
+    "days": 19,
+    "other": 13
+   }
+  },
+  "3707": {
+   "name": "漢磊",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "3708": {
+   "name": "上緯投控",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 7,
+    "days": 1,
+    "other": 1
+   }
+  },
+  "3709": {
+   "name": "鑫聯大投控",
+   "total": 15,
+   "calls": 15,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 12,
+    "days": 3
+   }
+  },
   "3711": {
    "name": "日月光投控",
-   "total": 451,
-   "calls": 426,
+   "total": 456,
+   "calls": 431,
    "puts": 25,
    "model": true,
    "counts": {
-    "money": 278,
+    "money": 276,
     "days": 69,
     "volume": 34,
     "ok": 30,
     "quote": 29,
-    "spread": 11
+    "spread": 11,
+    "listing": 7
+   }
+  },
+  "3714": {
+   "name": "富采",
+   "total": 24,
+   "calls": 24,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 22,
+    "listing": 1,
+    "other": 1
+   }
+  },
+  "3715": {
+   "name": "定穎投控",
+   "total": 242,
+   "calls": 238,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "other": 127,
+    "days": 50,
+    "money": 50,
+    "listing": 15
+   }
+  },
+  "3718": {
+   "name": "中光電投控",
+   "total": 69,
+   "calls": 67,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "days": 37,
+    "money": 32
+   }
+  },
+  "4105": {
+   "name": "東洋",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "other": 3,
+    "days": 1
+   }
+  },
+  "4114": {
+   "name": "健喬",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "other": 1
+   }
+  },
+  "4123": {
+   "name": "晟德",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2
+   }
+  },
+  "4127": {
+   "name": "天良",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 1
+   }
+  },
+  "4129": {
+   "name": "聯合",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "money": 1,
+    "other": 1
+   }
+  },
+  "4147": {
+   "name": "中裕",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2
+   }
+  },
+  "4162": {
+   "name": "智擎",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "other": 1
+   }
+  },
+  "4163": {
+   "name": "鐿鈦",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "4167": {
+   "name": "松瑞藥",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 2
+   }
+  },
+  "4303": {
+   "name": "信立",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6
+   }
+  },
+  "4503": {
+   "name": "金雨",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "4510": {
+   "name": "高鋒",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 7,
+    "days": 3
+   }
+  },
+  "4526": {
+   "name": "東台",
+   "total": 20,
+   "calls": 20,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 11,
+    "days": 5,
+    "other": 4
+   }
+  },
+  "4533": {
+   "name": "協易機",
+   "total": 11,
+   "calls": 11,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 6,
+    "money": 5
+   }
+  },
+  "4540": {
+   "name": "全球傳動",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 1
+   }
+  },
+  "4541": {
+   "name": "晟田",
+   "total": 13,
+   "calls": 13,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 6,
+    "money": 6,
+    "listing": 1
+   }
+  },
+  "4549": {
+   "name": "桓達",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1
+   }
+  },
+  "4551": {
+   "name": "智伸科",
+   "total": 61,
+   "calls": 60,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 41,
+    "days": 14,
+    "other": 6
+   }
+  },
+  "4556": {
+   "name": "旭然",
+   "total": 5,
+   "calls": 4,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "other": 2
+   }
+  },
+  "4566": {
+   "name": "時碩工業",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 1
+   }
+  },
+  "4571": {
+   "name": "鈞興-KY",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 2,
+    "money": 1
+   }
+  },
+  "4576": {
+   "name": "大銀微系統",
+   "total": 134,
+   "calls": 133,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 64,
+    "other": 58,
+    "days": 12
+   }
+  },
+  "4577": {
+   "name": "達航科技",
+   "total": 20,
+   "calls": 20,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 13,
+    "other": 5,
+    "days": 2
+   }
+  },
+  "4580": {
+   "name": "捷流閥業",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "4583": {
+   "name": "台灣精銳",
+   "total": 11,
+   "calls": 11,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 8,
+    "days": 3
+   }
+  },
+  "4585": {
+   "name": "達明",
+   "total": 11,
+   "calls": 11,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 2
+   }
+  },
+  "4590": {
+   "name": "富田-創",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2
+   }
+  },
+  "4707": {
+   "name": "磐亞",
+   "total": 20,
+   "calls": 20,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "days": 2,
+    "other": 1
+   }
+  },
+  "4721": {
+   "name": "美琪瑪",
+   "total": 13,
+   "calls": 13,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 4
+   }
+  },
+  "4722": {
+   "name": "國精化",
+   "total": 53,
+   "calls": 51,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 42,
+    "days": 8,
+    "other": 3
+   }
+  },
+  "4739": {
+   "name": "康普",
+   "total": 36,
+   "calls": 36,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 21,
+    "days": 15
+   }
+  },
+  "4743": {
+   "name": "合一",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "other": 1
+   }
+  },
+  "4749": {
+   "name": "新應材",
+   "total": 180,
+   "calls": 178,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 136,
+    "other": 32,
+    "days": 11,
+    "listing": 1
+   }
+  },
+  "4755": {
+   "name": "三福化",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 2
+   }
+  },
+  "4760": {
+   "name": "勤凱",
+   "total": 42,
+   "calls": 42,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 28,
+    "days": 9,
+    "other": 4,
+    "listing": 1
+   }
+  },
+  "4763": {
+   "name": "材料*-KY",
+   "total": 50,
+   "calls": 49,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 37,
+    "days": 12,
+    "other": 1
+   }
+  },
+  "4764": {
+   "name": "雙鍵",
+   "total": 30,
+   "calls": 30,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 30
+   }
+  },
+  "4766": {
+   "name": "南寶",
+   "total": 8,
+   "calls": 8,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "days": 1,
+    "other": 1
+   }
+  },
+  "4768": {
+   "name": "晶呈科技",
+   "total": 45,
+   "calls": 44,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 39,
+    "days": 3,
+    "other": 3
+   }
+  },
+  "4770": {
+   "name": "上品",
+   "total": 55,
+   "calls": 54,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 39,
+    "other": 15,
+    "days": 1
+   }
+  },
+  "4771": {
+   "name": "望隼",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2
+   }
+  },
+  "4772": {
+   "name": "台特化",
+   "total": 69,
+   "calls": 69,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 59,
+    "days": 8,
+    "other": 2
+   }
+  },
+  "4904": {
+   "name": "遠傳",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "other": 1
+   }
+  },
+  "4906": {
+   "name": "正文",
+   "total": 69,
+   "calls": 68,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 55,
+    "days": 9,
+    "other": 4,
+    "listing": 1
+   }
+  },
+  "4908": {
+   "name": "前鼎",
+   "total": 49,
+   "calls": 48,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 32,
+    "other": 11,
+    "days": 6
+   }
+  },
+  "4909": {
+   "name": "新復興",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 7,
+    "other": 3
+   }
+  },
+  "4915": {
+   "name": "致伸",
+   "total": 7,
+   "calls": 6,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 2,
+    "other": 1
+   }
+  },
+  "4916": {
+   "name": "事欣科",
+   "total": 103,
+   "calls": 103,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 40,
+    "money": 33,
+    "days": 17,
+    "listing": 13
+   }
+  },
+  "4919": {
+   "name": "新唐",
+   "total": 178,
+   "calls": 173,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 117,
+    "other": 32,
+    "days": 28,
+    "listing": 1
+   }
+  },
+  "4931": {
+   "name": "新盛力",
+   "total": 106,
+   "calls": 105,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 84,
+    "days": 13,
+    "other": 9
+   }
+  },
+  "4933": {
+   "name": "友輝",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "4938": {
+   "name": "和碩",
+   "total": 76,
+   "calls": 71,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 55,
+    "other": 14,
+    "days": 6,
+    "listing": 1
+   }
+  },
+  "4939": {
+   "name": "亞電",
+   "total": 19,
+   "calls": 19,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 9,
+    "money": 7,
+    "listing": 3
+   }
+  },
+  "4951": {
+   "name": "精拓科",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "4953": {
+   "name": "緯致",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "money": 1
    }
   },
   "4958": {
    "name": "臻鼎-KY",
-   "total": 551,
-   "calls": 532,
+   "total": 557,
+   "calls": 538,
    "puts": 19,
    "model": true,
    "counts": {
-    "money": 439,
+    "money": 438,
     "days": 67,
-    "quote": 20,
+    "quote": 18,
     "volume": 15,
+    "listing": 9,
     "ok": 7,
     "spread": 3
+   }
+  },
+  "4960": {
+   "name": "誠美材",
+   "total": 25,
+   "calls": 25,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 20,
+    "days": 4,
+    "other": 1
+   }
+  },
+  "4961": {
+   "name": "天鈺",
+   "total": 28,
+   "calls": 28,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 16,
+    "money": 6,
+    "days": 5,
+    "listing": 1
+   }
+  },
+  "4966": {
+   "name": "譜瑞-KY",
+   "total": 84,
+   "calls": 78,
+   "puts": 6,
+   "model": false,
+   "counts": {
+    "money": 55,
+    "days": 20,
+    "other": 9
+   }
+  },
+  "4967": {
+   "name": "十銓",
+   "total": 105,
+   "calls": 105,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 75,
+    "days": 14,
+    "other": 14,
+    "listing": 2
+   }
+  },
+  "4968": {
+   "name": "立積",
+   "total": 18,
+   "calls": 18,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 12,
+    "days": 6
+   }
+  },
+  "4973": {
+   "name": "廣穎",
+   "total": 29,
+   "calls": 28,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 23,
+    "days": 6
+   }
+  },
+  "4974": {
+   "name": "亞泰",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "4977": {
+   "name": "眾達-KY",
+   "total": 127,
+   "calls": 125,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 105,
+    "days": 16,
+    "other": 5,
+    "listing": 1
    }
   },
   "4979": {
@@ -12675,6 +18258,117 @@
     "spread": 8,
     "days": 5,
     "quote": 1
+   }
+  },
+  "4989": {
+   "name": "榮科",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 8,
+    "money": 2
+   }
+  },
+  "4991": {
+   "name": "環宇-KY",
+   "total": 19,
+   "calls": 19,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 16,
+    "other": 3
+   }
+  },
+  "5009": {
+   "name": "榮剛",
+   "total": 15,
+   "calls": 14,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 4,
+    "other": 2
+   }
+  },
+  "5209": {
+   "name": "新鼎",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 1
+   }
+  },
+  "5222": {
+   "name": "全訊",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 1
+   }
+  },
+  "5234": {
+   "name": "達興材料",
+   "total": 23,
+   "calls": 23,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "days": 6
+   }
+  },
+  "5236": {
+   "name": "凌陽創新",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "money": 1
+   }
+  },
+  "5243": {
+   "name": "乙盛-KY",
+   "total": 67,
+   "calls": 65,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 51,
+    "days": 13,
+    "other": 3
+   }
+  },
+  "5263": {
+   "name": "智崴",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3
+   }
+  },
+  "5269": {
+   "name": "祥碩",
+   "total": 153,
+   "calls": 153,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 101,
+    "days": 29,
+    "other": 23
    }
   },
   "5274": {
@@ -12692,6 +18386,153 @@
     "spread": 3
    }
   },
+  "5278": {
+   "name": "尚凡*",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2
+   }
+  },
+  "5284": {
+   "name": "jpp-KY",
+   "total": 40,
+   "calls": 39,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 27,
+    "days": 13
+   }
+  },
+  "5285": {
+   "name": "界霖",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "listing": 1,
+    "days": 1
+   }
+  },
+  "5288": {
+   "name": "豐祥-KY",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 2
+   }
+  },
+  "5289": {
+   "name": "宜鼎",
+   "total": 352,
+   "calls": 348,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "money": 272,
+    "days": 61,
+    "other": 19
+   }
+  },
+  "5291": {
+   "name": "邑昇",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "5292": {
+   "name": "華懋",
+   "total": 7,
+   "calls": 6,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "other": 3
+   }
+  },
+  "5299": {
+   "name": "杰力",
+   "total": 17,
+   "calls": 17,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 8
+   }
+  },
+  "5309": {
+   "name": "系統電",
+   "total": 82,
+   "calls": 82,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 64,
+    "days": 12,
+    "other": 6
+   }
+  },
+  "5312": {
+   "name": "寶島科",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "5314": {
+   "name": "世紀*",
+   "total": 38,
+   "calls": 36,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "other": 13,
+    "days": 7,
+    "listing": 1
+   }
+  },
+  "5328": {
+   "name": "華容",
+   "total": 27,
+   "calls": 27,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 19,
+    "days": 7,
+    "other": 1
+   }
+  },
+  "5340": {
+   "name": "建榮",
+   "total": 54,
+   "calls": 53,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 45,
+    "other": 7,
+    "days": 2
+   }
+  },
   "5347": {
    "name": "世界",
    "total": 221,
@@ -12706,6 +18547,210 @@
     "ok": 5
    }
   },
+  "5351": {
+   "name": "鈺創",
+   "total": 55,
+   "calls": 55,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 52,
+    "other": 3
+   }
+  },
+  "5386": {
+   "name": "青雲",
+   "total": 56,
+   "calls": 55,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 42,
+    "days": 14
+   }
+  },
+  "5388": {
+   "name": "中磊",
+   "total": 38,
+   "calls": 37,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 21,
+    "other": 12,
+    "days": 5
+   }
+  },
+  "5392": {
+   "name": "能率",
+   "total": 20,
+   "calls": 20,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 14,
+    "days": 5,
+    "other": 1
+   }
+  },
+  "5410": {
+   "name": "國眾",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "other": 1
+   }
+  },
+  "5425": {
+   "name": "台半",
+   "total": 121,
+   "calls": 120,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 87,
+    "days": 30,
+    "listing": 2,
+    "other": 2
+   }
+  },
+  "5426": {
+   "name": "振發",
+   "total": 8,
+   "calls": 8,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 8
+   }
+  },
+  "5432": {
+   "name": "新門",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 1
+   }
+  },
+  "5434": {
+   "name": "崇越",
+   "total": 35,
+   "calls": 35,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 27,
+    "days": 7,
+    "other": 1
+   }
+  },
+  "5439": {
+   "name": "高技",
+   "total": 67,
+   "calls": 65,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 62,
+    "days": 5
+   }
+  },
+  "5443": {
+   "name": "均豪",
+   "total": 55,
+   "calls": 55,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 35,
+    "days": 19,
+    "other": 1
+   }
+  },
+  "5452": {
+   "name": "佶優",
+   "total": 8,
+   "calls": 8,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 3
+   }
+  },
+  "5457": {
+   "name": "宣德",
+   "total": 11,
+   "calls": 11,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "other": 4,
+    "days": 3
+   }
+  },
+  "5464": {
+   "name": "霖宏",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5
+   }
+  },
+  "5465": {
+   "name": "富驊",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5
+   }
+  },
+  "5469": {
+   "name": "瀚宇博",
+   "total": 31,
+   "calls": 31,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 12,
+    "other": 10,
+    "days": 9
+   }
+  },
+  "5471": {
+   "name": "松翰",
+   "total": 13,
+   "calls": 13,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 8,
+    "days": 5
+   }
+  },
+  "5474": {
+   "name": "聰泰",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2,
+    "listing": 1
+   }
+  },
   "5483": {
    "name": "中美晶",
    "total": 282,
@@ -12716,9 +18761,342 @@
     "money": 199,
     "days": 51,
     "volume": 13,
-    "quote": 11,
+    "quote": 9,
     "ok": 5,
-    "spread": 3
+    "spread": 3,
+    "listing": 2
+   }
+  },
+  "5489": {
+   "name": "彩富",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1,
+    "other": 1
+   }
+  },
+  "5493": {
+   "name": "三聯",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 1
+   }
+  },
+  "5498": {
+   "name": "凱崴",
+   "total": 35,
+   "calls": 35,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 24,
+    "days": 9,
+    "other": 2
+   }
+  },
+  "5508": {
+   "name": "永信建",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 1
+   }
+  },
+  "5511": {
+   "name": "德昌",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 1
+   }
+  },
+  "5512": {
+   "name": "力麒",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "5515": {
+   "name": "建國",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1
+   }
+  },
+  "5530": {
+   "name": "龍巖",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "5534": {
+   "name": "長虹",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3
+   }
+  },
+  "5536": {
+   "name": "聖暉*",
+   "total": 118,
+   "calls": 114,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "money": 71,
+    "days": 33,
+    "other": 14
+   }
+  },
+  "5609": {
+   "name": "中菲行",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "5871": {
+   "name": "中租-KY",
+   "total": 11,
+   "calls": 11,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 7,
+    "other": 3,
+    "days": 1
+   }
+  },
+  "5876": {
+   "name": "上海商銀",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 1
+   }
+  },
+  "5880": {
+   "name": "合庫金",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "listing": 1,
+    "other": 1
+   }
+  },
+  "5904": {
+   "name": "寶雅*",
+   "total": 31,
+   "calls": 31,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 19,
+    "days": 9,
+    "other": 3
+   }
+  },
+  "6101": {
+   "name": "寬魚國際",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 3
+   }
+  },
+  "6104": {
+   "name": "創惟",
+   "total": 12,
+   "calls": 12,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 7,
+    "money": 5
+   }
+  },
+  "6111": {
+   "name": "光聚晶電",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2
+   }
+  },
+  "6112": {
+   "name": "邁達特",
+   "total": 12,
+   "calls": 11,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "other": 7,
+    "money": 4,
+    "days": 1
+   }
+  },
+  "6116": {
+   "name": "彩晶",
+   "total": 62,
+   "calls": 62,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 46,
+    "days": 10,
+    "other": 6
+   }
+  },
+  "6120": {
+   "name": "達運",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2
+   }
+  },
+  "6121": {
+   "name": "新普",
+   "total": 18,
+   "calls": 17,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 11,
+    "days": 6,
+    "other": 1
+   }
+  },
+  "6122": {
+   "name": "擎邦",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 1
+   }
+  },
+  "6125": {
+   "name": "廣運",
+   "total": 15,
+   "calls": 15,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 10,
+    "days": 4,
+    "listing": 1
+   }
+  },
+  "6126": {
+   "name": "信音",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 3
+   }
+  },
+  "6127": {
+   "name": "九豪",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2
+   }
+  },
+  "6138": {
+   "name": "茂達",
+   "total": 43,
+   "calls": 42,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 24,
+    "days": 18,
+    "other": 1
+   }
+  },
+  "6139": {
+   "name": "亞翔",
+   "total": 236,
+   "calls": 236,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 167,
+    "days": 46,
+    "other": 22,
+    "listing": 1
+   }
+  },
+  "6143": {
+   "name": "振曜",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 2
+   }
+  },
+  "6146": {
+   "name": "耕興",
+   "total": 19,
+   "calls": 19,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 12,
+    "money": 6,
+    "days": 1
    }
   },
   "6147": {
@@ -12728,13 +19106,95 @@
    "puts": 16,
    "model": true,
    "counts": {
-    "money": 148,
+    "money": 147,
     "days": 25,
-    "quote": 18,
+    "quote": 16,
     "ok": 12,
     "volume": 12,
+    "listing": 3,
     "spread": 3,
     "depth": 1
+   }
+  },
+  "6150": {
+   "name": "撼訊",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 4,
+    "money": 2,
+    "listing": 1
+   }
+  },
+  "6155": {
+   "name": "鈞寶",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 5,
+    "money": 4
+   }
+  },
+  "6156": {
+   "name": "松上",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 2
+   }
+  },
+  "6163": {
+   "name": "華電網",
+   "total": 19,
+   "calls": 19,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 8,
+    "other": 7,
+    "days": 3,
+    "listing": 1
+   }
+  },
+  "6166": {
+   "name": "凌華",
+   "total": 28,
+   "calls": 28,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 18,
+    "other": 5,
+    "days": 4,
+    "listing": 1
+   }
+  },
+  "6168": {
+   "name": "宏齊",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "6170": {
+   "name": "統振",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "other": 1
    }
   },
   "6173": {
@@ -12752,6 +19212,51 @@
     "ok": 1
    }
   },
+  "6175": {
+   "name": "立敦",
+   "total": 27,
+   "calls": 27,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 22,
+    "days": 5
+   }
+  },
+  "6176": {
+   "name": "瑞儀",
+   "total": 24,
+   "calls": 24,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 12,
+    "money": 11,
+    "other": 1
+   }
+  },
+  "6177": {
+   "name": "達麗",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "6179": {
+   "name": "亞通",
+   "total": 26,
+   "calls": 26,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 23,
+    "days": 2,
+    "other": 1
+   }
+  },
   "6182": {
    "name": "合晶",
    "total": 45,
@@ -12767,6 +19272,16 @@
     "volume": 1
    }
   },
+  "6186": {
+   "name": "新潤",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
   "6187": {
    "name": "萬潤",
    "total": 124,
@@ -12774,12 +19289,176 @@
    "puts": 6,
    "model": true,
    "counts": {
-    "money": 90,
+    "money": 87,
     "volume": 14,
     "ok": 11,
+    "listing": 4,
     "spread": 4,
-    "quote": 3,
+    "days": 2,
+    "quote": 2
+   }
+  },
+  "6188": {
+   "name": "廣明",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "days": 1
+   }
+  },
+  "6189": {
+   "name": "豐藝",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 4,
+    "money": 2
+   }
+  },
+  "6190": {
+   "name": "萬泰科",
+   "total": 47,
+   "calls": 47,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 32,
+    "days": 9,
+    "other": 6
+   }
+  },
+  "6191": {
+   "name": "精成科",
+   "total": 68,
+   "calls": 68,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 41,
+    "days": 21,
+    "other": 6
+   }
+  },
+  "6192": {
+   "name": "巨路",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2
+   }
+  },
+  "6196": {
+   "name": "帆宣",
+   "total": 133,
+   "calls": 127,
+   "puts": 6,
+   "model": false,
+   "counts": {
+    "money": 94,
+    "days": 32,
+    "other": 7
+   }
+  },
+  "6197": {
+   "name": "佳必琪",
+   "total": 148,
+   "calls": 146,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 110,
+    "days": 31,
+    "other": 7
+   }
+  },
+  "6199": {
+   "name": "天品",
+   "total": 47,
+   "calls": 47,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 32,
+    "money": 10,
+    "days": 3,
+    "listing": 2
+   }
+  },
+  "6202": {
+   "name": "盛群",
+   "total": 34,
+   "calls": 34,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 19,
+    "money": 15
+   }
+  },
+  "6203": {
+   "name": "海韻電",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
     "days": 2
+   }
+  },
+  "6206": {
+   "name": "飛捷",
+   "total": 25,
+   "calls": 25,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 19,
+    "days": 3,
+    "other": 3
+   }
+  },
+  "6207": {
+   "name": "雷科",
+   "total": 46,
+   "calls": 45,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 40,
+    "other": 3,
+    "days": 2,
+    "listing": 1
+   }
+  },
+  "6208": {
+   "name": "日揚",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "money": 1
+   }
+  },
+  "6209": {
+   "name": "今國光",
+   "total": 119,
+   "calls": 119,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 94,
+    "days": 19,
+    "other": 5,
+    "listing": 1
    }
   },
   "6213": {
@@ -12798,6 +19477,73 @@
     "depth": 1
    }
   },
+  "6214": {
+   "name": "精誠",
+   "total": 19,
+   "calls": 19,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 9,
+    "days": 5,
+    "money": 5
+   }
+  },
+  "6215": {
+   "name": "和椿",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 4,
+    "money": 3
+   }
+  },
+  "6217": {
+   "name": "中探針",
+   "total": 6,
+   "calls": 5,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "days": 3,
+    "other": 2,
+    "money": 1
+   }
+  },
+  "6218": {
+   "name": "豪勉",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1,
+    "other": 1
+   }
+  },
+  "6220": {
+   "name": "岳豐",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2
+   }
+  },
+  "6221": {
+   "name": "晉泰",
+   "total": 14,
+   "calls": 14,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 10,
+    "money": 4
+   }
+  },
   "6223": {
    "name": "旺矽",
    "total": 186,
@@ -12814,6 +19560,64 @@
     "depth": 1
    }
   },
+  "6227": {
+   "name": "茂綸",
+   "total": 56,
+   "calls": 54,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 43,
+    "other": 9,
+    "days": 4
+   }
+  },
+  "6231": {
+   "name": "系微",
+   "total": 30,
+   "calls": 30,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 19,
+    "days": 7,
+    "other": 4
+   }
+  },
+  "6234": {
+   "name": "高僑",
+   "total": 22,
+   "calls": 22,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 15,
+    "other": 4,
+    "days": 3
+   }
+  },
+  "6235": {
+   "name": "華孚",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 1
+   }
+  },
+  "6237": {
+   "name": "驊訊",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 4,
+    "money": 2
+   }
+  },
   "6239": {
    "name": "力成",
    "total": 350,
@@ -12823,9 +19627,34 @@
    "counts": {
     "money": 268,
     "days": 56,
-    "quote": 15,
+    "quote": 14,
     "volume": 10,
+    "listing": 1,
     "spread": 1
+   }
+  },
+  "6244": {
+   "name": "茂迪",
+   "total": 37,
+   "calls": 37,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 28,
+    "days": 7,
+    "other": 2
+   }
+  },
+  "6245": {
+   "name": "立端",
+   "total": 28,
+   "calls": 27,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "other": 18,
+    "money": 6,
+    "days": 4
    }
   },
   "6257": {
@@ -12843,6 +19672,76 @@
     "volume": 1
    }
   },
+  "6261": {
+   "name": "久元",
+   "total": 51,
+   "calls": 50,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 35,
+    "days": 15,
+    "other": 1
+   }
+  },
+  "6263": {
+   "name": "普萊德",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "listing": 1,
+    "money": 1,
+    "other": 1
+   }
+  },
+  "6265": {
+   "name": "方土昶",
+   "total": 15,
+   "calls": 15,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 13,
+    "days": 2
+   }
+  },
+  "6266": {
+   "name": "泰詠",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "6269": {
+   "name": "台郡",
+   "total": 131,
+   "calls": 127,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "money": 99,
+    "days": 24,
+    "other": 8
+   }
+  },
+  "6271": {
+   "name": "同欣電",
+   "total": 103,
+   "calls": 102,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 40,
+    "other": 39,
+    "days": 22,
+    "listing": 2
+   }
+  },
   "6274": {
    "name": "台燿",
    "total": 196,
@@ -12850,18 +19749,29 @@
    "puts": 5,
    "model": true,
    "counts": {
-    "money": 159,
-    "quote": 19,
+    "money": 153,
+    "listing": 17,
     "days": 13,
+    "quote": 8,
     "spread": 2,
     "volume": 2,
     "ok": 1
    }
   },
+  "6275": {
+   "name": "元山",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
   "6278": {
    "name": "台表科",
-   "total": 157,
-   "calls": 154,
+   "total": 158,
+   "calls": 155,
    "puts": 3,
    "model": true,
    "counts": {
@@ -12870,7 +19780,209 @@
     "quote": 6,
     "volume": 3,
     "ok": 2,
-    "spread": 2
+    "spread": 2,
+    "listing": 1
+   }
+  },
+  "6279": {
+   "name": "胡連",
+   "total": 10,
+   "calls": 9,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "days": 2,
+    "other": 2
+   }
+  },
+  "6282": {
+   "name": "康舒",
+   "total": 87,
+   "calls": 86,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 57,
+    "days": 24,
+    "other": 6
+   }
+  },
+  "6284": {
+   "name": "佳邦",
+   "total": 21,
+   "calls": 21,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 12,
+    "money": 9
+   }
+  },
+  "6285": {
+   "name": "啟碁",
+   "total": 236,
+   "calls": 224,
+   "puts": 12,
+   "model": false,
+   "counts": {
+    "money": 95,
+    "other": 88,
+    "days": 47,
+    "listing": 6
+   }
+  },
+  "6290": {
+   "name": "良維",
+   "total": 122,
+   "calls": 117,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 86,
+    "days": 23,
+    "other": 12,
+    "listing": 1
+   }
+  },
+  "6291": {
+   "name": "沛亨",
+   "total": 73,
+   "calls": 72,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 65,
+    "days": 6,
+    "other": 2
+   }
+  },
+  "6292": {
+   "name": "迅德",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "6409": {
+   "name": "旭隼",
+   "total": 88,
+   "calls": 83,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 51,
+    "days": 22,
+    "other": 15
+   }
+  },
+  "6411": {
+   "name": "晶焱",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 7,
+    "money": 3
+   }
+  },
+  "6412": {
+   "name": "群電",
+   "total": 28,
+   "calls": 27,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "days": 10,
+    "other": 1
+   }
+  },
+  "6414": {
+   "name": "樺漢",
+   "total": 74,
+   "calls": 73,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 49,
+    "days": 18,
+    "other": 7
+   }
+  },
+  "6415": {
+   "name": "矽力*-KY",
+   "total": 141,
+   "calls": 134,
+   "puts": 7,
+   "model": false,
+   "counts": {
+    "money": 116,
+    "other": 14,
+    "days": 11
+   }
+  },
+  "6417": {
+   "name": "韋僑",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1
+   }
+  },
+  "6425": {
+   "name": "易發",
+   "total": 17,
+   "calls": 17,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 13,
+    "other": 3,
+    "listing": 1
+   }
+  },
+  "6426": {
+   "name": "統新",
+   "total": 48,
+   "calls": 48,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 37,
+    "other": 9,
+    "days": 2
+   }
+  },
+  "6435": {
+   "name": "大中",
+   "total": 38,
+   "calls": 38,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 19,
+    "days": 18,
+    "other": 1
+   }
+  },
+  "6438": {
+   "name": "迅得",
+   "total": 27,
+   "calls": 27,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "days": 6,
+    "other": 4
    }
   },
   "6442": {
@@ -12884,8 +19996,9 @@
     "volume": 6,
     "ok": 4,
     "spread": 3,
-    "quote": 2,
-    "days": 1
+    "listing": 1,
+    "days": 1,
+    "quote": 1
    }
   },
   "6446": {
@@ -12895,6 +20008,29 @@
    "puts": 0,
    "model": false,
    "counts": {}
+  },
+  "6449": {
+   "name": "鈺邦",
+   "total": 76,
+   "calls": 76,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 68,
+    "days": 8
+   }
+  },
+  "6451": {
+   "name": "訊芯-KY",
+   "total": 99,
+   "calls": 96,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 87,
+    "other": 8,
+    "days": 4
+   }
   },
   "6456": {
    "name": "GIS-KY",
@@ -12910,6 +20046,73 @@
     "spread": 1
    }
   },
+  "6462": {
+   "name": "神盾",
+   "total": 9,
+   "calls": 7,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "days": 5,
+    "money": 4
+   }
+  },
+  "6465": {
+   "name": "威潤",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2
+   }
+  },
+  "6469": {
+   "name": "大樹",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1
+   }
+  },
+  "6472": {
+   "name": "保瑞",
+   "total": 113,
+   "calls": 110,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 75,
+    "days": 23,
+    "other": 15
+   }
+  },
+  "6485": {
+   "name": "點序",
+   "total": 11,
+   "calls": 10,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 7,
+    "days": 3,
+    "other": 1
+   }
+  },
+  "6486": {
+   "name": "互動",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "other": 1
+   }
+  },
   "6488": {
    "name": "環球晶",
    "total": 441,
@@ -12920,16 +20123,40 @@
     "money": 379,
     "volume": 27,
     "days": 11,
-    "quote": 11,
+    "quote": 10,
     "ok": 7,
     "spread": 5,
+    "listing": 1,
     "depth": 1
+   }
+  },
+  "6491": {
+   "name": "晶碩",
+   "total": 21,
+   "calls": 20,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 10,
+    "other": 9,
+    "days": 2
+   }
+  },
+  "6498": {
+   "name": "久禾光",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 4,
+    "money": 1
    }
   },
   "6505": {
    "name": "台塑化",
-   "total": 149,
-   "calls": 144,
+   "total": 150,
+   "calls": 145,
    "puts": 5,
    "model": true,
    "counts": {
@@ -12938,7 +20165,20 @@
     "volume": 13,
     "ok": 11,
     "spread": 6,
-    "quote": 5
+    "quote": 5,
+    "listing": 1
+   }
+  },
+  "6509": {
+   "name": "聚和",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2,
+    "other": 2
    }
   },
   "6510": {
@@ -12961,42 +20201,370 @@
    "puts": 10,
    "model": true,
    "counts": {
-    "money": 139,
-    "quote": 7,
+    "money": 138,
+    "quote": 5,
     "volume": 4,
+    "listing": 3,
     "ok": 1,
     "spread": 1
    }
   },
+  "6525": {
+   "name": "捷敏-KY",
+   "total": 26,
+   "calls": 26,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 15,
+    "days": 11
+   }
+  },
+  "6526": {
+   "name": "達發",
+   "total": 95,
+   "calls": 93,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "other": 44,
+    "money": 43,
+    "days": 8
+   }
+  },
+  "6530": {
+   "name": "創威",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3
+   }
+  },
   "6531": {
    "name": "愛普*",
-   "total": 263,
-   "calls": 257,
+   "total": 264,
+   "calls": 258,
    "puts": 6,
    "model": true,
    "counts": {
-    "money": 237,
+    "money": 236,
     "days": 12,
-    "quote": 7,
+    "quote": 6,
+    "listing": 3,
     "volume": 3,
     "ok": 2,
     "spread": 2
    }
   },
+  "6532": {
+   "name": "瑞耘",
+   "total": 23,
+   "calls": 23,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 22,
+    "other": 1
+   }
+  },
+  "6533": {
+   "name": "晶心科",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "6538": {
+   "name": "倉和",
+   "total": 26,
+   "calls": 26,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 19,
+    "money": 6,
+    "days": 1
+   }
+  },
+  "6546": {
+   "name": "正基",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 7
+   }
+  },
+  "6547": {
+   "name": "高端疫苗",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2
+   }
+  },
+  "6548": {
+   "name": "長科*",
+   "total": 63,
+   "calls": 61,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 47,
+    "other": 11,
+    "days": 5
+   }
+  },
+  "6561": {
+   "name": "是方",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 1
+   }
+  },
+  "6568": {
+   "name": "宏觀",
+   "total": 22,
+   "calls": 22,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 11,
+    "money": 11
+   }
+  },
+  "6579": {
+   "name": "研揚",
+   "total": 19,
+   "calls": 18,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "other": 6,
+    "days": 4
+   }
+  },
+  "6584": {
+   "name": "南俊國際",
+   "total": 33,
+   "calls": 32,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 28,
+    "other": 4,
+    "days": 1
+   }
+  },
+  "6585": {
+   "name": "鼎基",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "6588": {
+   "name": "東典光電",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "listing": 1
+   }
+  },
+  "6596": {
+   "name": "寬宏藝術",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1,
+    "other": 1
+   }
+  },
+  "6603": {
+   "name": "富強鑫",
+   "total": 12,
+   "calls": 12,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 10,
+    "days": 2
+   }
+  },
+  "6605": {
+   "name": "帝寶",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2,
+    "other": 2
+   }
+  },
+  "6613": {
+   "name": "朋億*",
+   "total": 17,
+   "calls": 16,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 10,
+    "days": 5,
+    "other": 2
+   }
+  },
+  "6620": {
+   "name": "漢達",
+   "total": 94,
+   "calls": 89,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 69,
+    "other": 16,
+    "days": 8,
+    "listing": 1
+   }
+  },
+  "6640": {
+   "name": "均華",
+   "total": 115,
+   "calls": 113,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 107,
+    "other": 5,
+    "days": 3
+   }
+  },
+  "6642": {
+   "name": "富致",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "6643": {
+   "name": "M31",
+   "total": 102,
+   "calls": 100,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 83,
+    "days": 15,
+    "other": 4
+   }
+  },
+  "6651": {
+   "name": "全宇昕",
+   "total": 7,
+   "calls": 6,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "days": 3,
+    "money": 3,
+    "other": 1
+   }
+  },
+  "6654": {
+   "name": "天正國際",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5
+   }
+  },
+  "6658": {
+   "name": "聯策",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3
+   }
+  },
+  "6664": {
+   "name": "群翊",
+   "total": 36,
+   "calls": 35,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 27,
+    "days": 8,
+    "other": 1
+   }
+  },
+  "6667": {
+   "name": "信紘科",
+   "total": 19,
+   "calls": 19,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 10,
+    "money": 8,
+    "days": 1
+   }
+  },
   "6669": {
    "name": "緯穎",
-   "total": 624,
-   "calls": 591,
+   "total": 626,
+   "calls": 593,
    "puts": 33,
    "model": true,
    "counts": {
-    "money": 434,
+    "money": 432,
     "days": 73,
     "ok": 36,
-    "quote": 32,
+    "quote": 31,
     "volume": 30,
     "spread": 18,
+    "listing": 5,
     "depth": 1
+   }
+  },
+  "6670": {
+   "name": "復盛應用",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 3,
+    "money": 2,
+    "other": 2
    }
   },
   "6672": {
@@ -13014,34 +20582,898 @@
     "spread": 3
    }
   },
+  "6679": {
+   "name": "鈺太",
+   "total": 15,
+   "calls": 15,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 12,
+    "days": 2,
+    "other": 1
+   }
+  },
+  "6683": {
+   "name": "雍智科技",
+   "total": 32,
+   "calls": 32,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "listing": 8,
+    "other": 5,
+    "days": 2
+   }
+  },
+  "6690": {
+   "name": "安碁資訊",
+   "total": 36,
+   "calls": 36,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "other": 16,
+    "days": 3
+   }
+  },
+  "6691": {
+   "name": "洋基工程",
+   "total": 57,
+   "calls": 56,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 32,
+    "other": 14,
+    "days": 11
+   }
+  },
+  "6693": {
+   "name": "廣閎科",
+   "total": 65,
+   "calls": 64,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 51,
+    "days": 14
+   }
+  },
+  "6706": {
+   "name": "惠特",
+   "total": 107,
+   "calls": 104,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 80,
+    "days": 19,
+    "other": 8
+   }
+  },
+  "6712": {
+   "name": "長聖",
+   "total": 8,
+   "calls": 8,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 4,
+    "money": 4
+   }
+  },
+  "6715": {
+   "name": "嘉基",
+   "total": 20,
+   "calls": 19,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 18,
+    "days": 2
+   }
+  },
+  "6716": {
+   "name": "應廣",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "other": 1
+   }
+  },
+  "6719": {
+   "name": "力智",
+   "total": 60,
+   "calls": 59,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 25,
+    "days": 24,
+    "other": 11
+   }
+  },
+  "6725": {
+   "name": "矽科宏晟",
+   "total": 8,
+   "calls": 8,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 3
+   }
+  },
+  "6727": {
+   "name": "亞泰金屬",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 4,
+    "money": 1
+   }
+  },
+  "6732": {
+   "name": "昇佳電子",
+   "total": 11,
+   "calls": 11,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 7,
+    "money": 4
+   }
+  },
+  "6735": {
+   "name": "美達科技",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "6739": {
+   "name": "竹陞科技",
+   "total": 74,
+   "calls": 72,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 62,
+    "days": 8,
+    "other": 4
+   }
+  },
+  "6741": {
+   "name": "91APP*-KY",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2
+   }
+  },
+  "6753": {
+   "name": "龍德造船",
+   "total": 58,
+   "calls": 56,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 33,
+    "days": 18,
+    "other": 6,
+    "listing": 1
+   }
+  },
+  "6757": {
+   "name": "台灣虎航",
+   "total": 12,
+   "calls": 12,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 7,
+    "money": 3,
+    "other": 2
+   }
+  },
+  "6761": {
+   "name": "穩得",
+   "total": 14,
+   "calls": 14,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 10,
+    "days": 4
+   }
+  },
+  "6763": {
+   "name": "綠界科技*",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 1
+   }
+  },
+  "6768": {
+   "name": "志強-KY",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1
+   }
+  },
   "6770": {
    "name": "力積電",
-   "total": 416,
-   "calls": 386,
+   "total": 417,
+   "calls": 387,
    "puts": 30,
    "model": true,
    "counts": {
-    "money": 302,
+    "money": 300,
     "days": 52,
     "volume": 31,
-    "quote": 15,
+    "quote": 14,
     "ok": 13,
+    "listing": 4,
     "spread": 3
+   }
+  },
+  "6781": {
+   "name": "AES-KY",
+   "total": 130,
+   "calls": 129,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 98,
+    "days": 32
+   }
+  },
+  "6782": {
+   "name": "視陽",
+   "total": 19,
+   "calls": 18,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "other": 14,
+    "money": 4,
+    "days": 1
+   }
+  },
+  "6785": {
+   "name": "昱展新藥",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 8,
+    "days": 2
+   }
+  },
+  "6788": {
+   "name": "華景電",
+   "total": 38,
+   "calls": 37,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 29,
+    "days": 9
+   }
+  },
+  "6789": {
+   "name": "采鈺",
+   "total": 97,
+   "calls": 96,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 73,
+    "days": 22,
+    "listing": 1,
+    "other": 1
    }
   },
   "6805": {
    "name": "富世達",
-   "total": 287,
-   "calls": 274,
+   "total": 289,
+   "calls": 276,
    "puts": 13,
    "model": true,
    "counts": {
     "money": 221,
     "days": 43,
     "ok": 10,
-    "quote": 8,
+    "quote": 7,
     "spread": 4,
+    "listing": 3,
     "volume": 1
+   }
+  },
+  "6811": {
+   "name": "宏碁資訊",
+   "total": 18,
+   "calls": 17,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 13,
+    "other": 4,
+    "days": 1
+   }
+  },
+  "6829": {
+   "name": "千附精密",
+   "total": 54,
+   "calls": 53,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 37,
+    "days": 15,
+    "other": 2
+   }
+  },
+  "6830": {
+   "name": "汎銓",
+   "total": 98,
+   "calls": 92,
+   "puts": 6,
+   "model": false,
+   "counts": {
+    "money": 78,
+    "other": 20
+   }
+  },
+  "6831": {
+   "name": "邁科",
+   "total": 46,
+   "calls": 46,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 46
+   }
+  },
+  "6834": {
+   "name": "天二科技",
+   "total": 38,
+   "calls": 38,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 31,
+    "other": 6,
+    "listing": 1
+   }
+  },
+  "6840": {
+   "name": "東研信超",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2
+   }
+  },
+  "6841": {
+   "name": "長佳智能",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 1
+   }
+  },
+  "6859": {
+   "name": "伯特光",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1
+   }
+  },
+  "6861": {
+   "name": "睿生光電",
+   "total": 54,
+   "calls": 53,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 50,
+    "days": 4
+   }
+  },
+  "6862": {
+   "name": "三集瑞-KY",
+   "total": 11,
+   "calls": 11,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "days": 5
+   }
+  },
+  "6869": {
+   "name": "雲豹能源",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 4
+   }
+  },
+  "6870": {
+   "name": "騰雲",
+   "total": 16,
+   "calls": 16,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "other": 6,
+    "days": 4
+   }
+  },
+  "6873": {
+   "name": "泓德能源",
+   "total": 13,
+   "calls": 13,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 7,
+    "days": 6
+   }
+  },
+  "6877": {
+   "name": "鏵友益",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5,
+    "days": 1
+   }
+  },
+  "6890": {
+   "name": "來億-KY",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 5
+   }
+  },
+  "6894": {
+   "name": "衛司特",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "6895": {
+   "name": "宏碩系統",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1
+   }
+  },
+  "6901": {
+   "name": "鑽石投資",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2
+   }
+  },
+  "6903": {
+   "name": "巨漢",
+   "total": 53,
+   "calls": 52,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 41,
+    "days": 12
+   }
+  },
+  "6907": {
+   "name": "雅特力-KY",
+   "total": 25,
+   "calls": 24,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 21,
+    "days": 4
+   }
+  },
+  "6913": {
+   "name": "鴻呈",
+   "total": 26,
+   "calls": 26,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 19,
+    "days": 4,
+    "other": 3
+   }
+  },
+  "6919": {
+   "name": "康霈*",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 1
+   }
+  },
+  "6922": {
+   "name": "宸曜",
+   "total": 14,
+   "calls": 14,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 8,
+    "money": 4,
+    "days": 2
+   }
+  },
+  "6923": {
+   "name": "中台",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "6933": {
+   "name": "AMAX-KY",
+   "total": 35,
+   "calls": 35,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 30,
+    "other": 5
+   }
+  },
+  "6937": {
+   "name": "天虹",
+   "total": 35,
+   "calls": 35,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 32,
+    "days": 3
+   }
+  },
+  "6944": {
+   "name": "兆聯實業",
+   "total": 70,
+   "calls": 68,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 56,
+    "other": 10,
+    "days": 4
+   }
+  },
+  "6953": {
+   "name": "家碩",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 1
+   }
+  },
+  "6957": {
+   "name": "裕慶-KY",
+   "total": 26,
+   "calls": 24,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "other": 16,
+    "money": 6,
+    "listing": 4
+   }
+  },
+  "6962": {
+   "name": "奕力-KY",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 2,
+    "other": 1
+   }
+  },
+  "6983": {
+   "name": "華洋精機",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 1
+   }
+  },
+  "6996": {
+   "name": "力領科技",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2
+   }
+  },
+  "7402": {
+   "name": "邑錡",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 7,
+    "days": 2
+   }
+  },
+  "7556": {
+   "name": "意德士",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 2,
+    "other": 1
+   }
+  },
+  "7610": {
+   "name": "聯友金屬-創",
+   "total": 37,
+   "calls": 37,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 36,
+    "other": 1
+   }
+  },
+  "7703": {
+   "name": "銳澤",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1
+   }
+  },
+  "7709": {
+   "name": "榮田",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "money": 1,
+    "other": 1
+   }
+  },
+  "7711": {
+   "name": "永擎",
+   "total": 85,
+   "calls": 84,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 78,
+    "days": 4,
+    "other": 3
+   }
+  },
+  "7712": {
+   "name": "博盛半導體",
+   "total": 27,
+   "calls": 26,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 19,
+    "days": 7,
+    "other": 1
+   }
+  },
+  "7714": {
+   "name": "創泓科技",
+   "total": 12,
+   "calls": 12,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "other": 7,
+    "days": 3,
+    "money": 2
+   }
+  },
+  "7717": {
+   "name": "萊德光電-KY",
+   "total": 38,
+   "calls": 36,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "other": 26,
+    "money": 8,
+    "days": 4
+   }
+  },
+  "7722": {
+   "name": "LINEPAY",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2
+   }
+  },
+  "7728": {
+   "name": "光焱科技",
+   "total": 11,
+   "calls": 10,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 1,
+    "other": 1
+   }
+  },
+  "7734": {
+   "name": "印能科技",
+   "total": 120,
+   "calls": 120,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 99,
+    "other": 17,
+    "listing": 2,
+    "days": 2
+   }
+  },
+  "7738": {
+   "name": "東聯互動",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "7740": {
+   "name": "熙特爾-創",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "listing": 1
+   }
+  },
+  "7744": {
+   "name": "崴寶",
+   "total": 10,
+   "calls": 9,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "other": 4
+   }
+  },
+  "7749": {
+   "name": "意騰-KY",
+   "total": 16,
+   "calls": 15,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 12,
+    "days": 3,
+    "other": 1
+   }
+  },
+  "7750": {
+   "name": "新代",
+   "total": 88,
+   "calls": 87,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 61,
+    "other": 17,
+    "days": 8,
+    "listing": 2
+   }
+  },
+  "7751": {
+   "name": "竑騰",
+   "total": 61,
+   "calls": 61,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 57,
+    "other": 3,
+    "days": 1
    }
   },
   "7769": {
@@ -13051,12 +21483,143 @@
    "puts": 3,
    "model": true,
    "counts": {
-    "money": 167,
+    "money": 166,
     "volume": 5,
     "ok": 4,
-    "quote": 4,
+    "quote": 3,
+    "listing": 2,
     "days": 2,
     "spread": 2
+   }
+  },
+  "7772": {
+   "name": "耀穎",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4
+   }
+  },
+  "7777": {
+   "name": "能率亞洲",
+   "total": 16,
+   "calls": 16,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 8,
+    "money": 8
+   }
+  },
+  "7788": {
+   "name": "松川精密",
+   "total": 139,
+   "calls": 130,
+   "puts": 9,
+   "model": false,
+   "counts": {
+    "money": 100,
+    "days": 20,
+    "other": 19
+   }
+  },
+  "7792": {
+   "name": "安葆",
+   "total": 39,
+   "calls": 38,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 37,
+    "days": 2
+   }
+  },
+  "7795": {
+   "name": "長廣",
+   "total": 16,
+   "calls": 16,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 16
+   }
+  },
+  "7805": {
+   "name": "威聯通",
+   "total": 7,
+   "calls": 6,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "days": 4,
+    "money": 2,
+    "other": 1
+   }
+  },
+  "7810": {
+   "name": "捷創科技",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 8,
+    "days": 2
+   }
+  },
+  "7820": {
+   "name": "立盈",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "7822": {
+   "name": "倍利科",
+   "total": 28,
+   "calls": 27,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 26,
+    "other": 2
+   }
+  },
+  "7828": {
+   "name": "創新服務",
+   "total": 22,
+   "calls": 22,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 22
+   }
+  },
+  "7856": {
+   "name": "漢測",
+   "total": 36,
+   "calls": 35,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 36
+   }
+  },
+  "8016": {
+   "name": "矽創",
+   "total": 41,
+   "calls": 40,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "days": 18,
+    "other": 12,
+    "money": 11
    }
   },
   "8021": {
@@ -13067,6 +21630,19 @@
    "model": false,
    "counts": {}
   },
+  "8028": {
+   "name": "昇陽半導體",
+   "total": 134,
+   "calls": 129,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 115,
+    "days": 15,
+    "other": 3,
+    "listing": 1
+   }
+  },
   "8039": {
    "name": "台虹",
    "total": 86,
@@ -13074,24 +21650,347 @@
    "puts": 2,
    "model": true,
    "counts": {
-    "money": 53,
+    "money": 51,
     "days": 25,
     "volume": 4,
     "ok": 2,
+    "listing": 2,
     "quote": 2
+   }
+  },
+  "8040": {
+   "name": "九暘",
+   "total": 20,
+   "calls": 20,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "days": 3
+   }
+  },
+  "8042": {
+   "name": "金山電",
+   "total": 87,
+   "calls": 85,
+   "puts": 2,
+   "model": false,
+   "counts": {
+    "money": 79,
+    "other": 5,
+    "days": 3
+   }
+  },
+  "8043": {
+   "name": "蜜望實",
+   "total": 57,
+   "calls": 54,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 51,
+    "other": 4,
+    "days": 2
    }
   },
   "8046": {
    "name": "南電",
-   "total": 248,
-   "calls": 224,
+   "total": 251,
+   "calls": 227,
    "puts": 24,
    "model": true,
    "counts": {
-    "money": 231,
+    "money": 226,
     "days": 10,
-    "quote": 4,
+    "listing": 9,
+    "quote": 3,
     "spread": 3
+   }
+  },
+  "8048": {
+   "name": "德勝",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "8050": {
+   "name": "廣積",
+   "total": 29,
+   "calls": 29,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 22,
+    "other": 6,
+    "days": 1
+   }
+  },
+  "8054": {
+   "name": "安國",
+   "total": 7,
+   "calls": 7,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 7
+   }
+  },
+  "8064": {
+   "name": "東捷",
+   "total": 118,
+   "calls": 114,
+   "puts": 4,
+   "model": false,
+   "counts": {
+    "money": 101,
+    "other": 13,
+    "days": 4
+   }
+  },
+  "8069": {
+   "name": "元太",
+   "total": 146,
+   "calls": 143,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "other": 61,
+    "money": 57,
+    "days": 25,
+    "listing": 3
+   }
+  },
+  "8070": {
+   "name": "長華*",
+   "total": 19,
+   "calls": 18,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "other": 8,
+    "money": 6,
+    "days": 5
+   }
+  },
+  "8074": {
+   "name": "鉅橡",
+   "total": 23,
+   "calls": 23,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "days": 4,
+    "other": 2
+   }
+  },
+  "8076": {
+   "name": "伍豐",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 1
+   }
+  },
+  "8081": {
+   "name": "致新",
+   "total": 20,
+   "calls": 19,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 11,
+    "days": 7,
+    "other": 2
+   }
+  },
+  "8083": {
+   "name": "瑞穎",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "8086": {
+   "name": "宏捷科",
+   "total": 142,
+   "calls": 139,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 119,
+    "days": 20,
+    "other": 3
+   }
+  },
+  "8088": {
+   "name": "品安",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "money": 1
+   }
+  },
+  "8091": {
+   "name": "翔名",
+   "total": 28,
+   "calls": 27,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 17,
+    "days": 10,
+    "other": 1
+   }
+  },
+  "8096": {
+   "name": "擎亞",
+   "total": 64,
+   "calls": 63,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 55,
+    "days": 8,
+    "other": 1
+   }
+  },
+  "8099": {
+   "name": "大世科",
+   "total": 13,
+   "calls": 13,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 8,
+    "other": 5
+   }
+  },
+  "8103": {
+   "name": "瀚荃",
+   "total": 20,
+   "calls": 20,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 16,
+    "days": 4
+   }
+  },
+  "8105": {
+   "name": "凌巨",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2,
+    "listing": 1
+   }
+  },
+  "8109": {
+   "name": "博大",
+   "total": 10,
+   "calls": 10,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 6,
+    "money": 4
+   }
+  },
+  "8110": {
+   "name": "華東",
+   "total": 32,
+   "calls": 32,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 28,
+    "days": 4
+   }
+  },
+  "8111": {
+   "name": "立碁",
+   "total": 28,
+   "calls": 27,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 13,
+    "days": 8,
+    "other": 7
+   }
+  },
+  "8112": {
+   "name": "至上",
+   "total": 83,
+   "calls": 80,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 35,
+    "days": 31,
+    "other": 17
+   }
+  },
+  "8114": {
+   "name": "振樺電",
+   "total": 14,
+   "calls": 14,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 7,
+    "money": 5,
+    "other": 2
+   }
+  },
+  "8121": {
+   "name": "越峰",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2
+   }
+  },
+  "8131": {
+   "name": "福懋科",
+   "total": 32,
+   "calls": 32,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 21,
+    "money": 11
+   }
+  },
+  "8147": {
+   "name": "正淩",
+   "total": 33,
+   "calls": 33,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 32,
+    "days": 1
    }
   },
   "8150": {
@@ -13108,6 +22007,166 @@
     "quote": 1
    }
   },
+  "8155": {
+   "name": "博智",
+   "total": 108,
+   "calls": 103,
+   "puts": 5,
+   "model": false,
+   "counts": {
+    "money": 86,
+    "days": 17,
+    "other": 5
+   }
+  },
+  "8162": {
+   "name": "微矽電子-創",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4
+   }
+  },
+  "8163": {
+   "name": "達方",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 2
+   }
+  },
+  "8182": {
+   "name": "加高",
+   "total": 12,
+   "calls": 12,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 9,
+    "money": 3
+   }
+  },
+  "8210": {
+   "name": "勤誠",
+   "total": 185,
+   "calls": 178,
+   "puts": 7,
+   "model": false,
+   "counts": {
+    "money": 154,
+    "days": 26,
+    "other": 5
+   }
+  },
+  "8213": {
+   "name": "志超",
+   "total": 4,
+   "calls": 4,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 2
+   }
+  },
+  "8215": {
+   "name": "明基材",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 1
+   }
+  },
+  "8227": {
+   "name": "巨有科技",
+   "total": 70,
+   "calls": 69,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 47,
+    "days": 14,
+    "other": 8,
+    "listing": 1
+   }
+  },
+  "8234": {
+   "name": "新漢",
+   "total": 21,
+   "calls": 21,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 6,
+    "listing": 5,
+    "money": 5,
+    "other": 5
+   }
+  },
+  "8240": {
+   "name": "華宏",
+   "total": 22,
+   "calls": 22,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 22
+   }
+  },
+  "8255": {
+   "name": "朋程",
+   "total": 36,
+   "calls": 36,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 21,
+    "days": 14,
+    "other": 1
+   }
+  },
+  "8261": {
+   "name": "富鼎",
+   "total": 116,
+   "calls": 115,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 75,
+    "days": 41
+   }
+  },
+  "8271": {
+   "name": "宇瞻",
+   "total": 67,
+   "calls": 64,
+   "puts": 3,
+   "model": false,
+   "counts": {
+    "money": 41,
+    "other": 19,
+    "days": 7
+   }
+  },
+  "8289": {
+   "name": "泰藝",
+   "total": 8,
+   "calls": 8,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 4,
+    "money": 4
+   }
+  },
   "8299": {
    "name": "群聯",
    "total": 692,
@@ -13115,13 +22174,24 @@
    "puts": 33,
    "model": true,
    "counts": {
-    "money": 451,
+    "money": 448,
     "days": 77,
     "volume": 63,
     "ok": 41,
-    "quote": 41,
+    "quote": 36,
     "spread": 18,
+    "listing": 8,
     "depth": 1
+   }
+  },
+  "8341": {
+   "name": "日友",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
    }
   },
   "8358": {
@@ -13131,10 +22201,177 @@
    "puts": 0,
    "model": true,
    "counts": {
-    "money": 31,
+    "money": 30,
     "volume": 3,
+    "listing": 1,
     "days": 1,
     "spread": 1
+   }
+  },
+  "8374": {
+   "name": "羅昇",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 4,
+    "listing": 1
+   }
+  },
+  "8383": {
+   "name": "千附",
+   "total": 31,
+   "calls": 31,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 14,
+    "money": 14,
+    "other": 3
+   }
+  },
+  "8390": {
+   "name": "金益鼎",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 6,
+    "days": 3
+   }
+  },
+  "8422": {
+   "name": "可寧衛*",
+   "total": 28,
+   "calls": 27,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "days": 19,
+    "money": 9
+   }
+  },
+  "8431": {
+   "name": "匯鑽科",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "8436": {
+   "name": "大江",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 1,
+    "other": 1
+   }
+  },
+  "8454": {
+   "name": "富邦媒",
+   "total": 9,
+   "calls": 8,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "money": 8,
+    "other": 1
+   }
+  },
+  "8464": {
+   "name": "億豐",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "other": 2,
+    "days": 1
+   }
+  },
+  "8473": {
+   "name": "山林水",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1
+   }
+  },
+  "8478": {
+   "name": "東哥遊艇",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 1
+   }
+  },
+  "8499": {
+   "name": "鼎炫-KY",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "days": 2
+   }
+  },
+  "8926": {
+   "name": "台汽電",
+   "total": 13,
+   "calls": 13,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 7,
+    "days": 4,
+    "other": 2
+   }
+  },
+  "8932": {
+   "name": "智通*",
+   "total": 49,
+   "calls": 49,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 36,
+    "days": 13
+   }
+  },
+  "8938": {
+   "name": "明安",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
+   }
+  },
+  "8942": {
+   "name": "森鉅",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 1
    }
   },
   "8996": {
@@ -13144,6 +22381,181 @@
    "puts": 0,
    "model": false,
    "counts": {}
+  },
+  "9103": {
+   "name": "美德醫療-DR",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 2,
+    "days": 1
+   }
+  },
+  "9105": {
+   "name": "泰金寶-DR",
+   "total": 49,
+   "calls": 49,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 37,
+    "days": 9,
+    "other": 2,
+    "listing": 1
+   }
+  },
+  "9136": {
+   "name": "巨騰-DR",
+   "total": 1,
+   "calls": 1,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1
+   }
+  },
+  "9904": {
+   "name": "寶成",
+   "total": 32,
+   "calls": 31,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "other": 21,
+    "money": 10,
+    "days": 1
+   }
+  },
+  "9910": {
+   "name": "豐泰",
+   "total": 5,
+   "calls": 5,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 4,
+    "days": 1
+   }
+  },
+  "9914": {
+   "name": "美利達",
+   "total": 9,
+   "calls": 9,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 4,
+    "money": 4,
+    "other": 1
+   }
+  },
+  "9921": {
+   "name": "巨大",
+   "total": 14,
+   "calls": 14,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 12,
+    "days": 2
+   }
+  },
+  "9938": {
+   "name": "百和",
+   "total": 3,
+   "calls": 3,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 2,
+    "money": 1
+   }
+  },
+  "9939": {
+   "name": "宏全",
+   "total": 6,
+   "calls": 6,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 3,
+    "other": 2,
+    "listing": 1
+   }
+  },
+  "9941": {
+   "name": "裕融",
+   "total": 2,
+   "calls": 2,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "days": 1,
+    "money": 1
+   }
+  },
+  "9945": {
+   "name": "潤泰新",
+   "total": 19,
+   "calls": 19,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 9,
+    "days": 5,
+    "other": 4,
+    "listing": 1
+   }
+  },
+  "9958": {
+   "name": "世紀鋼",
+   "total": 23,
+   "calls": 23,
+   "puts": 0,
+   "model": false,
+   "counts": {
+    "money": 16,
+    "days": 5,
+    "listing": 1,
+    "other": 1
+   }
+  },
+  "IX0001": {
+   "name": "臺股指數",
+   "total": 832,
+   "calls": 542,
+   "puts": 290,
+   "model": false,
+   "counts": {
+    "other": 360,
+    "money": 297,
+    "days": 135,
+    "listing": 40
+   }
+  },
+  "IX0027": {
+   "name": "電子類",
+   "total": 28,
+   "calls": 17,
+   "puts": 11,
+   "model": false,
+   "counts": {
+    "data": 22,
+    "days": 6
+   }
+  },
+  "IX0039": {
+   "name": "金融類",
+   "total": 5,
+   "calls": 4,
+   "puts": 1,
+   "model": false,
+   "counts": {
+    "data": 3,
+    "days": 2
+   }
   }
  },
  "paper": {
