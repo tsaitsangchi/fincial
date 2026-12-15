@@ -779,6 +779,10 @@ impl Brain {
 
     /// 回答一個問題。
     pub fn ask(&self, question: &str, ctx: &BrainCtx) -> BrainReply {
+        // 貼了 Rust 程式：網頁版接著在沙盒裡檢查（用原樣的問題判斷：正規化會把英文字母改成大寫）。貼程式又要改寫時也先檢查
+        if crate::coder::check::has_rust_code(question) {
+            return self.code_check_request(question);
+        }
         // 以前問不到、換個說法問到了的：照那時改問的說法回答（書庫的閉環學到的，docs/preregistration/reading_loop.md 第 5 節）
         let rephrased = self.rephrase(question);
         let question = rephrased.as_deref().unwrap_or(question);
@@ -1016,6 +1020,25 @@ impl Brain {
                     .suggest(&["Rust 的 ownership 是什麼"])
             }
         }
+    }
+
+    /// 貼了 Rust 程式：網頁版接著呼叫 `code_check`，在沙盒裡用 Clippy 編譯、執行、檢查測試資料（docs/preregistration/rust_check.md）
+    fn code_check_request(&self, q: &str) -> BrainReply {
+        use crate::coder::check::{EDITION, MAX_BLOCKS, exam_brief, extract_blocks};
+        let n = extract_blocks(q).len();
+        let mut how = Section::new("怎麼檢查")
+            .line(format!("用 Clippy（Rust {EDITION} 版，加上比較嚴格的 pedantic 建議）編譯；有 main 就執行一次（最多 10 秒），有 #[test] 就跑測試。"))
+            .line("再看測試資料測不測得出：把回傳 true／false 的函式、filter／retain 的條件換掉，輸出還是一樣的話，就是這組資料測不出來，接著試著找一組測得出的資料。")
+            .line("沙盒沒有網路、看不到你的檔案，只能用標準函式庫。不用模型改寫：說的都是編譯器、Clippy 和實際執行的結果，加上固定的中文說明。");
+        if n > MAX_BLOCKS {
+            how = how.line(format!("貼了 {n} 段，只檢查前 {MAX_BLOCKS} 段。"));
+        }
+        how = match self.dir.as_deref().and_then(exam_brief) {
+            Some(e) if e.passed => how.fact("考試", format!("過關，會檢查 Rust 程式（{}）", e.summary), "有實測"),
+            Some(e) => how.fact("考試", format!("還在試：{}沒過（{}）", e.failed.join("、"), e.summary), "有實測"),
+            None => how.line("檢查的考試還沒考，考完才知道檢查得準不準。"),
+        };
+        BrainReply::new("code_check", "我在沙盒裡編譯、執行這段程式，大約 5–30 秒").section(how).suggest(&["Rust 的 ownership 是什麼"])
     }
 
     fn stock(&self, id: &str, q: &str) -> BrainReply {
@@ -3779,6 +3802,20 @@ mod tests {
         let up = path_line(&json!({"from_high": false, "ext_date": "2025-12-30", "ext_price": 200.0, "ret_date": "2026-01-05",
                                    "ret_price": 180.0, "ret_days": 3, "latest": 190.0}), "2026-01-08").unwrap();
         assert_eq!(up, "2025/12/30 最高 200 之後拉回到 1/5 的 180（跌了 10%），接著 3 個交易日又漲了 6%。");
+    }
+
+    #[test]
+    fn pasted_rust_code_goes_to_the_checker() {
+        let q = format!("這段有錯嗎？\n```rust\n{}```", crate::coder::check_cases::USER_EXAMPLE);
+        let r = ask(&q);
+        assert_eq!(r.kind, "code_check", "{}", r.headline);
+        assert!(r.headline.starts_with("我在沙盒裡編譯、執行"));
+        // 貼程式又要改寫：先檢查
+        assert_eq!(ask("幫我改寫這段 fn add(a: i32, b: i32) -> i32 { a + b }").kind, "code_check");
+        // 沒有程式本體的不算
+        for q in ["fn main 是什麼", "Rust 的 impl 怎麼用", "用 Rust 寫一個函式，把字串反轉"] {
+            assert_ne!(ask(q).kind, "code_check", "{q}");
+        }
     }
 
     #[test]

@@ -81,7 +81,7 @@ h2 { font-size: 15px; margin: 0 0 12px; font-weight: 600; }
   padding: 7px 14px; border-radius: 8px; font: inherit; cursor: pointer;
 }
 .tabs button[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.tabs button:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tabs button:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 main { max-width: 1120px; margin: 0 auto; padding: 16px 20px 8px; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; margin-bottom: 16px; min-width: 0; overflow-x: auto; }
@@ -116,7 +116,7 @@ tbody tr:last-child td { border-bottom: none; }
 .weight .bar { height: 8px; border-radius: 4px; background: var(--bar); }
 .weight span { width: 56px; text-align: right; }
 
-input[type="text"], input[type="search"], input[type="number"] {
+input[type="text"], input[type="search"], input[type="number"], textarea {
   font: inherit; color: var(--text); background: var(--bg);
   border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px;
 }
@@ -162,7 +162,7 @@ footer { text-align: center; padding: 8px 20px 20px; }
   .weight .bar { max-width: 60px; }
   input[type="search"] { min-width: 0; width: 100%; }
   /* iOS 在字體小於 16px 的輸入框會自動放大頁面 */
-  input[type="text"], input[type="search"], input[type="number"] { font-size: 16px; }
+  input[type="text"], input[type="search"], input[type="number"], textarea { font-size: 16px; }
   .hold-form .grow { min-width: 100%; }
 }
 
@@ -338,7 +338,12 @@ svg.lh-grad, .cc svg.lh-grad { display: block; width: 50px; height: 20px; min-wi
 }
 .chip:hover { border-color: var(--accent); }
 .chat-form { display: flex; gap: 8px; }
-.chat-form input { flex: 1; min-width: 0; }
+.chat-form input, .chat-form textarea { flex: 1; min-width: 0; }
+.chat-form textarea { resize: none; max-height: 40vh; overflow-y: auto; line-height: 1.4; }
+/* 檢查 Rust 程式的回答（ui/app.js 的 codeCheckEl） */
+.check-list { margin: 4px 0 0; padding-left: 20px; font-size: 14px; }
+.check-list li { margin: 3px 0; }
+.check-list code, .chat-sec p code { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 12.5px; }
 .linkish { background: none; border: 0; padding: 4px 0; color: var(--muted); text-decoration: underline; cursor: pointer; }
 @media (max-width: 560px) {
   .chat-sec dl { grid-template-columns: minmax(0, 1fr); gap: 0; }

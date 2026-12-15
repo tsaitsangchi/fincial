@@ -10,6 +10,9 @@
 //!
 //! 只在 Linux 上有（要 bwrap、systemd-run、timeout、rustc、Ollama）；缺東西時 [`Tools::find`] 會說缺什麼。
 
+pub mod check;
+pub mod check_cases;
+pub mod explain;
 pub mod tasks;
 
 use std::fs;

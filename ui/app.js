@@ -17,7 +17,7 @@ async function readJson(res) {
 // 網頁版不用參數的資料用 GET：瀏覽器會記住，資料沒變時伺服器只回「沒變」，不重新下載。
 // 會改資料的功能（書庫、回饋）帶寫入標頭：別的網站帶不了自訂標頭，伺服器不收沒有標頭的
 // 寫程式（coder）也帶：會開本機模型、用很多 CPU，不讓別的網站叫得動
-const WRITE_CMDS = new Set(["library_delete", "library_requeue", "brain_feedback", "library_fetch", "coder"]);
+const WRITE_CMDS = new Set(["library_delete", "library_requeue", "brain_feedback", "library_fetch", "coder", "code_check"]);
 const postHeaders = (cmd) => ({ "Content-Type": "application/json", ...(WRITE_CMDS.has(cmd) ? { "X-Fincial-Write": "1" } : {}) });
 const invoke = window.__TAURI__
   ? (cmd, args) => window.__TAURI__.core.invoke(cmd, args)
@@ -2891,11 +2891,145 @@ function codeEl(a) {
   return box;
 }
 
+// 大腦檢查貼上的 Rust 程式（docs/preregistration/rust_check.md）：量到的（編譯、執行、Clippy、測試資料）標「有實測」，
+// 中文說明、語法說明標「說明」
+const measured = () => el("span", { className: "vtag ok", textContent: "有實測" });
+const explained = () => el("span", { className: "vtag ref", textContent: "說明" });
+
+function copyBtn(text, label = "複製程式碼") {
+  const b = el("button", { type: "button", className: "chip", textContent: label });
+  b.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(text ?? "");
+      b.textContent = "複製好了";
+    } catch (_) {
+      b.textContent = "這個網址不能自動複製，請自己選取";
+    }
+  });
+  return b;
+}
+
+const CHECK_GROUP = { rustc: "編譯器的警告", clippy: "Clippy 的建議", pedantic: "比較嚴格的風格建議" };
+
+// 說明裡 `反引號` 包起來的是程式碼：畫成程式碼的字體
+function codeText(t) {
+  const parts = String(t ?? "").split("`");
+  if (parts.length % 2 === 0) return [String(t ?? "")];
+  return parts.map((x, i) => (i % 2 ? el("code", { textContent: x }) : x));
+}
+
+function findingEl(f) {
+  const name = f.code ? f.code.replace(/^clippy::/, "") : "語法錯誤";
+  const where = [f.line ? `第 ${f.line} 行` : "", CHECK_GROUP[f.group] ?? "", f.fixable ? "可以直接套用" : ""].filter(Boolean).join("，");
+  const li = el("li", {}, el("code", { textContent: name }), where ? `（${where}）` : "", "：", ...(f.zh ? codeText(f.zh) : [`${f.message}（原文）`]));
+  const more = [];
+  if (f.rendered) more.push(el("pre", { className: "code-block small", textContent: f.rendered }));
+  if (f.doc?.text) more.push(el("p", { className: "small", textContent: `《${f.doc.title}》〈${f.doc.chapter}〉：${f.doc.text}` }));
+  if (more.length) li.append(el("details", {}, el("summary", { className: "small", textContent: "編譯器的原文" }), ...more));
+  return li;
+}
+
+function checkSec(title, tag, ...kids) {
+  return el("div", { className: "chat-sec" }, el("h3", {}, title, " ", tag), ...kids);
+}
+
+function checkBlockEl(b, i, total) {
+  const box = el("div", { className: "chat-sec" });
+  box.append(el("p", { className: "chat-head", textContent: `${total > 1 ? `第 ${i + 1} 段：` : ""}${b.verdict ?? ""}（${Math.round(b.secs ?? 0)} 秒）` }));
+  if (total > 1) box.append(el("details", {}, el("summary", { className: "small", textContent: "這一段程式" }), el("pre", { className: "code-block small", textContent: b.code ?? "" })));
+  // 執行
+  const r = b.run;
+  if (b.compiled && !b.has_main) box.append(checkSec("執行", measured(), el("p", { textContent: "沒有 main，只編譯、不執行。" })));
+  if (r) {
+    const kids = [];
+    if (r.stdout) kids.push(el("p", { textContent: "印出：" }), el("pre", { className: "code-block", textContent: r.stdout }));
+    else kids.push(el("p", { textContent: "沒有印出東西。" }));
+    if (r.timed_out) kids.push(el("p", { textContent: "超過 10 秒還沒結束，被停掉了（可能是無窮迴圈）。" }));
+    else if (r.panicked || !r.ok) kids.push(el("p", { textContent: r.panicked ? "執行時出錯（panic），訊息：" : `沒有正常結束（結束碼 ${r.status}），訊息：` }), el("pre", { className: "code-block small", textContent: r.stderr ?? "" }));
+    box.append(checkSec("執行", measured(), ...kids));
+  }
+  if (b.tests) {
+    const c = b.test_counts;
+    const t = c ? (c[1] ? `${c[0] + c[1]} 個測試裡 ${c[1]} 個沒通過` : `${c[0]} 個測試全部通過`) : (b.tests.ok ? "測試通過" : "測試沒有正常跑完");
+    box.append(checkSec("測試（#[test]）", measured(), el("p", { textContent: t }), b.tests.ok ? null : el("pre", { className: "code-block small", textContent: b.tests.stdout ?? "" })));
+  }
+  if (b.errors?.length) box.append(checkSec(`編譯錯誤（${b.errors.length} 個）`, measured(), el("ul", { className: "check-list" }, b.errors.map(findingEl))));
+  // 測試資料
+  if (r?.ok && r.stdout) {
+    const kids = [];
+    if (b.weak?.length) {
+      for (const w of b.weak) {
+        kids.push(el("p", { textContent: `如果 ${w.change}（第 ${w.line} 行），輸出還是一模一樣：這組資料測不出 ${w.target} 有沒有寫對。` }));
+        const x = w.better;
+        if (x) {
+          kids.push(el("p", {}, `第 ${x.line} 行的資料改成 `, el("code", { textContent: x.to }), " 就測得出來。原本的程式印出："),
+            el("pre", { className: "code-block small", textContent: x.out_original }),
+            el("p", { textContent: `如果 ${w.change}，印出的是：` }),
+            el("pre", { className: "code-block small", textContent: x.out_changed }));
+        } else {
+          kids.push(el("p", { className: "muted small", textContent: "沒有找到測得出的資料（只會在 main 裡第一個整數陣列多加 0、1、−1、3、−5、7 試），要自己換一組。" }));
+        }
+      }
+    } else if (b.mutants) {
+      kids.push(el("p", { textContent: `換掉 ${b.mutants} 個地方（回傳 true／false 的函式、filter／retain 的條件），輸出都會變：這組資料測得出來。` }));
+    } else {
+      kids.push(el("p", { className: "muted small", textContent: "沒有回傳 true／false 的函式，也沒有 filter／retain，這項沒有檢查。" }));
+    }
+    box.append(checkSec("測試資料測不測得出", measured(), ...kids));
+  }
+  if (b.warnings?.length) box.append(checkSec(`建議（${b.warnings.length} 個，風格建議，不是錯誤）`, measured(), el("ul", { className: "check-list" }, b.warnings.map(findingEl))));
+  if (b.improved) {
+    const im = b.improved;
+    box.append(checkSec("改好的程式", measured(),
+      el("p", { textContent: `套上可以直接套用的建議（${(im.applied ?? []).map((x) => x.replace(/^clippy::/, "")).join("、")}），重新編譯、執行過，${b.has_main ? "輸出和原本一樣" : "能編譯"}：` }),
+      el("pre", { className: "code-block" }, el("code", { textContent: im.code ?? "" })), copyBtn(im.code)));
+  }
+  if (b.notes?.length) box.append(checkSec("提醒", explained(), el("ul", { className: "check-list" }, b.notes.map((t) => el("li", {}, ...codeText(t))))));
+  if (b.syntax?.length) box.append(checkSec("用到的寫法（通用的 Rust 規則）", explained(), el("ul", { className: "check-list" }, b.syntax.map((t) => el("li", {}, ...codeText(t))))));
+  if (!b.clippy) box.append(el("p", { className: "muted small", textContent: "這台電腦沒有 Clippy，只用編譯器檢查。" }));
+  return box;
+}
+
+function codeCheckEl(a) {
+  const box = el("div", { className: "chat-brain chat-code" });
+  const blocks = a.blocks ?? [];
+  blocks.forEach((b, i) => box.append(checkBlockEl(b, i, blocks.length)));
+  if (a.skipped) box.append(el("p", { className: "muted small", textContent: `另外 ${a.skipped} 段沒有檢查（一次最多 3 段）。` }));
+  const e = a.exam;
+  const exam = e ? (e.passed ? `考試過關，會檢查 Rust 程式（${e.summary}）` : `還在試：考試的「${(e.failed ?? []).join("、")}」沒過（${e.summary}）`) : "檢查的考試還沒考。";
+  box.append(el("p", { className: "muted small chat-foot", textContent: `※ ${a.note ?? ""} ${exam}` }));
+  return box;
+}
+
 const chatEl = (item) => (item.who === "me"
   ? Object.assign(document.createElement("p"), { className: "chat-me", textContent: item.text })
   : item.who === "code"
     ? codeEl(item.answer ?? {})
-    : brainReplyEl(item.reply ?? {}, item.q));
+    : item.who === "check"
+      ? codeCheckEl(item.answer ?? {})
+      : brainReplyEl(item.reply ?? {}, item.q));
+
+// 大腦說要檢查貼上的程式：在沙盒裡編譯、執行（網頁版才有；5–30 秒，每秒更新等了多久）
+async function checkCode(q) {
+  const log = $("chat-log");
+  const t0 = Date.now();
+  const wait = el("p", { className: "muted small", textContent: "檢查中…（在沙盒裡編譯、執行）" });
+  log.append(wait);
+  const tick = setInterval(() => {
+    wait.textContent = `檢查中…（在沙盒裡編譯、執行；已經 ${Math.round((Date.now() - t0) / 1000)} 秒，大約要 5–30 秒）`;
+  }, 1000);
+  try {
+    const answer = await invoke("code_check", { q });
+    const item = { who: "check", answer, q };
+    chat.items.push(item);
+    wait.replaceWith(chatEl(item));
+  } catch (e) {
+    const msg = window.__TAURI__ ? "桌面版不能檢查程式（只有網頁版有）" : `檢查不了：${e?.message ?? e}`;
+    wait.replaceWith(Object.assign(document.createElement("p"), { className: "error", textContent: msg }));
+  } finally {
+    clearInterval(tick);
+  }
+}
 
 // 大腦說要寫程式：接著叫本機模型寫（網頁版才有；大約 1–2 分鐘，每秒更新等了多久）
 async function writeCode(q) {
@@ -2950,6 +3084,7 @@ async function askBrain(question) {
     wait.replaceWith(chatEl(item));
     chatChips(reply.suggestions);
     if (reply.kind === "code") await writeCode(text);
+    if (reply.kind === "code_check") await checkCode(text);
     while (chat.items.length > CHAT_MAX) chat.items.shift();
     chatSave();
   } catch (e) {
@@ -2964,7 +3099,15 @@ function sendChat() {
   const v = input.value.trim();
   if (!v || chat.busy) return;
   input.value = "";
+  input.style.height = "";
   askBrain(v);
+}
+
+// 輸入框跟著內容變高（貼程式時），最高到畫面的四成
+function growChatInput() {
+  const input = $("chat-input");
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight + 2, Math.round(window.innerHeight * 0.4))}px`;
 }
 
 // 第一次打開分頁：接回這個分頁之前的對話；沒有的話先請大腦說明能問什麼
@@ -3801,12 +3944,13 @@ window.addEventListener("DOMContentLoaded", () => {
   $("chat-clear").addEventListener("click", clearChat);
   setupLibrary();
   $("chat-input").addEventListener("keydown", (e) => {
-    // 中文輸入法選字時按 Enter 不送出
-    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+    // 中文輸入法選字時按 Enter 不送出；Shift+Enter 換行（貼程式時用）
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       sendChat();
     }
   });
+  $("chat-input").addEventListener("input", growChatInput);
   $("calc").addEventListener("click", runDecision);
   for (const id of ["holdings", "target"]) {
     $(id).addEventListener("keydown", (e) => {

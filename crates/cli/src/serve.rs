@@ -185,11 +185,11 @@ fn authorized(header: Option<&str>, password: &str) -> bool {
 /// 不用參數、只讀取的資料：也可以用 GET 取得，瀏覽器會記住內容和版本標記，下次資料沒變只回「沒變」（304），不重傳。
 const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants", "next5", "library"];
 /// 要帶參數（或會記錄）的功能只能用 POST。
-const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain", "library_book", "library_search", "library_delete", "library_requeue", "brain_feedback", "web_books", "library_fetch", "coder"];
+const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain", "library_book", "library_search", "library_delete", "library_requeue", "brain_feedback", "web_books", "library_fetch", "coder", "code_check"];
 /// 會改資料的功能：要帶這個標頭（值是 1）。跨網站的請求帶自訂標頭要先問伺服器，這裡不答應，所以別的網頁送不出來。
 const WRITE_HEADER: &str = "X-Fincial-Write";
 /// 寫程式（coder）也要：會開本機模型、用很多 CPU
-const WRITE_API: &[&str] = &["library_upload", "library_delete", "library_requeue", "brain_feedback", "library_fetch", "coder"];
+const WRITE_API: &[&str] = &["library_upload", "library_delete", "library_requeue", "brain_feedback", "library_fetch", "coder", "code_check"];
 
 /// 處理一個請求（不含網路傳輸）。
 pub fn route(cfg: &Config, method: &str, path: &str, auth: Option<&str>, body: &[u8]) -> Reply {
@@ -282,6 +282,11 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
         "coder" => {
             let args: QArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
             fincial_app::coder::answer(dir, &args.q).map(|a| Reply::json(&a)).map_err(|e| format!("{e:#}"))
+        }
+        // 大腦檢查貼上的 Rust 程式：沙盒裡用 Clippy 編譯、執行、檢查測試資料（docs/preregistration/rust_check.md）；5–30 秒，一次一個
+        "code_check" => {
+            let args: QArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            fincial_app::coder::check::check_answer(dir, &args.q).map(|a| Reply::json(&a)).map_err(|e| format!("{e:#}"))
         }
         // 網路上的免費電子書（一次一個網站，快的先列出來）
         "web_books" => {
@@ -885,6 +890,7 @@ mod tests {
         assert_eq!(web_name("  ", "x", "txt"), "網路上的電子書.txt");
         assert!(WRITE_API.contains(&"library_fetch") && POST_API.contains(&"library_fetch") && POST_API.contains(&"web_books"));
         assert!(WRITE_API.contains(&"coder") && POST_API.contains(&"coder"), "寫程式要 POST、要寫入標頭");
+        assert!(WRITE_API.contains(&"code_check") && POST_API.contains(&"code_check"), "檢查程式要 POST、要寫入標頭（會在沙盒裡執行、寫紀錄）");
         let open = Config { db: std::env::temp_dir().join("fincial-web-none.db"), password: None };
         let r = route(&open, "POST", "/api/web_books", None, br#"{"q":"x","source":"nope"}"#);
         assert_eq!(r.status, 500, "沒有這個網站");
