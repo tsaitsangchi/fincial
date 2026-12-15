@@ -63,6 +63,8 @@ pub const GATE_MIN_B: usize = 30;
 pub const GATE_KEEP: f64 = 0.005;
 /// 第 10 節：挑戰者換掉現任，B 半一題一題比的 t 值至少要多少
 pub const GATE_T: f64 = 2.0;
+/// 第 15 節：題目和上一圈一樣（書數、題數都沒變）時，同一份 B 半已經比過，換代要 t ≥ 3
+pub const GATE_T_SAME: f64 = 3.0;
 /// 第 14 節「不能顧此失彼」：B 半題數至少這麼多的題型，各自一題一題比；挑戰者比現任差、而且 t ≤ −[`GATE_T`] 就不換
 pub const GATE_KIND_MIN: usize = 300;
 
@@ -1052,6 +1054,19 @@ fn mark_round(dir: &Path, wait: bool) -> Option<RoundMark> {
 }
 
 /// 第 13 節「卡住就放大」：之前連續幾圈訓練了挑戰者卻沒換代（沒訓練的圈不算、也不打斷）
+/// 第 15 節：這一圈的亂數種子。第 9 節的「代、題數、書數」再加上前一圈的時間和記錄的圈數，
+/// 沒有新書時每一圈也試不同的配方（同樣的紀錄算出同樣的種子，可以重算）
+fn round_seed(core_gen: u32, n_quiz: usize, n_books: usize, rounds: &[Round]) -> u64 {
+    let prev = rounds.last().map_or("", |r| r.at.as_str());
+    index::fnv(&format!("{core_gen}|{n_quiz}|{n_books}|{prev}|{}", rounds.len()))
+}
+
+/// 第 15 節：這一圈換代要 t ≥ 幾；題目和上一圈一樣（書數、題數都沒變）時要 [`GATE_T_SAME`]。回傳（門檻、是不是一樣）
+fn round_gate(n_quiz: usize, n_books: usize, rounds: &[Round]) -> (f64, bool) {
+    let same = rounds.last().is_some_and(|r| r.books == n_books && r.questions == n_quiz);
+    (if same { GATE_T_SAME } else { GATE_T }, same)
+}
+
 fn stuck_rounds(rounds: &[Round]) -> usize {
     let mut n = 0;
     for r in rounds.iter().rev() {
@@ -1446,7 +1461,9 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         // 自我進化（第 9 節）：現任的配方＋5 個突變，A1 訓練、A2 挑出挑戰者；突變的經驗越常贏越常被挑
         let ops_now = state.evo_ops.clone();
         let stats = |o: evolve::Op| ops_now.get(o.key()).map_or_else(evolve::OpStats::default, |v| evolve::OpStats { tried: v[0], wins: v[1] });
-        let seed = index::fnv(&format!("{}|{}|{}", state.core_gen, quiz.len(), lib.books.len()));
+        // 第 15 節：種子再加上前一圈的時間和記錄的圈數；題目和上一圈一樣時，換代要 t ≥ 3
+        let seed = round_seed(state.core_gen, quiz.len(), lib.books.len(), &state.rounds);
+        let (gate_t, same_quiz) = round_gate(quiz.len(), lib.books.len(), &state.rounds);
         let elite: Vec<Genome> = state.elite.iter().filter_map(|t| Genome::from_text(t, rerank::N_FEAT)).collect();
         // 第 13 節：之前連續幾圈沒換代（3 圈以上就放大突變）
         let stuck = stuck_rounds(&state.rounds);
@@ -1502,11 +1519,13 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         let chall_ok = chall_s.as_ref().is_some_and(pass);
         // 第 10 節：兩個都過 BM25 關卡時，挑戰者要一題一題比、統計上站得住地比現任好（倒數名次平均 > 0、t ≥ 2）才換
         // 第 14 節：而且每種題型（B 半 ≥ 300 題）都不能明顯變差
-        let better = paired.is_some_and(|p| p.diff > 0.0 && p.t >= GATE_T) && worse.is_empty();
+        // 第 15 節：題目和上一圈一樣時 t ≥ 3
+        let better = paired.is_some_and(|p| p.diff > 0.0 && p.t >= gate_t) && worse.is_empty();
         let b = |s: &Option<QuizScore>| s.as_ref().map_or("—".to_string(), |s| pct(s.b.recall()));
         let mut scores = format!("B 半答對率：BM25 {}、現任 {}、挑戰者 {}", pct(now.b.recall()), b(&champ_s), b(&chall_s));
         if let Some(p) = paired {
-            scores.push_str(&format!("；B 半平均倒數名次：現任 {:.4}、挑戰者 {:.4}（t = {:.2}，要 ≥ {GATE_T}）", p.mrr_a, p.mrr_b, p.t));
+            let same = if same_quiz { "；題目和上一圈一樣" } else { "" };
+            scores.push_str(&format!("；B 半平均倒數名次：現任 {:.4}、挑戰者 {:.4}（t = {:.2}，要 ≥ {gate_t}{same}）", p.mrr_a, p.mrr_b, p.t));
         }
         if !rep.kinds.is_empty() {
             let rate = |hit: usize, n: usize| if n == 0 { "—".to_string() } else { pct(hit as f64 / n as f64) };
@@ -1547,7 +1566,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
             let g = champion.as_ref().map_or(0, |c| c.1);
             rep.generation = g;
             rep.used = "現任".into();
-            rep.note = if rep.trained && !worse.is_empty() && paired.is_some_and(|p| p.diff > 0.0 && p.t >= GATE_T) {
+            rep.note = if rep.trained && !worse.is_empty() && paired.is_some_and(|p| p.diff > 0.0 && p.t >= gate_t) {
                 format!("留下第 {g} 代（挑戰者整體比較好，但 {worse_text} 明顯變差，不能顧此失彼）；{scores}")
             } else if rep.trained {
                 format!("留下第 {g} 代（挑戰者在 B 半沒有統計上站得住的進步）；{scores}")
@@ -2752,6 +2771,22 @@ mod tests {
         delete(&dir, &meta.id).unwrap();
         assert!(load_catalog(&dir).books.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_round_gets_a_new_seed_and_a_repeat_quiz_needs_t3() {
+        let r = |at: &str, books: usize, questions: usize| Round { at: at.into(), books, questions, ..Default::default() };
+        let one = vec![r("2026-12-14 20:12", 1158, 49451)];
+        let two = vec![r("2026-12-14 20:12", 1158, 49451), r("2026-12-15 00:49", 1158, 49451)];
+        // 第 15 節：代、題數、書數都一樣，前一圈不同 → 種子不同；同樣的紀錄 → 同樣的種子（可以重算）
+        assert_ne!(round_seed(6, 49451, 1158, &one), round_seed(6, 49451, 1158, &two));
+        assert_eq!(round_seed(6, 49451, 1158, &two), round_seed(6, 49451, 1158, &two));
+        assert_ne!(round_seed(6, 49451, 1158, &[]), round_seed(6, 49451, 1158, &one));
+        // 題目和上一圈一樣：要 t ≥ 3；有新書或新題目、或沒有上一圈：t ≥ 2
+        assert_eq!(round_gate(49451, 1158, &two), (GATE_T_SAME, true));
+        assert_eq!(round_gate(49500, 1160, &two), (GATE_T, false));
+        assert_eq!(round_gate(49451, 1160, &two), (GATE_T, false));
+        assert_eq!(round_gate(49451, 1158, &[]), (GATE_T, false));
     }
 
     #[test]
