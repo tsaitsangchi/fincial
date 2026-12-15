@@ -99,6 +99,8 @@ def evaluate() -> None:
                       f"大跌 < −5% 機率 BSS {bss(done_tail['p_down5_10'], (done_tail['fwd_10'] < -0.05).astype(float), DOWN_BASE):+.3f}")
 
         s = g[g["scope"] == "stock"].pivot_table(index=["date", "id"], columns="metric", values="value").reset_index()
+        # AI 核心的波動（ai-vol-v1，2026-12-15 起；和 Rust 的 fincial evaluate 一樣當成波動的預測）只有波動，沒有暴漲暴跌的機會
+        s = s.rename(columns={"ai_vol_20": "pred_vol_20"})
         if not s.empty:
             s = s.rename(columns={"id": "stock_id"}).merge(sdf, on=["date", "stock_id"], how="left")
             done = s.dropna(subset=["future_vol"])
@@ -112,8 +114,9 @@ def evaluate() -> None:
                 print(f"    波動排名相關（每日 Spearman 平均）：模型 {corr['模型'].mean():+.3f}、過去 60 日波動 {corr['過去60日波動'].mean():+.3f}")
                 if len(by_year) > 1:
                     print("    各年：" + "  ".join(f"{y}:{a:+.3f}/{b:+.3f}" for y, (a, b) in by_year.iterrows()))
-                e = done.dropna(subset=["extreme", "p_extreme_20"])
-                print(f"    極端漲跌機率 BSS：{bss(e['p_extreme_20'], e['extreme'], 0.1):+.3f}")
+                if "p_extreme_20" in done:
+                    e = done.dropna(subset=["extreme", "p_extreme_20"])
+                    print(f"    極端漲跌機率 BSS：{bss(e['p_extreme_20'], e['extreme'], 0.1):+.3f}")
 
 
 def main() -> None:

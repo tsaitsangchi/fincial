@@ -27,6 +27,8 @@ pub const INVERSE: [(&str, &str); 1] = [("00632R", "0050")];
 pub const MARKET_LINKED: [(&str, i32); 3] = [("0050", 1), ("00631L", 2), ("00632R", -1)];
 const UNVERIFIED: &str = "僅供參考";
 const RISK: &str = "風險模型";
+/// 灰色範圍用 AI 核心的波動（docs/preregistration/stock_vol_ai_core.md，2026-12-15 通過、使用者選擇上線）
+const AI: &str = "AI 核心";
 /// scipy 的 norm.ppf(0.10)、(0.25)、(0.50)、(0.75)、(0.90)
 const Z: [(u32, f64); 5] =
     [(10, -1.2815515655446004), (25, -0.6744897501960817), (50, 0.0), (75, 0.6744897501960817), (90, 1.2815515655446004)];
@@ -400,6 +402,23 @@ impl Checks {
 /// 風險模型最新一天每檔的 20 日波動與暴漲暴跌機會（資料庫裡是空值的是 None，和 Python 相同）
 pub type Risk = HashMap<String, Option<f64>>;
 
+/// AI 核心最新一天每檔的波動（`fincial ai-vol` 寫的 ai_vol_20），只用和風險模型同一天的；當天沒有就是空的（灰色範圍改用風險模型）
+pub fn ai_vol_today(conn: &Connection) -> Result<HashMap<String, f64>> {
+    let mut st = conn.prepare(
+        "SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'ai_vol_20' AND date = \
+         (SELECT MAX(date) FROM risk_predictions WHERE scope = 'stock' AND metric = 'pred_vol_20') ORDER BY model_version",
+    )?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?)))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (sid, v) = row?;
+        if let Some(v) = v.filter(|v| v.is_finite() && *v > 0.0) {
+            out.insert(sid, v);
+        }
+    }
+    Ok(out)
+}
+
 pub fn risk_today(conn: &Connection) -> Result<(Risk, Risk)> {
     let last: Option<String> =
         conn.query_row("SELECT MAX(date) FROM risk_predictions WHERE scope = 'stock' AND metric = 'pred_vol_20'", [], |r| r.get(0))?;
@@ -438,6 +457,7 @@ pub fn future_probs(
     let label = label_or(check, "判定");
     let curve = check.get("curve");
     let (vol, ext) = risk_today(conn)?;
+    let ai_vol = ai_vol_today(conn)?;
     let dirs = ck.dir_today.get("stocks");
     for x in items.iter_mut() {
         let sid = x.sid().to_string();
@@ -550,18 +570,28 @@ pub fn future_probs(
         }
         live_calibrate(cal, x, charts.get_mut(&sid));
     }
-    // 灰色範圍：檢驗通過時，用風險模型預測波動的股票改用風險模型的範圍
+    // 灰色範圍：用風險模型預測波動的股票，2026-12-15 起用 AI 核心的波動（風險模型加上神經網路的修正）；
+    // 當天沒有 AI 核心的波動時，風險模型的範圍檢驗通過就用風險模型的；ETF 維持模擬走法
     let band_ok = ck.band.get("判定").str() == Some("有歷史驗證");
     for &i in &shaped {
         let x = &items[i];
         let sid = x.sid();
         let Some(ch) = charts.get_mut(sid) else { continue };
         let v = vol.get(sid).copied().flatten().filter(|v| *v != 0.0);
-        let use_risk = band_ok && x.j.at(&["prob", "vol_source"]).str() == Some(RISK) && v.is_some();
-        if use_risk {
-            ch.set("band", risk_band(x.j.at(&["position", "latest"]).f64().unwrap_or(f64::NAN), v.expect("波動")));
-        }
-        ch.set("band_source", if use_risk { RISK } else { "模擬走法" });
+        let stock = x.j.at(&["prob", "vol_source"]).str() == Some(RISK) && v.is_some();
+        let latest = x.j.at(&["position", "latest"]).f64().unwrap_or(f64::NAN);
+        let source = match ai_vol.get(sid) {
+            Some(a) if stock => {
+                ch.set("band", risk_band(latest, *a));
+                AI
+            }
+            _ if stock && band_ok => {
+                ch.set("band", risk_band(latest, v.expect("波動")));
+                RISK
+            }
+            _ => "模擬走法",
+        };
+        ch.set("band_source", source);
     }
     // 跟著大盤燈號走的 ETF：轉向的機會用大盤的
     for x in items.iter_mut() {

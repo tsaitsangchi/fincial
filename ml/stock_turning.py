@@ -263,6 +263,9 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
     for sid, m, v in rc.execute("SELECT id, metric, value FROM risk_predictions WHERE scope = 'stock' AND date = ? "
                                 "AND metric IN ('pred_vol_20', 'p_extreme_20') ORDER BY model_version", (last,)):
         (vol if m == "pred_vol_20" else ext)[sid] = v
+    # AI 核心的波動（fincial ai-vol 寫的 ai_vol_20；docs/preregistration/stock_vol_ai_core.md，2026-12-15 起灰色範圍用它）：只用和風險模型同一天的
+    ai_vol = {sid: v for sid, v in rc.execute("SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'ai_vol_20' "
+                                              "AND date = ? ORDER BY model_version", (last,)) if v is not None and np.isfinite(v) and v > 0}
     rc.close()
     dirs = json.loads(STOCK_DIR_TODAY.read_text()).get("stocks", {}) if STOCK_DIR_TODAY.exists() else {}
     for x in items:
@@ -344,15 +347,21 @@ def future_probs(items: list[dict], names: dict | None = None) -> dict:
             live_calibrate(cal, x, charts.get(x["stock_id"]))
     # 灰色範圍：檢驗通過時（ml/chart_band_check.py），用風險模型預測波動的股票改用風險模型的範圍（有歷史驗證）；
     # 自選清單的 ETF 沒有風險模型，維持 200 種模擬走法（僅供參考）。使用者 2026-12-03 選擇，代價是範圍上下對稱、不猜方向
+    # 2026-12-15 起一般股票用 AI 核心的波動（風險模型加上神經網路的修正，有歷史驗證）；當天沒有 AI 核心的波動時才用風險模型的
     band_ok = (json.loads(BAND_CHECK.read_text()).get("判定") if BAND_CHECK.exists() else None) == "有歷史驗證"
     for x in shaped:
         sid = x["stock_id"]
         if sid not in charts:
             continue
-        use = band_ok and x["prob"]["vol_source"] == "風險模型" and vol.get(sid)
-        if use:
+        stock = x["prob"]["vol_source"] == "風險模型" and bool(vol.get(sid))
+        if stock and sid in ai_vol:
+            charts[sid]["band"] = risk_band(x["position"]["latest"], ai_vol[sid])
+            charts[sid]["band_source"] = "AI 核心"
+        elif stock and band_ok:
             charts[sid]["band"] = risk_band(x["position"]["latest"], vol[sid])
-        charts[sid]["band_source"] = "風險模型" if use else "模擬走法"
+            charts[sid]["band_source"] = "風險模型"
+        else:
+            charts[sid]["band_source"] = "模擬走法"
     # 跟著大盤燈號走的 ETF（follow_market）：轉向就是大盤燈號轉向，機會用大盤的（加權指數一個月內碰到燈號轉向價位的機會，
     # 沒有驗證過，僅供參考）。形狀比對的那一半是用每檔自己的門檻驗證的，不適用，所以不平均（使用者 2026-12-03 選擇）
     for x in items:

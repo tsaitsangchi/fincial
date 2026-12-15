@@ -1705,6 +1705,11 @@ function niceTicks(lo, hi, n = 4) {
 // 12-14 的虛線是直線：畫到第 20 天，終點是風險模型範圍的 75%、25%。
 const DASH_DAY = 30;
 const DASH_CHECK = "2021 年起檢驗，實際有 48.8% 落在兩條虛線中間（應該是一半），但沒有比灰色範圍準";
+// 一般股票的灰色範圍 2026-12-15 起用 AI 核心的波動（風險模型加上神經網路的修正；docs/preregistration/stock_vol_ai_core.md 通過，使用者選擇上線）。
+// 深色第 20 天是事先設定的條件；淺色和大跌又大波動的日子是事後看的（crates/cli/examples/stock_vol_ai_today.rs）
+const AI_BAND_CHECK = "2021 年起檢驗，比風險模型準（猜的漲跌幅度和實際的差距少 5.6%），第 20 天實際有 49.5% 落在深色範圍內（應該是一半）、"
+  + "77% 落在淺色範圍內（應該是八成，和風險模型一樣稍窄）";
+const AI_BAND_STRESS = "大跌又大波動的時候範圍常常偏窄：2021 年起像這樣的日子，只有約 43% 落在深色範圍內（事後看的，僅供參考）";
 function futureDash(c, x) {
   const d = c?.dash;
   if (!d?.q75?.length || !d?.q25?.length || !c.close?.length) return null;
@@ -2162,9 +2167,11 @@ function chartBody(cc, id, stl) {
   const sc = c.scenarios.filter((s) => s.p != null);
   // 自選清單的 ETF 有自己的標示（四種走勢只在一般股票上驗證過）
   const verified = String(c.scenario_label ?? cc.scenario_label ?? "").startsWith("有歷史驗證");
-  // 灰色範圍是哪一種：風險模型（一般股票）或 200 種模擬走法（ETF）；各自的檢驗結果
+  // 灰色範圍是哪一種：AI 核心（一般股票，2026-12-15 起）、風險模型（AI 核心當天沒有算出來時）或 200 種模擬走法（ETF）；各自的檢驗結果
+  const aiBand = c.band_source === "AI 核心";
   const riskBand = c.band_source === "風險模型";
-  const bandVerified = String((riskBand ? cc.band_label : cc.range_label) ?? "").startsWith("有歷史驗證");
+  const symBand = aiBand || riskBand;
+  const bandVerified = aiBand || String((riskBand ? cc.band_label : cc.range_label) ?? "").startsWith("有歷史驗證");
   const base = cc.scenario_check?.base ?? {};
   const lib = cc.library ?? {};
   const out = [];
@@ -2201,10 +2208,10 @@ function chartBody(cc, id, stl) {
   out.push(compareSvg(c, id, x));
   out.push(Object.assign(document.createElement("p"), {
     className: "small",
-    textContent: `30 個交易日後的價格（${riskBand ? "風險模型的範圍" : "模型的範圍"}，${bandVerified ? "有歷史驗證" : "僅供參考"}）：`
+    textContent: `30 個交易日後的價格（${aiBand ? "AI 核心的範圍" : riskBand ? "風險模型的範圍" : "模型的範圍"}，${bandVerified ? "有歷史驗證" : "僅供參考"}）：`
       + `一半的機會在 ${priceFmt(c.band.q25[30])}–${priceFmt(c.band.q75[30])} 之間（深色），`
       + `八成的機會在 ${priceFmt(c.band.q10[30])}–${priceFmt(c.band.q90[30])} 之間（淺色）；現在 ${priceFmt(now)}。`
-      + (riskBand ? "範圍以現在價格為中心、上下對稱，不猜漲跌；漲跌請看上面的上漲機會。" : ""),
+      + (symBand ? "範圍以現在價格為中心、上下對稱，不猜漲跌；漲跌請看上面的上漲機會。" : ""),
   }));
   const fd = futureDash(c, x);
   if (fd) {
@@ -2221,7 +2228,7 @@ function chartBody(cc, id, stl) {
   legend.className = "cc-legend";
   for (const [cls, t] of [["now", "這檔股票最近 60 個交易日"],
     ["dash-up", "上漲虛線：最像的 200 張走得比較好的那一邊，越粗漲的機會越高"], ["dash-down", "下跌虛線：走得比較差的那一邊，越粗跌的機會越高"],
-    ["band", riskBand ? "灰色範圍（風險模型）：深色是一半的機會，淺色是八成" : "灰色範圍（模型）：深色是一半的機會，淺色是八成"],
+    ["band", `灰色範圍（${aiBand ? "AI 核心" : riskBand ? "風險模型" : "模型"}）：深色是一半的機會，淺色是八成`],
     ...(c.confirm ? [["confirm", "確認轉向的價位"]] : [])]) {
     const item = document.createElement("span");
     item.append(Object.assign(document.createElement("i"), { className: `sw ${cls}` }), document.createTextNode(t));
@@ -2245,7 +2252,10 @@ function chartBody(cc, id, stl) {
       + (scc.ranges ? `；但每檔差別不大：${Object.entries(scc.ranges).map(([k, [a, b]]) => `${k} ${pct(a)}–${pct(b)}`).join("、")}。` : "。")
       + "四種走勢是各自校正的，數字偏向平均，不要加起來看漲跌（例如一路漲＋先漲後跌）；漲跌請看一個月的上漲機會，"
       + "它對第 15 天比現在高或低也準（2021 年起驗證，差距在 3 個百分點以內）。"
-      + (riskBand
+      + (aiBand
+        ? "灰色範圍有歷史驗證：用 AI 核心（風險模型加上神經網路的修正）預測這檔接下來的漲跌幅度，以現在價格為中心上下對稱畫出，不猜方向。"
+          + `${AI_BAND_CHECK}；${AI_BAND_STRESS}。`
+        : riskBand
         ? `灰色範圍${bandVerified ? "有歷史驗證" : "僅供參考"}：用風險模型預測這檔接下來的漲跌幅度，以現在價格為中心上下對稱畫出，不猜方向。`
           + `2021 年起，第 30 天實際有 ${pct(bc["30"]?.["中間一半"])} 落在深色範圍內（應該是 50%）、${pct(bc["30"]?.["八成"])} 落在淺色範圍內（應該是 80%），`
           + "第 10、20 天也差不多；超出範圍時，往上超出的比往下多一點（這幾年股票多半上漲）。"

@@ -616,11 +616,41 @@ def ranges(st: dict, cc: dict, pt: dict, w: dict) -> dict:
     return result(name, OK, f"{n} 個機率都在 0–100% 之間，每檔的四種走勢加起來都是 100%，灰色範圍上下順序正確。")
 
 
+def ai_band(con: sqlite3.Connection, st: dict, cc: dict, risk_date: str | None) -> dict:
+    """一般股票的灰色範圍 2026-12-15 起用 AI 核心的波動（docs/preregistration/stock_vol_ai_core.md）：今天有沒有算出來，
+    畫出來的範圍是不是照資料庫裡 AI 核心的波動畫的（和 ml/stock_turning.py 的 risk_band 同樣的算法）。"""
+    name = "灰色範圍（AI 核心）"
+    ai = dict(con.execute("SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'ai_vol_20' AND date = ? "
+                          "ORDER BY model_version", (risk_date,)).fetchall())
+    stocks = cc.get("stocks") or {}
+    latest = {x["stock_id"]: (x.get("position") or {}).get("latest") for x in all_stocks(st)}
+    used = sorted(sid for sid, c in stocks.items() if c.get("band_source") == "AI 核心")
+    fallback = sorted(sid for sid, c in stocks.items() if c.get("band_source") == "風險模型")
+    bad = []
+    for sid in used:
+        v, last, band = ai.get(sid), latest.get(sid), stocks[sid].get("band") or {}
+        if not v or not last:
+            bad.append(f"{sid}：畫了 AI 核心的範圍，但資料庫沒有它今天的波動")
+            continue
+        want = stt.risk_band(last, v)
+        if any(abs(a / b - 1) > 1e-9 for k in want for a, b in zip(band.get(k) or [], want[k]) if b):
+            bad.append(f"{sid}：灰色範圍不是照 AI 核心的波動 {v:.1%} 畫的")
+    bad += [f"{sid}：資料庫有 AI 核心今天的波動，灰色範圍卻用了風險模型" for sid in fallback if ai.get(sid)]
+    if bad:
+        return result(name, BAD, "畫出來的灰色範圍和資料庫裡 AI 核心的波動對不上。", bad)
+    if fallback:
+        return result(name, NOTE, f"AI 核心今天沒有算出這幾檔（{risk_date} 有 {len(ai)} 檔），{len(fallback)} 檔的灰色範圍改用風險模型。", fallback)
+    if not used:
+        return result(name, NOTE, "沒有用 AI 核心的灰色範圍，沒有檢查。")
+    return result(name, OK, f"{len(used)} 檔一般股票的灰色範圍都照 AI 核心的波動畫（{risk_date}），和資料庫一致。")
+
+
 def main() -> None:
     st, cc, pt, w, tpj, n5 = load(stt.OUT), load(stt.CHART_OUT), load(PT_FILE), load(W_FILE), load(TP_FILE), load(N5_FILE)
     con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
     try:
-        risk_date = {sc: con.execute("SELECT MAX(date) FROM risk_predictions WHERE scope = ?", (sc,)).fetchone()[0]
+        # 風險模型的日期（AI 核心的 ai_vol_20 另外算，不算在內）
+        risk_date = {sc: con.execute("SELECT MAX(date) FROM risk_predictions WHERE scope = ? AND metric != 'ai_vol_20'", (sc,)).fetchone()[0]
                      for sc in ("market", "stock")}
         # 同一天有幾個模型版本時用最後一個（和 ml/stock_turning.py 相同）
         mk = dict(con.execute("SELECT metric, value FROM risk_predictions WHERE scope = 'market' AND date = ? ORDER BY model_version",
@@ -629,7 +659,7 @@ def main() -> None:
                                "ORDER BY model_version", (risk_date["stock"],)).fetchall())
         checks = [dates(st, cc, pt, w, risk_date, tpj, n5), market(pt, mk), stock_up(st, pt), stock_beat(st, pt, w), stock_extreme(st, ext),
                   ledger(con, st, cc, pt, n5), calibration(con, st), warrant_lights(st, w), warrant_direction(st, w), warrant_coverage(st, w), future_lights(st, tpj, n5), light_history(con, st), turn_curve(st),
-                  linked(st, cc, pt, tpj), ranges(st, cc, pt, w)]
+                  linked(st, cc, pt, tpj), ranges(st, cc, pt, w), ai_band(con, st, cc, risk_date["stock"])]
     finally:
         con.close()
     counts = {k: sum(c["status"] == k for c in checks) for k in RANK}

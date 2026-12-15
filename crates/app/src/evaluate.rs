@@ -210,7 +210,8 @@ pub fn evaluate(store: &SqliteStorage) -> Result<Vec<VersionEvaluation>> {
         store.for_each_risk_prediction(&version, "stock", &mut |date, id, metric, value| {
             let e = s.entry((date, id.to_string())).or_default();
             match metric {
-                "pred_vol_20" => e.pred_vol = Some(value),
+                // AI 核心的波動（ai-vol-v1，2026-12-15 起）和風險模型的 pred_vol_20 同一種東西，一起評估
+                "pred_vol_20" | "ai_vol_20" => e.pred_vol = Some(value),
                 "p_extreme_20" => e.p_extreme = Some(value),
                 "vol_60" => {
                     e.vol_60 = Some(value);
@@ -249,7 +250,8 @@ pub fn evaluate(store: &SqliteStorage) -> Result<Vec<VersionEvaluation>> {
                     .collect();
                 let e: Vec<(Option<f64>, f64)> =
                     by_date.values().flatten().filter_map(|(p, _, ext)| Some((Some(p.p_extreme?), (*ext)?))).collect();
-                extreme_bss = Some(bss(&e, EXTREME_BASE));
+                // AI 核心（ai-vol-v1）只有波動，沒有暴漲暴跌的機會：沒有可評估的就不算
+                extreme_bss = (!e.is_empty()).then(|| bss(&e, EXTREME_BASE));
             }
             StockEvaluation { rows: s.len(), realized_rows, rank_corr, rank_corr_by_year, extreme_bss }
         });

@@ -374,6 +374,29 @@ pub fn train_binary(net: &mut Mlp, xs: &[Vec<f64>], ys: &[f64], cfg: TrainConfig
     hist
 }
 
+/// 數字的訓練（平方誤差的一半；全部資料一起算梯度，每輪走一步，和 [`train_binary`] 相同）。回傳每輪的平均損失。
+/// 最後一層要是 Linear，輸出就是預測的數字（2026-12-15 AI 核心挑戰個股波動用，docs/preregistration/stock_vol_ai_core.md）。
+pub fn train_regression(net: &mut Mlp, xs: &[Vec<f64>], ys: &[f64], cfg: TrainConfig) -> Vec<f64> {
+    assert_eq!(xs.len(), ys.len());
+    let mut opt = Adam::new(net, cfg.lr, cfg.wd);
+    let n = xs.len().max(1) as f64;
+    let mut hist = Vec::with_capacity(cfg.epochs);
+    for _ in 0..cfg.epochs {
+        let mut g = net.zero_grads();
+        let mut total = 0.0;
+        for (x, &y) in xs.iter().zip(ys) {
+            let t = net.trace(x);
+            let e = t.output()[0] - y;
+            total += 0.5 * e * e;
+            net.backward(&t, &[e], &mut g);
+        }
+        g.scale(1.0 / n);
+        opt.step(net, &g);
+        hist.push(total / n);
+    }
+    hist
+}
+
 /// 一題：每個候選的特徵、正確的是第幾個、這題的權重（一般是 1；錯題加重用 2）
 #[derive(Debug, Clone, PartialEq)]
 pub struct Group {
@@ -523,6 +546,22 @@ mod tests {
         let mut gen2 = gen1.clone();
         let h2 = train_listwise(&mut gen2, &data, cfg);
         assert!(h2[0] <= h1[h1.len() - 1] + 1e-9 && h2[h2.len() - 1] < h2[0], "{} {} {}", h1[h1.len() - 1], h2[0], h2[h2.len() - 1]);
+    }
+
+    /// 數字的訓練學得會彎曲的關係（y = x²），而且比一條直線準
+    #[test]
+    fn regression_learns_a_curve() {
+        let xs: Vec<Vec<f64>> = (0..41).map(|i| vec![-1.0 + i as f64 / 20.0]).collect();
+        let ys: Vec<f64> = xs.iter().map(|x| x[0] * x[0]).collect();
+        let mut net = Mlp::new(&[1, 8, 1], &[Act::Tanh, Act::Linear], 3);
+        let hist = train_regression(&mut net, &xs, &ys, TrainConfig { epochs: 3000, lr: 0.02, wd: 0.0 });
+        let mse = |p: &dyn Fn(&[f64]) -> f64| xs.iter().zip(&ys).map(|(x, y)| (p(x) - y).powi(2)).sum::<f64>() / xs.len() as f64;
+        let net_mse = mse(&|x| net.forward(x)[0]);
+        // 最好的直線是 y = 平均（x 和 x² 在對稱的範圍裡不相關）
+        let avg = ys.iter().sum::<f64>() / ys.len() as f64;
+        let line_mse = mse(&|_| avg);
+        assert!(hist.last().unwrap() < &hist[0], "損失沒有下降");
+        assert!(net_mse < line_mse / 20.0, "神經網路 {net_mse}，直線 {line_mse}");
     }
 
     #[test]

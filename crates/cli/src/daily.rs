@@ -171,6 +171,10 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         log.line(&format!("--- 風險報告：{}", report.display()));
     }
 
+    // AI 核心的個股波動（Rust，crates/app/src/stockvol_ai.rs；2026-12-15 檢驗通過、使用者選擇上線）：每次重新訓練、預測最新一天，
+    // 寫入 risk_predictions（ai_vol_20）。個股線圖的灰色範圍用它，放在個股拐點燈號之前；失敗時灰色範圍改用風險模型
+    fincial(&mut log, "AI 核心的波動", &["ai-vol"], None);
+
     // 形狀比對的圖庫（Rust，crates/app/src/shape.rs；頁面上個股一個月方向、四種走勢、比較圖用，ml/shape_analog.py 讀）：
     // 超過 30 天才重建，放在個股拐點燈號之前
     fincial(&mut log, "形狀比對圖庫", &["shape-library"], None);

@@ -106,6 +106,17 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// AI 核心的個股波動（風險模型加上神經網路的修正；docs/preregistration/stock_vol_ai_core.md 2026-12-15 通過，使用者選擇上線）：
+    /// 用最新一天往前 25 個交易日以前的資料重新訓練，預測最新一天每一檔，寫入 risk_predictions（ai-vol-v1／ai_vol_20）。
+    /// 個股線圖的灰色範圍用它；當天沒有就用風險模型
+    AiVol {
+        /// 只算不寫資料庫
+        #[arg(long)]
+        dry_run: bool,
+        /// 資料庫已經有最新一天的也重算
+        #[arg(long)]
+        force: bool,
+    },
     /// 每日風險報告：讀取 risk_models 的係數計算風險，寫入 risk_predictions
     Risk {
         /// 使用指定的模型版本（預設為最新訓練的版本）
@@ -336,6 +347,47 @@ enum SyncCommand {
 }
 
 /// 形狀比對的圖庫（`fincial shape-library`）
+fn ai_vol(store: &mut SqliteStorage, db: &std::path::Path, dry_run: bool, force: bool) -> Result<()> {
+    use fincial_app::stockvol_ai as sv;
+    let t0 = std::time::Instant::now();
+    let d = sv::load(db)?;
+    let Some(last) = d.date.last().copied() else { anyhow::bail!("沒有個股面板") };
+    if !force && sv::has_live(db, last)? {
+        println!("AI 核心的波動：{last} 已經算過了（--force 重算）");
+        return Ok(());
+    }
+    let live = sv::live(&d).context("最新一天的資料不夠，算不出 AI 核心的波動")?;
+    let rows: Vec<fincial_core::RiskPrediction> = live
+        .rows
+        .iter()
+        .map(|(sid, _, v)| fincial_core::RiskPrediction {
+            date: live.date,
+            scope: "stock".into(),
+            id: sid.clone(),
+            metric: sv::LIVE_METRIC.into(),
+            value: *v,
+            model_version: sv::LIVE_VERSION.into(),
+        })
+        .collect();
+    let mut ratio: Vec<f64> = live.rows.iter().map(|(_, r, a)| a / r - 1.0).collect();
+    ratio.sort_by(f64::total_cmp);
+    let med = ratio.get(ratio.len() / 2).copied().unwrap_or(f64::NAN);
+    if !dry_run {
+        fincial_storage::RiskStorage::upsert_risk_predictions(store, &rows)?;
+    }
+    println!(
+        "AI 核心的波動：{}，{} 檔（直線訓練 {} 列、神經網路 {} 列），比風險模型同一天重算的寬 {:+.1}%（中位數）；{}{:.0} 秒",
+        live.date,
+        rows.len(),
+        live.n_line,
+        live.n_nn,
+        med * 100.0,
+        if dry_run { "只算不寫；" } else { "" },
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 fn stock_turning(db: &std::path::Path, out: Option<PathBuf>, dry_run: bool) -> Result<()> {
     use fincial_app::stockturn;
     let t0 = std::time::Instant::now();
@@ -437,6 +489,7 @@ async fn main() -> Result<()> {
         Command::StockFeatures => stocks::build_stock_panel(&mut store)?,
         Command::ShapeLibrary { force, as_of, t30_as_of, built, out } => shape_library(&cli.db, force, as_of, t30_as_of, built, out)?,
         Command::StockTurning { out, dry_run } => stock_turning(&cli.db, out, dry_run)?,
+        Command::AiVol { dry_run, force } => ai_vol(&mut store, &cli.db, dry_run, force)?,
         Command::Risk { model_version, date, catch_up, json } => risk::report(&mut store, model_version.as_deref(), date, catch_up, json)?,
         Command::Decide { target_vol, holdings, json } => decide::report(&store, target_vol, &holdings, json)?,
         Command::MarketFeatures { horizons, csv } => market_features(&mut store, &horizons, csv.as_deref())?,
