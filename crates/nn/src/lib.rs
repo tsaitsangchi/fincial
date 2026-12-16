@@ -413,19 +413,77 @@ impl Group {
 
 /// 一題的 softmax 交叉熵（−log 正確那個的機率）乘上權重；給 `g` 就把梯度加進去
 pub fn listwise_loss(net: &Mlp, group: &Group, g: Option<&mut Grads>) -> f64 {
-    let traces: Vec<Trace> = group.x.iter().map(|x| net.trace(x)).collect();
+    listwise_rows(net, group.x.iter().map(Vec::as_slice), group.pos, group.w, g)
+}
+
+/// [`listwise_loss`] 的本體：一列一列的特徵（每列一個候選）
+fn listwise_rows<'a>(net: &Mlp, rows: impl Iterator<Item = &'a [f64]>, pos: usize, w: f64, g: Option<&mut Grads>) -> f64 {
+    let traces: Vec<Trace> = rows.map(|x| net.trace(x)).collect();
     let s: Vec<f64> = traces.iter().map(|t| t.output()[0]).collect();
     let m = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let z: f64 = s.iter().map(|v| (v - m).exp()).sum();
-    let loss = -(s[group.pos] - m - z.ln());
+    let loss = -(s[pos] - m - z.ln());
     if let Some(g) = g {
         for (i, t) in traces.iter().enumerate() {
             let p = (s[i] - m).exp() / z;
-            let d = group.w * (p - if i == group.pos { 1.0 } else { 0.0 });
+            let d = w * (p - if i == pos { 1.0 } else { 0.0 });
             net.backward(t, &[d], g);
         }
     }
-    group.w * loss
+    w * loss
+}
+
+/// 訓練用的一題一題候選，用到時才把特徵寫出來（2026-12-15 省記憶體：書庫自我進化一次訓練 6 個配方，
+/// 每個配方先把 2 萬題、每題上百個候選的特徵全部放進記憶體，要多用 2 GB 左右）。
+/// 和先放好 [`Group`] 的 [`train_listwise`] 算出來一模一樣（同樣的數字、同樣的順序）
+pub trait GroupSource: Sync {
+    /// 幾題
+    fn len(&self) -> usize;
+    /// 第 `i` 題的權重
+    fn weight(&self, i: usize) -> f64;
+    /// 第 `i` 題：每個候選的特徵（每列 `n_in` 個）接在一起寫進 `x`（先清空），回傳答案是第幾個候選
+    fn fill(&self, i: usize, x: &mut Vec<f64>) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl GroupSource for [Group] {
+    fn len(&self) -> usize {
+        <[Group]>::len(self)
+    }
+    fn weight(&self, i: usize) -> f64 {
+        self[i].w
+    }
+    fn fill(&self, i: usize, x: &mut Vec<f64>) -> usize {
+        x.clear();
+        for row in &self[i].x {
+            x.extend_from_slice(row);
+        }
+        self[i].pos
+    }
+}
+
+/// 和 [`train_listwise`] 一樣，但一題一題向 `data` 拿特徵（記憶體只放一題）
+pub fn train_listwise_from(net: &mut Mlp, data: &(impl GroupSource + ?Sized), cfg: TrainConfig) -> Vec<f64> {
+    let n_in = net.n_in().max(1);
+    let mut opt = Adam::new(net, cfg.lr, cfg.wd);
+    let n = (0..data.len()).map(|i| data.weight(i)).sum::<f64>().max(1e-12);
+    let mut hist = Vec::with_capacity(cfg.epochs);
+    let mut buf: Vec<f64> = Vec::new();
+    for _ in 0..cfg.epochs {
+        let mut g = net.zero_grads();
+        let total: f64 = (0..data.len())
+            .map(|i| {
+                let pos = data.fill(i, &mut buf);
+                listwise_rows(net, buf.chunks_exact(n_in), pos, data.weight(i), Some(&mut g))
+            })
+            .sum();
+        g.scale(1.0 / n);
+        opt.step(net, &g);
+        hist.push(total / n);
+    }
+    hist
 }
 
 /// 挑對的那一個的訓練（softmax 交叉熵；全部題目一起算梯度，每輪走一步）。回傳每輪的平均損失（照權重平均）。
@@ -452,6 +510,25 @@ pub fn scores(net: &Mlp, xs: &[Vec<f64>]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn training_from_a_source_matches_prepared_groups() {
+        let mut rng = Rng::new(9);
+        let groups: Vec<Group> = (0..40)
+            .map(|k| {
+                let rows = 3 + k % 5;
+                let x: Vec<Vec<f64>> = (0..rows).map(|_| (0..4).map(|_| rng.normal()).collect()).collect();
+                Group { x, pos: k % rows, w: if k % 3 == 0 { 2.0 } else { 1.0 } }
+            })
+            .collect();
+        let cfg = TrainConfig { epochs: 50, lr: 0.01, wd: 1e-4 };
+        let mut a = Mlp::new(&[4, 6, 1], &[Act::Tanh, Act::Linear], 3);
+        let mut b = a.clone();
+        let ha = train_listwise(&mut a, &groups, cfg);
+        let hb = train_listwise_from(&mut b, groups.as_slice(), cfg);
+        assert_eq!(ha, hb, "每輪的損失一模一樣");
+        assert_eq!(a.to_text(), b.to_text(), "權重一模一樣");
+    }
 
     #[test]
     fn learns_xor() {

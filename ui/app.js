@@ -3382,7 +3382,7 @@ function renderLibLoop(v) {
       el("td", { textContent: r.kind }), el("td", { className: "num", textContent: `${r.n}` }),
       ...r.at.map((x) => el("td", { className: "num", textContent: libPct(r.n ? x / r.n : null) }))));
     kids.push(el("h3", { textContent: "答案在 BM25 先找的前幾段裡（只記錄）" }),
-      el("p", { className: "muted small", textContent: `AI 核心只看得到 BM25 先找出來的段落，答案不在裡面的題目它怎麼排都找不到。現在每題看前 ${c.pool ?? 20} 段${c.near ? `，前 ${c.near} 段補上前後段` : ""}${c.title ? `，章節標題加權 ${c.title}${c.tmatch ? "（看問題的詞對上幾成）" : ""}` : ""}（這張表是只用 BM25 的位置）。` }),
+      el("p", { className: "muted small", textContent: `AI 核心只看得到 BM25 先找出來的段落，答案不在裡面的題目它怎麼排都找不到。現在每題看前 ${c.pool ?? 20} 段${c.near ? `，前 ${c.near} 段補上前後段` : ""}${c.title ? `，章節標題加權 ${c.title}${c.tmatch ? "（看問題的詞對上幾成）" : ""}` : ""}${c.tdef != null ? `，「X 是什麼」的問題標題加權 ${c.tdef}` : ""}${c.tshort != null ? `，短問題標題加權 ${c.tshort}` : ""}（這張表是只用 BM25 的位置）。` }),
       el("div", { className: "table-wrap" }, el("table", {},
         el("thead", {}, el("tr", {}, ...["題型", "題數", ...at.map((k) => `前 ${k} 段`)].map((x, i) => el("th", { className: i ? "num" : "", textContent: x })))),
         el("tbody", {}, ...rows))));

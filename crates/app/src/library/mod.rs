@@ -15,6 +15,7 @@
 
 pub mod extract;
 pub mod index;
+pub mod postings;
 pub mod rules;
 pub mod text;
 pub mod rerank;
@@ -1252,6 +1253,13 @@ fn refresh_if_loaded(dir: &Path) {
     }
 }
 
+/// 這個程式到現在最多用過多少記憶體（GB；Linux 才量得到）。書庫閉環的結果會寫出來，看省記憶體的改動有沒有用（2026-12-15）
+pub fn peak_memory_gb() -> Option<f64> {
+    let s = fs::read_to_string("/proc/self/status").ok()?;
+    let kb: f64 = s.lines().find(|l| l.starts_with("VmHWM:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1e6)
+}
+
 /// 把用完的記憶體還給系統：載入書庫、自我測驗時的暫存很大，Linux 的 glibc 用完不會自己還，程式一直佔著
 pub fn release_free_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -2134,6 +2142,9 @@ pub fn catalog_value(dir: &Path) -> Value {
             "near": core_model(&st).map_or(0, |(c, _)| c.genome.near),
             "title": core_model(&st).map_or(0.0, |(c, _)| c.genome.title),
             "tmatch": core_model(&st).map_or(0, |(c, _)| c.genome.tmatch),
+            // 第 16 節：定義題、短問題自己的標題加權（null＝跟著一般的）
+            "tdef": core_model(&st).and_then(|(c, _)| c.genome.tdef),
+            "tshort": core_model(&st).and_then(|(c, _)| c.genome.tshort),
             "stuck": stuck_rounds(&st.rounds),
             "stuck_big": rerank::STUCK_BIG,
             "daily": DAILY_TRIGGER,

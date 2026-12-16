@@ -13,6 +13,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::Book;
+use super::postings::{List, Postings, PostingsBuilder};
 use super::text::{fold_str, is_dense, sentences, strip_numbering, tokens};
 
 /// BM25 的兩個設定
@@ -87,9 +88,11 @@ pub struct Index {
     pub docs: Vec<(u32, u32)>,
     pub lens: Vec<u32>,
     pub avg_len: f64,
-    pub postings: HashMap<String, Vec<(u32, u16)>, FastHash>,
-    /// （書的代號, 第幾段）→ 段落編號
-    pub by_key: HashMap<(String, u32), u32>,
+    /// 詞 →（段落編號, 次數）（2026-12-15 起放在幾個大陣列裡，見 [`Postings`]）
+    pub postings: Postings,
+    /// 書的代號 →（這本書第一段的段落編號, 段數）。2026-12-15 前是每一段一筆（書的代號, 第幾段）→ 段落編號，
+    /// 77 萬段光是表就要幾十 MB；查 [`Index::doc_of`] 結果一樣
+    pub book_docs: HashMap<String, (u32, u32)>,
     /// 每本書重點詞斷出來的詞（AI 核心第 15 個特徵用；建索引時算一次，不用每題重算）
     pub book_terms: Vec<HashSet<String>>,
     /// 第 13 節「標題加權」：每段在哪一章（全書庫的章節編號；不在任何一章是 [`NO_CHAPTER`]）
@@ -97,7 +100,7 @@ pub struct Index {
     /// 每一章（全書庫編號）的段落編號範圍：第一段、最後一段的下一段（沒有段落的章是空的範圍）
     pub ch_docs: Vec<(u32, u32)>,
     /// 章節標題（去掉編號）的詞 →（章節編號, 次數），章節編號由小到大
-    pub title_postings: HashMap<String, Vec<(u32, u16)>, FastHash>,
+    pub title_postings: Postings,
     /// 每一章標題有幾個詞、平均幾個詞
     pub title_lens: Vec<u32>,
     pub title_avg: f64,
@@ -112,6 +115,7 @@ impl Index {
         // 再照書的順序合併。合併的順序不變，索引和一本一本做完全一樣
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
         let mut ix = Index::default();
+        let (mut body, mut titles) = (PostingsBuilder::default(), PostingsBuilder::default());
         let mut total = 0u64;
         let wave = threads * 4;
         for (w, chunk) in books.chunks(wave).enumerate() {
@@ -141,20 +145,20 @@ impl Index {
                         *e = e.saturating_add(1);
                     }
                     for (t, n) in tf {
-                        ix.title_postings.entry(t).or_default().push((ch_base + ci as u32, n));
+                        titles.push(&t, ch_base + ci as u32, n);
                     }
                     ix.title_lens.push(toks.len() as u32);
                     ix.ch_docs.push((u32::MAX, 0));
                 }
                 let parts = slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+                ix.book_docs.insert(b.id.clone(), (ix.docs.len() as u32, parts.len() as u32));
                 for (pi, (len, tf)) in parts.into_iter().enumerate() {
                     let d = ix.docs.len() as u32;
                     ix.docs.push((bi as u32, pi as u32));
-                    ix.by_key.insert((b.id.clone(), pi as u32), d);
                     ix.lens.push(len);
                     total += u64::from(len);
                     for (t, n) in tf {
-                        ix.postings.entry(t).or_default().push((d, n));
+                        body.push(&t, d, n);
                     }
                     let c = b.passages.get(pi).map_or(NO_CHAPTER, |p| p.ch);
                     if (c as usize) < b.chapters.len() {
@@ -172,21 +176,20 @@ impl Index {
         ix.avg_len = if ix.docs.is_empty() { 1.0 } else { (total as f64 / ix.docs.len() as f64).max(1.0) };
         ix.book_terms = books.iter().map(|b| b.terms.iter().flat_map(|t| tokens(&t.term)).collect()).collect();
         ix.title_avg = if ix.title_lens.is_empty() { 1.0 } else { (ix.title_lens.iter().map(|x| f64::from(*x)).sum::<f64>() / ix.title_lens.len() as f64).max(1.0) };
-        for v in ix.title_postings.values_mut() {
-            v.shrink_to_fit();
-        }
-        ix.title_postings.shrink_to_fit();
-        // 每個詞的段落表照實際大小收好：一路加上去時表會多留空間（最多一倍）
-        for v in ix.postings.values_mut() {
-            v.shrink_to_fit();
-        }
-        ix.postings.shrink_to_fit();
-        ix.by_key.shrink_to_fit();
+        ix.title_postings = titles.finish();
+        ix.postings = body.finish();
+        ix.book_docs.shrink_to_fit();
         ix
     }
 
+    /// 這本書第 `passage` 段的段落編號（沒有這本書或這一段是 None）
+    pub fn doc_of(&self, book: &str, passage: u32) -> Option<u32> {
+        let &(first, n) = self.book_docs.get(book)?;
+        (passage < n).then_some(first + passage)
+    }
+
     pub fn df(&self, t: &str) -> usize {
-        self.postings.get(t).map_or(0, Vec::len)
+        self.postings.get(t).map_or(0, |l| l.len())
     }
 
     pub fn idf(&self, t: &str) -> f64 {
@@ -199,7 +202,7 @@ impl Index {
     /// 同時有 `terms` 每一個詞的段落（段落編號, 這些詞的 BM25 分數），段落編號由小到大。讀書頁「搜尋電子書」數每本書提到幾段用；
     /// 有一個詞書庫裡完全沒有、或 `terms` 是空的時候，沒有段落
     pub fn with_all(&self, terms: &[String], p: Params) -> Vec<(u32, f64)> {
-        let mut lists: Vec<(f64, &Vec<(u32, u16)>)> = Vec::with_capacity(terms.len());
+        let mut lists: Vec<(f64, List<'_>)> = Vec::with_capacity(terms.len());
         for t in terms {
             match self.postings.get(t) {
                 Some(l) => lists.push((self.idf(t), l)),
@@ -217,9 +220,9 @@ impl Index {
         };
         // 從最短的詞開始，每個詞都要有
         let (idf0, first) = lists[0];
-        let mut acc: HashMap<u32, (f64, usize)> = first.iter().map(|&(d, tf)| (d, (part(idf0, d, tf), 1))).collect();
+        let mut acc: HashMap<u32, (f64, usize)> = first.iter().map(|(d, tf)| (d, (part(idf0, d, tf), 1))).collect();
         for (k, &(idf, l)) in lists.iter().enumerate().skip(1) {
-            for &(d, tf) in l {
+            for (d, tf) in l.iter() {
                 if let Some(e) = acc.get_mut(&d)
                     && e.1 == k
                 {
@@ -274,7 +277,7 @@ impl Index {
     /// 章節標題的 IDF（章節當一篇）
     fn title_idf(&self, t: &str) -> f64 {
         let n = self.title_lens.len() as f64;
-        let df = self.title_postings.get(t).map_or(0, Vec::len) as f64;
+        let df = self.title_postings.get(t).map_or(0, |l| l.len()) as f64;
         (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
     }
 
@@ -292,7 +295,7 @@ impl Index {
             let Some(post) = self.title_postings.get(t) else { continue };
             let idf = self.title_idf(t);
             let mass = self.cover_mass(t, *w);
-            for &(c, tf) in post {
+            for (c, tf) in post.iter() {
                 let e = out.entry(c).or_insert((0.0, 0.0));
                 e.0 += self.title_part(*w, idf, tf, self.title_lens[c as usize], p);
                 e.1 += mass;
@@ -325,9 +328,9 @@ impl Index {
         let mut body = 0.0;
         for (t, w) in q {
             let Some(post) = self.postings.get(t) else { continue };
-            let Ok(i) = post.binary_search_by_key(&d, |x| x.0) else { continue };
+            let Some(tf) = post.tf_of(d) else { continue };
             let idf = self.idf(t);
-            let tf = post[i].1 as f64;
+            let tf = f64::from(tf);
             let len = self.lens[d as usize] as f64;
             body += w * idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * len / self.avg_len));
         }
@@ -336,8 +339,8 @@ impl Index {
         if c != NO_CHAPTER {
             for (t, w) in q {
                 let Some(post) = self.title_postings.get(t) else { continue };
-                let Ok(i) = post.binary_search_by_key(&c, |x| x.0) else { continue };
-                ttl += self.title_part(*w, self.title_idf(t), post[i].1, self.title_lens[c as usize], p);
+                let Some(tf) = post.tf_of(c) else { continue };
+                ttl += self.title_part(*w, self.title_idf(t), tf, self.title_lens[c as usize], p);
                 mass += self.cover_mass(t, *w);
             }
         }
@@ -354,7 +357,7 @@ impl Index {
         for (t, w) in q {
             let Some(post) = self.postings.get(t) else { continue };
             let idf = self.idf(t);
-            for &(d, tf) in post {
+            for (d, tf) in post.iter() {
                 let tf = tf as f64;
                 let len = self.lens[d as usize] as f64;
                 let s = w * idf * tf * (p.k1 + 1.0) / (tf + p.k1 * (1.0 - p.b + p.b * len / self.avg_len));
@@ -529,7 +532,7 @@ impl Bm25<'_> {
         if !self.boosts.is_empty() {
             let base: Vec<String> = tokens(&clean_query(q));
             for b in self.boosts.iter().filter(|b| similar(&base, &b.q)) {
-                if let Some(&d) = self.index.by_key.get(&(b.book.clone(), b.passage))
+                if let Some(d) = self.index.doc_of(&b.book, b.passage)
                     && let Some(h) = hits.iter_mut().find(|h| h.0 == d)
                 {
                     h.1 *= if b.sign > 0 { 1.5 } else { 0.5 };
@@ -711,7 +714,8 @@ pub fn make_quiz(index: &Index, books: &[Arc<Book>]) -> Vec<Question> {
 }
 
 /// 一段的長度（幾個詞）和詞頻
-fn passage_terms(text: &str) -> (u32, HashMap<String, u16>) {
+/// 一段的詞數和每個詞出現幾次（建索引用；crates/cli/examples/library_memory.rs 拿來對照）
+pub fn passage_terms(text: &str) -> (u32, HashMap<String, u16>) {
     let toks = tokens(text);
     let len = toks.len() as u32;
     let mut tf: HashMap<String, u16> = HashMap::new();
@@ -778,7 +782,7 @@ pub fn ranks(r: &dyn Retriever, index: &Index, quiz: &[Question], k: usize) -> V
     let one = |qs: &[Question], sc: &mut Scratch| -> Vec<Rank> {
         qs.iter()
             .map(|q| {
-                let want = *index.by_key.get(&(q.book.clone(), q.passage))?;
+                let want = index.doc_of(&q.book, q.passage)?;
                 Some(r.search(&q.q, k, sc).iter().position(|h| h.0 == want))
             })
             .collect()
@@ -878,7 +882,7 @@ pub fn paired_by_kind(quiz: &[Question], a: &[Rank], b: &[Rank]) -> Vec<KindPair
 fn score_part(r: &dyn Retriever, index: &Index, quiz: &[Question], scratch: &mut Scratch) -> QuizScore {
     let mut s = QuizScore::default();
     for q in quiz {
-        let Some(&want) = index.by_key.get(&(q.book.clone(), q.passage)) else { continue };
+        let Some(want) = index.doc_of(&q.book, q.passage) else { continue };
         let hit = r.search(&q.q, 3, scratch).iter().any(|h| h.0 == want);
         let half = if q.half == 0 { &mut s.a } else { &mut s.b };
         half.n += 1;

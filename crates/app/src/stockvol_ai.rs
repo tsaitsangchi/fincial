@@ -64,7 +64,7 @@ pub const ELITE: usize = 6;
 /// 起點配方的種子
 pub const START_SEED: u64 = 20_261_215;
 /// 這個工作不用的改法：錯題權重（固定 1）、書庫的候選段落、鄰段、標題加權、標題比對
-pub const NEVER: [Op; 5] = [Op::Hard, Op::Pool, Op::Near, Op::Title, Op::TMatch];
+pub const NEVER: [Op; 7] = [Op::Hard, Op::Pool, Op::Near, Op::Title, Op::TMatch, Op::TDef, Op::TShort];
 /// 頁面灰色範圍 75% 的那條線（`stockturn::probs` 的 Z）
 pub const Z75: f64 = 0.6744897501960817;
 

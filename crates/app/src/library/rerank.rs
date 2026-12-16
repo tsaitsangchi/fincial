@@ -19,8 +19,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use fincial_nn::evolve::{self, Direction, FIRST_STAGE, Genome, Op, OpStats, TITLES, TMATCHES};
-use fincial_nn::{Act, Group, Mlp, TrainConfig};
+use fincial_nn::evolve::{self, Direction, FIRST_STAGE, Genome, Op, OpStats, QForm, TITLES, TMATCHES};
+use fincial_nn::{Act, Mlp, TrainConfig};
 use serde::{Deserialize, Serialize};
 
 use super::Book;
@@ -215,19 +215,37 @@ fn neighbors(ix: &Index, docs: &[u32]) -> Vec<f64> {
         .collect()
 }
 
+/// 問法（第 16 節，只看問題的文字）：英文以 what is、what are、what's、define、definition of、meaning of 開頭，
+/// 或中文有「是什麼」「什麼是」「何謂」「的意思」「的定義」（含簡體、「甚麼」）的是定義題；
+/// 其他的，找段落用的詞（去掉問句用字、英文常用字；中文兩個字一組）不重複的 ≤ 3 個是短問題，再來是長問題
+pub fn q_form(q: &str) -> QForm {
+    const EN: [&str; 7] = ["what is", "what are", "what's", "what\u{2019}s", "define", "definition of", "meaning of"];
+    const ZH: [&str; 10] = ["是什麼", "是什么", "是甚麼", "什麼是", "什么是", "何謂", "何谓", "的意思", "的定義", "的定义"];
+    let low = q.trim().to_lowercase();
+    let starts_word = |p: &str| low.strip_prefix(p).is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()));
+    if EN.iter().any(|p| starts_word(p)) || ZH.iter().any(|p| low.contains(p)) {
+        return QForm::Def;
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let n = tokens(&index::clean_query(q)).into_iter().filter(|t| seen.insert(t.clone())).count();
+    if n <= 3 { QForm::Short } else { QForm::Long }
+}
+
 /// 一個配方的候選段落（第 13 節；大腦回答、關卡、訓練都是這個方法）：
 /// BM25（加上標題加權）前 100 段、回饋的加減分照舊，取前「段數」段，再補前「鄰段」個的前一段、後一段
 /// （補上的分數照 BM25＋標題加權算，不加回饋）。標題比對是「覆蓋」時（第 14 節），標題分數再乘上對上比例
 pub fn candidates(base: &Bm25, q: &str, g: &Genome, scratch: &mut Scratch) -> Vec<(u32, f64)> {
     let cover = g.tmatch == TMATCHES[1];
-    let mut list = base.search_titled_by(q, MAX_CANDIDATES, g.title, cover, scratch);
+    // 第 16 節：照問法用對應的標題加權
+    let w = g.title_for(q_form(q));
+    let mut list = base.search_titled_by(q, MAX_CANDIDATES, w, cover, scratch);
     list.truncate(g.pool.clamp(1, MAX_CANDIDATES));
     if g.near > 0 {
         let qt = index::query_tokens(q, base.groups);
         let docs: Vec<u32> = list.iter().map(|c| c.0).collect();
         for d in index::neighbor_docs(base.index, &docs, g.near) {
             let (body, ttl, ttl_cov) = base.index.doc_parts3(&qt, base.params, d);
-            list.push((d, body + g.title * if cover { ttl_cov } else { ttl }));
+            list.push((d, body + w * if cover { ttl_cov } else { ttl }));
         }
     }
     list
@@ -351,6 +369,9 @@ pub struct CoreReport {
     pub stuck: usize,
     #[serde(default)]
     pub big: bool,
+    /// B 半各問法的題數（第 16 節，只記錄）：定義題、短問題、長問題
+    #[serde(default)]
+    pub forms: Vec<(String, usize)>,
 }
 
 /// 一種題目的答案在 BM25 前幾段裡（第 12 節，只記錄，不拿來決定任何事）
@@ -374,7 +395,7 @@ fn reach(base: &Bm25, quiz: &[Question]) -> Vec<Reach> {
                     let mut sc = Scratch::default();
                     qs.iter()
                         .filter_map(|q| {
-                            let want = *base.index.by_key.get(&(q.book.clone(), q.passage))?;
+                            let want = base.index.doc_of(&q.book, q.passage)?;
                             Some((q.kind.name(), base.search(&q.q, MAX_CANDIDATES, &mut sc).iter().position(|c| c.0 == want)))
                         })
                         .collect::<Vec<_>>()
@@ -443,6 +464,8 @@ struct Prepped {
     /// 現任（沒有就用 BM25）答錯：答案不在現任的候選裡，或沒排進前 3
     hard: bool,
     a2: bool,
+    /// 這一題的問法（第 16 節）
+    form: QForm,
 }
 
 /// 一個配方從一題準備好的資料裡看到的候選
@@ -464,14 +487,15 @@ fn list_combos() -> Vec<(f64, bool)> {
     TITLES.iter().map(|&w| (w, false)).chain(TITLES.iter().skip(1).map(|&w| (w, true))).collect()
 }
 
-fn list_index(g: &Genome) -> usize {
-    let ti = title_index(g.title);
-    if g.tmatch == TMATCHES[1] && ti > 0 { TITLES.len() + ti - 1 } else { ti }
+/// 標題加權 `w`、標題比對 `tmatch` 的清單是第幾個（第 16 節起每種問法的標題加權不一定一樣）
+fn list_index(w: f64, tmatch: u8) -> usize {
+    let ti = title_index(w);
+    if tmatch == TMATCHES[1] && ti > 0 { TITLES.len() + ti - 1 } else { ti }
 }
 
 impl Prepped {
     fn empty() -> Self {
-        Prepped { docs: Vec::new(), x: Vec::new(), parts: Vec::new(), by_doc: Vec::new(), lists: Vec::new(), answer: None, hard: true, a2: false }
+        Prepped { docs: Vec::new(), x: Vec::new(), parts: Vec::new(), by_doc: Vec::new(), lists: Vec::new(), answer: None, hard: true, a2: false, form: QForm::Long }
     }
 
     fn row_of(&self, d: u32) -> Option<u32> {
@@ -480,7 +504,8 @@ impl Prepped {
 
     /// 照配方組出候選（和 [`candidates`] 一樣的方法）
     fn cands_for(&self, ix: &Index, g: &Genome) -> Pick {
-        let Some(list) = self.lists.get(list_index(g)) else {
+        let w = g.title_for(self.form);
+        let Some(list) = self.lists.get(list_index(w, g.tmatch)) else {
             return Pick { rows: Vec::new(), docs: Vec::new(), scores: Vec::new(), pos: None };
         };
         let k = g.pool.clamp(1, MAX_CANDIDATES).min(list.len());
@@ -496,7 +521,7 @@ impl Prepped {
                 let (body, ttl, ttl_cov) = self.parts[r as usize];
                 rows.push(r);
                 docs.push(d);
-                scores.push(body + g.title * if g.tmatch == TMATCHES[1] { ttl_cov } else { ttl });
+                scores.push(body + w * if g.tmatch == TMATCHES[1] { ttl_cov } else { ttl });
             }
         }
         let pos = self.answer.and_then(|a| rows.iter().position(|r| *r == a));
@@ -508,6 +533,83 @@ impl Prepped {
         let mut x: Vec<Vec<f64>> = pk.rows.iter().map(|r| self.x[*r as usize * N_FEAT..(*r as usize + 1) * N_FEAT].to_vec()).collect();
         set_list_features(ix, &mut x, &pk.docs, &pk.scores);
         x
+    }
+}
+
+/// 第 16 節「拆開」：定義題留在現在的標題加權，一般的標題加權往上一格（已經是最大的就往下一格）
+fn split_genome(start: &Genome) -> Genome {
+    let ti = title_index(start.title);
+    let other = if ti + 1 < TITLES.len() { TITLES[ti + 1] } else { TITLES[ti.saturating_sub(1)] };
+    Genome { tdef: Some(start.title), title: other, ..start.clone() }
+}
+
+/// 一個配方訓練用的題目（2026-12-15 省記憶體）：每題只記候選是準備好的資料的哪幾列、和候選清單有關的兩個特徵
+/// （分數比第一名、前後段在不在候選裡），訓練一題一題用到時才照配方的特徵寫出來。
+/// 寫出來的和 [`Prepped::features`] 再 [`Genome::pick`] 一模一樣；原本 6 個配方同時把 2 萬題的特徵全部放好，要多用 2 GB 左右
+struct TrainSet<'a> {
+    mask: Vec<bool>,
+    items: Vec<TrainItem<'a>>,
+}
+
+struct TrainItem<'a> {
+    p: &'a Prepped,
+    rows: Vec<u32>,
+    /// 第 1 個特徵：分數 ÷ 最高分
+    top: Vec<f64>,
+    /// 第 16 個特徵：前一段或後一段也在候選裡
+    near: Vec<bool>,
+    pos: usize,
+    w: f64,
+}
+
+impl<'a> TrainSet<'a> {
+    /// A1 裡答案在這個配方的候選裡的題目（和原本放好 Group 的挑法一樣）
+    fn new(ix: &Index, g: &Genome, a1: &[&'a Prepped]) -> Self {
+        let items = a1
+            .iter()
+            .filter_map(|p| {
+                let pk = p.cands_for(ix, g);
+                let pos = pk.pos?;
+                let max = pk.scores.iter().copied().fold(0.0, f64::max);
+                let top = pk.scores.iter().map(|s| if max > 0.0 { s / max } else { 0.0 }).collect();
+                let near = neighbors(ix, &pk.docs).into_iter().map(|v| v == 1.0).collect();
+                Some(TrainItem { p, rows: pk.rows, top, near, pos, w: if p.hard { g.hard } else { 1.0 } })
+            })
+            .collect();
+        TrainSet { mask: g.mask.iter().copied().take(N_FEAT).collect(), items }
+    }
+}
+
+impl fincial_nn::GroupSource for TrainSet<'_> {
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn weight(&self, i: usize) -> f64 {
+        self.items[i].w
+    }
+
+    fn fill(&self, i: usize, x: &mut Vec<f64>) -> usize {
+        x.clear();
+        let it = &self.items[i];
+        for (rank, &row) in it.rows.iter().enumerate() {
+            let base = &it.p.x[row as usize * N_FEAT..(row as usize + 1) * N_FEAT];
+            for (f, _) in self.mask.iter().enumerate().filter(|(_, on)| **on) {
+                x.push(match f {
+                    0 => it.top[rank],
+                    1 => 1.0 / (1.0 + rank as f64),
+                    NEIGHBOR => {
+                        if it.near[rank] {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => base[f],
+                });
+            }
+        }
+        it.pos
     }
 }
 
@@ -525,7 +627,7 @@ fn gather(base: &Bm25, books: &[Arc<Book>], q: &str, scratch: &mut Scratch) -> P
     let pre = QueryPre::new(ix, &qc);
     let qt = index::query_tokens(q, base.groups);
     let combos = list_combos();
-    let mut p = Prepped { lists: Vec::with_capacity(combos.len()), hard: false, ..Prepped::empty() };
+    let mut p = Prepped { lists: Vec::with_capacity(combos.len()), hard: false, form: q_form(q), ..Prepped::empty() };
     let mut seen: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut add = |p: &mut Prepped, d: u32| -> u32 {
         *seen.entry(d).or_insert_with(|| {
@@ -561,7 +663,7 @@ fn gather(base: &Bm25, books: &[Arc<Book>], q: &str, scratch: &mut Scratch) -> P
 
 /// 一題 A 半題目的資料（答案不在題庫的段落裡是 None）。答案不在任何候選裡的也留著（空的），A2 的算 0 分
 fn prep(base: &Bm25, books: &[Arc<Book>], q: &Question, champion: Option<&Core>, scratch: &mut Scratch) -> Option<Prepped> {
-    let &want = base.index.by_key.get(&(q.book.clone(), q.passage))?;
+    let want = base.index.doc_of(&q.book, q.passage)?;
     let a2 = index::fnv(&q.q) % 5 == 0;
     let mut p = gather(base, books, &q.q, scratch);
     p.a2 = a2;
@@ -629,6 +731,10 @@ pub fn evolve(
 ) -> Evolved {
     let mut rep = CoreReport { job: JOB.into(), name: JOB_NAME.into(), warm: champion.is_some(), stuck, ..Default::default() };
     rep.reach = reach(base, quiz);
+    rep.forms = [QForm::Def, QForm::Short, QForm::Long]
+        .into_iter()
+        .map(|f| (f.name().to_string(), quiz.iter().filter(|q| q.half == 1 && q_form(&q.q) == f).count()))
+        .collect();
     let a_half: Vec<&Question> = quiz.iter().filter(|q| q.half == 0).collect();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
     let parts: Vec<Vec<Option<Prepped>>> = std::thread::scope(|s| {
@@ -658,7 +764,7 @@ pub fn evolve(
             rep.feedback_skipped += 1;
             continue;
         }
-        let Some(&want) = base.index.by_key.get(&(h.book.clone(), h.passage)) else { continue };
+        let Some(want) = base.index.doc_of(&h.book, h.passage) else { continue };
         let mut p = gather(base, books, &h.q, &mut sc);
         p.answer = p.row_of(want);
         if p.answer.is_none() {
@@ -683,7 +789,17 @@ pub fn evolve(
     rep.big = stuck >= STUCK_BIG;
     // 第 14 節「一定試一次」：現任有標題加權、標題比對還是 BM25、這個改法還沒試過 → 第一個固定的突變只改標題比對
     let try_cover = start.title != TITLES[0] && start.tmatch == TMATCHES[0] && stats(Op::TMatch).tried == 0;
-    let dir = Direction { focus: FIRST_STAGE.to_vec(), n_focus: if first { 2 } else { 1 }, big: rep.big, force: if try_cover { vec![Op::TMatch] } else { Vec::new() } };
+    // 第 16 節「一定試一次」：現任有標題加權、定義題和短問題都跟著一般的、定義題的標題加權還沒試過 →
+    // 「拆開」：定義題留在現在的標題加權，一般的往上一格（已經最大就往下一格）
+    let try_split = start.title != TITLES[0] && start.tdef.is_none() && start.tshort.is_none() && stats(Op::TDef).tried == 0;
+    let extra = if try_split { vec![(split_genome(&start), vec![Op::TDef, Op::Title])] } else { Vec::new() };
+    let dir = Direction {
+        focus: FIRST_STAGE.to_vec(),
+        n_focus: if first { 2 } else { 1 },
+        big: rep.big,
+        force: if try_cover { vec![Op::TMatch] } else { Vec::new() },
+        extra,
+    };
     let pop = evolve::population_directed(&start, MUTANTS, seed, stats, elite, &[], &dir);
     let trained: Vec<(Mlp, Trial, usize, f64)> = evolve::par_map(&pop, |cand| {
         let (g, ops) = (&cand.genome, &cand.ops);
@@ -697,15 +813,9 @@ pub fn evolve(
             (None, None) => g.new_net(),
         };
         // 這個配方的候選（第 12、13 節）：只用答案在候選裡的題目訓練
-        let groups: Vec<Group> = a1
-            .iter()
-            .filter_map(|p| {
-                let pk = p.cands_for(ix, g);
-                let pos = pk.pos?;
-                Some(Group { x: p.features(ix, &pk).iter().map(|v| g.pick(v)).collect(), pos, w: if p.hard { g.hard } else { 1.0 } })
-            })
-            .collect();
-        let hist = fincial_nn::train_listwise(&mut net, &groups, TrainConfig { epochs: g.epochs, lr: g.lr, wd: g.wd });
+        // 2026-12-15 省記憶體：每題只記候選是哪幾列，特徵訓練用到時才寫出來（和先全部放好一模一樣）
+        let groups = TrainSet::new(ix, g, &a1);
+        let hist = fincial_nn::train_listwise_from(&mut net, &groups, TrainConfig { epochs: g.epochs, lr: g.lr, wd: g.wd });
         drop(groups);
         let core = Core { net, genome: g.clone() };
         let (mut hits, mut top1, mut rr, mut seen) = (0usize, 0usize, 0.0, 0usize);
@@ -810,6 +920,19 @@ mod tests {
         assert!(asks_definition("What is the margin of safety?") && !asks_definition("somewhat isolated"));
     }
 
+    #[test]
+    fn question_forms_follow_the_registration() {
+        for q in ["what is ownership", "What's a trait?", "What are lifetimes", "define beta", "Definition of margin", "meaning of CAPE", "風險是什麼", "什麼是本益比", "何謂殖利率", "殖利率的意思", "本益比的定義", "风险是什么"] {
+            assert_eq!(q_form(q), QForm::Def, "{q}");
+        }
+        for q in ["風險", "read a file in Rust", "margin of safety", "defined benefit", "whatever"] {
+            assert_eq!(q_form(q), QForm::Short, "{q}");
+        }
+        for q in ["how to read a file line by line in Rust", "葛拉漢的安全邊際和巴菲特的護城河有什麼不同", "what happens to bond prices when interest rates rise"] {
+            assert_eq!(q_form(q), QForm::Long, "{q}");
+        }
+    }
+
     /// 一本 60 段的書：每段都提到「風險」，第 2 章的標題也有「風險」
     fn risk_book() -> Vec<Arc<Book>> {
         let passages: Vec<Passage> =
@@ -865,7 +988,7 @@ mod tests {
         assert_eq!((ch3_bm_boost, ch3_cov_boost), (20, 0), "第 3 章：BM25 有標題分數、覆蓋沒有");
         assert_eq!(base.search_titled_by("風險", MAX_CANDIDATES, 0.0, true, &mut sc), plain, "標題加權 0 時兩種一樣");
         // 每個配方：準備好的資料組出來的候選、特徵，和大腦、關卡用的方法一模一樣
-        let want = ix.by_key[&("p".to_string(), 33)];
+        let want = ix.doc_of("p", 33).expect("書 p 有第 33 段");
         let mut p = gather(&base, &books, "風險", &mut sc);
         p.answer = p.row_of(want);
         assert!(p.answer.is_some());
@@ -885,6 +1008,54 @@ mod tests {
                     assert_eq!(got.len(), live.len());
                     assert_eq!(rank_of(&ix, &core, &p), got.iter().position(|h| h.0 == want), "訓練時的名次和關卡一樣：{}", g.describe());
                 }
+            }
+        }
+        // 2026-12-15 省記憶體：訓練時才寫出來的特徵，和先放好的（features 再 pick）一模一樣
+        {
+            use fincial_nn::GroupSource;
+            let preps: Vec<Prepped> = ["風險", "風險是什麼", "談風險 第2段"]
+                .iter()
+                .map(|q| {
+                    let mut pp = gather(&base, &books, q, &mut sc);
+                    pp.answer = pp.row_of(want);
+                    pp.hard = q.len() % 2 == 0;
+                    pp
+                })
+                .collect();
+            let refs: Vec<&Prepped> = preps.iter().collect();
+            let mut masked = default_genome();
+            masked.mask[3] = false;
+            masked.mask[NEIGHBOR] = false;
+            for g in [default_genome(), Genome { pool: 50, near: 5, title: 1.0, tmatch: 1, hard: 2.0, ..default_genome() }, masked] {
+                let set = TrainSet::new(&ix, &g, &refs);
+                let mut buf = Vec::new();
+                let mut k = 0;
+                for pp in &preps {
+                    let pk = pp.cands_for(&ix, &g);
+                    let Some(pos) = pk.pos else { continue };
+                    let want_x: Vec<f64> = pp.features(&ix, &pk).iter().flat_map(|v| g.pick(v)).collect();
+                    assert_eq!(set.fill(k, &mut buf), pos);
+                    assert_eq!(buf, want_x, "{}", g.describe());
+                    assert_eq!(set.weight(k), if pp.hard { g.hard } else { 1.0 });
+                    k += 1;
+                }
+                assert_eq!(k, set.len());
+                assert!(k > 0);
+            }
+        }
+        // 第 16 節：每種問法用自己的標題加權，準備好的資料和大腦用的方法一樣
+        for q in ["風險", "風險是什麼"] {
+            let p = gather(&base, &books, q, &mut sc);
+            let qc = QueryCtx::new(q, &[]);
+            for (title, tdef, tshort, tmatch) in [(0.5, Some(2.0), None, 0), (2.0, Some(0.0), Some(0.5), 1), (1.0, None, Some(0.0), 0), (0.0, Some(1.0), Some(2.0), 1)] {
+                let g = Genome { pool: 50, near: 5, title, tdef, tshort, tmatch, ..default_genome() };
+                let live = candidates(&base, q, &g, &mut sc);
+                let pk = p.cands_for(&ix, &g);
+                assert_eq!(pk.docs, live.iter().map(|c| c.0).collect::<Vec<_>>(), "{q} {}", g.describe());
+                assert_eq!(pk.scores, live.iter().map(|c| c.1).collect::<Vec<_>>(), "{q} {}", g.describe());
+                assert_eq!(p.features(&ix, &pk), features(&ix, &books, &qc, &live), "{q} {}", g.describe());
+                let same = Genome { title: g.title_for(q_form(q)), tdef: None, tshort: None, ..g.clone() };
+                assert_eq!(live, candidates(&base, q, &same, &mut sc), "照問法用對應的標題加權：{q} {}", g.describe());
             }
         }
         // 鄰段：前幾個候選補上前一段、後一段，不重複、不跨書
@@ -932,6 +1103,7 @@ mod tests {
         assert_eq!(all.n, quiz.len());
         assert!(all.at.windows(2).all(|w| w[0] <= w[1]) && all.at[3] <= all.n, "{all:?}");
         assert_eq!(rep.reach.iter().filter(|r| r.kind != "全部").map(|r| r.n).sum::<usize>(), all.n);
+        assert_eq!(rep.forms.iter().map(|f| f.1).sum::<usize>(), quiz.iter().filter(|q| q.half == 1).count(), "B 半各問法的題數：{:?}", rep.forms);
         assert_eq!(rep.population.iter().filter(|t| t.won).count(), 1, "只有一個第一名");
         assert!(rep.population[0].mutation.is_empty() && rep.population[1..].iter().all(|t| !t.mutation.is_empty()));
         assert!(rep.a2_n > 0 && rep.a2_n < rep.groups, "A 半分成 A1、A2：{} / {}", rep.a2_n, rep.groups);

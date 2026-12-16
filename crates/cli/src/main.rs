@@ -869,7 +869,8 @@ fn library(store: &SqliteStorage, db: &std::path::Path, cmd: LibraryCommand) -> 
         LibraryCommand::Learn { why } => {
             let t = std::time::Instant::now();
             let lines = lib::learn_as(&dir, store, &why)?;
-            println!("書庫閉環完成（{:.0} 秒）：", t.elapsed().as_secs_f64());
+            let mem = lib::peak_memory_gb().map(|g| format!("，最多用 {g:.1} GB 記憶體")).unwrap_or_default();
+            println!("書庫閉環完成（{:.0} 秒{mem}）：", t.elapsed().as_secs_f64());
             for l in lines {
                 println!("  {l}");
             }
