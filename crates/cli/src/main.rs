@@ -261,6 +261,9 @@ enum CoderCommand {
         /// 這次考試的原因，記在紀錄裡；同一個原因中斷過會接著跑
         #[arg(long)]
         why: String,
+        /// 換一個模型考（例如 qwen3:8b；紀錄另外存，不影響大腦上線用的）
+        #[arg(long, default_value = fincial_app::coder::MODEL)]
+        model: String,
     },
     /// 用上線的配方寫一次（還沒考過用基準配方），例如：fincial coder write 寫一個函式把字串反轉
     Write {
@@ -839,10 +842,10 @@ fn coder(db: &std::path::Path, cmd: CoderCommand) -> Result<()> {
             }
             println!("{} 題都對：參考答案都通過、只有骨架（todo!()）的都不通過（{:.0} 秒）", coder::tasks::TASKS.len(), t.elapsed().as_secs_f64());
         }
-        CoderCommand::Bench { why } => {
+        CoderCommand::Bench { why, model } => {
             let t = std::time::Instant::now();
-            let b = coder::run_bench(&dir, &why, |l| println!("{l}"))?;
-            println!("考完（{:.0} 分鐘），紀錄在 {}", t.elapsed().as_secs_f64() / 60.0, coder::bench_path(&dir).display());
+            let b = coder::run_bench_with(&dir, &why, &model, |l| println!("{l}"))?;
+            println!("考完（{:.0} 分鐘），紀錄在 {}", t.elapsed().as_secs_f64() / 60.0, coder::bench_path_for(&dir, &model).display());
             if let Some((r, rate)) = b.adopted() {
                 println!("大腦上線用的：{}；B 半通過 {:.0}%", r.describe(), rate * 100.0);
             }

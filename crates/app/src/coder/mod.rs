@@ -36,6 +36,9 @@ pub const MODEL: &str = "qwen2.5:3b";
 const OLLAMA_ADDR: &str = "127.0.0.1:11434";
 /// 開模型前，可用記憶體至少要這麼多（MB）
 pub const NEED_MB: u64 = 3500;
+/// 大一點的模型（2026-12-15 事先登記：qwen3:8b 另外考一次）和它開之前要的可用記憶體（MB）
+pub const BIG_MODEL: &str = "qwen3:8b";
+pub const BIG_NEED_MB: u64 = 7000;
 const SEED: i64 = 42;
 const NUM_CTX: u32 = 4096;
 const NUM_PREDICT: u32 = 1024;
@@ -484,10 +487,14 @@ fn msg(role: &str, content: &str) -> Value {
 
 /// 問模型一次（溫度 0、固定種子，同樣的問題每次一樣）
 pub fn chat(model: &str, messages: &[Value], timeout: Duration) -> Result<Reply> {
-    let body = json!({
+    let mut body = json!({
         "model": model, "messages": messages, "stream": false, "keep_alive": "10m",
         "options": {"temperature": 0.0, "seed": SEED, "num_ctx": NUM_CTX, "num_predict": NUM_PREDICT},
     });
+    // qwen3 預設先寫一大段思考（1024 個 token 不夠寫程式）：關掉（docs/preregistration/rust_writer.md「qwen3:8b」第 1 條）
+    if model.starts_with("qwen3") {
+        body["think"] = json!(false);
+    }
     let t0 = Instant::now();
     let v: Value = serde_json::from_str(&http("POST", "/api/chat", Some(&body.to_string()), timeout)?)?;
     Ok(Reply {
@@ -781,12 +788,21 @@ pub fn bench_path(dir: &Path) -> PathBuf {
     dir.join(BENCH_FILE)
 }
 
+/// 一個模型的考試紀錄放哪裡：上線用的 qwen2.5:3b 是 coder_bench.json，其他模型另外存（例如 coder_bench_qwen3-8b.json），不蓋掉
+pub fn bench_path_for(dir: &Path, model: &str) -> PathBuf {
+    if model == MODEL { bench_path(dir) } else { dir.join(format!("coder_bench_{}.json", model.replace([':', '/'], "-"))) }
+}
+
 pub fn load_bench(dir: &Path) -> Option<Bench> {
-    serde_json::from_slice(&fs::read(bench_path(dir)).ok()?).ok()
+    load_bench_for(dir, MODEL)
+}
+
+pub fn load_bench_for(dir: &Path, model: &str) -> Option<Bench> {
+    serde_json::from_slice(&fs::read(bench_path_for(dir, model)).ok()?).ok()
 }
 
 fn save_bench(dir: &Path, b: &Bench) -> Result<()> {
-    let p = bench_path(dir);
+    let p = bench_path_for(dir, if b.model.is_empty() { MODEL } else { &b.model });
     let tmp = p.with_extension("json.tmp");
     fs::write(&tmp, serde_json::to_vec_pretty(b)?)?;
     fs::rename(&tmp, &p)?;
@@ -813,10 +829,10 @@ fn now() -> String {
 }
 
 /// 一題一個配方：寫 → 拿掉它自己的測試模組 → 加上藏起來的測試考
-fn run_one(tools: &Tools, docs: &Docs, r: &Recipe, i: usize, memo: &mut Memo) -> Result<Row> {
+fn run_one(tools: &Tools, docs: &Docs, model: &str, r: &Recipe, i: usize, memo: &mut Memo) -> Result<Row> {
     let t: &Task = &TASKS[i];
     let mut row = Row { recipe: r.id, task: t.id.into(), half: tasks::half(i), ..Default::default() };
-    match write_memo(tools, docs, MODEL, r, t.ask, Some(t.skeleton), Duration::from_secs(TASK_SECS), Some(memo)) {
+    match write_memo(tools, docs, model, r, t.ask, Some(t.skeleton), Duration::from_secs(TASK_SECS), Some(memo)) {
         Ok(w) => {
             let run = tools.run_tests(&strip_test_modules(&w.code), t.tests)?;
             row.pass = run.passed && !w.timed_out;
@@ -842,22 +858,31 @@ fn run_one(tools: &Tools, docs: &Docs, r: &Recipe, i: usize, memo: &mut Memo) ->
 
 /// 照事先登記跑一次考試（docs/preregistration/rust_writer.md）：6 個配方考 A 半 → 挑戰者 → B 半和基準比 → 關卡。
 /// 同一個 `why` 中斷過的話，接著跑還沒考的（溫度 0、固定種子，重跑結果一樣）。`say` 印進度。
-pub fn run_bench(dir: &Path, why: &str, mut say: impl FnMut(&str)) -> Result<Bench> {
+pub fn run_bench(dir: &Path, why: &str, say: impl FnMut(&str)) -> Result<Bench> {
+    run_bench_with(dir, why, MODEL, say)
+}
+
+/// 和 [`run_bench`] 一樣，換一個模型考（紀錄存 [`bench_path_for`]）。[`BIG_MODEL`] 開之前要 [`BIG_NEED_MB`] 的可用記憶體
+pub fn run_bench_with(dir: &Path, why: &str, model: &str, mut say: impl FnMut(&str)) -> Result<Bench> {
     let tools = Tools::find()?;
     let mem = mem_available_mb();
-    let mut ollama = Ollama::ensure(NEED_MB)?;
-    if !has_model(MODEL)? {
-        bail!("本機沒有 {MODEL} 這個模型（不下載）");
+    let need = if model == MODEL { NEED_MB } else { BIG_NEED_MB };
+    if !Ollama::up() && mem < need {
+        bail!("可用記憶體只有 {mem} MB，不到 {need} MB，不考（docs/preregistration/rust_writer.md）");
+    }
+    let mut ollama = Ollama::ensure(need)?;
+    if !has_model(model)? {
+        bail!("本機沒有 {model} 這個模型（不下載）");
     }
     let docs = Docs::load(dir);
     let (lang, n_err) = docs.books();
     say(&format!("參考文件 {} 本（{}）、錯誤說明 {} 本；可用記憶體 {mem} MB；本機模型{}", lang.len(), lang.join("、"), n_err, if ollama.started_here() { "這次開的" } else { "本來就開著" }));
-    let mut b = match load_bench(dir) {
-        Some(old) if old.why == why && old.finished.is_empty() => {
+    let mut b = match load_bench_for(dir, model) {
+        Some(old) if old.why == why && old.finished.is_empty() && old.model == model => {
             say(&format!("接著跑「{why}」：已經有 {} 筆", old.rows.len()));
             old
         }
-        _ => Bench { why: why.into(), started: now(), model: MODEL.into(), mem_mb: mem, ..Default::default() },
+        _ => Bench { why: why.into(), started: now(), model: model.into(), mem_mb: mem, ..Default::default() },
     };
     if lang.len() < LANG_BOOKS.len() {
         let note = format!("參考文件只找到 {} 本（應該有 {} 本）", lang.len(), LANG_BOOKS.len());
@@ -873,7 +898,7 @@ pub fn run_bench(dir: &Path, why: &str, mut say: impl FnMut(&str)) -> Result<Ben
             if b.row(r.id, TASKS[i].id).is_some() {
                 continue;
             }
-            let row = run_one(&tools, &docs, r, i, &mut memo)?;
+            let row = run_one(&tools, &docs, model, r, i, &mut memo)?;
             say(&format!(
                 "{} 配方 {} {}：{}（{}改 {} 次、{:.0} 秒）",
                 now(),
@@ -1075,6 +1100,12 @@ mod tests {
         save_bench(&dir, &b).unwrap();
         let (r, rate, n) = status(&dir).unwrap();
         assert_eq!((r.id, rate, n), (1, 0.75, 4));
+        // 別的模型（2026-12-15 qwen3:8b）的紀錄另外存：大腦上線用的不變
+        let big = Bench { why: "8b".into(), model: BIG_MODEL.into(), gate: Some(Gate { adopted: 6, ..b.gate.clone().unwrap() }), finished: "x".into(), ..b.clone() };
+        save_bench(&dir, &big).unwrap();
+        assert!(dir.join("coder_bench_qwen3-8b.json").exists());
+        assert_eq!(status(&dir).map(|(r, _, _)| r.id), Some(1), "大腦照舊用 3b 的結果");
+        assert_eq!(load_bench_for(&dir, BIG_MODEL).map(|x| x.why), Some("8b".to_string()));
         fs::remove_dir_all(&dir).unwrap();
     }
 
