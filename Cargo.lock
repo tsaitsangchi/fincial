@@ -398,6 +398,7 @@ dependencies = [
  "fincial-storage",
  "flate2",
  "hashbrown",
+ "miniz_oxide",
  "rusqlite",
  "rust_decimal",
  "serde",

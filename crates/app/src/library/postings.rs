@@ -1,13 +1,23 @@
-//! 詞 →（段落或章節的編號, 次數）的表，全部放在幾個大陣列裡（2026-12-15 省記憶體）。
+//! 詞 →（段落或章節的編號, 次數）的表，全部放在幾個大陣列裡（2026-12-15 省記憶體，2026-12-16 再壓縮）。
 //!
 //! 原本是 `HashMap<String, Vec<(u32, u16)>>`：每個詞一個字串、一個小表。全書庫幾百萬個詞（一半只出現在一段），
 //! 光是字串、小表本身和配置的零頭，就比真正的段落表還大（2026-12-15 量前 300 本：段落表 232 MB，索引卻佔 750 MB 左右）。
-//! 現在詞接成一個大字串、段落表接成兩個大陣列（編號、次數分開放，每筆 6 個位元組），每個詞只多 10 幾個位元組。
+//! 2026-12-15 起詞接成一個大字串、段落表接成大陣列，每個詞只多 10 幾個位元組。
+//!
+//! 2026-12-16 起每個詞的表再壓縮（全書庫 1.5 億筆，原本每筆固定 6 個位元組，約 920 MB）：
+//! - 編號由小到大，只記和前一筆差多少（常見的詞差得很少，一個位元組就放得下）；
+//! - 次數是 1 的（大部分）不另外記，和「差多少」併成一個數；
+//! - 這些數用「每個位元組放 7 位、最高位表示後面還有」的寫法（varint），小的數只佔一個位元組；
+//! - 表長的詞，每 64 筆在表頭記一格跳表（前一格最後的編號、從第幾個位元組開始），查「某一段有幾次」不用從頭讀。
+//!
 //! 查到的內容和順序和原本一模一樣（每個詞的表照加進來的順序，也就是編號由小到大）。
 
 use hashbrown::HashTable;
 
 use super::index::FastHasher;
+
+/// 跳表每幾筆一格
+const BLOCK: usize = 64;
 
 fn hash_word(t: &str) -> u64 {
     use std::hash::Hasher;
@@ -23,32 +33,135 @@ fn word_at<'a>(words: &'a str, word_end: &[u32], i: u32) -> &'a str {
     &words[a..word_end[i] as usize]
 }
 
+/// 表有 `n` 筆時，表頭的跳表佔幾個位元組（每格 8 個：前一格最後的編號、這一格從資料的第幾個位元組開始）
+fn skip_bytes(n: usize) -> usize {
+    n.div_ceil(BLOCK).saturating_sub(1) * 8
+}
+
+/// 一筆要記的數：和前一筆差多少（減 1；第一筆是編號本身）×2，次數是 1 時加 1；次數不是 1 才另外記次數
+fn code(prev: u32, d: u32, tf: u16) -> (u64, Option<u16>) {
+    let gap = u64::from(d.wrapping_sub(prev).wrapping_sub(1));
+    if tf == 1 { (gap << 1 | 1, None) } else { (gap << 1, Some(tf)) }
+}
+
+/// `v` 用 varint 寫要幾個位元組
+fn varint_len(v: u64) -> usize {
+    (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
+}
+
+fn put_varint(out: &mut [u8], pos: &mut usize, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out[*pos] = b;
+            *pos += 1;
+            return;
+        }
+        out[*pos] = b | 0x80;
+        *pos += 1;
+    }
+}
+
+#[inline]
+fn get_varint(data: &[u8], pos: &mut usize) -> u64 {
+    let mut v = 0u64;
+    let mut shift = 0;
+    loop {
+        let b = data[*pos];
+        *pos += 1;
+        v |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return v;
+        }
+        shift += 7;
+    }
+}
+
 /// 一個詞的表：編號由小到大，和次數
 #[derive(Debug, Clone, Copy)]
 pub struct List<'a> {
-    docs: &'a [u32],
-    tfs: &'a [u16],
+    /// 跳表＋資料
+    bytes: &'a [u8],
+    n: usize,
 }
 
 impl<'a> List<'a> {
     pub fn len(&self) -> usize {
-        self.docs.len()
+        self.n
     }
 
     pub fn is_empty(&self) -> bool {
-        self.docs.is_empty()
+        self.n == 0
+    }
+
+    /// 跳表第 `k` 格（1 起）：前一格最後的編號、這一格從資料的第幾個位元組開始
+    fn skip(&self, k: usize) -> (u32, usize) {
+        let p = (k - 1) * 8;
+        let base = u32::from_le_bytes(self.bytes[p..p + 4].try_into().expect("4 個位元組"));
+        let off = u32::from_le_bytes(self.bytes[p + 4..p + 8].try_into().expect("4 個位元組"));
+        (base, off as usize)
+    }
+
+    fn data(&self) -> &'a [u8] {
+        &self.bytes[skip_bytes(self.n)..]
     }
 
     /// （編號, 次數），編號由小到大
-    pub fn iter(&self) -> impl Iterator<Item = (u32, u16)> + 'a {
-        self.docs.iter().copied().zip(self.tfs.iter().copied())
+    pub fn iter(&self) -> Iter<'a> {
+        Iter { data: self.data(), pos: 0, prev: u32::MAX, left: self.n }
     }
 
     /// 編號 `d` 的次數（表裡沒有是 None）
     pub fn tf_of(&self, d: u32) -> Option<u16> {
-        self.docs.binary_search(&d).ok().map(|i| self.tfs[i])
+        // 跳表裡「前一格最後的編號 < d」的最後一格；`d` 有的話一定在那一格（沒有這樣的格就是第 0 格）
+        let (mut lo, mut hi) = (0usize, self.n.div_ceil(BLOCK).saturating_sub(1));
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if self.skip(mid).0 < d { lo = mid } else { hi = mid - 1 }
+        }
+        let (prev, pos) = if lo == 0 { (u32::MAX, 0) } else { self.skip(lo) };
+        let it = Iter { data: self.data(), pos, prev, left: (self.n - lo * BLOCK).min(BLOCK) };
+        for (x, tf) in it {
+            if x >= d {
+                return (x == d).then_some(tf);
+            }
+        }
+        None
     }
 }
+
+/// 一個詞的表一筆一筆讀出來
+#[derive(Debug, Clone)]
+pub struct Iter<'a> {
+    data: &'a [u8],
+    pos: usize,
+    prev: u32,
+    left: usize,
+}
+
+impl Iterator for Iter<'_> {
+    type Item = (u32, u16);
+
+    #[inline]
+    fn next(&mut self) -> Option<(u32, u16)> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        let v = get_varint(self.data, &mut self.pos);
+        let d = self.prev.wrapping_add((v >> 1) as u32).wrapping_add(1);
+        self.prev = d;
+        let tf = if v & 1 == 1 { 1 } else { get_varint(self.data, &mut self.pos) as u16 };
+        Some((d, tf))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+impl ExactSizeIterator for Iter<'_> {}
 
 /// 建好的表（只能查，不能再加）
 #[derive(Default)]
@@ -56,10 +169,11 @@ pub struct Postings {
     words: String,
     /// 第 i 個詞是 words[word_end[i-1]..word_end[i]]
     word_end: Vec<u32>,
-    /// 第 i 個詞的表是 docs[start[i]..start[i+1]]（長度 = 詞數 + 1）
+    /// 第 i 個詞有 start[i+1] - start[i] 筆（長度 = 詞數 + 1）
     start: Vec<u32>,
-    docs: Vec<u32>,
-    tfs: Vec<u16>,
+    /// 第 i 個詞的表（跳表＋資料）是 bytes[at[i]..at[i+1]]（長度 = 詞數 + 1）
+    at: Vec<u32>,
+    bytes: Vec<u8>,
     /// 詞的雜湊 → 第幾個詞
     table: HashTable<u32>,
 }
@@ -71,10 +185,14 @@ impl std::fmt::Debug for Postings {
 }
 
 impl Postings {
+    fn list(&self, i: usize) -> List<'_> {
+        let (a, b) = (self.at[i] as usize, self.at[i + 1] as usize);
+        List { bytes: &self.bytes[a..b], n: (self.start[i + 1] - self.start[i]) as usize }
+    }
+
     pub fn get(&self, t: &str) -> Option<List<'_>> {
         let i = *self.table.find(hash_word(t), |&i| word_at(&self.words, &self.word_end, i) == t)? as usize;
-        let (a, b) = (self.start[i] as usize, self.start[i + 1] as usize);
-        Some(List { docs: &self.docs[a..b], tfs: &self.tfs[a..b] })
+        Some(self.list(i))
     }
 
     /// 有幾個詞
@@ -88,7 +206,7 @@ impl Postings {
 
     /// 表裡一共幾筆
     pub fn entries(&self) -> usize {
-        self.docs.len()
+        self.start.last().map_or(0, |&n| n as usize)
     }
 
     /// 全部的詞加起來幾個位元組
@@ -96,25 +214,27 @@ impl Postings {
         self.words.len()
     }
 
+    /// 全部的表（跳表＋資料）幾個位元組
+    pub fn list_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// 每個詞和它的表（順序是詞第一次加進來的順序）
     pub fn iter(&self) -> impl Iterator<Item = (&str, List<'_>)> {
-        (0..self.word_end.len()).map(move |i| {
-            let (a, b) = (self.start[i] as usize, self.start[i + 1] as usize);
-            (word_at(&self.words, &self.word_end, i as u32), List { docs: &self.docs[a..b], tfs: &self.tfs[a..b] })
-        })
+        (0..self.word_end.len()).map(move |i| (word_at(&self.words, &self.word_end, i as u32), self.list(i)))
     }
 
     /// 大約佔多少記憶體（位元組）
     pub fn heap_bytes(&self) -> usize {
         self.words.capacity()
-            + 4 * (self.word_end.capacity() + self.start.capacity() + self.docs.capacity())
-            + 2 * self.tfs.capacity()
+            + 4 * (self.word_end.capacity() + self.start.capacity() + self.at.capacity())
+            + self.bytes.capacity()
             + 5 * self.table.capacity()
     }
 }
 
 /// 建表：一筆一筆加（編號要由小到大加：同一個編號的放在一起，編號不能變小），最後 [`PostingsBuilder::finish`]。
-/// 建的時候每筆只記「第幾個詞、次數」（6 個位元組）和編號換了的地方，最後一次搬進大陣列：
+/// 建的時候每筆只記「第幾個詞、次數」（6 個位元組）和編號換了的地方，最後一次壓縮進大陣列：
 /// 不用每個詞先開一個小表（那些小表放掉後留下的零碎記憶體還不回作業系統）
 #[derive(Default)]
 pub struct PostingsBuilder {
@@ -158,35 +278,68 @@ impl PostingsBuilder {
         self.df[i as usize] += 1;
     }
 
-    /// 收成大陣列
+    /// 照加進來的順序：（第幾筆, 編號）
+    fn each(marks: &[(usize, u32)], n: usize) -> impl Iterator<Item = (usize, u32)> + '_ {
+        marks.iter().enumerate().flat_map(move |(m, &(from, d))| (from..marks.get(m + 1).map_or(n, |x| x.0)).map(move |k| (k, d)))
+    }
+
+    /// 壓縮成大陣列：第一趟算每個詞的表要幾個位元組，第二趟寫進去（每個詞的表照加進來的順序，也就是編號由小到大）
     pub fn finish(self) -> Postings {
-        let Self { mut words, mut word_end, mut table, df, ids, tfs: in_tfs, marks } = self;
+        let Self { mut words, mut word_end, mut table, df, ids, tfs, marks } = self;
         let n = ids.len();
         u32::try_from(n).expect("段落表超過 u32 筆");
-        let mut start = Vec::with_capacity(df.len() + 1);
-        let mut acc = 0u32;
+        let w = df.len();
+        let mut prev = vec![u32::MAX; w];
+        let mut size = vec![0u64; w];
+        for (k, d) in Self::each(&marks, n) {
+            let i = ids[k] as usize;
+            let (v, tf) = code(prev[i], d, tfs[k]);
+            size[i] += (varint_len(v) + tf.map_or(0, |t| varint_len(u64::from(t)))) as u64;
+            prev[i] = d;
+        }
+        let mut start = Vec::with_capacity(w + 1);
+        let mut at = Vec::with_capacity(w + 1);
+        let (mut acc, mut bytes_acc) = (0u32, 0u64);
         start.push(0);
-        for c in df {
-            acc += c;
+        at.push(0);
+        for i in 0..w {
+            acc += df[i];
             start.push(acc);
+            bytes_acc += skip_bytes(df[i] as usize) as u64 + size[i];
+            at.push(u32::try_from(bytes_acc).expect("段落表壓縮後超過 4 GB"));
         }
-        let mut cursor: Vec<u32> = start[..start.len() - 1].to_vec();
-        let mut docs = vec![0u32; n];
-        let mut tfs = vec![0u16; n];
-        for (m, &(from, d)) in marks.iter().enumerate() {
-            let to = marks.get(m + 1).map_or(n, |x| x.0);
-            for k in from..to {
-                let c = &mut cursor[ids[k] as usize];
-                docs[*c as usize] = d;
-                tfs[*c as usize] = in_tfs[k];
-                *c += 1;
+        drop(size);
+        let mut bytes = vec![0u8; bytes_acc as usize];
+        // 每個詞下一筆寫到哪裡（從資料開始算）、已經寫了幾筆
+        let mut cursor: Vec<u32> = vec![0; w];
+        let mut count: Vec<u32> = vec![0; w];
+        prev.fill(u32::MAX);
+        for (k, d) in Self::each(&marks, n) {
+            let i = ids[k] as usize;
+            let list = at[i] as usize;
+            let data = list + skip_bytes(df[i] as usize);
+            let c = count[i] as usize;
+            if c > 0 && c % BLOCK == 0 {
+                let p = list + (c / BLOCK - 1) * 8;
+                bytes[p..p + 4].copy_from_slice(&prev[i].to_le_bytes());
+                bytes[p + 4..p + 8].copy_from_slice(&cursor[i].to_le_bytes());
             }
+            let (v, tf) = code(prev[i], d, tfs[k]);
+            let mut pos = data + cursor[i] as usize;
+            put_varint(&mut bytes, &mut pos, v);
+            if let Some(t) = tf {
+                put_varint(&mut bytes, &mut pos, u64::from(t));
+            }
+            cursor[i] = u32::try_from(pos - data).expect("一個詞的表超過 4 GB");
+            prev[i] = d;
+            count[i] += 1;
         }
-        drop((ids, in_tfs, marks, cursor));
+        assert!((0..w).all(|i| at[i] as usize + skip_bytes(df[i] as usize) + cursor[i] as usize == at[i + 1] as usize), "壓縮後的位置對不上");
+        drop((ids, tfs, marks, cursor, count, prev, df));
         words.shrink_to_fit();
         word_end.shrink_to_fit();
         table.shrink_to_fit(|&j| hash_word(word_at(&words, &word_end, j)));
-        Postings { words, word_end, start, docs, tfs, table }
+        Postings { words, word_end, start, at, bytes, table }
     }
 }
 
@@ -243,5 +396,64 @@ mod tests {
         assert!(p.get("沒有這個詞").is_none());
         assert_eq!(p.iter().count(), plain.len());
         assert!(p.iter().all(|(t, l)| plain[t].len() == l.len()));
+    }
+
+    #[test]
+    fn long_lists_big_gaps_and_counts() {
+        // 很長的表（跳表很多格）、編號差很多（varint 要好幾個位元組）、次數 0／1／很大，每個編號都查一次「有幾次」，表裡沒有的編號查不到
+        let mut b = PostingsBuilder::default();
+        let mut want: HashMap<&str, Vec<(u32, u16)>> = HashMap::new();
+        let mut d = 0u32;
+        for k in 0..20_000u32 {
+            d += 1 + (k % 97) * (k % 5) * 400;
+            let tf = match k % 4 {
+                0 => 1,
+                1 => 0,
+                2 => u16::MAX,
+                _ => (k % 300) as u16,
+            };
+            for (t, every) in [("每段", 1), ("隔段", 3), ("少", 997)] {
+                if k % every == 0 {
+                    b.push(t, d, tf);
+                    want.entry(t).or_default().push((d, tf));
+                }
+            }
+        }
+        let p = b.finish();
+        for (t, l) in &want {
+            let got = p.get(t).unwrap();
+            assert_eq!(got.len(), l.len());
+            assert_eq!(got.iter().collect::<Vec<_>>(), *l, "{t}");
+            assert_eq!(got.iter().len(), l.len());
+            for (j, &(d, tf)) in l.iter().enumerate() {
+                assert_eq!(got.tf_of(d), Some(tf), "{t} {d}");
+                // 兩筆之間、第一筆之前的編號都查不到
+                if j == 0 {
+                    assert_eq!(got.tf_of(d - 1), None);
+                } else if l[j - 1].0 + 1 < d {
+                    assert_eq!(got.tf_of(d - 1), None);
+                }
+            }
+            assert_eq!(got.tf_of(l.last().unwrap().0 + 1), None);
+            assert_eq!(got.tf_of(0), l.first().filter(|x| x.0 == 0).map(|x| x.1));
+        }
+        // 壓縮後比每筆 6 個位元組小很多（常見的詞差得少、次數多半是 1）
+        assert!(p.list_bytes() < p.entries() * 6);
+    }
+
+    #[test]
+    fn varint_round_trip() {
+        for v in [0u64, 1, 127, 128, 16_383, 16_384, u64::from(u32::MAX), u64::from(u32::MAX) << 1 | 1] {
+            let mut buf = [0u8; 10];
+            let mut pos = 0;
+            put_varint(&mut buf, &mut pos, v);
+            assert_eq!(pos, varint_len(v), "{v}");
+            let mut r = 0;
+            assert_eq!(get_varint(&buf, &mut r), v);
+            assert_eq!(r, pos);
+        }
+        let empty = Postings::default();
+        assert_eq!((empty.len(), empty.entries()), (0, 0));
+        assert!(empty.get("詞").is_none());
     }
 }

@@ -16,6 +16,7 @@
 pub mod extract;
 pub mod index;
 pub mod postings;
+pub mod ptext;
 pub mod rules;
 pub mod text;
 pub mod rerank;
@@ -39,6 +40,7 @@ use serde_json::{Value, json};
 use index::{Bm25, Boost, Index, Params, Question, QuizScore, Retriever, Scratch};
 use rerank::CoreReport;
 use understand::{Definition, RuleFound, Term};
+pub use ptext::PText;
 
 pub const LIB_DIR: &str = "library";
 pub const CATALOG_FILE: &str = "library.json";
@@ -175,7 +177,8 @@ pub struct Passage {
     pub ch: u32,
     /// 第幾頁（1 起；0＝沒有頁碼）
     pub page: u32,
-    pub text: String,
+    /// 這一段的文字（壓縮放，2026-12-16 起；`text.get()` 讀出原文，book.json 裡還是原文）
+    pub text: PText,
 }
 
 /// 讀完、理解過的一本書（data/library/<id>/book.json）
@@ -595,15 +598,22 @@ fn units(s: &str) -> usize {
 const TARGET: usize = 300;
 const MAX_UNITS: usize = 600;
 
+/// 切的時候還沒壓縮的一段（最後才換成 [`Passage`]）
+struct Draft {
+    ch: u32,
+    page: u32,
+    text: String,
+}
+
 /// 段落切成搜尋用的段（每段約 300 個中文字或 150 個英文字），分好章節
 fn split_book(paras: &[text::Para], paged: bool) -> (Vec<Chapter>, Vec<Passage>) {
     let headings = paras.iter().filter(|p| p.heading).count();
     let use_headings = headings >= 2;
     let mut chapters: Vec<Chapter> = Vec::new();
-    let mut passages: Vec<Passage> = Vec::new();
+    let mut passages: Vec<Draft> = Vec::new();
     let mut cur = String::new();
     let mut cur_page = 0u32;
-    let flush = |cur: &mut String, page: u32, chapters: &Vec<Chapter>, passages: &mut Vec<Passage>| {
+    let flush = |cur: &mut String, page: u32, chapters: &Vec<Chapter>, passages: &mut Vec<Draft>| {
         let t = cur.trim();
         if !t.is_empty() {
             let ch = chapters.len().saturating_sub(1) as u32;
@@ -616,7 +626,7 @@ fn split_book(paras: &[text::Para], paged: bool) -> (Vec<Chapter>, Vec<Passage>)
                 last.text.push('\n');
                 last.text.push_str(t);
             } else {
-                passages.push(Passage { ch, page: if paged { page } else { 0 }, text: t.to_string() });
+                passages.push(Draft { ch, page: if paged { page } else { 0 }, text: t.to_string() });
             }
         }
         cur.clear();
@@ -673,7 +683,7 @@ fn split_book(paras: &[text::Para], paged: bool) -> (Vec<Chapter>, Vec<Passage>)
             p.ch = (i / 20) as u32;
         }
     }
-    (chapters, passages)
+    (chapters, passages.into_iter().map(|d| Passage { ch: d.ch, page: d.page, text: PText::new(&d.text) }).collect())
 }
 
 fn good_title(t: &str) -> bool {
@@ -700,7 +710,7 @@ fn doc_freq<'a>(counts: impl Iterator<Item = &'a [Term]>) -> (HashMap<String, us
 pub fn understand_book(id: &str, file_name: &str, x: &extract::Extracted, others: &[Arc<Book>]) -> Book {
     let paras = text::paragraphs(&x.pages);
     let (chapters, passages) = split_book(&paras, x.paged);
-    let texts: Vec<String> = passages.iter().map(|p| p.text.clone()).collect();
+    let texts: Vec<String> = passages.iter().map(|p| p.text.get().into_owned()).collect();
     let counts = understand::candidate_counts(&texts);
     let top = understand::top_counts(&counts, 400);
     let (df, n) = doc_freq(others.iter().filter(|b| b.id != id).map(|b| b.counts.as_slice()).chain(std::iter::once(top.as_slice())));
@@ -1960,7 +1970,8 @@ pub fn search_in(lib: &Library, q: &str, k: usize) -> Vec<Hit> {
             let (bi, pi) = lib.index.docs[d as usize];
             let b = &lib.books[bi as usize];
             let p = &b.passages[pi as usize];
-            let toks: HashSet<String> = text::tokens(&p.text).into_iter().collect();
+            let ptext = p.text.get();
+            let toks: HashSet<String> = text::tokens(&ptext).into_iter().collect();
             // 對照詞找到的也算（例如問「本益比」、書裡寫「P/E」）
             let hit_base = base.iter().filter(|t| toks.contains(*t)).count();
             let hit_alias = qt.iter().filter(|(t, w)| *w < 1.0 && toks.contains(t)).count();
@@ -1973,7 +1984,7 @@ pub fn search_in(lib: &Library, q: &str, k: usize) -> Vec<Hit> {
                 passage: pi,
                 score,
                 coverage,
-                text: p.text.clone(),
+                text: ptext.into_owned(),
             })
         })
         .collect()
@@ -2382,7 +2393,7 @@ fn content_matches(lib: &Library, q: &str, needles: &[Vec<char>], cat: &Catalog)
                 "book": b.id, "title": b.title, "n": v.len(), "of": b.passages.len(), "ext": ext.get(b.id.as_str()).copied().unwrap_or(""),
                 "passages": v.iter().take(SEARCH_PASSAGES).map(|&(pi, _)| {
                     let p = &b.passages[pi as usize];
-                    let (text, marks) = snippet(&p.text, needles, 160);
+                    let (text, marks) = snippet(&p.text.get(), needles, 160);
                     json!({"passage": pi, "chapter": b.chapters.get(p.ch as usize).map(|c| c.title.as_str()).unwrap_or(""),
                            "page": p.page, "text": text, "marks": marks})
                 }).collect::<Vec<_>>(),
@@ -2426,7 +2437,7 @@ mod tests {
         let (ch, ps) = split_book(&paras, true);
         assert_eq!(ch.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), vec!["第一章 價值", "第二章 成長"]);
         assert!(ps.len() >= 3, "{}", ps.len());
-        assert!(ps.iter().all(|p| units(&p.text) <= MAX_UNITS));
+        assert!(ps.iter().all(|p| units(&p.text.get()) <= MAX_UNITS));
         assert_eq!(ps.last().unwrap().ch, 1);
         assert_eq!(ps[0].page, 1);
     }
@@ -2454,10 +2465,10 @@ mod tests {
                 let lead = ["提到", "談到", "說到", "看到"];
                 let tail = ["常見一種交易的說法", "常說一種操作的方式", "聽過一種買賣的看法", "看到一種配置的做法"];
                 for j in 0..4 {
-                    passages.push(Passage { ch: 0, page: 0, text: format!("{}{term}，{}。", lead[j], tail[j]) });
+                    passages.push(Passage { ch: 0, page: 0, text: format!("{}{term}，{}。", lead[j], tail[j]).into() });
                 }
                 definitions.push(Definition { term: text::fold_str(&term), text: format!("所謂{term}，是指一種投資的方法"), passage: passages.len() });
-                passages.push(Passage { ch: 0, page: 0, text: format!("所謂{term}，是指一種投資的方法。") });
+                passages.push(Passage { ch: 0, page: 0, text: format!("所謂{term}，是指一種投資的方法。").into() });
             }
             let book = Book { id: id.clone(), title: id.clone(), chapters: vec![Chapter { title: "一".into(), first: 0 }], passages, definitions, ..Default::default() };
             write_json(&book_path(&dir, &id), &book, false).unwrap();

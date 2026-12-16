@@ -145,18 +145,19 @@ fn passage_features(ix: &Index, books: &[Arc<Book>], qc: &QueryCtx, pre: &QueryP
     let b = &books[bi as usize];
     let pi = pi as usize;
     let p = &b.passages[pi];
-    let toks: HashSet<String> = tokens(&p.text).into_iter().collect();
+    let ptext = p.text.get();
+    let toks: HashSet<String> = tokens(&ptext).into_iter().collect();
     let share = |ts: &[String]| if ts.is_empty() { 0.0 } else { ts.iter().filter(|t| toks.contains(*t)).count() as f64 / ts.len() as f64 };
     let defs: Vec<&str> = b.definitions.iter().filter(|x| x.passage == pi).map(|x| x.term.as_str()).collect();
     let def_in_q = defs.iter().any(|t| index::contains_term(&qc.folded, &fold_str(t)));
-    let prefix: String = p.text.chars().take(40).collect();
+    let prefix: String = ptext.chars().take(40).collect();
     let first_hit = qc.first.as_ref().is_some_and(|f| tokens(&prefix).contains(f));
     let ch = p.ch as usize;
     let start = b.chapters.get(ch).map_or(0, |c| c.first.min(pi));
     let end = b.chapters.get(ch + 1).map_or(b.passages.len(), |c| c.first).max(pi + 1);
     let flag = |x: bool| if x { 1.0 } else { 0.0 };
     let idf_share = if pre.idf_sum > 0.0 { qc.base.iter().zip(&pre.idf).filter(|(t, _)| toks.contains(*t)).map(|(_, w)| w).sum::<f64>() / pre.idf_sum } else { 0.0 };
-    let phrase = qc.folded.chars().count() >= 2 && index::contains_term(&fold_str(&p.text), &qc.folded);
+    let phrase = qc.folded.chars().count() >= 2 && index::contains_term(&fold_str(&ptext), &qc.folded);
     let title: HashSet<String> = b.chapters.get(ch).map(|c| tokens(&c.title).into_iter().collect()).unwrap_or_default();
     let title_share = if qc.base.is_empty() { 0.0 } else { qc.base.iter().filter(|t| title.contains(*t)).count() as f64 / qc.base.len() as f64 };
     let no_terms = HashSet::new();
@@ -936,7 +937,7 @@ mod tests {
     /// 一本 60 段的書：每段都提到「風險」，第 2 章的標題也有「風險」
     fn risk_book() -> Vec<Arc<Book>> {
         let passages: Vec<Passage> =
-            (0..60).map(|i| Passage { ch: (i / 20) as u32, page: 0, text: format!("風險第{i}段，{}", "談風險。".repeat(i % 5 + 1)) }).collect();
+            (0..60).map(|i| Passage { ch: (i / 20) as u32, page: 0, text: format!("風險第{i}段，{}", "談風險。".repeat(i % 5 + 1)).into() }).collect();
         let chapters = vec![
             Chapter { title: "一、總論".into(), first: 0 },
             Chapter { title: "二、風險".into(), first: 20 },
@@ -1075,10 +1076,10 @@ mod tests {
             for i in 0..40 {
                 let term = format!("名詞{b}{i:02}號");
                 for j in 0..4 {
-                    passages.push(Passage { ch: 0, page: 0, text: format!("第{j}回{term}出現，{term}和{term}一起談了{j}次。") });
+                    passages.push(Passage { ch: 0, page: 0, text: format!("第{j}回{term}出現，{term}和{term}一起談了{j}次。").into() });
                 }
                 definitions.push(Definition { term: fold_str(&term), text: format!("所謂{term}，是指一種投資的方法"), passage: passages.len() });
-                passages.push(Passage { ch: 0, page: 0, text: format!("所謂{term}，是指一種投資的方法。") });
+                passages.push(Passage { ch: 0, page: 0, text: format!("所謂{term}，是指一種投資的方法。").into() });
             }
             books.push(Arc::new(Book { id: format!("b{b}"), title: format!("b{b}"), chapters: vec![Chapter { title: "一".into(), first: 0 }], passages, definitions, ..Default::default() }));
         }

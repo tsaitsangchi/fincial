@@ -548,7 +548,7 @@ impl Docs {
             let ci = b.chapters.iter().position(|c| c.title.trim() == want)?;
             let first = b.chapters[ci].first;
             let next = b.chapters.get(ci + 1).map_or(b.passages.len(), |c| c.first).min(b.passages.len());
-            let text = b.passages.get(first..next.max(first))?.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
+            let text = b.passages.get(first..next.max(first))?.iter().map(|p| p.text.get()).collect::<Vec<_>>().join("\n");
             (!text.trim().is_empty()).then(|| DocRef { title: b.title.clone(), chapter: want.clone(), text: clip(&text, PASSAGE_CHARS) })
         })
     }

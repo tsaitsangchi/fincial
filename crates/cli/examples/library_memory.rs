@@ -30,15 +30,15 @@ fn main() {
     let (mut n_p, mut text, mut text_cap, mut defs, mut rules, mut counts, mut chapters) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     for b in &books {
         n_p += b.passages.len();
-        text += b.passages.iter().map(|p| p.text.len()).sum::<usize>();
-        text_cap += b.passages.iter().map(|p| p.text.capacity()).sum::<usize>();
+        text += b.passages.iter().map(|p| p.text.get().len()).sum::<usize>();
+        text_cap += b.passages.iter().map(|p| p.text.stored_len()).sum::<usize>();
         defs += b.definitions.len();
         rules += b.rules.len();
         counts += b.counts.len() + b.terms.len();
         chapters += b.chapters.len();
     }
     println!(
-        "  段落 {n_p}（每段結構 {} 位元組）、文字 {:.0} MB（配置 {:.0} MB）、名詞解釋 {defs}、規則 {rules}、詞 {counts}、章 {chapters}",
+        "  段落 {n_p}（每段結構 {} 位元組）、文字 {:.0} MB（壓縮後放 {:.0} MB）、名詞解釋 {defs}、規則 {rules}、詞 {counts}、章 {chapters}",
         std::mem::size_of::<library::Passage>(),
         text as f64 / 1e6,
         text_cap as f64 / 1e6
@@ -69,7 +69,7 @@ fn main() {
         let mut d = 0u32;
         for b in &books {
             for p in &b.passages {
-                for (t, n) in fincial_app::library::index::passage_terms(&p.text).1 {
+                for (t, n) in fincial_app::library::index::passage_terms(&p.text.get()).1 {
                     plain.entry(t).or_default().push((d, n));
                 }
                 d += 1;

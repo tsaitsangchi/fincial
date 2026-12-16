@@ -127,7 +127,7 @@ impl Index {
                         loop {
                             let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(b) = chunk.get(k) else { break };
-                            let parts: Vec<(u32, HashMap<String, u16>)> = b.passages.iter().map(|p| passage_terms(&p.text)).collect();
+                            let parts: Vec<(u32, HashMap<String, u16>)> = b.passages.iter().map(|p| passage_terms(&p.text.get())).collect();
                             *slots[k].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = parts;
                         }
                     });
@@ -626,7 +626,7 @@ pub fn make_quiz(index: &Index, books: &[Arc<Book>]) -> Vec<Question> {
         // 句子題
         let mut cands: Vec<(u64, u32, String)> = Vec::new();
         for (pi, p) in b.passages.iter().enumerate() {
-            for (si, s) in sentences(&p.text).into_iter().enumerate() {
+            for (si, s) in sentences(&p.text.get()).into_iter().enumerate() {
                 let n = s.chars().count();
                 let ok = if s.chars().any(is_dense) { (15..=80).contains(&n) } else { (8..=40).contains(&s.split_whitespace().count()) };
                 if ok {
@@ -901,7 +901,7 @@ mod tests {
 
     #[test]
     fn heading_questions_strip_numbers_and_skip_repeats() {
-        let ps = |n: usize, ch: u32, t: &str| (0..n).map(|i| Passage { ch, page: 0, text: format!("{t}第{i}段，談風險和報酬。") }).collect::<Vec<_>>();
+        let ps = |n: usize, ch: u32, t: &str| (0..n).map(|i| Passage { ch, page: 0, text: format!("{t}第{i}段，談風險和報酬。").into() }).collect::<Vec<_>>();
         let titles = ["投資書", "第三章 安全邊際", "12.2 Reading a File", "342 投資書", "Summary", "342 投資書", "第四章 空的", "Chapter 4: Data Types"];
         let mut passages = Vec::new();
         let mut chapters = Vec::new();
@@ -927,7 +927,7 @@ mod tests {
         Arc::new(Book {
             id: id.into(),
             title: id.into(),
-            passages: texts.iter().map(|t| Passage { ch: 0, page: 0, text: t.to_string() }).collect(),
+            passages: texts.iter().map(|t| Passage { ch: 0, page: 0, text: t.to_string().into() }).collect(),
             ..Default::default()
         })
     }
