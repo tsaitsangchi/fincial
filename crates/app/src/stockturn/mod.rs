@@ -16,6 +16,7 @@ pub mod history;
 pub mod json;
 pub mod ledger;
 pub mod nprng;
+mod nprng_ziggurat;
 pub mod pattern;
 pub mod pd;
 pub mod probs;

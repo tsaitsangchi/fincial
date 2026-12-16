@@ -26,6 +26,9 @@
 2026-12-04 到 12-08 照虛線（這檔自己過去最像的一段）第 15 天排，虛線是過去的例子，檢驗過猜不出方向，所以不再用。
 
 用法：ml/.venv/bin/python ml/warrants.py
+
+2026-12-15 起每晚改跑 Rust 版 `fincial warrants`（crates/app/src/warrantjob；和這個檔用同一份資料、同一天連線抓的資料逐欄比對過，
+docs/RUST_MIGRATION.md）；這個檔留作備案（Rust 失敗時每晚改跑它）。改這裡的算法時，Rust 版也要一起改。
 """
 
 from __future__ import annotations
@@ -1046,6 +1049,9 @@ def main() -> None:
         if c not in cols:
             db.execute(f"ALTER TABLE warrant_quotes ADD COLUMN {c} REAL")
     open_codes = {c for row in db.execute("SELECT call_code, put_code FROM warrant_paper WHERE status IN ('待進場', '持有中')") for c in row}
+    # 方向型紙上交易待進場、持有中的也要報價（2026-12-15 起；之前漏了：不再符合篩選的權證拿不到報價，待進場的會記成無法進場，持有中的到期後會以 0 結算）
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'warrant_dir_paper'").fetchone():
+        open_codes |= {r[0] for r in db.execute("SELECT code FROM warrant_dir_paper WHERE status IN ('待進場', '持有中')")}
     held = basic[basic["權證代號"].isin(open_codes)].copy()  # 紙上交易持有中的權證：即使不再符合篩選也要報價
     today = pd.Timestamp(date.today())
     model_ids = universe & set(vol)  # 只有這些算機率（要有風險模型的預測波動）

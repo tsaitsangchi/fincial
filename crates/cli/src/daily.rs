@@ -217,10 +217,17 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         }
     }
 
+    // 權證組合（權證組合頁籤）：證交所、櫃買中心的權證條件與收盤報價，需要網路（Rust，crates/app/src/warrantjob）。
+    // 2026-12-15 起用 Rust（和 ml/warrants.py 用同一份資料、同一天連線抓的資料逐欄比對過，docs/RUST_MIGRATION.md）；
+    // Rust 失敗時改跑 Python 版
+    let out = dir.join(format!("warrants_{today}.txt"));
+    if !fincial(&mut log, "權證組合", &["warrants"], Some(&out)) {
+        if let Some(py) = &opts.python {
+            step(&mut log, "權證組合（Python 備案）", python(py, "ml/warrants.py", &opts.db), Some(&out));
+        }
+    }
+
     if let Some(py) = &opts.python {
-        // 權證組合（權證組合頁籤）：證交所的權證條件與收盤報價，需要網路
-        let out = dir.join(format!("warrants_{today}.txt"));
-        step(&mut log, "權證組合", python(py, "ml/warrants.py", &opts.db), Some(&out));
         // 實際結果檢討（預測對帳、燈號、紙上交易、權證和模型說的比較；docs/preregistration/live_review.md）：
         // 放在最後，才有當天全部的紀錄；正式檢討日的結果存進資料庫
         let out = dir.join(format!("live_review_{today}.txt"));

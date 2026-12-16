@@ -1,4 +1,4 @@
-//! 權證組合：讀取資料庫旁的 `warrants_top.json`（由 `ml/warrants.py` 產生），原樣交給前端顯示。
+//! 權證組合：讀取資料庫旁的 `warrants_top.json`（由 `fincial warrants` 產生，crates/app/src/warrantjob；Rust 失敗時由 `ml/warrants.py` 產生），原樣交給前端顯示。
 
 use std::path::Path;
 

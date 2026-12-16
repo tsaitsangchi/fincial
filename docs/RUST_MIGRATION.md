@@ -19,6 +19,7 @@
 | AI 核心（小神經網路、自我進化、書庫找段落） | `crates/nn`、`crates/app/src/library/` |
 | **形狀比對的圖庫**（2026-12-14 換） | `fincial shape-library`（`crates/app/src/shape.rs`）；`ml/shape_analog.py` 讀 `data/shape_library.json`／`.bin` |
 | **個股拐點燈號**（2026-12-14 換） | `fincial stock-turning`（`crates/app/src/stockturn/`）；寫 `data/stock_turning.json`、`chart_compare.json`、預測對帳。Rust 失敗時每晚改跑 `ml/stock_turning.py` |
+| **權證組合**（2026-12-15 換） | `fincial warrants`（`crates/app/src/warrantjob/`；抓資料在 `crates/data/src/twse.rs`）：寫 `data/warrants_top.json`、`warrants_by_stock.json`、權證報價和紙上交易。`--cached`（沿用上次的報價重算）、`--relist`（重新查詢全部權證）、`--dry-run`（不寫資料庫）。暫存是 `warrants_candidates.json`、`warrants_official.json`（Python 版的 `.pkl` 不動）。Rust 失敗時每晚改跑 `ml/warrants.py` |
 | **AI 核心的個股波動**（2026-12-15 新增，一開始就是 Rust） | `fincial ai-vol`（`crates/app/src/stockvol_ai.rs`）：寫 risk_predictions 的 `ai_vol_20`；個股線圖的灰色範圍用它（Rust 和 Python 備案都讀它） |
 
 ### 形狀比對的圖庫怎麼換的（2026-12-14，有實測）
@@ -51,6 +52,26 @@
 - 速度：Rust 43–76 秒，Python 309–417 秒。2026-12-14 16:11 在真的資料上跑一次：資料庫筆數沒變（同一天的紀錄已經有了），
   網頁讀到 Rust 寫的檔。
 
+### 權證組合怎麼換的（2026-12-15，有實測）
+
+- `ml/warrants.py`（1,225 行）分塊寫成 Rust：`lists`（權證基本資料、對應標的、條件、每檔的全部權證）、`official`（官方收盤資料、
+  上櫃權證的買賣價、即時報價的格式）、`bs`（Black-Scholes、Delta、隱含波動率；scipy 的 brentq 照抄）、`dist`（標的未來的漲跌分布）、
+  `score`（跨式／勒式、方向型名單、到期的可行機率）、`paper`（報價紀錄、紙上交易、摘要）、`job`（每天的流程、`--relist`）。
+- 同一份資料（12-14 的報價，`--cached`）：`warrants_by_stock.json` 598,982 個值完全一樣（887 個標的、54,370 檔）；
+  `warrants_top.json` 15,855 個值裡，文字、整數、可行機率、挑到的權證和順序完全一樣，只有 77 個平均報酬差在最後一兩位（相對差 ≤ 1.9e-15）。
+- 同一天連線抓的資料（12-15 收盤後，兩邊都不寫資料庫；試跑時跳過「報價比資料新」的檢查）：抓到、整理好的 54,370 檔權證（報價、
+  隱含波動率、原因）0 個不同，官方收盤資料 54,096 檔的值 0 個不同，`warrants_by_stock.json` 0 個不同；`warrants_top.json` 只有 96 個平均報酬
+  差在最後一兩位（≤ 3.2e-15）。`--relist` 也一樣。暫存裡的 9,319 個隱含波動率用 Rust 重算：位元完全相同。
+- 平均報酬最後一兩位不同的原因：numpy 的矩陣乘法（OpenBLAS）加總的順序，會因為一檔股票有幾檔權證（不是 4 的倍數時剩下的幾檔用別的小程式算）、
+  分給幾個 CPU 核心算而不同；Rust 用固定的順序。同一個 Python 換一台 CPU 數不同的電腦，最後一兩位也會變。
+- pandas 3 的 `groupby().mean()`：組別已經排好、沒有空值時用 `np.add.reduceat`（每組第一個數加上其餘的兩兩加總），否則照列的順序 Kahan 加總
+  （`score::group_mean`）。以後照抄 pandas 的平均時要注意。
+- 比對時找到 Python 的一個問題，兩版一起改了（2026-12-15）：每天要報價的權證只加上跨式紙上交易待進場、持有中的，沒有加上方向型的；
+  方向型的權證如果不再符合篩選條件就拿不到報價：待進場的會記成無法進場，持有中的到期後會以 0 結算（12-14 有 76 檔方向型待進場或持有中，
+  11 檔沒有報價）。改了以後 12-15 多報價 18 檔；頁面的兩個檔完全不變。以前記下的紀錄不改。
+- 速度：`--cached` 7 秒（Python 142 秒）、連線 279 秒（Python 459 秒）、`--relist` 14 秒（Python 21 秒）。
+- 每晚的「權證組合」步驟 2026-12-15 起跑 `fincial warrants`，失敗時改跑 `ml/warrants.py`（紀錄裡寫「權證組合（Python 備案）」）。
+
 ## 還是 Python 的每晚步驟（建議的順序）
 
 | 步驟 | 程式 | 行數 | 說明 |
@@ -63,7 +84,6 @@
 | 實際結果檢討 | `ml/live_review.py` | 332 | |
 | 一致性檢查 | `ml/consistency_check.py` | 645 | |
 | 紙上交易 | `ml/paper_trade.py` | 832 | |
-| 權證組合 | `ml/warrants.py` | 1,225 | 要上網抓證交所、櫃買中心的資料；2026-12-15 起列出全部標的的權證（約 5.4 萬檔） |
 | 每月重訓 | `ml/stock_direction.py`、`ml/big_down.py`、`ml/free_turning.py` | 376、102、422 | 用到 scikit-learn 的邏輯迴歸（Rust 已經有對得上的版本） |
 
 ## AI 核心的股票檢驗

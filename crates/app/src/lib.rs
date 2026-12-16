@@ -14,6 +14,7 @@ pub mod stockvol_ai;
 pub mod stockturn;
 pub mod stockpath;
 pub mod warrants;
+pub mod warrantjob;
 pub mod data;
 pub mod decision;
 pub mod evaluate;

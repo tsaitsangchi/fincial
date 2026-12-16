@@ -1,0 +1,371 @@
+//! 權證組合（ml/warrants.py 的 Rust 版，2026-12-15 起；使用者要求「權證這一步改成 Rust」）：
+//! - 跨式／勒式：同一標的的認購＋認售（張數比讓 Delta 中性），每檔標的取可行機率最高的一組，前 10 名做紙上交易；
+//! - 方向型：和操作建議的做多、做空同樣的挑法（紅色系燈號買認購、綠色系燈號買認售），每檔股票自己的認購、認售前 5 名；
+//! - 每個標的還在交易的全部權證和第一個不符合的條件（頁面的權證清單、查權證）。
+//!
+//! 寫資料庫旁的 warrants_top.json、warrants_by_stock.json。抓資料（證交所、櫃買中心）在 fincial-data 的 twse.rs，
+//! 整個流程在 CLI 的 `fincial warrants`；這裡是解析和計算。和 Python 版的算法一模一樣（同樣的暫存算出同樣的名單和機率）：
+//! 亂數、numpy 的加總順序、OpenBLAS 矩陣乘法的加總順序都照做；只有某一邊只有一檔權證時 numpy 改用另一種乘法（gemv），
+//! 那些數字的最後幾位小數可能不同。
+
+pub mod blas;
+pub mod bs;
+pub mod dist;
+pub mod frac;
+pub mod job;
+pub mod lists;
+pub mod official;
+pub mod paper;
+pub mod score;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use chrono::NaiveDate;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use crate::stockturn::json::{jo, J};
+
+/// 持有交易日數（使用者 2026-12-04 要求從 20 改成 15）
+pub const H: usize = 15;
+/// 不計手續費（使用者決定）；扣賣出交易稅，並以賣價買進、買價賣出
+pub const FEE: f64 = 0.0;
+pub const TAX: f64 = 0.001;
+pub const MIN_DAYS: i64 = 40;
+pub const MAX_MONEY: f64 = 0.25;
+pub const MAX_SPREAD: f64 = 0.05;
+/// 當天成交張數至少這麼多
+pub const MIN_VOLUME: f64 = 10.0;
+/// 最佳買價、最佳賣價各至少掛這麼多張
+pub const MIN_DEPTH: f64 = 10.0;
+pub const VOL_BAND: f64 = 0.05;
+pub const TOP: usize = 10;
+pub const OK: &str = "ok";
+/// 每檔權證記第一個不符合的條件（照這個順序檢查）；頁面也照這個順序分組
+pub const REASON_KEYS: [&str; 13] =
+    [OK, "listing", "kind", "days", "data", "money", "quote", "spread", "volume", "depth", "iv", "other", "late"];
+
+pub const OUT: &str = "warrants_top.json";
+pub const LIST_OUT: &str = "warrants_by_stock.json";
+/// 上次的候選和報價（--cached、--relist 沿用）；Python 版的暫存是 .pkl，兩邊各用各的
+pub const CACHE: &str = "warrants_candidates.json";
+/// 官方收盤資料＋上櫃權證另外查的報價
+pub const OFF_CACHE: &str = "warrants_official.json";
+
+pub fn reasons_json() -> J {
+    jo! {
+        OK => "符合條件",
+        "listing" => "還沒開始交易（剛發行：資料日期那天的官方收盤資料還沒有它）",
+        "kind" => "牛熊證等其他類型（有上下限價格，算法不同，不評估）",
+        "days" => format!("快到期（離最後交易日不到 {MIN_DAYS} 天）"),
+        "data" => "資料不完整（沒有股價或履約價）",
+        "money" => "價內外超過 25%",
+        "quote" => "沒有買價或賣價",
+        "spread" => "買賣價差超過 5%",
+        "volume" => "當天成交不到 10 張",
+        "depth" => "買價或賣價掛單不到 10 張",
+        "iv" => "算不出價格裡的漲跌幅度",
+        "other" => "標的不在選股範圍（只列出收盤資料，不算可行機率）",
+        "late" => "重新查詢時才查到的新權證（還沒評估，下一次每日更新才評估）",
+    }
+}
+
+fn nan() -> f64 {
+    f64::NAN
+}
+
+/// 暫存裡的小數：NaN 寫成 null，讀回 NaN
+mod nan_null {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(x: &f64, s: S) -> Result<S::Ok, S::Error> {
+        if x.is_finite() { s.serialize_f64(*x) } else { s.serialize_none() }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NAN))
+    }
+}
+
+/// 一檔權證：官方基本資料（代號、名稱、類型、類別、備註、標的、履約價、行使比例、最後交易日），
+/// 加上標的代號、股價、價內外、報價、離到期的年數、隱含波動率，和第一個不符合的條件。沒有的數字是 NaN
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Warrant {
+    pub code: String,
+    pub name: String,
+    /// 認購／認售
+    pub kind: String,
+    pub call: bool,
+    /// 類別（一般型、重設型…）
+    pub category: String,
+    /// 備註
+    pub note: String,
+    /// 標的證券/指數（官方寫的名稱）
+    pub underlying: String,
+    /// tse 上市／otc 上櫃
+    pub ex: String,
+    pub stock_id: Option<String>,
+    #[serde(with = "nan_null", default = "nan")]
+    pub k: f64,
+    /// 每一單位權證換幾股
+    #[serde(with = "nan_null", default = "nan")]
+    pub ratio: f64,
+    pub last_day: NaiveDate,
+    #[serde(with = "nan_null", default = "nan")]
+    pub s: f64,
+    #[serde(with = "nan_null", default = "nan")]
+    pub money: f64,
+    #[serde(with = "nan_null", default = "nan")]
+    pub bid: f64,
+    #[serde(with = "nan_null", default = "nan")]
+    pub ask: f64,
+    #[serde(with = "nan_null", default = "nan")]
+    pub last: f64,
+    #[serde(with = "nan_null", default = "nan")]
+    pub volume: f64,
+    #[serde(with = "nan_null", default = "nan")]
+    pub bid_size: f64,
+    #[serde(with = "nan_null", default = "nan")]
+    pub ask_size: f64,
+    /// 離最後交易日的年數（天數 ÷ 365）
+    #[serde(with = "nan_null", default = "nan")]
+    pub t: f64,
+    #[serde(with = "nan_null", default = "nan")]
+    pub iv_bid: f64,
+    #[serde(with = "nan_null", default = "nan")]
+    pub iv_ask: f64,
+    /// 官方收盤價（只給清單用，不存暫存）
+    #[serde(skip, default = "nan")]
+    pub close: f64,
+    #[serde(default)]
+    pub in_model: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl Default for Warrant {
+    fn default() -> Self {
+        Warrant {
+            code: String::new(),
+            name: String::new(),
+            kind: String::new(),
+            call: false,
+            category: String::new(),
+            note: String::new(),
+            underlying: String::new(),
+            ex: String::new(),
+            stock_id: None,
+            k: f64::NAN,
+            ratio: f64::NAN,
+            last_day: NaiveDate::MIN,
+            s: f64::NAN,
+            money: f64::NAN,
+            bid: f64::NAN,
+            ask: f64::NAN,
+            last: f64::NAN,
+            volume: f64::NAN,
+            bid_size: f64::NAN,
+            ask_size: f64::NAN,
+            t: f64::NAN,
+            iv_bid: f64::NAN,
+            iv_ask: f64::NAN,
+            close: f64::NAN,
+            in_model: false,
+            reason: None,
+        }
+    }
+}
+
+/// 一檔權證當天的官方收盤資料（上市：證交所每日收盤行情；上櫃：櫃買中心的權證收盤行情和上櫃收盤行情）
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Off {
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
+    pub bid_size: Option<f64>,
+    pub ask_size: Option<f64>,
+    pub volume: Option<f64>,
+    pub close: Option<f64>,
+}
+
+/// 上次的候選和報價
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Candidates {
+    /// 報價日期（YYYYMMDD）
+    pub quote_date: Option<String>,
+    /// 標的的價格
+    pub spot: BTreeMap<String, f64>,
+    /// 風險模型的預測波動（照 Python dict 的順序：最會漲跌的分組遇到一樣的波動時照這個順序）
+    pub vol: Vec<(String, f64)>,
+    pub allw: Vec<Warrant>,
+}
+
+/// 官方收盤資料的暫存
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Official {
+    /// 報價日期（YYYYMMDD）
+    pub date: String,
+    pub off: BTreeMap<String, Off>,
+    /// 上櫃權證有沒有買賣價
+    pub otc: Option<bool>,
+}
+
+pub fn read_candidates(dir: &Path) -> Result<Option<Candidates>> {
+    let p = dir.join(CACHE);
+    if !p.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&p).with_context(|| format!("讀不到 {}", p.display()))?;
+    Ok(Some(serde_json::from_str(&text).with_context(|| format!("{} 讀不懂", p.display()))?))
+}
+
+pub fn write_candidates(dir: &Path, c: &Candidates) -> Result<()> {
+    let p = dir.join(CACHE);
+    std::fs::write(&p, serde_json::to_string(c)?).with_context(|| format!("寫不進 {}", p.display()))
+}
+
+/// 上次存的官方收盤資料（同一個報價日期才用）
+pub fn read_official(dir: &Path, quote_date: &str) -> Result<Option<Official>> {
+    let p = dir.join(OFF_CACHE);
+    if !p.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&p).with_context(|| format!("讀不到 {}", p.display()))?;
+    let o: Official = serde_json::from_str(&text).with_context(|| format!("{} 讀不懂", p.display()))?;
+    Ok((o.date == quote_date).then_some(o))
+}
+
+pub fn write_official(dir: &Path, o: &Official) -> Result<()> {
+    let p = dir.join(OFF_CACHE);
+    std::fs::write(&p, serde_json::to_string(o)?).with_context(|| format!("寫不進 {}", p.display()))
+}
+
+/// 代號 → 名稱（上市、上櫃；同名的新舊代號各自保留）
+pub fn stock_names(conn: &Connection) -> Result<HashMap<String, String>> {
+    let mut st = conn.prepare("SELECT stock_id, name FROM securities WHERE market IN ('twse', 'tpex')")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// YYYYMMDD → YYYY-MM-DD
+pub fn dashed(quote_date: &str) -> String {
+    if quote_date.len() == 8 {
+        format!("{}-{}-{}", &quote_date[..4], &quote_date[4..6], &quote_date[6..])
+    } else {
+        quote_date.to_string()
+    }
+}
+
+/// 算機率（跨式、方向型、每檔股票的前 5 名）只用選股範圍內、符合條件的權證；每檔股票的全部權證和原因另外整理（頁面的權證清單）。
+/// `dir`：讀 stock_turning.json、寫 warrants_by_stock.json 的資料夾。回傳 warrants_top.json 的內容（還沒有紙上交易的摘要）
+pub fn finish(
+    conn: &Connection,
+    dir: &Path,
+    cand: &Candidates,
+    names: &HashMap<String, String>,
+    off: Option<&Official>,
+    lines: &mut Vec<String>,
+) -> Result<J> {
+    let w: Vec<&Warrant> = cand.allw.iter().filter(|r| r.in_model && r.reason.as_deref() == Some(OK)).collect();
+    let vol_of: HashMap<String, f64> = cand.vol.iter().cloned().collect();
+    let mut today_vol: Vec<(String, f64)> = Vec::new();
+    for r in &w {
+        if let Some(s) = &r.stock_id {
+            if !today_vol.iter().any(|(x, _)| x == s) {
+                let v = *vol_of.get(s).with_context(|| format!("{s} 沒有預測波動"))?;
+                today_vol.push((s.clone(), v));
+            }
+        }
+    }
+    let dists = dist::build(conn, &today_vol)?;
+    let groups = score::by_stock(&w);
+    let best = score::pairs(&groups, &dists, &vol_of);
+    let ctx = score::ScoreCtx { dists: &dists, vol: &cand.vol, vol_of: &vol_of, spot: &cand.spot, names };
+    let as_of = cand.quote_date.as_deref().map(dashed);
+    let mut out = score::score_json(&ctx, &best, w.len(), as_of, lines);
+    let lights = score::read_lights(dir)?;
+    out.set("directional", score::directional(&groups, &ctx, &lights, lines));
+    out.set("reasons", reasons_json());
+    let list = match off {
+        Some(o) if !o.off.is_empty() => {
+            let mut v = cand.allw.clone();
+            lists::fill_official(&mut v, &o.off);
+            lists::mark_listing(&mut v, &o.off);
+            v
+        }
+        _ => cand.allw.clone(),
+    };
+    let as_of = out.get("as_of").clone();
+    let counts = lists::stock_lists(&list, &as_of, names, &lights.chart, off.and_then(|o| o.otc), &dir.join(LIST_OUT), lines)?;
+    out.set("by_stock", counts);
+    Ok(out)
+}
+
+/// --cached：沿用上次抓的報價重算機率（不連線、不更新紙上交易）
+pub fn run_cached(db: &Path, dir: &Path, lines: &mut Vec<String>) -> Result<Option<J>> {
+    let Some(cand) = read_candidates(dir)? else { return Ok(None) };
+    let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let names = stock_names(&conn)?;
+    let mut rng = crate::stockturn::nprng::Pcg64::new(0);
+    let paper = paper::paper_summary(&conn, &mut rng)?;
+    let dir_paper = paper::dir_paper_summary(&conn, &mut rng)?;
+    let off = match &cand.quote_date {
+        Some(q) => read_official(dir, q)?,
+        None => None,
+    };
+    let mut out = finish(&conn, dir, &cand, &names, off.as_ref(), lines)?;
+    out.set("paper", paper);
+    out.set("directional_paper", dir_paper);
+    write_out(dir, &out)?;
+    Ok(Some(out))
+}
+
+pub fn write_out(dir: &Path, out: &J) -> Result<()> {
+    let p = dir.join(OUT);
+    std::fs::write(&p, out.pretty()).with_context(|| format!("寫不進 {}", p.display()))
+}
+
+/// 千分位（1234 → 1,234），和 Python 的 {:,} 相同
+pub fn commas(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reason_order_matches_the_page() {
+        let r = reasons_json();
+        let keys: Vec<&str> = r.entries().iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, REASON_KEYS);
+        assert_eq!(r.get("days").str(), Some("快到期（離最後交易日不到 40 天）"));
+    }
+
+    #[test]
+    fn warrant_cache_keeps_nan() {
+        let w = Warrant { code: "030001".into(), k: 85.0, last_day: NaiveDate::from_ymd_opt(2027, 3, 1).unwrap(), ..Warrant::default() };
+        let back: Warrant = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        assert_eq!(back.k, 85.0);
+        assert!(back.bid.is_nan() && back.close.is_nan());
+        assert_eq!(back.last_day, w.last_day);
+    }
+
+    #[test]
+    fn thousands() {
+        assert_eq!(commas(5), "5");
+        assert_eq!(commas(1234), "1,234");
+        assert_eq!(commas(54370), "54,370");
+        assert_eq!(commas(1234567), "1,234,567");
+    }
+}

@@ -113,6 +113,217 @@ impl Pcg64 {
     }
 }
 
+// ---------------------------------------------------------------- 連續分配（權證組合改成 Rust 用，2026-12-15）
+// numpy（random/src/distributions/distributions.c）的 next_double、standard_normal（ziggurat，表格是 numpy 自己的）、
+// binomial（反函數法；n·p > 30 時 BTPE）、multinomial（依序抽二項分配）。同一個種子出來的數和 numpy 一模一樣
+// （crates/cli/examples/nprng_check.rs 拿 numpy 本身的輸出逐位元比過）。
+
+use super::nprng_ziggurat::{FI_BITS, KI, WI_BITS, ZIGGURAT_NOR_INV_R, ZIGGURAT_NOR_R};
+
+impl Pcg64 {
+    /// numpy 的 next_double：(next_uint64 >> 11) / 2^53
+    pub fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / 9_007_199_254_740_992.0)
+    }
+
+    /// rng.standard_normal()
+    pub fn standard_normal(&mut self) -> f64 {
+        loop {
+            let mut r = self.next_u64();
+            let idx = (r & 0xff) as usize;
+            r >>= 8;
+            let sign = r & 0x1;
+            let rabs = (r >> 1) & 0x000f_ffff_ffff_ffff;
+            let mut x = rabs as f64 * f64::from_bits(WI_BITS[idx]);
+            if sign & 0x1 == 1 {
+                x = -x;
+            }
+            if rabs < KI[idx] {
+                return x;
+            }
+            if idx == 0 {
+                loop {
+                    // numpy：用 1 − U 避開 log(0)
+                    let xx = -ZIGGURAT_NOR_INV_R * (-self.next_f64()).ln_1p();
+                    let yy = -(-self.next_f64()).ln_1p();
+                    if yy + yy > xx * xx {
+                        return if (rabs >> 8) & 0x1 == 1 { -(ZIGGURAT_NOR_R + xx) } else { ZIGGURAT_NOR_R + xx };
+                    }
+                }
+            } else if (f64::from_bits(FI_BITS[idx - 1]) - f64::from_bits(FI_BITS[idx])) * self.next_f64() + f64::from_bits(FI_BITS[idx])
+                < (-0.5 * x * x).exp()
+            {
+                return x;
+            }
+        }
+    }
+
+    /// rng.binomial(n, p)
+    pub fn binomial(&mut self, n: i64, p: f64) -> i64 {
+        if n == 0 || p == 0.0 {
+            return 0;
+        }
+        if p <= 0.5 {
+            if p * n as f64 <= 30.0 { self.binomial_inversion(n, p) } else { self.binomial_btpe(n, p) }
+        } else {
+            let q = 1.0 - p;
+            if q * n as f64 <= 30.0 { n - self.binomial_inversion(n, q) } else { n - self.binomial_btpe(n, q) }
+        }
+    }
+
+    fn binomial_inversion(&mut self, n: i64, p: f64) -> i64 {
+        let q = 1.0 - p;
+        let qn = (n as f64 * q.ln()).exp();
+        let np = n as f64 * p;
+        let bound = (n as f64).min(np + 10.0 * (np * q + 1.0).sqrt()) as i64;
+        let mut x: i64 = 0;
+        let mut px = qn;
+        let mut u = self.next_f64();
+        while u > px {
+            x += 1;
+            if x > bound {
+                x = 0;
+                px = qn;
+                u = self.next_f64();
+            } else {
+                u -= px;
+                px = ((n - x + 1) as f64 * p * px) / (x as f64 * q);
+            }
+        }
+        x
+    }
+
+    #[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+    fn binomial_btpe(&mut self, n: i64, p: f64) -> i64 {
+        let r = p.min(1.0 - p);
+        let q = 1.0 - r;
+        let fm = n as f64 * r + r;
+        let m = fm.floor() as i64;
+        let p1 = (2.195 * (n as f64 * r * q).sqrt() - 4.6 * q).floor() + 0.5;
+        let xm = m as f64 + 0.5;
+        let xl = xm - p1;
+        let xr = xm + p1;
+        let c = 0.134 + 20.5 / (15.3 + m as f64);
+        let a = (fm - xl) / (fm - xl * r);
+        let laml = a * (1.0 + a / 2.0);
+        let a = (xr - fm) / (xr * q);
+        let lamr = a * (1.0 + a / 2.0);
+        let p2 = p1 * (1.0 + 2.0 * c);
+        let p3 = p2 + c / laml;
+        let p4 = p3 + c / lamr;
+        let nf = n as f64;
+        loop {
+            // Step10
+            let nrq = nf * r * q;
+            let u = self.next_f64() * p4;
+            let mut v = self.next_f64();
+            let y: i64;
+            if u <= p1 {
+                y = (xm - p1 * v + u).floor() as i64;
+                return if p > 0.5 { n - y } else { y };
+            }
+            if u <= p2 {
+                // Step20
+                let x = xl + (u - p1) / c;
+                v = v * c + 1.0 - (m as f64 - x + 0.5).abs() / p1;
+                if v > 1.0 {
+                    continue;
+                }
+                y = x.floor() as i64;
+            } else if u <= p3 {
+                // Step30
+                y = (xl + v.ln() / laml).floor() as i64;
+                if y < 0 || v == 0.0 {
+                    continue;
+                }
+                v = v * (u - p2) * laml;
+            } else {
+                // Step40
+                y = (xr - v.ln() / lamr).floor() as i64;
+                if y > n || v == 0.0 {
+                    continue;
+                }
+                v = v * (u - p3) * lamr;
+            }
+            // Step50
+            let k = (y - m).abs();
+            if !(k > 20 && (k as f64) < nrq / 2.0 - 1.0) {
+                let s = r / q;
+                let a = s * (nf + 1.0);
+                let mut f = 1.0;
+                if m < y {
+                    for i in (m + 1)..=y {
+                        f *= a / i as f64 - s;
+                    }
+                } else if m > y {
+                    for i in (y + 1)..=m {
+                        f /= a / i as f64 - s;
+                    }
+                }
+                if v > f {
+                    continue;
+                }
+                return if p > 0.5 { n - y } else { y };
+            }
+            // Step52
+            let kf = k as f64;
+            let rho = (kf / nrq) * ((kf * (kf / 3.0 + 0.625) + 0.166_666_666_666_666_66) / nrq + 0.5);
+            let t = -kf * kf / (2.0 * nrq);
+            let big_a = v.ln();
+            if big_a < t - rho {
+                return if p > 0.5 { n - y } else { y };
+            }
+            if big_a > t + rho {
+                continue;
+            }
+            let x1 = (y + 1) as f64;
+            let f1 = (m + 1) as f64;
+            let z = (n + 1 - m) as f64;
+            let w = (n - y + 1) as f64;
+            let x2 = x1 * x1;
+            let f2 = f1 * f1;
+            let z2 = z * z;
+            let w2 = w * w;
+            // numpy 的常數是 13860（1/12 的 Stirling 修正），x1、w 兩項是減的（拿 numpy 的輸出和機器碼對過，2026-12-15）
+            let corr = |a1: f64, a2: f64| (13860. - (462. - (132. - (99. - 140. / a2) / a2) / a2) / a2) / a1 / 166_320.;
+            let bound = xm * (f1 / x1).ln()
+                + (nf - m as f64 + 0.5) * (z / w).ln()
+                + (y - m) as f64 * (w * r / (x1 * q)).ln()
+                + corr(f1, f2)
+                + corr(z, z2)
+                - corr(x1, x2)
+                - corr(w, w2);
+            if big_a > bound {
+                continue;
+            }
+            return if p > 0.5 { n - y } else { y };
+        }
+    }
+
+    /// rng.multinomial(n, pvals)（一列）
+    pub fn multinomial(&mut self, n: i64, pvals: &[f64]) -> Vec<i64> {
+        let d = pvals.len();
+        let mut out = vec![0i64; d];
+        if d == 0 {
+            return out;
+        }
+        let mut remaining_p = 1.0;
+        let mut dn = n;
+        for j in 0..d - 1 {
+            out[j] = self.binomial(dn, pvals[j] / remaining_p);
+            dn -= out[j];
+            if dn <= 0 {
+                break;
+            }
+            remaining_p -= pvals[j];
+        }
+        if dn > 0 {
+            out[d - 1] = dn;
+        }
+        out
+    }
+}
+
 /// ml/futures_strategies.py 的 boot_p：拔靴 2000 次的平均 > 0 的比例（不到 10 個是 NaN）。
 /// `rng` 要和 Python 一樣是同一個（模組共用的 default_rng(0)，照呼叫的順序一直用下去）
 pub fn boot_p(x: &[f64], rng: &mut Pcg64) -> f64 {

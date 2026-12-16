@@ -13,3 +13,5 @@ rust_decimal = "1.43.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
+# 權證組合抓證交所資料時，失敗後等 5 秒再試（twse.rs；CLI 本來就用同一版）
+tokio = { version = "1.54.1", features = ["time"] }

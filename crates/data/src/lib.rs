@@ -7,6 +7,7 @@ pub mod options;
 pub mod stock;
 pub mod stock_series;
 pub mod sync;
+pub mod twse;
 
 pub use finmind::{FinMindClient, FinMindError};
 pub use sync::{StockDataset, SyncError, SyncReport};

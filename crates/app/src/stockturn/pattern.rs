@@ -117,7 +117,11 @@ const NO_LIMIT_FIRST_DAYS: usize = 5;
 
 impl Returns {
     pub fn new(conn: &Connection, ids: &[String], calendar: &[NaiveDate]) -> Result<Returns> {
-        let start = "2012-01-01";
+        Self::new_from(conn, ids, calendar, "2012-01-01")
+    }
+
+    /// 從 `start` 那天開始連乘（ml/returns.py 的 start；權證組合用 2014-12-01）
+    pub fn new_from(conn: &Connection, ids: &[String], calendar: &[NaiveDate], start: &str) -> Result<Returns> {
         let since = NaiveDate::from_ymd_opt(2015, 6, 1).expect("日期");
         let pos: HashMap<NaiveDate, usize> = calendar.iter().enumerate().map(|(i, d)| (*d, i)).collect();
         let n = calendar.len();

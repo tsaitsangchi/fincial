@@ -7,6 +7,7 @@ mod risk;
 mod serve;
 mod stocks;
 mod train;
+mod warrants;
 
 use anyhow::{Context, Result};
 use chrono::{FixedOffset, NaiveDate, Utc};
@@ -105,6 +106,25 @@ enum Command {
         /// 不寫資料庫（預測對帳只算不記）
         #[arg(long)]
         dry_run: bool,
+    },
+    /// 權證組合（頁面的權證：跨式／勒式、方向型名單的權證、每檔股票的全部權證、紙上交易；crates/app/src/warrantjob）：
+    /// 抓證交所、櫃買中心的資料，寫資料庫旁的 warrants_top.json、warrants_by_stock.json，記報價和紙上交易。ml/warrants.py 的 Rust 版
+    Warrants {
+        /// 沿用上次抓的報價重算機率（不連線、不動資料庫）
+        #[arg(long, conflicts_with = "relist")]
+        cached: bool,
+        /// 重新查詢全部權證（重抓基本資料和官方收盤資料；不連即時報價、不動資料庫）
+        #[arg(long)]
+        relist: bool,
+        /// 讀暫存和 stock_turning.json、寫結果的資料夾（預設：資料庫旁）
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// 不寫資料庫（報價、紙上交易只算不記）
+        #[arg(long)]
+        dry_run: bool,
+        /// 檢查用：試跑時不管報價日期比資料新（要和 --dry-run、--dir 一起用）
+        #[arg(long, hide = true, requires_all = ["dry_run", "dir"])]
+        any_date: bool,
     },
     /// AI 核心的個股波動（風險模型加上神經網路的修正；docs/preregistration/stock_vol_ai_core.md 2026-12-15 通過，使用者選擇上線）：
     /// 用最新一天往前 25 個交易日以前的資料重新訓練，預測最新一天每一檔，寫入 risk_predictions（ai-vol-v1／ai_vol_20）。
@@ -490,6 +510,7 @@ async fn main() -> Result<()> {
         Command::ShapeLibrary { force, as_of, t30_as_of, built, out } => shape_library(&cli.db, force, as_of, t30_as_of, built, out)?,
         Command::StockTurning { out, dry_run } => stock_turning(&cli.db, out, dry_run)?,
         Command::AiVol { dry_run, force } => ai_vol(&mut store, &cli.db, dry_run, force)?,
+        Command::Warrants { cached, relist, dir, dry_run, any_date } => warrants::run(&cli.db, cached, relist, dir, dry_run, any_date).await?,
         Command::Risk { model_version, date, catch_up, json } => risk::report(&mut store, model_version.as_deref(), date, catch_up, json)?,
         Command::Decide { target_vol, holdings, json } => decide::report(&store, target_vol, &holdings, json)?,
         Command::MarketFeatures { horizons, csv } => market_features(&mut store, &horizons, csv.as_deref())?,
