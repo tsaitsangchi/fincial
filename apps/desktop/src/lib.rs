@@ -353,6 +353,8 @@ fn ui_log(message: String) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     use tauri::Manager;
+    // 書庫載入後空出來的記憶體要還給系統（Linux 才有作用，2026-12-16）
+    fincial_app::library::tune_memory();
     tauri::Builder::default()
         .setup(|app| {
             if let Ok(dir) = app.path().app_data_dir() {

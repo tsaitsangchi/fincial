@@ -370,16 +370,28 @@ impl Index {
         }
     }
 
-    /// 計分空間裡分數最高的 `k` 段（一樣高照段落編號），再把計分空間清乾淨
+    /// 計分空間裡分數最高的 `k` 段（一樣高照段落編號），再把計分空間清乾淨。
+    ///
+    /// 2026-12-16 起：碰到的段落放進重複用的暫存（常見的詞一題就碰到幾十萬段，原本每題要一塊新的、最大約 10 MB），
+    /// 只挑出前 `k` 段再排（原本全部排）。排法是全序（分數由高到低，一樣高照段落編號），前 `k` 段和原本一模一樣
     fn collect(&self, k: usize, scratch: &mut Scratch) -> Vec<(u32, f64)> {
-        let mut hits: Vec<(u32, f64)> = scratch.touched.iter().map(|&d| (d, scratch.scores[d as usize])).collect();
-        for &d in &scratch.touched {
-            scratch.scores[d as usize] = 0.0;
+        let Scratch { scores, touched, hits } = scratch;
+        hits.clear();
+        hits.extend(touched.iter().map(|&d| (d, scores[d as usize])));
+        for &d in touched.iter() {
+            scores[d as usize] = 0.0;
         }
-        scratch.touched.clear();
-        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        hits.truncate(k);
-        hits
+        touched.clear();
+        let order = |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        if k == 0 {
+            return Vec::new();
+        }
+        if k < hits.len() {
+            hits.select_nth_unstable_by(k - 1, order);
+            hits.truncate(k);
+        }
+        hits.sort_by(order);
+        hits.clone()
     }
 }
 
@@ -388,6 +400,8 @@ impl Index {
 pub struct Scratch {
     scores: Vec<f64>,
     touched: Vec<u32>,
+    /// [`Index::collect`] 挑前幾段用的暫存（每題重用）
+    hits: Vec<(u32, f64)>,
 }
 
 /// 問句裡的「是什麼」「書裡怎麼說」「what is」這類字不是要找的內容
@@ -898,6 +912,41 @@ fn score_part(r: &dyn Retriever, index: &Index, quiz: &[Question], scratch: &mut
 mod tests {
     use super::*;
     use crate::library::{Book, Chapter, Passage};
+
+    /// 2026-12-16 挑前幾段改成只挑不全排：和原本「全部排好再截」一模一樣（很多分數一樣高時照段落編號）
+    #[test]
+    fn collect_picks_the_same_top_k_as_a_full_sort() {
+        let ix = Index::default();
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut sc = Scratch::default();
+        for n in [0usize, 1, 7, 64, 1000] {
+            for k in [0usize, 1, 3, 20, n.saturating_sub(1), n, n + 5] {
+                if sc.scores.len() != n + 10 {
+                    sc.scores = vec![0.0; n + 10];
+                }
+                let mut docs: Vec<u32> = (0..n as u32).collect();
+                for i in (1..docs.len()).rev() {
+                    let j = (next() % (i as u64 + 1)) as usize;
+                    docs.swap(i, j);
+                }
+                for &d in &docs {
+                    sc.scores[d as usize] = 1.0 + (next() % 5) as f64;
+                    sc.touched.push(d);
+                }
+                let mut want: Vec<(u32, f64)> = docs.iter().map(|&d| (d, sc.scores[d as usize])).collect();
+                want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                want.truncate(k);
+                assert_eq!(ix.collect(k, &mut sc), want, "n {n} k {k}");
+                assert!(sc.touched.is_empty() && sc.scores.iter().all(|&x| x == 0.0), "計分空間要清乾淨");
+            }
+        }
+    }
 
     #[test]
     fn heading_questions_strip_numbers_and_skip_repeats() {

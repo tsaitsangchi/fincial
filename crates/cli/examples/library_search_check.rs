@@ -34,6 +34,10 @@ impl Fnv {
 }
 
 fn main() {
+    // 和網頁版、每日更新一樣的記憶體設定（FINCIAL_NO_TUNE=1 時不設，量預設的樣子）
+    if std::env::var_os("FINCIAL_NO_TUNE").is_none() {
+        fincial_app::library::tune_memory();
+    }
     let dir = Path::new("data");
     let t = Instant::now();
     let cat = library::load_catalog(dir);

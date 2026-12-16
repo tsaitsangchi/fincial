@@ -5,6 +5,14 @@ use std::sync::Arc;
 
 use fincial_app::library::{self, index::Index};
 
+/// malloc 的帳：用著多少、直接向系統要的大塊多少；RSS 再多出來的，就是空著卻沒還給系統的（零碎）。
+/// malloc 自己的「空著」也算進已經還給系統的位置，不能直接當零碎看
+fn malloc_line() -> String {
+    library::malloc_usage_mb().map_or(String::new(), |(used, _, big)| {
+        format!("；malloc 用著 {used:.0} MB、大塊 {big:.0} MB，空著沒還約 {:.0} MB", (rss_mb() - used - big).max(0.0))
+    })
+}
+
 fn rss_mb() -> f64 {
     let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
     let pages: f64 = s.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0.0);
@@ -12,6 +20,10 @@ fn rss_mb() -> f64 {
 }
 
 fn main() {
+    // 和網頁版、每日更新一樣的記憶體設定（FINCIAL_NO_TUNE=1 時不設，量預設的樣子）
+    if std::env::var_os("FINCIAL_NO_TUNE").is_none() {
+        fincial_app::library::tune_memory();
+    }
     let dir = Path::new("data");
     let r0 = rss_mb();
     let t = std::time::Instant::now();
@@ -26,7 +38,7 @@ fn main() {
         .collect();
     library::release_free_memory();
     let r1 = rss_mb();
-    println!("書 {} 本：RSS {:.0} → {:.0} MB（+{:.0}），{:.0} 秒", books.len(), r0, r1, r1 - r0, t.elapsed().as_secs_f64());
+    println!("書 {} 本：RSS {:.0} → {:.0} MB（+{:.0}），{:.0} 秒{}", books.len(), r0, r1, r1 - r0, t.elapsed().as_secs_f64(), malloc_line());
     let (mut n_p, mut text, mut text_cap, mut defs, mut rules, mut counts, mut chapters) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     for b in &books {
         n_p += b.passages.len();
@@ -47,7 +59,7 @@ fn main() {
     let ix = Index::build(&books);
     library::release_free_memory();
     let r2 = rss_mb();
-    println!("索引：RSS {:.0} → {:.0} MB（+{:.0}），{:.0} 秒", r1, r2, r2 - r1, t.elapsed().as_secs_f64());
+    println!("索引：RSS {:.0} → {:.0} MB（+{:.0}），{:.0} 秒{}", r1, r2, r2 - r1, t.elapsed().as_secs_f64(), malloc_line());
     let terms = ix.postings.len();
     let entries = ix.postings.entries();
     let bt: usize = ix.book_terms.iter().map(|s| s.len()).sum();
@@ -87,8 +99,8 @@ fn main() {
     drop(ix);
     library::release_free_memory();
     let r3 = rss_mb();
-    println!("放掉索引：RSS {:.0} MB（−{:.0}）", r3, r2 - r3);
+    println!("放掉索引：RSS {:.0} MB（−{:.0}）{}", r3, r2 - r3, malloc_line());
     drop(books);
     library::release_free_memory();
-    println!("放掉書：RSS {:.0} MB", rss_mb());
+    println!("放掉書：RSS {:.0} MB{}", rss_mb(), malloc_line());
 }

@@ -469,6 +469,8 @@ fn shape_library(
 #[tokio::main]
 async fn main() -> Result<()> {
     restore_sigpipe();
+    // 書庫載入、建索引後空出來的記憶體要還給系統（2026-12-16，見 library::tune_memory）
+    fincial_app::library::tune_memory();
     let cli = Cli::parse();
     let mut store = SqliteStorage::open(&cli.db)
         .with_context(|| format!("無法開啟資料庫 {}", cli.db.display()))?;

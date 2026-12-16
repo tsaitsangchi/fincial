@@ -1282,6 +1282,58 @@ pub fn release_free_memory() {
     }
 }
 
+/// 讓 glibc 把空出來的記憶體還給系統（2026-12-16）。程式一開始叫一次。
+///
+/// glibc 預設會「越留越多」：放掉一塊大的以後，把「直接向系統要」的門檻調高（最多 32 MB），「空著超過多少才還」的門檻
+/// 跟著變成兩倍（最多 64 MB）。建索引的 8 個執行緒各有自己的一區，最後每區空著幾十 MB 不還，網頁版平常就多佔約 264 MB
+/// （malloc_trim 也還不掉每區最後那一段）。這裡把兩個門檻固定：4 MB 以上直接向系統要，空出超過 1 MB 就還。
+/// 只在 Linux（glibc）有作用；量的結果見 docs/LIBRARY.md「記憶體（2026-12-16）」。
+pub fn tune_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            // glibc 的 mallopt：只改 malloc 的門檻，什麼時候呼叫都安全
+            safe fn mallopt(param: i32, value: i32) -> i32;
+        }
+        const M_TRIM_THRESHOLD: i32 = -1;
+        const M_MMAP_THRESHOLD: i32 = -3;
+        mallopt(M_MMAP_THRESHOLD, 4 << 20);
+        mallopt(M_TRIM_THRESHOLD, 1 << 20);
+    }
+}
+
+/// glibc malloc 現在：（用著的, 空著的, 直接向系統要的大塊）MB。Linux 才量得到。「空著的」也算進已經還給系統的位置；
+/// 空著卻沒還的（零碎）要用 RSS − 用著的 − 大塊 算
+pub fn malloc_usage_mb() -> Option<(f64, f64, f64)> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        #[repr(C)]
+        struct MallInfo2 {
+            arena: usize,
+            ordblks: usize,
+            smblks: usize,
+            hblks: usize,
+            hblkhd: usize,
+            usmblks: usize,
+            fsmblks: usize,
+            uordblks: usize,
+            fordblks: usize,
+            keepcost: usize,
+        }
+        unsafe extern "C" {
+            // glibc 2.33 起有；只讀統計數字
+            safe fn mallinfo2() -> MallInfo2;
+        }
+        let m = mallinfo2();
+        let mb = |x: usize| x as f64 / 1e6;
+        Some((mb(m.uordblks), mb(m.fordblks), mb(m.hblkhd)))
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        None
+    }
+}
+
 // ---------------------------------------------------------------- 一輪閉環（決策、行動）
 
 fn feedback_boosts(dir: &Path) -> Vec<Boost> {

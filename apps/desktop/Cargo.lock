@@ -823,6 +823,9 @@ dependencies = [
  "fincial-nn",
  "fincial-storage",
  "flate2",
+ "hashbrown 0.17.2",
+ "miniz_oxide 0.9.1",
+ "rusqlite",
  "serde",
  "serde_json",
 ]
