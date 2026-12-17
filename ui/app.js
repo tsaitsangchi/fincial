@@ -3520,7 +3520,7 @@ async function libSearch() {
 const WEB_SOURCES = [
   ["gutenberg", "Project Gutenberg", "公共領域的書，大多是英文，也有中文古籍。這個網站比較慢（10–20 秒）。"],
   ["openlibrary", "Open Library／Internet Archive", "公共領域的掃描書可以下載；其他的要用他們的帳號借閱，只能線上看。"],
-  ["wikisource", "維基文庫", "中文古籍和文獻（公共領域或自由授權），下載時轉成 EPUB。"],
+  ["wikisource", "維基文庫", "中文古籍和文獻（公共領域或自由授權），下載時轉成 EPUB。法院的判決書、裁定書不列。"],
 ];
 
 async function webSearch(q, seq) {

@@ -24,6 +24,24 @@ const PER_SOURCE: usize = 20;
 /// Open Library 的結果裡，最多查幾本在 Internet Archive 能不能下載
 const IA_CHECKS: usize = 8;
 
+/// 書名有這些字的是法院的判決書、裁定書這類文件，不列（使用者 2026-12-17：「排除所有書庫中有判决书」）。
+/// 維基文庫收了很多判決書，2026-12-17 搜「公司」前 30 筆有 24 筆是判決書、「股票」有 13 筆
+const COURT_WORDS: &[&str] = &["判决", "判決", "裁定书", "裁定書", "裁判文书", "裁判文書", "调解书", "調解書"];
+
+/// 送給維基文庫的搜尋要排除的書名（在維基文庫那邊先排除，判決書才不會佔掉名額；2026-12-17 實測：
+/// 「公司」加上 `-intitle:"判决书"` 後前 30 筆沒有判決書）。漏掉的再用 [`is_court_document`] 擋
+const WS_EXCLUDE: &str = r#"-intitle:"判决书" -intitle:"判決書" -intitle:"判决" -intitle:"判決" -intitle:"裁定书" -intitle:"裁定書""#;
+
+/// 是不是法院的判決書、裁定書、調解書這類文件（看書名）
+pub fn is_court_document(title: &str) -> bool {
+    COURT_WORDS.iter().any(|w| title.contains(w))
+}
+
+/// 送給維基文庫的搜尋字串：使用者的字，加上排除判決書的條件
+fn wikisource_query(q: &str) -> String {
+    format!("{q} {WS_EXCLUDE}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Gutenberg,
@@ -122,6 +140,13 @@ pub async fn search(source: Source, q: &str) -> Result<Vec<WebBook>, String> {
     if q.is_empty() {
         return Ok(Vec::new());
     }
+    // 不論哪個網站，法院的判決書這類文件都不列
+    let mut out = search_source(source, q).await?;
+    out.retain(|b| !is_court_document(&b.title));
+    Ok(out)
+}
+
+async fn search_source(source: Source, q: &str) -> Result<Vec<WebBook>, String> {
     match source {
         Source::Gutenberg => {
             let client = api_client(Duration::from_secs(25))?;
@@ -169,7 +194,7 @@ pub async fn search(source: Source, q: &str) -> Result<Vec<WebBook>, String> {
             url.query_pairs_mut()
                 .append_pair("action", "query")
                 .append_pair("list", "search")
-                .append_pair("srsearch", q)
+                .append_pair("srsearch", &wikisource_query(q))
                 .append_pair("srnamespace", "0")
                 .append_pair("srlimit", "30")
                 .append_pair("srprop", "wordcount")
@@ -355,7 +380,7 @@ pub fn parse_wikisource(v: &Value) -> Vec<WebBook> {
         .flatten()
         .filter_map(|x| {
             let title = text(&x["title"]);
-            if title.is_empty() || title.contains('/') || title.contains("消歧義") || title.contains("消歧义") {
+            if title.is_empty() || title.contains('/') || title.contains("消歧義") || title.contains("消歧义") || is_court_document(&title) {
                 return None;
             }
             let mut page = Url::parse("https://zh.wikisource.org/wiki/").expect("固定網址");
@@ -536,6 +561,21 @@ mod tests {
         assert_eq!(b[0].url, "https://zh.wikisource.org/wiki/%E4%B8%89%E5%9C%8B%E6%BC%94%E7%BE%A9");
         assert!(b[0].files[0].url.starts_with("https://ws-export.wmcloud.org/?lang=zh&page=%E4%B8%89"));
         assert!(allowed_url(&b[0].files[0].url));
+    }
+
+    #[test]
+    fn court_documents_are_left_out() {
+        for t in ["甲公司与乙公司股票交易纠纷一审民事判决书", "最高法院九十年度台上字第一號民事判決", "某某公司破产案民事裁定书", "某某案調解書"] {
+            assert!(is_court_document(t), "{t}");
+        }
+        for t in ["中华人民共和国公司法", "股票发行与交易管理暂行条例", "三國演義", "关于进一步规范人民法院冻结上市公司质押股票工作的意见"] {
+            assert!(!is_court_document(t), "{t}");
+        }
+        let v = json!({"query": {"search": [{"title": "丙有限公司与丁公司破产债权确认纠纷一审民事判决书"}, {"title": "中华人民共和国公司法", "wordcount": 9000}]}});
+        let b = parse_wikisource(&v);
+        assert_eq!(b.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), vec!["中华人民共和国公司法"]);
+        let q = wikisource_query("公司");
+        assert!(q.starts_with("公司 ") && q.contains(r#"-intitle:"判决书""#) && q.contains(r#"-intitle:"判決""#));
     }
 
     #[test]
