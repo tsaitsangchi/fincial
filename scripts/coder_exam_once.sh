@@ -2,7 +2,7 @@
 # 一次性：用 qwen3:8b 考「寫 Rust」，不論結果，最後都把動過的東西還原。兩種跑法：
 #   - 預設：等某一天的每日更新跑完 → 關掉網頁版 → 考 → 網頁版開回來（使用者 2026-12-16 選「週六清晨跑」）。
 #   - FINCIAL_EXAM_KEEP_WEB=1：網頁版不關，等可用記憶體夠了（例如 GitLab 停了）就開始考
-#     （使用者 2026-12-16 說「先停 GitLab」）。
+#     （使用者 2026-12-16 說「先停 GitLab」；2026-12-17 選「今晚更新後考」，網頁版和 GitLab 都不關）。
 #
 # 規則照 docs/preregistration/rust_writer.md 的「qwen3:8b」一節：
 #   - 考試本身會先看可用記憶體，不到 7,000 MB 就不考（照實記在紀錄裡）；
@@ -19,6 +19,8 @@
 #   FINCIAL_EXAM_NEED_MB：FINCIAL_EXAM_KEEP_WEB=1 時要等到的可用記憶體（預設 7500；試跑時可以調低）
 #   FINCIAL_EXAM_KEEP_WEB=1 時，data/logs/coder_exam_<日期>.hold 存在就先不開始（機器上還有別的重工作，
 #   會拖慢考試、多出超時；那邊做完把檔案刪掉就開始）
+#   FINCIAL_EXAM_AFTER_DAILY=1（配 FINCIAL_EXAM_KEEP_WEB=1）：也要等 data/logs/daily_<日期>.log 跑完
+#   （排程在每日更新開始前後都一樣：建置還沒跑完、每日更新還沒開始時，不會先考）
 #
 # 紀錄：data/logs/coder_exam_<日期>.log；這個程式結束時（不論結果）留下 data/logs/coder_exam_<日期>.done
 # 考試結果：data/coder_bench_qwen3-8b.json
@@ -28,6 +30,7 @@ day="${1:?要給日期，例如 2026-12-18}"
 latest="${2:-$(date -d "$day +1 day" +%F) 06:00}"
 try="${FINCIAL_EXAM_TRY:-0}"
 keep_web="${FINCIAL_EXAM_KEEP_WEB:-0}"
+after_daily="${FINCIAL_EXAM_AFTER_DAILY:-0}"
 until_at="${FINCIAL_EXAM_UNTIL:-}"
 why="qwen3:8b 第一次"
 mkdir -p data/logs
@@ -62,21 +65,23 @@ if (( ! try )) && finished; then
   exit 0
 fi
 stop_at=$(date -d "$latest" +%s)
+daily="data/logs/daily_${day}.log"
+daily_done() { grep -q "^===== 結束" "$daily" 2>/dev/null; }
 if (( keep_web )); then
   need="${FINCIAL_EXAM_NEED_MB:-7500}"   # 考試自己要 ≥ 7,000 MB；等的時候多留一點
-  say "開始$( ((try)) && echo "（試跑）")，網頁版不關：等可用記憶體 ≥ ${need} MB（現在 $(mem_mb) MB）$([[ -e "$hold" ]] && echo "、等 ${hold} 刪掉")；最晚 ${latest} 要開始，不然這次不考"
-  until [[ ! -e "$hold" ]] && (( $(mem_mb) >= need )) && ! nightly_running; do
+  say "開始$( ((try)) && echo "（試跑）")，網頁版不關：$( ((after_daily)) && echo "等 ${daily} 跑完、")等可用記憶體 ≥ ${need} MB（現在 $(mem_mb) MB）$([[ -e "$hold" ]] && echo "、等 ${hold} 刪掉")；最晚 ${latest} 要開始，不然這次不考"
+  until { (( ! after_daily )) || daily_done; } && [[ ! -e "$hold" ]] && (( $(mem_mb) >= need )) && ! nightly_running; do
     if (( $(date +%s) >= stop_at )); then
-      say "到 ${latest} 還不能開始（可用記憶體 $(mem_mb) MB$([[ -e "$hold" ]] && echo "，${hold} 還在")），這次不考"
+      say "到 ${latest} 還不能開始（$( ((after_daily)) && ! daily_done && echo "每日更新還沒跑完，")可用記憶體 $(mem_mb) MB$([[ -e "$hold" ]] && echo "，${hold} 還在")），這次不考"
       exit 0
     fi
     sleep 30
   done
+  (( after_daily )) && say "每日更新跑完了：$(grep "^===== 結束" "$daily" | tail -1)"
   say "可以開始了：可用記憶體 $(mem_mb) MB"
 else
-  daily="data/logs/daily_${day}.log"
   say "開始$( ((try)) && echo "（試跑）")：等 ${daily} 跑完；最晚 ${latest} 要開始，不然這次不考"
-  until grep -q "^===== 結束" "$daily" 2>/dev/null && ! nightly_running; do
+  until daily_done && ! nightly_running; do
     if (( $(date +%s) >= stop_at )); then
       say "到 ${latest} 每日更新還沒跑完，這次不考（網頁版沒動）"
       exit 0
