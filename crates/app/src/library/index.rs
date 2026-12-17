@@ -521,6 +521,72 @@ pub struct Bm25<'a> {
     pub params: Params,
     pub groups: &'a [Vec<String>],
     pub boosts: &'a [Boost],
+    /// 書裡下定義的段落（第 17 節；只有 AI 核心找候選時用，BM25 自己不用）
+    pub defs: Option<&'a Defs>,
+}
+
+/// 第 17 節：書裡下定義的段落，照「要問的詞」（摺疊過的寫法）找段落編號：
+/// (a) 書裡給這個詞下的定義（讀書時找到的名詞解釋）；
+/// (b) 同一本書寫了「中文（英文）」對照、另一邊在這本書有定義的段落
+#[derive(Debug, Default)]
+pub struct Defs {
+    by_term: HashMap<String, Vec<u32>>,
+}
+
+impl Defs {
+    pub fn build(ix: &Index, books: &[Arc<Book>]) -> Self {
+        let mut by_term: HashMap<String, Vec<u32>> = HashMap::new();
+        for b in books {
+            let doc = |pi: usize| u32::try_from(pi).ok().and_then(|pi| ix.doc_of(&b.id, pi));
+            for d in &b.definitions {
+                if let Some(x) = doc(d.passage) {
+                    by_term.entry(d.term.clone()).or_default().push(x);
+                }
+            }
+            for (zh, lat) in &b.aliases {
+                for (asked, defined) in [(zh, lat), (lat, zh)] {
+                    for d in b.definitions.iter().filter(|d| &d.term == defined) {
+                        if let Some(x) = doc(d.passage) {
+                            by_term.entry(asked.clone()).or_default().push(x);
+                        }
+                    }
+                }
+            }
+        }
+        for v in by_term.values_mut() {
+            v.sort_unstable();
+            v.dedup();
+        }
+        Self { by_term }
+    }
+
+    /// 這個問題要問的詞（去掉問句用字以後剩下的整句）有定義的段落，再加上 (c) 對照詞裡同一組的其他寫法有定義的段落；排好、不重複
+    pub fn docs_for(&self, q: &str, groups: &[Vec<String>]) -> Vec<u32> {
+        let term = clean_query(q);
+        if term.is_empty() || self.by_term.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<u32> = Vec::new();
+        let mut add = |t: &str| {
+            if let Some(v) = self.by_term.get(t) {
+                out.extend_from_slice(v);
+            }
+        };
+        add(&term);
+        for g in groups.iter().filter(|g| g.contains(&term)) {
+            for m in g.iter().filter(|m| **m != term) {
+                add(m);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// 有幾個詞找得到定義段
+    pub fn terms(&self) -> usize {
+        self.by_term.len()
+    }
 }
 
 impl Retriever for Bm25<'_> {
@@ -989,7 +1055,7 @@ mod tests {
         ];
         let ix = Index::build(&books);
         let groups = vec![vec!["安全邊際".to_string(), "margin of safety".to_string()]];
-        let r = Bm25 { index: &ix, params: Params::default(), groups: &groups, boosts: &[] };
+        let r = Bm25 { index: &ix, params: Params::default(), groups: &groups, boosts: &[], defs: None };
         let mut sc = Scratch::default();
         let top = r.search("价值投资是什么？", 1, &mut sc);
         assert_eq!(ix.docs[top[0].0 as usize], (0, 0), "簡體問、繁體答");
@@ -1004,11 +1070,11 @@ mod tests {
         let books = vec![book("a", &["殖利率高的股票。", "殖利率低的股票。"])];
         let ix = Index::build(&books);
         let mut sc = Scratch::default();
-        let plain = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[] };
+        let plain = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[], defs: None };
         let first = plain.search("殖利率", 2, &mut sc)[0].0;
         let other = 1 - first;
         let boosts = vec![Boost { q: tokens("殖利率"), book: "a".into(), passage: other, sign: 1 }];
-        let boosted = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &boosts };
+        let boosted = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &boosts, defs: None };
         assert_eq!(boosted.search("殖利率", 2, &mut sc)[0].0, other);
     }
 
@@ -1020,7 +1086,7 @@ mod tests {
         let q2 = make_quiz(&ix, &books);
         assert_eq!(q1, q2);
         assert!(!q1.is_empty());
-        let r = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[] };
+        let r = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[], defs: None };
         let s = score(&r, &ix, &q1, &mut Scratch::default());
         assert_eq!(s.a.n + s.b.n, q1.len());
         assert_eq!(s.a.hit + s.b.hit, q1.len(), "書裡自己的句子一定找得到");
@@ -1036,7 +1102,7 @@ mod tests {
         let quiz = make_quiz(&ix, &books);
         assert!(!quiz.is_empty());
         for p in [Params::default(), Params { k1: 0.6, b: 0.5 }] {
-            let r = Bm25 { index: &ix, params: p, groups: &[], boosts: &[] };
+            let r = Bm25 { index: &ix, params: p, groups: &[], boosts: &[], defs: None };
             let rk = ranks(&r, &ix, &quiz, 20);
             assert_eq!(score_from_ranks(&quiz, &rk), score(&r, &ix, &quiz, &mut Scratch::default()), "名次算出來的成績和直接考的一樣");
         }

@@ -27,8 +27,12 @@ pub const TITLES: [f64; 4] = [0.0, 0.5, 1.0, 2.0];
 /// 章節標題怎麼比對（第 14 節「標題比對」）：0＝標題的 BM25 分數（第 13 節），1＝「覆蓋」：再乘上問題詞對上幾成。
 /// 只有「排順序」的工作用得到，而且只在標題加權不是 0 時有差別
 pub const TMATCHES: [u8; 2] = [0, 1];
-/// 只改第一步（找候選）的改法（第 13 節；第 14 節加「標題比對」；第 16 節加定義題、短問題的標題加權）
-pub const FIRST_STAGE: [Op; 6] = [Op::Pool, Op::Near, Op::Title, Op::TMatch, Op::TDef, Op::TShort];
+/// 定義題補上幾個「書裡下定義的那一段」（第 17 節「定義段數」；0＝不補）。只有「排順序」的工作用得到
+pub const DEFS: [usize; 4] = [0, 10, 30, 100];
+/// 定義段的加分：分數加上「這個數字 × 候選裡最高的分數」（第 17 節「定義段加分」；0＝不加）。只有「排順序」的工作用得到
+pub const DBOOSTS: [f64; 4] = [0.0, 0.5, 1.0, 2.0];
+/// 只改第一步（找候選）的改法（第 13 節；第 14 節加「標題比對」；第 16 節加定義題、短問題的標題加權；第 17 節加定義段數、定義段加分）
+pub const FIRST_STAGE: [Op; 8] = [Op::Pool, Op::Near, Op::Title, Op::TMatch, Op::TDef, Op::TShort, Op::Defs, Op::DBoost];
 
 /// 問題的問法（第 16 節）：定義題（「X 是什麼」「what is X」）、短問題（詞 ≤ 3 個）、長問題，各用自己的標題加權
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,13 +80,17 @@ pub struct Genome {
     pub tdef: Option<f64>,
     /// 短問題（不是定義題、詞 ≤ 3 個）的標題加權（第 16 節；None＝跟著 `title`）。不改網路的形狀
     pub tshort: Option<f64>,
+    /// 定義題補上幾個定義段（第 17 節；沒有記的算 0）。不改網路的形狀
+    pub defs: usize,
+    /// 定義段的加分（第 17 節；沒有記的算 0）。不改網路的形狀
+    pub dboost: f64,
 }
 
 impl Genome {
     /// 一個工作的預設配方：一層隱藏層、全部特徵
     #[allow(clippy::too_many_arguments)]
     pub fn new(n_feat: usize, hidden: usize, act: Act, lr: f64, epochs: usize, wd: f64, hard: f64, seed: u64) -> Self {
-        Self { hidden: vec![hidden], act, lr, epochs, wd, hard, mask: vec![true; n_feat], seed, pool: POOLS[0], near: NEARS[0], title: TITLES[0], tmatch: TMATCHES[0], tdef: None, tshort: None }
+        Self { hidden: vec![hidden], act, lr, epochs, wd, hard, mask: vec![true; n_feat], seed, pool: POOLS[0], near: NEARS[0], title: TITLES[0], tmatch: TMATCHES[0], tdef: None, tshort: None, defs: DEFS[0], dboost: DBOOSTS[0] }
     }
 
     /// 用幾個特徵
@@ -147,6 +155,13 @@ impl Genome {
         if let Some(v) = self.tshort {
             pool.push_str(&format!(";tshort={v}"));
         }
+        // 第 17 節：不是 0 才寫
+        if self.defs != DEFS[0] {
+            pool.push_str(&format!(";defs={}", self.defs));
+        }
+        if self.dboost != DBOOSTS[0] {
+            pool.push_str(&format!(";dboost={}", self.dboost));
+        }
         format!(
             "hidden={};act={};lr={};epochs={};wd={};hard={};mask={mask};seed={}{pool}",
             hidden.join(","),
@@ -162,7 +177,7 @@ impl Genome {
     /// 讀回 [`Genome::to_text`] 的文字。特徵開關比 `n_feat` 少的（工作後來加了特徵），後面補「不用」；比較多就不收
     pub fn from_text(s: &str, n_feat: usize) -> Option<Self> {
         let mut g =
-            Genome { hidden: Vec::new(), act: Act::Tanh, lr: 0.0, epochs: 0, wd: 0.0, hard: 1.0, mask: Vec::new(), seed: 0, pool: POOLS[0], near: NEARS[0], title: TITLES[0], tmatch: TMATCHES[0], tdef: None, tshort: None };
+            Genome { hidden: Vec::new(), act: Act::Tanh, lr: 0.0, epochs: 0, wd: 0.0, hard: 1.0, mask: Vec::new(), seed: 0, pool: POOLS[0], near: NEARS[0], title: TITLES[0], tmatch: TMATCHES[0], tdef: None, tshort: None, defs: DEFS[0], dboost: DBOOSTS[0] };
         for part in s.split(';') {
             let (k, v) = part.split_once('=')?;
             match k {
@@ -180,6 +195,8 @@ impl Genome {
                 "tmatch" => g.tmatch = v.parse().ok()?,
                 "tdef" => g.tdef = Some(v.parse().ok()?),
                 "tshort" => g.tshort = Some(v.parse().ok()?),
+                "defs" => g.defs = v.parse().ok()?,
+                "dboost" => g.dboost = v.parse().ok()?,
                 _ => return None,
             }
         }
@@ -197,7 +214,9 @@ impl Genome {
             && TITLES.contains(&g.title)
             && TMATCHES.contains(&g.tmatch)
             && g.tdef.is_none_or(|v| TITLES.contains(&v))
-            && g.tshort.is_none_or(|v| TITLES.contains(&v));
+            && g.tshort.is_none_or(|v| TITLES.contains(&v))
+            && DEFS.contains(&g.defs)
+            && DBOOSTS.contains(&g.dboost);
         ok.then_some(g)
     }
 
@@ -220,6 +239,12 @@ impl Genome {
         }
         if let Some(v) = self.tshort {
             pool.push_str(&format!("、短問題標題加權 {v}"));
+        }
+        if self.defs != DEFS[0] {
+            pool.push_str(&format!("、定義段 {}", self.defs));
+        }
+        if self.dboost != DBOOSTS[0] {
+            pool.push_str(&format!("、定義段加分 {}", self.dboost));
         }
         format!(
             "隱藏層 {}（{}）、學習率 {}、{} 輪、權重衰減 {}、錯題 ×{}、特徵 {} 個{pool}",
@@ -280,6 +305,12 @@ impl Genome {
         if self.tshort != from.tshort {
             out.push(format!("短問題的標題加權 {} → {}", follow_name(from.tshort), follow_name(self.tshort)));
         }
+        if self.defs != from.defs {
+            out.push(format!("定義段 {} → {}", from.defs, self.defs));
+        }
+        if self.dboost != from.dboost {
+            out.push(format!("定義段加分 {} → {}", from.dboost, self.dboost));
+        }
         // 換亂數一定要寫出來：第 10 節起換亂數就是從頭學，不寫的話「學習率 0.01 → 0.003」卻從頭學會看不懂
         if self.seed != from.seed {
             out.push("換一組初始亂數".to_string());
@@ -322,10 +353,31 @@ pub enum Op {
     TDef,
     /// 短問題的標題加權（第 16 節）
     TShort,
+    /// 定義題補上幾個定義段（第 17 節）
+    Defs,
+    /// 定義段的加分（第 17 節）
+    DBoost,
 }
 
-pub const OPS: [Op; 15] =
-    [Op::Width, Op::Depth, Op::Act, Op::Lr, Op::Epochs, Op::Wd, Op::Hard, Op::Feature, Op::Seed, Op::Pool, Op::Near, Op::Title, Op::TMatch, Op::TDef, Op::TShort];
+pub const OPS: [Op; 17] = [
+    Op::Width,
+    Op::Depth,
+    Op::Act,
+    Op::Lr,
+    Op::Epochs,
+    Op::Wd,
+    Op::Hard,
+    Op::Feature,
+    Op::Seed,
+    Op::Pool,
+    Op::Near,
+    Op::Title,
+    Op::TMatch,
+    Op::TDef,
+    Op::TShort,
+    Op::Defs,
+    Op::DBoost,
+];
 
 impl Op {
     /// 存檔用的代號
@@ -346,6 +398,8 @@ impl Op {
             Op::TMatch => "tmatch",
             Op::TDef => "tdef",
             Op::TShort => "tshort",
+            Op::Defs => "defs",
+            Op::DBoost => "dboost",
         }
     }
 
@@ -367,6 +421,8 @@ impl Op {
             Op::TMatch => "標題比對",
             Op::TDef => "定義題的標題加權",
             Op::TShort => "短問題的標題加權",
+            Op::Defs => "定義段數",
+            Op::DBoost => "定義段加分",
         }
     }
 
@@ -448,6 +504,9 @@ pub fn apply(g: &mut Genome, op: Op, rng: &mut Rng) {
         // 第 16 節：從現在實際用的值（沒設定就是一般的標題加權）往旁邊移一格
         Op::TDef => g.tdef = Some(step(&TITLES, g.tdef.unwrap_or(g.title), rng, dist_f)),
         Op::TShort => g.tshort = Some(step(&TITLES, g.tshort.unwrap_or(g.title), rng, dist_f)),
+        // 第 17 節：往旁邊移一格
+        Op::Defs => g.defs = step(&DEFS, g.defs, rng, dist_u),
+        Op::DBoost => g.dboost = step(&DBOOSTS, g.dboost, rng, dist_f),
     }
 }
 
@@ -604,6 +663,13 @@ pub fn crossover(a: &Genome, b: &Genome, rng: &mut Rng) -> Genome {
     }
     if a.tshort != b.tshort && pick() {
         g.tshort = b.tshort;
+    }
+    // 第 17 節：一樣放在最後、兩邊不一樣才抽
+    if a.defs != b.defs && pick() {
+        g.defs = b.defs;
+    }
+    if a.dboost != b.dboost && pick() {
+        g.dboost = b.dboost;
     }
     let need = MIN_FEATURES.min(g.mask.len());
     for i in 0..g.mask.len() {
@@ -926,7 +992,7 @@ mod tests {
                 assert!(FIRST_STAGE.contains(&c.ops[0]), "只改第一步：{c:?}");
                 let g = &c.genome;
                 let same_rest =
-                    Genome { pool: base().pool, near: base().near, title: base().title, tmatch: base().tmatch, tdef: base().tdef, tshort: base().tshort, ..g.clone() }
+                    Genome { pool: base().pool, near: base().near, title: base().title, tmatch: base().tmatch, tdef: base().tdef, tshort: base().tshort, defs: base().defs, dboost: base().dboost, ..g.clone() }
                         == base();
                 assert!(same_rest && g.continues(&base()), "其他基因都沒動、可以接著學：{}", g.describe());
             }
@@ -987,6 +1053,54 @@ mod tests {
     }
 
     #[test]
+    fn definition_genes_are_quiet_by_default_and_stay_on_the_menu() {
+        // 第 17 節：沒設定時配方文字、人話都和第 16 節一樣
+        let g0 = Genome { pool: 100, title: 1.0, tdef: Some(0.5), ..base() };
+        assert!(!g0.to_text().contains("defs") && !g0.to_text().contains("dboost") && !g0.describe().contains("定義段"));
+        let g = Genome { defs: 30, dboost: 1.0, ..g0.clone() };
+        assert!(g.to_text().ends_with(";pool=100;title=1;tdef=0.5;defs=30;dboost=1"), "{}", g.to_text());
+        assert_eq!(Genome::from_text(&g.to_text(), 10).as_ref(), Some(&g));
+        assert!(Genome::from_text(&format!("{};defs=7", base().to_text()), 10).is_none(), "不在選項裡");
+        assert!(Genome::from_text(&format!("{};dboost=0.7", base().to_text()), 10).is_none(), "不在選項裡");
+        assert!(g.describe().ends_with("、定義題標題加權 0.5、定義段 30、定義段加分 1"), "{}", g.describe());
+        assert_eq!(g.diff(&g0), "定義段 0 → 30；定義段加分 0 → 1");
+        assert!(g.continues(&g0), "只改第一步：可以接著學");
+        for seed in 0..30 {
+            let mut r = Rng::new(seed);
+            let mut x = g0.clone();
+            apply(&mut x, Op::Defs, &mut r);
+            assert_eq!(x.defs, 10, "從 0 只能往上一格");
+            apply(&mut x, Op::Defs, &mut r);
+            assert!(x.defs == 0 || x.defs == 30, "{x:?}");
+            apply(&mut x, Op::DBoost, &mut r);
+            assert_eq!(x.dboost, 0.5);
+        }
+        // 交配：兩邊一樣時不抽；不一樣才多抽，前面的基因抽到的一樣
+        let mate = Genome { lr: 0.03, ..g0.clone() };
+        let c1 = crossover(&g0, &mate, &mut Rng::new(9));
+        let c2 = crossover(&g0, &Genome { defs: 30, dboost: 2.0, ..mate.clone() }, &mut Rng::new(9));
+        assert_eq!(Genome { defs: 0, dboost: 0.0, ..c2.clone() }, c1);
+        // 排在最後；其他工作不用時挑改法的順序、亂數和以前一樣
+        assert_eq!(OPS[15..], [Op::Defs, Op::DBoost]);
+        assert_eq!(FIRST_STAGE[6..], [Op::Defs, Op::DBoost]);
+        assert_eq!((Op::from_key("defs"), Op::from_key("dboost")), (Some(Op::Defs), Some(Op::DBoost)));
+        let none = |_: Op| OpStats::default();
+        let old_never = [Op::Hard, Op::Pool, Op::Near, Op::Title, Op::TMatch, Op::TDef, Op::TShort];
+        let never = [Op::Hard, Op::Pool, Op::Near, Op::Title, Op::TMatch, Op::TDef, Op::TShort, Op::Defs, Op::DBoost];
+        let first = [Op::Pool, Op::Near, Op::Title, Op::TMatch, Op::TDef, Op::TShort];
+        for seed in 0..40 {
+            let p = population_without(&base(), 5, seed, &none, &[], &never);
+            assert!(p.iter().all(|c| c.genome.defs == 0 && c.genome.dboost == 0.0), "{p:?}");
+            // 不用這兩個改法的工作（股市的幾個工作）：挑到的配方和加這兩個改法以前一模一樣
+            let mut r = Rng::new(seed);
+            let skip: Vec<Op> = OPS.into_iter().filter(|o| never.contains(o)).collect();
+            let old_skip: Vec<Op> = OPS.into_iter().filter(|o| old_never.contains(o) || first.contains(o) || matches!(o, Op::Defs | Op::DBoost)).collect();
+            assert_eq!(skip, old_skip);
+            let _ = pick_op(&mut r, &none, &skip);
+        }
+    }
+
+    #[test]
     fn question_form_title_genes_are_quiet_by_default_and_split_once() {
         // 第 16 節：沒設定時配方文字、人話都和第 15 節一樣，每種問法都用一般的標題加權
         let titled = Genome { pool: 100, title: 0.5, ..base() };
@@ -1025,8 +1139,8 @@ mod tests {
         let c2 = crossover(&titled, &Genome { tdef: Some(1.0), tshort: Some(2.0), ..mate.clone() }, &mut r2);
         assert_eq!(Genome { tdef: None, tshort: None, ..c2.clone() }, c1);
         // 新的兩個改法排在最後：其他工作（不用它們）挑改法的順序、亂數和以前一樣
-        assert_eq!(OPS[13..], [Op::TDef, Op::TShort]);
-        assert_eq!(FIRST_STAGE[4..], [Op::TDef, Op::TShort]);
+        assert_eq!(OPS[13..15], [Op::TDef, Op::TShort]);
+        assert_eq!(FIRST_STAGE[4..6], [Op::TDef, Op::TShort]);
         assert_eq!(Op::from_key("tdef"), Some(Op::TDef));
         assert_eq!(Op::from_key("tshort"), Some(Op::TShort));
         let none = |_: Op| OpStats::default();

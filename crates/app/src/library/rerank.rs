@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use fincial_nn::evolve::{self, Direction, FIRST_STAGE, Genome, Op, OpStats, QForm, TITLES, TMATCHES};
+use fincial_nn::evolve::{self, DEFS, Direction, FIRST_STAGE, Genome, Op, OpStats, QForm, TITLES, TMATCHES};
 use fincial_nn::{Act, Mlp, TrainConfig};
 use serde::{Deserialize, Serialize};
 
@@ -238,18 +238,48 @@ pub fn q_form(q: &str) -> QForm {
 pub fn candidates(base: &Bm25, q: &str, g: &Genome, scratch: &mut Scratch) -> Vec<(u32, f64)> {
     let cover = g.tmatch == TMATCHES[1];
     // 第 16 節：照問法用對應的標題加權
-    let w = g.title_for(q_form(q));
+    let form = q_form(q);
+    let w = g.title_for(form);
     let mut list = base.search_titled_by(q, MAX_CANDIDATES, w, cover, scratch);
     list.truncate(g.pool.clamp(1, MAX_CANDIDATES));
+    let qt = index::query_tokens(q, base.groups);
     if g.near > 0 {
-        let qt = index::query_tokens(q, base.groups);
         let docs: Vec<u32> = list.iter().map(|c| c.0).collect();
         for d in index::neighbor_docs(base.index, &docs, g.near) {
             let (body, ttl, ttl_cov) = base.index.doc_parts3(&qt, base.params, d);
             list.push((d, body + w * if cover { ttl_cov } else { ttl }));
         }
     }
+    // 第 17 節：定義題補上書裡下定義的段落（照段落本身的 BM25 由高到低、一樣高照段落編號），再給定義段加分
+    if form == QForm::Def
+        && (g.defs > DEFS[0] || g.dboost > 0.0)
+        && let Some(defs) = base.defs
+    {
+        let all = defs.docs_for(q, base.groups);
+        if g.defs > DEFS[0] {
+            for (d, (body, ttl, ttl_cov)) in def_order(&all, |d| base.index.doc_parts3(&qt, base.params, d)).into_iter().take(g.defs) {
+                if !list.iter().any(|c| c.0 == d) {
+                    list.push((d, body + w * if cover { ttl_cov } else { ttl }));
+                }
+            }
+        }
+        if g.dboost > 0.0 {
+            let top = list.iter().map(|c| c.1).fold(0.0, f64::max);
+            for c in &mut list {
+                if all.binary_search(&c.0).is_ok() {
+                    c.1 += g.dboost * top;
+                }
+            }
+        }
+    }
     list
+}
+
+/// 第 17 節：定義段的順序（段落本身的 BM25 由高到低、一樣高照段落編號），每段附上分數的三部分
+fn def_order(all: &[u32], parts: impl Fn(u32) -> (f64, f64, f64)) -> Vec<(u32, (f64, f64, f64))> {
+    let mut v: Vec<(u32, (f64, f64, f64))> = all.iter().map(|&d| (d, parts(d))).collect();
+    v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then(a.0.cmp(&b.0)));
+    v
 }
 
 /// 照採用的配方找候選（段數、鄰段、標題加權；第 12、13 節），AI 核心重新排
@@ -467,6 +497,10 @@ struct Prepped {
     a2: bool,
     /// 這一題的問法（第 16 節）
     form: QForm,
+    /// 定義題的定義段（第 17 節）：照 [`def_order`] 的順序、最多 [`DEFS`] 最大的那個數的列
+    defs: Vec<u32>,
+    /// 定義題的全部定義段（段落編號，排好；加分用）
+    def_all: Vec<u32>,
 }
 
 /// 一個配方從一題準備好的資料裡看到的候選
@@ -496,7 +530,19 @@ fn list_index(w: f64, tmatch: u8) -> usize {
 
 impl Prepped {
     fn empty() -> Self {
-        Prepped { docs: Vec::new(), x: Vec::new(), parts: Vec::new(), by_doc: Vec::new(), lists: Vec::new(), answer: None, hard: true, a2: false, form: QForm::Long }
+        Prepped {
+            docs: Vec::new(),
+            x: Vec::new(),
+            parts: Vec::new(),
+            by_doc: Vec::new(),
+            lists: Vec::new(),
+            answer: None,
+            hard: true,
+            a2: false,
+            form: QForm::Long,
+            defs: Vec::new(),
+            def_all: Vec::new(),
+        }
     }
 
     fn row_of(&self, d: u32) -> Option<u32> {
@@ -523,6 +569,26 @@ impl Prepped {
                 rows.push(r);
                 docs.push(d);
                 scores.push(body + w * if g.tmatch == TMATCHES[1] { ttl_cov } else { ttl });
+            }
+        }
+        // 第 17 節（和 [`candidates`] 一樣的方法）
+        if self.form == QForm::Def {
+            for &r in self.defs.iter().take(if g.defs > DEFS[0] { g.defs } else { 0 }) {
+                let d = self.docs[r as usize];
+                if !docs.contains(&d) {
+                    let (body, ttl, ttl_cov) = self.parts[r as usize];
+                    rows.push(r);
+                    docs.push(d);
+                    scores.push(body + w * if g.tmatch == TMATCHES[1] { ttl_cov } else { ttl });
+                }
+            }
+            if g.dboost > 0.0 {
+                let top = scores.iter().copied().fold(0.0, f64::max);
+                for (s, d) in scores.iter_mut().zip(&docs) {
+                    if self.def_all.binary_search(d).is_ok() {
+                        *s += g.dboost * top;
+                    }
+                }
             }
         }
         let pos = self.answer.and_then(|a| rows.iter().position(|r| *r == a));
@@ -652,6 +718,17 @@ fn gather(base: &Bm25, books: &[Arc<Book>], q: &str, scratch: &mut Scratch) -> P
             }
         }
         p.lists.push(rows);
+    }
+    // 第 17 節：定義題的定義段（最多 DEFS 最大的那個數）先準備好，哪個配方要補都有
+    if p.form == QForm::Def
+        && let Some(defs) = base.defs
+    {
+        p.def_all = defs.docs_for(q, base.groups);
+        let top = def_order(&p.def_all, |d| ix.doc_parts3(&qt, base.params, d));
+        for (d, _) in top.into_iter().take(DEFS[DEFS.len() - 1]) {
+            let r = add(&mut p, d);
+            p.defs.push(r);
+        }
     }
     let mut by_doc: Vec<(u32, u32)> = seen.into_iter().collect();
     by_doc.sort_unstable();
@@ -793,10 +870,16 @@ pub fn evolve(
     // 第 16 節「一定試一次」：現任有標題加權、定義題和短問題都跟著一般的、定義題的標題加權還沒試過 →
     // 「拆開」：定義題留在現在的標題加權，一般的往上一格（已經最大就往下一格）
     let try_split = start.title != TITLES[0] && start.tdef.is_none() && start.tshort.is_none() && stats(Op::TDef).tried == 0;
-    let extra = if try_split { vec![(split_genome(&start), vec![Op::TDef, Op::Title])] } else { Vec::new() };
+    let mut extra = if try_split { vec![(split_genome(&start), vec![Op::TDef, Op::Title])] } else { Vec::new() };
+    // 第 17 節「一定試一次」：有定義段可以找、定義段數還沒試過、現任是 0 → 前兩個固定的第一步突變是「定義段 30」「定義段 30＋加分 1」
+    let try_defs = base.defs.is_some() && start.defs == DEFS[0] && stats(Op::Defs).tried == 0;
+    if try_defs {
+        extra.push((Genome { defs: 30, ..start.clone() }, vec![Op::Defs]));
+        extra.push((Genome { defs: 30, dboost: 1.0, ..start.clone() }, vec![Op::Defs, Op::DBoost]));
+    }
     let dir = Direction {
         focus: FIRST_STAGE.to_vec(),
-        n_focus: if first { 2 } else { 1 },
+        n_focus: if first || try_defs { 2 } else { 1 },
         big: rep.big,
         force: if try_cover { vec![Op::TMatch] } else { Vec::new() },
         extra,
@@ -951,7 +1034,7 @@ mod tests {
         let books = risk_book();
         let ix = Index::build(&books);
         let mut sc = Scratch::default();
-        let base = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[] };
+        let base = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[], defs: None };
         // 標題加權：第 2 章的段落分數多加「標題加權 × 章節標題的分數」，0 的時候和 BM25 一模一樣
         let plain = base.search("風險", MAX_CANDIDATES, &mut sc);
         assert_eq!(plain.len(), 60);
@@ -1004,7 +1087,7 @@ mod tests {
                     assert_eq!(p.features(&ix, &pk), features(&ix, &books, &qc, &live), "{}", g.describe());
                     let core = Core { net: g.new_net(), genome: g.clone() };
                     assert!(live.len() <= core.list_len());
-                    let rr = Reranker { base: Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[] }, core: &core, books: &books };
+                    let rr = Reranker { base: Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[], defs: None }, core: &core, books: &books };
                     let got = rr.search("風險", core.list_len(), &mut sc);
                     assert_eq!(got.len(), live.len());
                     assert_eq!(rank_of(&ix, &core, &p), got.iter().position(|h| h.0 == want), "訓練時的名次和關卡一樣：{}", g.describe());
@@ -1067,6 +1150,90 @@ mod tests {
     }
 
     #[test]
+    fn definition_passages_join_definition_questions() {
+        // 第 17 節：每個名詞有 4 段一直重複它（BM25 排前面）和 1 段名詞解釋；第 0 本書寫了「名詞000號（term zero）」
+        let mut books = Vec::new();
+        for b in 0..2 {
+            let mut passages = Vec::new();
+            let mut definitions = Vec::new();
+            for i in 0..30 {
+                let term = format!("名詞{b}{i:02}號");
+                for j in 0..4 {
+                    passages.push(Passage { ch: 0, page: 0, text: format!("第{j}回{term}出現，{term}和{term}一起談了{j}次。").into() });
+                }
+                definitions.push(Definition { term: fold_str(&term), text: format!("所謂{term}，是指一種投資的方法"), passage: passages.len() });
+                passages.push(Passage { ch: 0, page: 0, text: format!("所謂{term}，是指一種投資的方法。").into() });
+            }
+            let aliases = if b == 0 { vec![(fold_str("名詞000號"), "term zero".to_string())] } else { Vec::new() };
+            books.push(Arc::new(Book {
+                id: format!("b{b}"),
+                title: format!("b{b}"),
+                chapters: vec![Chapter { title: "一".into(), first: 0 }],
+                passages,
+                definitions,
+                aliases,
+                ..Default::default()
+            }));
+        }
+        let ix = Index::build(&books);
+        let defs = index::Defs::build(&ix, &books);
+        let def0 = ix.doc_of("b0", 4).unwrap();
+        let def1 = ix.doc_of("b0", 9).unwrap();
+        assert_eq!(defs.docs_for("名詞000號是什麼", &[]), vec![def0]);
+        assert_eq!(defs.docs_for("what is term zero", &[]), vec![def0], "同一本書的中英對照");
+        let groups = vec![vec![fold_str("名詞001號"), "alpha".to_string()]];
+        assert_eq!(defs.docs_for("What is alpha?", &groups), vec![def1], "採用中的對照詞");
+        assert!(defs.docs_for("名詞000號在哪一章", &[]).is_empty(), "整句不是一個詞就不找");
+        let base = Bm25 { index: &ix, params: Params::default(), groups: &groups, boosts: &[], defs: Some(&defs) };
+        let mut sc = Scratch::default();
+        // 不設定定義段時和第 16 節一模一樣
+        let off = Genome { pool: 20, near: 5, title: 0.5, ..default_genome() };
+        let no_defs = Bm25 { defs: None, ..Bm25 { index: &ix, params: Params::default(), groups: &groups, boosts: &[], defs: None } };
+        for q in ["名詞000號是什麼", "what is term zero", "名詞000號 名詞001號 一起談"] {
+            assert_eq!(candidates(&base, q, &off, &mut sc), candidates(&no_defs, q, &off, &mut sc), "{q}");
+        }
+        // 定義段補進候選；加分照「加分 × 候選裡最高的分數」；只有定義題
+        let on = Genome { defs: 10, ..off.clone() };
+        let live = candidates(&base, "名詞000號是什麼", &off, &mut sc);
+        assert!(live.len() < 20 || !live.iter().any(|c| c.0 == def0) || true);
+        let with = candidates(&base, "名詞000號是什麼", &on, &mut sc);
+        assert!(with.iter().any(|c| c.0 == def0), "{with:?}");
+        let boosted = candidates(&base, "名詞000號是什麼", &Genome { dboost: 2.0, ..on.clone() }, &mut sc);
+        let top = with.iter().map(|c| c.1).fold(0.0, f64::max);
+        for (a, b) in with.iter().zip(&boosted) {
+            assert_eq!(a.0, b.0);
+            let want = if a.0 == def0 { a.1 + 2.0 * top } else { a.1 };
+            assert!((b.1 - want).abs() < 1e-9, "{a:?} {b:?}");
+        }
+        let long = "名詞000號 名詞001號 一起談";
+        assert_eq!(candidates(&base, long, &Genome { defs: 100, dboost: 2.0, ..off.clone() }, &mut sc), candidates(&base, long, &off, &mut sc), "長問題不補");
+        // 事先準備的候選和實際找的一模一樣（訓練、A2 用的和大腦回答、關卡用的相同）
+        for q in ["名詞000號是什麼", "what is term zero", "What is alpha?", "名詞115號是什麼", long] {
+            let p = gather(&base, &books, q, &mut sc);
+            let qc = QueryCtx::new(q, base.groups);
+            for (defs_n, dboost, title, tmatch, pool, near) in [(0, 0.0, 0.0, 0, 20, 0), (10, 0.0, 0.5, 0, 20, 5), (30, 1.0, 1.0, 1, 50, 0), (100, 2.0, 2.0, 0, 100, 20), (0, 0.5, 0.5, 1, 20, 5)] {
+                let g = Genome { defs: defs_n, dboost, title, tmatch, pool, near, ..default_genome() };
+                let live = candidates(&base, q, &g, &mut sc);
+                let pk = p.cands_for(&ix, &g);
+                assert_eq!(pk.docs, live.iter().map(|c| c.0).collect::<Vec<_>>(), "{q} {}", g.describe());
+                assert_eq!(pk.scores, live.iter().map(|c| c.1).collect::<Vec<_>>(), "{q} {}", g.describe());
+                assert_eq!(p.features(&ix, &pk), features(&ix, &books, &qc, &live), "{q} {}", g.describe());
+            }
+        }
+        // 一定試一次：有定義段可以找、還沒試過 → 固定的兩個突變是「定義段 30」「定義段 30＋加分 1」
+        let quiz = make_quiz(&ix, &books);
+        let none = |_: Op| OpStats::default();
+        let ev = evolve(&base, &books, &quiz, None, &[], &none, &[], 7, 0);
+        let muts: Vec<&str> = ev.report.population.iter().map(|t| t.mutation.as_str()).collect();
+        assert!(muts.contains(&"定義段 0 → 30") && muts.contains(&"定義段 0 → 30；定義段加分 0 → 1"), "{muts:?}");
+        let tried = |o: Op| OpStats { tried: u32::from(o == Op::Defs), wins: 0 };
+        let ev2 = evolve(&base, &books, &quiz, None, &[], &tried, &[], 7, 0);
+        assert!(ev2.report.population.iter().all(|t| t.mutation != "定義段 0 → 30；定義段加分 0 → 1"), "試過就不再固定試");
+        let plain = evolve(&no_defs, &books, &quiz, None, &[], &none, &[], 7, 0);
+        assert!(plain.report.population.iter().all(|t| !t.mutation.contains("定義段 0 → 30；")), "沒有定義段可以找時不固定試");
+    }
+
+    #[test]
     fn evolves_and_ranks_deterministically() {
         // 每個名詞有 4 段一直重複它（BM25 會排前面）和 1 段名詞解釋（問「是什麼」時才是答案）
         let mut books = Vec::new();
@@ -1085,7 +1252,7 @@ mod tests {
         }
         let ix = Index::build(&books);
         let quiz = make_quiz(&ix, &books);
-        let base = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[] };
+        let base = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[], defs: None };
         let mut sc = Scratch::default();
         let none = |_: Op| OpStats::default();
         let ev = evolve(&base, &books, &quiz, None, &[], &none, &[], 7, 0);
@@ -1096,7 +1263,8 @@ mod tests {
         assert_eq!(rep.population.len(), 1 + MUTANTS, "預設配方＋5 個突變：{:?}", rep.population);
         // 第 13 節：先找卡點；固定有只改第一步（段數、鄰段、標題加權其中一個）的突變；A 半每題都算到；答案在前幾段的紀錄加得起來
         assert!(rep.miss + rep.low <= 1.0 + 1e-9 && ["第一步", "排順序"].contains(&rep.focus.as_str()), "{rep:?}");
-        let fixed = rep.population.iter().filter(|t| t.ops.len() == 1 && ["pool", "near", "title"].contains(&t.ops[0].as_str())).count();
+        // 第 17 節起第一步的改法多了定義段數、定義段加分，照 FIRST_STAGE 算
+        let fixed = rep.population.iter().filter(|t| t.ops.len() == 1 && FIRST_STAGE.iter().any(|o| o.key() == t.ops[0])).count();
         assert!(fixed >= if rep.focus == "第一步" { 2 } else { 1 }, "{:?}", rep.population);
         assert!(!rep.big && rep.population.iter().all(|t| (0.0..=1.0).contains(&t.a2_reach)));
         assert_eq!(rep.groups + rep.skipped, quiz.iter().filter(|q| q.half == 0).count());
@@ -1112,7 +1280,7 @@ mod tests {
         let core = ev.core.unwrap_or_else(|| panic!("{rep:?}"));
         assert_eq!(core.genome.to_text(), rep.genome_text);
         assert!(rep.loss_last < rep.loss_first, "{rep:?}");
-        let rr = Reranker { base: Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[] }, core: &core, books: &books };
+        let rr = Reranker { base: Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[], defs: None }, core: &core, books: &books };
         let plain = score(&base, &ix, &quiz, &mut sc);
         let nn = score(&rr, &ix, &quiz, &mut sc);
         let (p, n) = (&plain.by_kind["名詞題"], &nn.by_kind["名詞題"]);

@@ -245,6 +245,9 @@ pub struct Round {
     /// AI 核心各個工作這一輪的成績
     #[serde(default)]
     pub core: Vec<CoreReport>,
+    /// 這一圈的輸入（第 17 節第 5 條）：程式、讀完的書、回饋、採用中的設定算出來的代號；一樣就是沒有新東西
+    #[serde(default)]
+    pub inputs: String,
 }
 
 /// 大腦的固定考題成績（每晚）
@@ -985,6 +988,12 @@ fn read_since_round(dir: &Path) -> usize {
 }
 
 fn run_round(dir: &Path, titles: &[String], earlier: usize) {
+    // 第 17 節第 7 條：少於 20 本、最近 2 天有跑過「每晚」的一圈 → 等當晚一起跑（新書照樣馬上找得到）
+    let n = titles.len() + earlier;
+    if n < BATCH_MIN && nightly_recent(&load_state(dir).rounds, Local::now().naive_local()) {
+        eprintln!("書庫：新書 {n} 本，等今晚的一圈一起跑（第 17 節第 7 條）");
+        return;
+    }
     let store = SqliteStorage::open(dir.join("fincial.db")).ok();
     let trigger = if earlier == 0 { batch_trigger(titles) } else { format!("{}（加上之前讀完的 {earlier} 本）", batch_trigger(titles)) };
     if let Err(e) = round(dir, store.as_ref(), &trigger) {
@@ -995,6 +1004,79 @@ fn run_round(dir: &Path, titles: &[String], earlier: usize) {
 /// 第 13 節：每天自動跑一圈的時段（本地時間 02:00–05:59）和原因
 const DAILY_HOURS: std::ops::Range<u32> = 2..6;
 pub const DAILY_TRIGGER: &str = "自動：每天一圈";
+
+/// 第 17 節第 6 條：上一圈不到這麼多天、輸入又一樣時，自動的一圈不跑
+pub const IDLE_DAYS: i64 = 7;
+/// 第 17 節第 7 條：新書少於這麼多本、最近 [`NIGHTLY_RECENT_HOURS`] 小時內跑過「每晚」的一圈時，等當晚一起跑
+pub const BATCH_MIN: usize = 20;
+pub const NIGHTLY_RECENT_HOURS: i64 = 48;
+/// 每晚那一圈的原因（`learn`）
+pub const NIGHTLY_TRIGGER: &str = "每晚";
+
+/// 第 17 節第 5 條：AI 核心的程式（找段落、出題、讀書、自我進化的那幾個檔案）
+const CORE_CODE: [&str; 7] = [
+    include_str!("mod.rs"),
+    include_str!("index.rs"),
+    include_str!("rerank.rs"),
+    include_str!("understand.rs"),
+    include_str!("text.rs"),
+    include_str!("../../../nn/src/evolve.rs"),
+    include_str!("../../../nn/src/lib.rs"),
+];
+
+/// 第 17 節第 5 條：一圈的輸入算出來的代號（程式、讀完的書和讀完的時間、「有幫助」的回饋、採用中的設定）。
+/// 只讀目錄檔、回饋檔、設定檔，不用載入書庫
+fn round_inputs(dir: &Path, state: &LoopState) -> String {
+    let mut s = String::new();
+    for c in CORE_CODE {
+        s.push_str(&format!("{:x};", index::fnv(c)));
+    }
+    let mut read: Vec<String> = load_catalog(dir).books.iter().filter(|m| m.status == Status::Read).map(|m| format!("{}@{}", m.id, m.read_at)).collect();
+    read.sort();
+    s.push_str(&read.join(","));
+    for h in feedback_helpful(dir) {
+        s.push_str(&format!("|{}#{}#{}", h.q, h.book, h.passage));
+    }
+    let core = state.core.get(rerank::JOB).map(|m| format!("{}#{}", m.generation, m.genome)).unwrap_or_default();
+    s.push_str(&format!("|{:?}|{:?}|{:?}|{core}", state.params, state.aliases, state.boosts));
+    format!("{:016x}", index::fnv(&s))
+}
+
+/// 手動的一圈（原因以「手動」開頭）一定跑
+fn manual_trigger(trigger: &str) -> bool {
+    trigger.starts_with("手動")
+}
+
+/// 第 17 節第 6 條：自動的一圈不該跑時回傳原因（人話）；該跑就是 None
+fn idle_reason(dir: &Path, trigger: &str) -> Option<String> {
+    if manual_trigger(trigger) {
+        return None;
+    }
+    let state = load_state(dir);
+    let last = state.rounds.last()?;
+    if last.inputs.is_empty() || last.inputs != round_inputs(dir, &state) {
+        return None;
+    }
+    let at = NaiveDateTime::parse_from_str(&last.at, "%Y-%m-%d %H:%M").ok()?;
+    let days = (Local::now().naive_local() - at).num_days();
+    (days < IDLE_DAYS).then(|| format!("上一圈（{}）以後沒有新書、新回饋，程式和設定也沒變，這一圈不跑（第 17 節；滿 {IDLE_DAYS} 天會再跑）", last.at))
+}
+
+/// 最近 [`NIGHTLY_RECENT_HOURS`] 小時內有沒有跑過「每晚」的一圈
+fn nightly_recent(rounds: &[Round], now: NaiveDateTime) -> bool {
+    rounds.iter().rev().filter(|r| r.trigger == NIGHTLY_TRIGGER).any(|r| {
+        NaiveDateTime::parse_from_str(&r.at, "%Y-%m-%d %H:%M").is_ok_and(|at| (now - at).num_hours() < NIGHTLY_RECENT_HOURS)
+    })
+}
+
+/// 第 17 節第 8 條：背景讀書、跑一圈用比較低的優先順序。Linux 的 nice 是每個執行緒自己的，這個執行緒之後開的執行緒也一樣低
+fn lower_priority() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: setpriority 只改呼叫的這個執行緒的 nice 值，沒有傳指標
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
 
 /// 該不該自動跑每天一圈：在時段裡、排隊的書都讀完、今天還沒有開始過任何一圈（每晚的工作、每 100 本、手動的都算）
 fn daily_due(hour: u32, today: &str, queue_empty: bool, rounds: &[Round]) -> bool {
@@ -1014,6 +1096,12 @@ fn daily_round(dir: &Path) {
     }
     let queue_empty = !load_catalog(dir).books.iter().any(|m| matches!(m.status, Status::Queued | Status::Reading));
     if !daily_due(now.hour(), &today, queue_empty, &load_state(dir).rounds) {
+        return;
+    }
+    // 第 17 節第 6 條：沒有新東西就不跑，今天也不再看
+    if let Some(why) = idle_reason(dir, DAILY_TRIGGER) {
+        eprintln!("書庫：每天一圈：{why}");
+        *TRIED.lock().unwrap_or_else(PoisonError::into_inner) = today;
         return;
     }
     let Some(mark) = mark_round(dir, false) else { return };
@@ -1112,6 +1200,7 @@ pub fn start_worker(dir: PathBuf) {
     std::thread::Builder::new()
         .name("library-worker".into())
         .spawn(move || {
+            lower_priority();
             loop {
                 run_queue(&dir);
                 // 第 13 節：每天自動跑一圈（本地時間 02:00–05:59、排隊的書都讀完、今天還沒開始過任何一圈）
@@ -1141,6 +1230,8 @@ pub struct Library {
     pub groups: Vec<Vec<String>>,
     /// AI 核心的重新排序（沒過關卡是 None，只用 BM25）
     pub core: Option<rerank::Core>,
+    /// 書裡下定義的段落（第 17 節；AI 核心的配方有「定義段」時找候選用）
+    pub defs: index::Defs,
 }
 
 /// 採用中的 AI 核心重新排序模型（形狀不對就不用）
@@ -1213,11 +1304,12 @@ impl Library {
         }
         let groups = groups_with(&state.aliases);
         let core = core_model(&state).map(|(c, _)| c);
-        Self { catalog, books, index, state, groups, core }
+        let defs = index::Defs::build(&index, &books);
+        Self { catalog, books, index, state, groups, core, defs }
     }
 
     pub fn bm25(&self) -> Bm25<'_> {
-        Bm25 { index: &self.index, params: self.state.params, groups: &self.groups, boosts: &self.state.boosts }
+        Bm25 { index: &self.index, params: self.state.params, groups: &self.groups, boosts: &self.state.boosts, defs: Some(&self.defs) }
     }
 
     /// 現在採用的找段落方法：BM25；AI 核心過了關卡的話，再重新排序
@@ -1490,11 +1582,13 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         books: lib.books.len(),
         passages: lib.index.docs.len(),
         questions: quiz.len(),
+        // 第 17 節第 5 條：這一圈開始時的輸入
+        inputs: round_inputs(dir, &lib.state),
         ..Default::default()
     };
     let measure_on = |qs: &[Question], p: Params, aliases: &[(String, String)], boosts: &[Boost], sc: &mut Scratch| {
         let groups = groups_with(aliases);
-        let rt = Bm25 { index: &lib.index, params: p, groups: &groups, boosts };
+        let rt = Bm25 { index: &lib.index, params: p, groups: &groups, boosts, defs: Some(&lib.defs) };
         index::score(&rt as &dyn Retriever, &lib.index, qs, sc)
     };
     let measure = |p: Params, aliases: &[(String, String)], boosts: &[Boost], sc: &mut Scratch| measure_on(&quiz, p, aliases, boosts, sc);
@@ -1583,7 +1677,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         // 挑戰者從現任接著訓練；挑戰者、現任都要比只用 BM25 高 1 個百分點以上（B 半至少 30 題）才能用；
         // 兩個都過，挑戰者要在 B 半比現任多答對至少 1 題才換
         let groups = groups_with(&state.aliases);
-        let base = Bm25 { index: &lib.index, params: state.params, groups: &groups, boosts: &state.boosts };
+        let base = Bm25 { index: &lib.index, params: state.params, groups: &groups, boosts: &state.boosts, defs: Some(&lib.defs) };
         let champion = core_model(&state);
         let helpful = feedback_helpful(dir);
         // 第 9 節以前上線的世代：從每一輪的紀錄補進家譜（那時的配方都是第 7 節的配方，一次就好）
@@ -1964,7 +2058,7 @@ pub const SELF_TEST: &[(&str, &str)] = &[
 
 /// 每晚：讀完排隊的書 → 一輪閉環 → 學換個說法 → 重問以前問不到的 → 大腦固定考題。回傳要印的幾行人話。
 pub fn learn(dir: &Path, store: &SqliteStorage) -> Result<Vec<String>> {
-    learn_as(dir, store, "每晚")
+    learn_as(dir, store, NIGHTLY_TRIGGER)
 }
 
 /// 和 [`learn`] 一樣，但這一圈的原因（記在紀錄裡）由呼叫的人給，例如手動跑的「手動：第 12 節第一次」
@@ -1992,17 +2086,22 @@ pub fn learn_as(dir: &Path, store: &SqliteStorage, trigger: &str) -> Result<Vec<
             lines.push(format!("還有 {n} 本排隊，下次再讀（每晚最多讀 {} 分鐘；開著網頁版會一直讀）", LEARN_READ_BUDGET.as_secs() / 60));
         }
     }
-    let r = round(dir, Some(store), trigger)?;
-    lines.push(format!(
-        "自我測驗：{} 本書、{} 段、{} 題；B 半答對率 {} → {}",
-        r.books,
-        r.passages,
-        r.questions,
-        pct(r.before.b.recall()),
-        pct(r.after.b.recall())
-    ));
-    lines.extend(r.decisions.iter().cloned());
-    lines.push(format!("規則：這次新登記 {} 條、檢驗 {} 條", r.rules_registered, r.rules_tested));
+    // 第 17 節第 6 條：自動的一圈沒有新東西就不跑（手動的一定跑）
+    if let Some(why) = idle_reason(dir, trigger) {
+        lines.push(format!("自我測驗：{why}"));
+    } else {
+        let r = round(dir, Some(store), trigger)?;
+        lines.push(format!(
+            "自我測驗：{} 本書、{} 段、{} 題；B 半答對率 {} → {}",
+            r.books,
+            r.passages,
+            r.questions,
+            pct(r.before.b.recall()),
+            pct(r.after.b.recall())
+        ));
+        lines.extend(r.decisions.iter().cloned());
+        lines.push(format!("規則：這次新登記 {} 條、檢驗 {} 條", r.rules_registered, r.rules_tested));
+    }
     // 換個說法
     let mut state = load_state(dir);
     let mined = mine_rephrases(dir);
@@ -2788,6 +2887,62 @@ mod tests {
         st.rounds.last_mut().unwrap().books = 1;
         write_json(&dir.join(LOOP_FILE), &st, true).unwrap();
         assert_eq!(read_since_round(&dir), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_rounds_are_skipped_and_small_batches_wait_for_the_night() {
+        // 第 17 節第 5–7 條
+        let dir = std::env::temp_dir().join(format!("fincial-idle-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let upload = |i: usize| {
+            let src = dir.join(format!("src{i}.txt"));
+            let body: String = (0..12).map(|j| format!("第{j}段：所謂閒置名詞{i}{j}，是指第{i}本書裡第{j}個用來檢查要不要跑一圈的說法。\n\n")).collect();
+            fs::write(&src, body).unwrap();
+            add_upload(&dir, &src, &format!("書{i}.txt")).unwrap();
+        };
+        upload(0);
+        upload(1);
+        assert_eq!(run_queue(&dir).len(), 2);
+        let state = load_state(&dir);
+        assert_eq!(state.rounds.len(), 1, "最近沒有每晚的一圈：照舊跑");
+        assert_eq!(state.rounds[0].inputs.len(), 16, "記下輸入的代號");
+        // 什麼都沒變：自動的不跑，手動的一定跑
+        for t in [NIGHTLY_TRIGGER, DAILY_TRIGGER, "新書：書9"] {
+            assert!(idle_reason(&dir, t).is_some_and(|w| w.contains("這一圈不跑")), "{t}");
+        }
+        assert!(idle_reason(&dir, "手動：第 17 節第一次").is_none());
+        // 有新的回饋就跑
+        let id = load_catalog(&dir).books[0].id.clone();
+        fs::write(dir.join(FEEDBACK_FILE), format!("{{\"q\":\"閒置名詞00是什麼\",\"vote\":1,\"refs\":[{{\"book\":\"{id}\",\"passage\":0}}]}}\n")).unwrap();
+        assert!(idle_reason(&dir, NIGHTLY_TRIGGER).is_none(), "新回饋");
+        fs::remove_file(dir.join(FEEDBACK_FILE)).unwrap();
+        assert!(idle_reason(&dir, NIGHTLY_TRIGGER).is_some());
+        // 上一圈滿 7 天就跑；紀錄沒有輸入（第 17 節以前的）也跑
+        let mut st = load_state(&dir);
+        let at = st.rounds[0].at.clone();
+        st.rounds[0].at = (Local::now() - chrono::Duration::days(IDLE_DAYS)).format("%Y-%m-%d %H:%M").to_string();
+        write_json(&dir.join(LOOP_FILE), &st, true).unwrap();
+        assert!(idle_reason(&dir, NIGHTLY_TRIGGER).is_none(), "滿 7 天");
+        st.rounds[0].at = at;
+        st.rounds[0].inputs = String::new();
+        write_json(&dir.join(LOOP_FILE), &st, true).unwrap();
+        assert!(idle_reason(&dir, NIGHTLY_TRIGGER).is_none(), "舊紀錄");
+        // 最近跑過每晚的一圈：一本新書不另外跑，等當晚；新書讓每晚那一圈會跑
+        st.rounds[0].trigger = NIGHTLY_TRIGGER.into();
+        st.rounds[0].inputs = round_inputs(&dir, &st);
+        write_json(&dir.join(LOOP_FILE), &st, true).unwrap();
+        upload(2);
+        assert_eq!(run_queue(&dir).len(), 1);
+        assert_eq!(load_state(&dir).rounds.len(), 1, "小批新書等晚上");
+        assert!(idle_reason(&dir, NIGHTLY_TRIGGER).is_none(), "有新書，晚上要跑");
+        // 「最近 48 小時」照每晚那一圈算，其他原因的不算
+        let r = |at: &str, t: &str| Round { at: at.into(), trigger: t.into(), ..Default::default() };
+        let now = NaiveDateTime::parse_from_str("2026-12-17 14:00", "%Y-%m-%d %H:%M").unwrap();
+        assert!(nightly_recent(&[r("2026-12-16 00:43", NIGHTLY_TRIGGER), r("2026-12-17 11:56", "新書 5 本")], now));
+        assert!(!nightly_recent(&[r("2026-12-15 13:59", NIGHTLY_TRIGGER), r("2026-12-17 11:56", "新書 5 本")], now), "超過 48 小時");
+        assert!(!nightly_recent(&[r("2026-12-17 11:56", DAILY_TRIGGER)], now), "不是每晚的");
         let _ = fs::remove_dir_all(&dir);
     }
 

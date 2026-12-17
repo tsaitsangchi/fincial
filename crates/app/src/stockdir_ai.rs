@@ -35,7 +35,7 @@ pub const GAP_DAYS: i64 = 30;
 /// 一年至少要有這麼多訓練樣本才預測
 pub const MIN_TRAIN: usize = 1000;
 /// 這個工作不用的改法：錯題權重（固定 1）、書庫的候選段落（這個工作沒有候選清單）
-pub const NEVER: [Op; 7] = [Op::Hard, Op::Pool, Op::Near, Op::Title, Op::TMatch, Op::TDef, Op::TShort];
+pub const NEVER: [Op; 9] = [Op::Hard, Op::Pool, Op::Near, Op::Title, Op::TMatch, Op::TDef, Op::TShort, Op::Defs, Op::DBoost];
 /// 24 個特徵：形狀 20 點、趨勢、離確認價位多遠（和現在的方法相同），加上兩個波動的特徵
 pub const FEATURES: [&str; 24] = [
     "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18", "x19",
