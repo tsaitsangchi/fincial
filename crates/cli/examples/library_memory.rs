@@ -8,15 +8,28 @@ use fincial_app::library::{self, index::Index};
 /// malloc 的帳：用著多少、直接向系統要的大塊多少；RSS 再多出來的，就是空著卻沒還給系統的（零碎）。
 /// malloc 自己的「空著」也算進已經還給系統的位置，不能直接當零碎看
 fn malloc_line() -> String {
+    // 放到檔案的書庫讀過的部分（檔案快取）也算在 RSS 裡，零碎要用程式自己佔的（RssAnon）算
     library::malloc_usage_mb().map_or(String::new(), |(used, _, big)| {
-        format!("；malloc 用著 {used:.0} MB、大塊 {big:.0} MB，空著沒還約 {:.0} MB", (rss_mb() - used - big).max(0.0))
+        format!("；malloc 用著 {used:.0} MB、大塊 {big:.0} MB，空著沒還約 {:.0} MB", (anon_mb() - used - big).max(0.0))
     })
+}
+
+fn anon_mb() -> f64 {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    s.lines().find(|l| l.starts_with("RssAnon:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok()).unwrap_or(0.0) / 1e3
 }
 
 fn rss_mb() -> f64 {
     let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
     let pages: f64 = s.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0.0);
     pages * 4096.0 / 1e6
+}
+
+/// RSS 分兩種：程式自己佔的（RssAnon，系統收不回）、檔案快取（RssFile，放到檔案的書庫讀過的部分，記憶體不夠時系統可以收回）
+fn rss_split() -> String {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = |k: &str| s.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok()).unwrap_or(0.0);
+    format!("程式自己佔 {:.0} MB、檔案快取 {:.0} MB", kb("RssAnon:") / 1e3, kb("RssFile:") / 1e3)
 }
 
 fn main() {
@@ -28,13 +41,19 @@ fn main() {
     let r0 = rss_mb();
     let t = std::time::Instant::now();
     let cat = library::load_catalog(dir);
-    let books: Vec<Arc<library::Book>> = cat
+    let mut books: Vec<Arc<library::Book>> = cat
         .books
         .iter()
         .filter(|m| m.status == library::Status::Read)
         .take(std::env::args().nth(1).and_then(|x| x.parse().ok()).unwrap_or(usize::MAX))
         .filter_map(|m| library::load_book(dir, &m.id))
-        .map(Arc::new)
+        .map(|mut b| {
+            // 和網頁版一樣：一本讀完就把段落文字放到檔案（FINCIAL_LIBRARY_SPILL=0 時不放）
+            if library::spill::enabled() {
+                library::spill_book_text(dir, &mut b);
+            }
+            Arc::new(b)
+        })
         .collect();
     library::release_free_memory();
     let r1 = rss_mb();
@@ -56,10 +75,28 @@ fn main() {
         text_cap as f64 / 1e6
     );
     let t = std::time::Instant::now();
-    let ix = Index::build(&books);
+    let mut ix = Index::build(&books);
     library::release_free_memory();
     let r2 = rss_mb();
     println!("索引：RSS {:.0} → {:.0} MB（+{:.0}），{:.0} 秒{}", r1, r2, r2 - r1, t.elapsed().as_secs_f64(), malloc_line());
+    // 和網頁版一樣：段落文字、段落表放到檔案（FINCIAL_LIBRARY_SPILL=0 時不放，量原本的樣子）
+    if library::spill::enabled() {
+        let t = std::time::Instant::now();
+        let sp = library::spill_library(dir, &mut books, &mut ix);
+        library::release_free_memory();
+        let r = rss_mb();
+        println!(
+            "放到檔案：文字 {:.0} MB、段落表 {:.0} MB、標題 {:.1} MB，{:.1} 秒；RSS {:.0} → {:.0} MB（{}）{}",
+            sp.text as f64 / 1e6,
+            sp.postings as f64 / 1e6,
+            sp.titles as f64 / 1e6,
+            t.elapsed().as_secs_f64(),
+            r2,
+            r,
+            rss_split(),
+            malloc_line()
+        );
+    }
     let terms = ix.postings.len();
     let entries = ix.postings.entries();
     let bt: usize = ix.book_terms.iter().map(|s| s.len()).sum();
@@ -99,7 +136,7 @@ fn main() {
     drop(ix);
     library::release_free_memory();
     let r3 = rss_mb();
-    println!("放掉索引：RSS {:.0} MB（−{:.0}）{}", r3, r2 - r3, malloc_line());
+    println!("放掉索引：RSS {:.0} MB（−{:.0}；{}）{}", r3, r2 - r3, rss_split(), malloc_line());
     drop(books);
     library::release_free_memory();
     println!("放掉書：RSS {:.0} MB{}", rss_mb(), malloc_line());

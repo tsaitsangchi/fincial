@@ -11,10 +11,18 @@
 //! - 表長的詞，每 64 筆在表頭記一格跳表（前一格最後的編號、從第幾個位元組開始），查「某一段有幾次」不用從頭讀。
 //!
 //! 查到的內容和順序和原本一模一樣（每個詞的表照加進來的順序，也就是編號由小到大）。
+//!
+//! 2026-12-17 起載入書庫後，壓縮好的段落表（全書庫約 274 MB）和詞表（詞的字串、每個詞的位置，約 64 MB）
+//! 再放到檔案、用到才讀（[`Postings::spill`]，見 [`super::spill`]）；讀到的位元組一模一樣。只有「詞 → 第幾個詞」的雜湊表留在記憶體。
+//! 同一天起建好的表也存起來（[`Postings::save_parts`]、[`Postings::open_parts`]，見 [`super::saved`]）：書沒變就直接對應存好的檔，不用重建。
+
+use std::io::{self, Write};
+use std::path::Path;
 
 use hashbrown::HashTable;
 
 use super::index::FastHasher;
+use super::spill::{self, Blob, Mapped};
 
 /// 跳表每幾筆一格
 const BLOCK: usize = 64;
@@ -163,18 +171,87 @@ impl Iterator for Iter<'_> {
 
 impl ExactSizeIterator for Iter<'_> {}
 
+/// 一串 u32：放在記憶體，或放到檔案（每個數 4 個位元組、小端序）
+enum U32s {
+    Mem(Vec<u32>),
+    Map(Mapped),
+}
+
+impl Default for U32s {
+    fn default() -> Self {
+        U32s::Mem(Vec::new())
+    }
+}
+
+impl U32s {
+    #[inline]
+    fn get(&self, i: usize) -> u32 {
+        match self {
+            U32s::Mem(v) => v[i],
+            U32s::Map(m) => u32::from_le_bytes(m[4 * i..4 * i + 4].try_into().expect("4 個位元組")),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            U32s::Mem(v) => v.len(),
+            U32s::Map(m) => m.len() / 4,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            U32s::Mem(v) => 4 * v.capacity(),
+            U32s::Map(_) => 0,
+        }
+    }
+
+    /// 寫出去（每個數 4 個位元組、小端序）
+    fn write_to(&self, w: &mut dyn Write) -> io::Result<()> {
+        match self {
+            U32s::Mem(v) => {
+                for chunk in v.chunks(1 << 14) {
+                    let b: Vec<u8> = chunk.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    w.write_all(&b)?;
+                }
+                Ok(())
+            }
+            U32s::Map(m) => w.write_all(m),
+        }
+    }
+
+    /// 放到 `dir` 的檔案：放了回傳幾個位元組（空的、已經放了、放不了是 0）
+    fn spill(&mut self, dir: &Path) -> u64 {
+        let U32s::Mem(v) = self else { return 0 };
+        if v.is_empty() {
+            return 0;
+        }
+        let r = spill::spill_with(dir, |w| self.write_to(w));
+        match r {
+            Ok(m) => {
+                let n = m.len() as u64;
+                *self = U32s::Map(m);
+                n
+            }
+            Err(_) => 0,
+        }
+    }
+}
+
 /// 建好的表（只能查，不能再加）
 #[derive(Default)]
 pub struct Postings {
-    words: String,
+    /// 全部的詞接起來（UTF-8）
+    words: Blob,
     /// 第 i 個詞是 words[word_end[i-1]..word_end[i]]
-    word_end: Vec<u32>,
+    word_end: U32s,
     /// 第 i 個詞有 start[i+1] - start[i] 筆（長度 = 詞數 + 1）
-    start: Vec<u32>,
+    start: U32s,
     /// 第 i 個詞的表（跳表＋資料）是 bytes[at[i]..at[i+1]]（長度 = 詞數 + 1）
-    at: Vec<u32>,
-    bytes: Vec<u8>,
-    /// 詞的雜湊 → 第幾個詞
+    at: U32s,
+    /// 全部的表：放在記憶體，或放到檔案（[`Postings::spill`]）
+    bytes: Blob,
+    /// 詞的雜湊 → 第幾個詞（一直放在記憶體）
     table: HashTable<u32>,
 }
 
@@ -186,12 +263,20 @@ impl std::fmt::Debug for Postings {
 
 impl Postings {
     fn list(&self, i: usize) -> List<'_> {
-        let (a, b) = (self.at[i] as usize, self.at[i + 1] as usize);
-        List { bytes: &self.bytes[a..b], n: (self.start[i + 1] - self.start[i]) as usize }
+        let (a, b) = (self.at.get(i) as usize, self.at.get(i + 1) as usize);
+        List { bytes: &self.bytes[a..b], n: (self.start.get(i + 1) - self.start.get(i)) as usize }
+    }
+
+    /// 第 `i` 個詞（UTF-8 位元組）
+    #[inline]
+    fn word(&self, i: u32) -> &[u8] {
+        let i = i as usize;
+        let a = if i == 0 { 0 } else { self.word_end.get(i - 1) as usize };
+        &self.words[a..self.word_end.get(i) as usize]
     }
 
     pub fn get(&self, t: &str) -> Option<List<'_>> {
-        let i = *self.table.find(hash_word(t), |&i| word_at(&self.words, &self.word_end, i) == t)? as usize;
+        let i = *self.table.find(hash_word(t), |&i| self.word(i) == t.as_bytes())? as usize;
         Some(self.list(i))
     }
 
@@ -201,12 +286,15 @@ impl Postings {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.word_end.is_empty()
+        self.word_end.len() == 0
     }
 
     /// 表裡一共幾筆
     pub fn entries(&self) -> usize {
-        self.start.last().map_or(0, |&n| n as usize)
+        match self.start.len() {
+            0 => 0,
+            n => self.start.get(n - 1) as usize,
+        }
     }
 
     /// 全部的詞加起來幾個位元組
@@ -221,15 +309,80 @@ impl Postings {
 
     /// 每個詞和它的表（順序是詞第一次加進來的順序）
     pub fn iter(&self) -> impl Iterator<Item = (&str, List<'_>)> {
-        (0..self.word_end.len()).map(move |i| (word_at(&self.words, &self.word_end, i as u32), self.list(i)))
+        (0..self.word_end.len()).map(move |i| (std::str::from_utf8(self.word(i as u32)).expect("詞是 UTF-8"), self.list(i)))
     }
 
-    /// 大約佔多少記憶體（位元組）
+    /// 大約佔多少記憶體（位元組；放到檔案的不算）
     pub fn heap_bytes(&self) -> usize {
-        self.words.capacity()
-            + 4 * (self.word_end.capacity() + self.start.capacity() + self.at.capacity())
-            + self.bytes.capacity()
+        self.words.heap_bytes()
+            + self.word_end.heap_bytes()
+            + self.start.heap_bytes()
+            + self.at.heap_bytes()
+            + self.bytes.heap_bytes()
             + 5 * self.table.capacity()
+    }
+
+    /// 全部的表和詞表放到 `dir` 的檔案、用到才讀（[`Blob::spill`]）；查到的一模一樣。
+    /// 回傳放了幾個位元組（放不了的部分是 0，照舊放記憶體）。雜湊表留在記憶體
+    pub fn spill(&mut self, dir: &Path) -> u64 {
+        self.bytes.spill(dir) + self.words.spill(dir) + self.word_end.spill(dir) + self.start.spill(dir) + self.at.spill(dir)
+    }
+
+    /// 表放到檔案了
+    pub fn is_spilled(&self) -> bool {
+        self.bytes.is_spilled()
+    }
+
+    /// 存成 `dir` 裡的 5 個檔：`<name>.words`（詞接起來）、`.word_end`、`.start`、`.at`（每個數 4 個位元組、小端序）、
+    /// `.bytes`（全部的表）。每個檔由 `write` 寫（[`super::saved`] 寫進檔案、同步到磁碟）。雜湊表不存，讀回來時重建
+    pub(super) fn save_parts(&self, name: &str, write: &mut dyn FnMut(&str, &dyn Fn(&mut dyn Write) -> io::Result<()>) -> io::Result<()>) -> io::Result<()> {
+        write(&format!("{name}.words"), &|w| w.write_all(&self.words))?;
+        write(&format!("{name}.word_end"), &|w| self.word_end.write_to(w))?;
+        write(&format!("{name}.start"), &|w| self.start.write_to(w))?;
+        write(&format!("{name}.at"), &|w| self.at.write_to(w))?;
+        write(&format!("{name}.bytes"), &|w| w.write_all(&self.bytes))
+    }
+
+    /// 讀回 [`Postings::save_parts`] 存的：5 個檔對應進來（用到才讀），雜湊表重建。
+    /// 檔案的長度、位置不合（例如只寫了一半）是錯誤，呼叫的人重建就好
+    pub(super) fn open_parts(dir: &Path, name: &str) -> io::Result<Postings> {
+        let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("存好的索引 {name}：{what}"));
+        let map = |part: &str| spill::map_path(&dir.join(format!("{name}.{part}")));
+        let u32s = |part: &str| -> io::Result<U32s> {
+            let m = map(part)?;
+            if m.len() % 4 != 0 {
+                return Err(bad("長度不是 4 的倍數"));
+            }
+            Ok(U32s::Map(m))
+        };
+        let words = Blob::Map(map("words")?);
+        let (word_end, start, at) = (u32s("word_end")?, u32s("start")?, u32s("at")?);
+        let bytes = Blob::Map(map("bytes")?);
+        let n = word_end.len();
+        if start.len() != n + 1 || at.len() != n + 1 || start.get(0) != 0 || at.get(0) != 0 || at.get(n) as usize != bytes.len() {
+            return Err(bad("表的長度對不上"));
+        }
+        let mut end = 0u32;
+        for i in 0..n {
+            let e = word_end.get(i);
+            if e < end || start.get(i + 1) < start.get(i) || at.get(i + 1) < at.get(i) {
+                return Err(bad("位置不是由小到大"));
+            }
+            end = e;
+        }
+        if end as usize != words.len() {
+            return Err(bad("詞的長度對不上"));
+        }
+        let word = |i: usize| -> &[u8] {
+            let a = if i == 0 { 0 } else { word_end.get(i - 1) as usize };
+            &words[a..word_end.get(i) as usize]
+        };
+        let mut table: HashTable<u32> = HashTable::with_capacity(n);
+        for i in 0..n {
+            let w = std::str::from_utf8(word(i)).map_err(|_| bad("詞不是 UTF-8"))?;
+            table.insert_unique(hash_word(w), i as u32, |&j| hash_word(std::str::from_utf8(word(j as usize)).unwrap_or_default()));
+        }
+        Ok(Postings { words, word_end, start, at, bytes, table })
     }
 }
 
@@ -339,7 +492,14 @@ impl PostingsBuilder {
         words.shrink_to_fit();
         word_end.shrink_to_fit();
         table.shrink_to_fit(|&j| hash_word(word_at(&words, &word_end, j)));
-        Postings { words, word_end, start, at, bytes, table }
+        Postings {
+            words: Blob::Mem(words.into_bytes()),
+            word_end: U32s::Mem(word_end),
+            start: U32s::Mem(start),
+            at: U32s::Mem(at),
+            bytes: Blob::Mem(bytes),
+            table,
+        }
     }
 }
 
@@ -439,6 +599,54 @@ mod tests {
         }
         // 壓縮後比每筆 6 個位元組小很多（常見的詞差得少、次數多半是 1）
         assert!(p.list_bytes() < p.entries() * 6);
+    }
+
+    #[test]
+    fn spilled_lists_are_the_same() {
+        let mut b = PostingsBuilder::default();
+        let mut want: HashMap<String, Vec<(u32, u16)>> = HashMap::new();
+        for d in 0..5000u32 {
+            for k in 0..(d % 7) {
+                let t = format!("詞{}", (d * 31 + k * 17) % 400);
+                if want.get(&t).and_then(|l| l.last()).map(|e| e.0) == Some(d) {
+                    continue;
+                }
+                let tf = 1 + ((d + k) % 3) as u16;
+                b.push(&t, d, tf);
+                want.entry(t).or_default().push((d, tf));
+            }
+        }
+        let mut p = b.finish();
+        let heap_before = p.heap_bytes();
+        let bytes = p.list_bytes();
+        let dir = std::env::temp_dir().join(format!("fincial-postings-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (words, entries, word_bytes) = (p.len(), p.entries(), p.word_bytes());
+        let order: Vec<String> = p.iter().map(|(t, _)| t.to_string()).collect();
+        let n = p.spill(&dir);
+        if cfg!(unix) {
+            // 段落表＋詞的字串＋三串位置（每個 4 個位元組）
+            assert_eq!(n, (bytes + word_bytes + 4 * (words + 2 * (words + 1))) as u64);
+            assert!(p.is_spilled());
+            assert!(p.heap_bytes() <= heap_before - bytes - word_bytes);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "檔名都刪掉了");
+        } else {
+            assert_eq!(n, 0);
+            assert!(!p.is_spilled());
+        }
+        assert_eq!(p.list_bytes(), bytes);
+        assert_eq!((p.len(), p.entries(), p.word_bytes()), (words, entries, word_bytes));
+        assert_eq!(p.iter().map(|(t, _)| t.to_string()).collect::<Vec<_>>(), order, "詞的順序不變");
+        assert!(p.get("沒有這個詞").is_none());
+        for (t, l) in &want {
+            let got = p.get(t).unwrap();
+            assert_eq!(got.iter().collect::<Vec<_>>(), *l, "{t}");
+            for &(d, tf) in l {
+                assert_eq!(got.tf_of(d), Some(tf));
+            }
+        }
+        assert_eq!(p.spill(&dir), 0, "放過的不再放");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

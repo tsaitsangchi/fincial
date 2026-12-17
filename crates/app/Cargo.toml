@@ -21,5 +21,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 # float_roundtrip：讀 JSON 的小數和 Python 寫的一模一樣（權證組合的暫存、2026-12-15）
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 
+# 書庫的大塊資料放到檔案、用 mmap 讀（2026-12-17 省記憶體；unix 才用，Windows 照舊放記憶體）。Cargo.lock 本來就有這一版
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [dev-dependencies]
 rust_decimal = "1.43.0"

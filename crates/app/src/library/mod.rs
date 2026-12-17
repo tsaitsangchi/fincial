@@ -20,6 +20,8 @@ pub mod ptext;
 pub mod rules;
 pub mod text;
 pub mod rerank;
+pub mod saved;
+pub mod spill;
 pub mod understand;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1157,17 +1159,58 @@ impl Library {
 
     /// 只載入 `keep` 選的書，其他和 [`Library::load`] 一樣（寫程式時只找 Rust 官方文件，不用把整個書庫放進記憶體）
     pub fn load_only(dir: &Path, keep: impl Fn(&BookMeta) -> bool) -> Self {
+        Self::load_with(dir, keep, saved::MIN_BOOKS)
+    }
+
+    /// 和 [`Library::load_only`] 一樣；書至少 `save_min` 本才存、才用存好的索引（[`saved`]；測試用小的數）
+    pub fn load_with(dir: &Path, keep: impl Fn(&BookMeta) -> bool, save_min: usize) -> Self {
         let catalog = load_catalog(dir);
         let state = load_state(dir);
-        let mut books: Vec<Arc<Book>> =
-            catalog.books.iter().filter(|m| m.status == Status::Read && keep(m)).filter_map(|m| load_book(dir, &m.id)).map(Arc::new).collect();
+        // 段落文字一本讀完就放到檔案（2026-12-17）：放掉的記憶體下一本接著用。全部讀完才一起放的話，
+        // 62 萬小塊放掉後夾在其他資料中間，約 240 MB 還不回系統（2026-12-17 量）
+        let spill_to = spill::enabled();
+        // 每本書 book.json 的檢查碼：書沒變才用存好的索引
+        let mut sums: Vec<(String, u64)> = Vec::new();
+        let mut books: Vec<Arc<Book>> = catalog
+            .books
+            .iter()
+            .filter(|m| m.status == Status::Read && keep(m))
+            .filter_map(|m| {
+                let raw = fs::read(book_path(dir, &m.id)).ok()?;
+                let mut b: Book = serde_json::from_slice(&raw).ok()?;
+                sums.push((m.id.clone(), saved::content_hash(&raw)));
+                drop(raw);
+                if spill_to {
+                    spill_book_text(dir, &mut b);
+                }
+                Some(Arc::new(b))
+            })
+            .collect();
         // 重點詞用整個書庫重算（新書進來，舊書的重點詞也會跟著調整）
         let (df, n) = doc_freq(books.iter().map(|b| b.counts.as_slice()));
         for b in &mut books {
             let terms = understand::top_terms(&b.counts, &df, n, 40);
             Arc::make_mut(b).terms = terms;
         }
-        let index = Index::build(&books);
+        // 書沒變（代號一樣）就用存好的索引，不重新建（2026-12-17：建一次 2–3 分鐘、最多約 2.4 GB）
+        let save_to = spill_to && books.len() >= save_min;
+        let key = saved::key(&sums);
+        let mut index = match save_to.then(|| saved::load(dir, &key, &books)).flatten() {
+            Some(ix) => ix,
+            None => {
+                let ix = Index::build(&books);
+                // 存起來給下次用，這次也改用存好的那份（對應進來、用到才讀）
+                match save_to.then(|| saved::save(dir, &key, &ix).ok().and_then(|_| saved::load(dir, &key, &books))).flatten() {
+                    Some(back) => back,
+                    None => ix,
+                }
+            }
+        };
+        if spill_to {
+            // 還在記憶體裡的（沒存、存不了的索引；沒放成的段落文字）放到暫存檔；已經在檔案裡的不動
+            spill_library(dir, &mut books, &mut index);
+            release_free_memory();
+        }
         let groups = groups_with(&state.aliases);
         let core = core_model(&state).map(|(c, _)| c);
         Self { catalog, books, index, state, groups, core }
@@ -1188,6 +1231,38 @@ impl Library {
     pub fn book(&self, id: &str) -> Option<&Arc<Book>> {
         self.books.iter().find(|b| b.id == id)
     }
+}
+
+/// 放到檔案的大小（位元組）：段落文字、詞的段落表、章節標題的段落表
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Spilled {
+    pub text: u64,
+    pub postings: u64,
+    pub titles: u64,
+}
+
+/// 一本書還放在記憶體裡的段落文字，放到 `dir`/library_spill 的檔案、用到才讀（[`ptext::spill_all`]）；讀出來的字一模一樣。
+/// 回傳放了幾個位元組（放不了時照舊放在記憶體裡，回傳 0）
+pub fn spill_book_text(dir: &Path, b: &mut Book) -> u64 {
+    let mut texts: Vec<&mut PText> = b.passages.iter_mut().map(|p| &mut p.text).filter(|t| !t.is_spilled() && !t.is_empty()).collect();
+    if texts.is_empty() {
+        return 0;
+    }
+    ptext::spill_all(&mut texts, &dir.join(spill::DIR)).unwrap_or(0)
+}
+
+/// 書庫建好以後，索引的段落表（和還放在記憶體裡的段落文字）放到 `dir`/library_spill 的檔案、用到才讀
+/// （2026-12-17 省記憶體，見 [`spill`]）。讀到的一模一樣，找到的段落、分數不變。放不了的部分（不是 unix、寫不了檔案）照舊放在記憶體裡。
+/// 段落文字最好在讀書時就一本一本放（[`spill_book_text`]），這裡只補還沒放的；只放沒有別人共用的書（共用的書要改得先複製一份，反而多佔記憶體）
+pub fn spill_library(dir: &Path, books: &mut [Arc<Book>], index: &mut Index) -> Spilled {
+    let sd = dir.join(spill::DIR);
+    let mut text = 0;
+    for b in books.iter_mut() {
+        if let Some(b) = Arc::get_mut(b) {
+            text += spill_book_text(dir, b);
+        }
+    }
+    Spilled { text, postings: index.postings.spill(&sd), titles: index.title_postings.spill(&sd) }
 }
 
 fn groups_with(aliases: &[(String, String)]) -> Vec<Vec<String>> {
@@ -2499,6 +2574,61 @@ mod tests {
         assert_eq!(entities("2330 深紅嗎"), entities("台積電 2330 是深紅？"));
         assert_ne!(entities("2330 深紅"), entities("2317 深紅"));
         assert_ne!(entities("深紅"), entities("紅"));
+    }
+
+    /// 2026-12-17 存好的索引：第二次載入直接用存好的，找到的一模一樣；有一本書改了就重建、存新的一份
+    #[test]
+    fn saved_index_is_reused_until_a_book_changes() {
+        let dir = std::env::temp_dir().join(format!("fincial-saved-load-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cat = Catalog::default();
+        let write_book = |id: &str, extra: &str| {
+            let passages = (0..20).map(|i| Passage { ch: 0, page: 0, text: format!("{id} 第{i}段：安全邊際、本益比、自由現金流。{extra}").into() }).collect();
+            let book = Book { id: id.into(), title: id.into(), chapters: vec![Chapter { title: "第一章 價值".into(), first: 0 }], passages, ..Default::default() };
+            write_json(&book_path(&dir, id), &book, false).unwrap();
+        };
+        for id in ["s0", "s1", "s2"] {
+            write_book(id, "");
+            cat.books.push(BookMeta { id: id.into(), name: format!("{id}.txt"), status: Status::Read, read_at: "2026-12-17 10:00".into(), ..Default::default() });
+        }
+        write_json(&dir.join(CATALOG_FILE), &cat, true).unwrap();
+        let ask = |lib: &Library| {
+            let mut sc = index::Scratch::default();
+            ["安全邊際", "自由現金流 本益比", "動能"]
+                .iter()
+                .map(|q| {
+                    let terms: Vec<(String, f64)> = text::tokens(q).into_iter().map(|t| (t, 1.0)).collect();
+                    lib.index.top(&terms, index::Params::default(), 10, &mut sc)
+                })
+                .collect::<Vec<_>>()
+        };
+        let saved_dirs = || fs::read_dir(dir.join(saved::DIR)).map(|r| r.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count()).unwrap_or(0);
+        let first = Library::load_with(&dir, |_| true, 1);
+        let want = ask(&first);
+        assert!(!want[0].is_empty());
+        if !spill::enabled() {
+            assert_eq!(saved_dirs(), 0, "不是 unix：不存");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        assert_eq!(saved_dirs(), 1, "第一次載入建好就存起來");
+        assert!(first.index.postings.is_spilled());
+        // 第二次：用存好的。用過的那份會記「最近用過」的時間，先把它改成很久以前，載入後要變成剛剛
+        let meta = fs::read_dir(dir.join(saved::DIR)).unwrap().flatten().find(|e| !e.file_name().to_string_lossy().starts_with('.')).unwrap().path().join("meta.json");
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(946_684_800);
+        fs::File::options().write(true).open(&meta).unwrap().set_modified(long_ago).unwrap();
+        let second = Library::load_with(&dir, |_| true, 1);
+        assert!(fs::metadata(&meta).unwrap().modified().unwrap() > long_ago, "第二次載入讀了存好的那份");
+        assert_eq!(ask(&second), want, "用存好的索引，找到的一模一樣");
+        assert_eq!(saved_dirs(), 1);
+        // 書太少（save_min 比書多）：不存也不用存好的，照樣找得到一樣的
+        assert_eq!(ask(&Library::load_with(&dir, |_| true, 10)), want);
+        // 一本書改了：代號不同，重建、再存一份（最多留兩份）
+        write_book("s1", "動能投資是買進過去漲得多的股票。");
+        let third = Library::load_with(&dir, |_| true, 1);
+        assert_eq!(saved_dirs(), 2);
+        assert!(!ask(&third)[2].is_empty(), "改過的書找得到新加的字");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 遞迴自我改進（第 8 節）：第一輪 AI 核心贏 BM25 → 第 1 代上線；第二輪挑戰者從第 1 代接著學，留下或換成第 2 代
