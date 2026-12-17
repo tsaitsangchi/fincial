@@ -140,6 +140,27 @@ impl FinMindClient {
         Ok(bars)
     }
 
+    /// 日 K（依日期遞增），加上「參考價和前一天的收盤對不上」的日子（除權息、減資那天）。
+    /// 只能看回傳的日子之間，所以要多抓已經有的最後一天
+    pub async fn daily_bars_and_events(
+        &self,
+        stock_id: &str,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<(Vec<DailyBar>, Vec<NaiveDate>)> {
+        let mut rows: Vec<PriceRow> =
+            self.fetch(DATASET_PRICE, Some(stock_id), Some(start), Some(end)).await?;
+        rows.sort_by(|a, b| a.date.cmp(&b.date));
+        let mut events = Vec::new();
+        for w in rows.windows(2) {
+            if price_event(w[0].close, w[1].close, w[1].spread) {
+                events.push(date(&w[1].date)?);
+            }
+        }
+        let bars = rows.into_iter().map(TryInto::try_into).collect::<Result<Vec<DailyBar>>>()?;
+        Ok((bars, events))
+    }
+
     /// 除權息結果，依日期遞增。
     pub async fn dividend_events(
         &self,
@@ -219,6 +240,9 @@ struct PriceRow {
     max: f64,
     min: f64,
     close: f64,
+    /// 漲跌價差（收盤 − 參考價）。除權息、減資那天 FinMind 給 0，所以「收盤 − 漲跌」和前一天的收盤對不上
+    #[serde(default)]
+    spread: f64,
     #[serde(rename = "Trading_turnover")]
     turnover: i64,
 }
@@ -231,6 +255,11 @@ struct DividendResultRow {
     reference_price: f64,
     stock_and_cache_dividend: f64,
     stock_or_cache_dividend: String,
+}
+
+/// 參考價（收盤 − 漲跌）和前一天的收盤差超過 0.05%（至少 0.01 元）：除權息、減資那天。沒有成交（收盤 0）的不算
+pub fn price_event(prev_close: f64, close: f64, spread: f64) -> bool {
+    prev_close > 0.0 && close > 0.0 && (prev_close - (close - spread)).abs() > (prev_close * 0.0005).max(0.01)
 }
 
 fn date(s: &str) -> Result<NaiveDate> {

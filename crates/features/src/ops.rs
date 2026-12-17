@@ -140,6 +140,18 @@ pub fn zero_fill_after_start(v: &[Option<f64>]) -> Col {
     }).collect()
 }
 
+/// 和 [`zero_fill_after_start`] 一樣，但最後一筆資料以後不補 0（還沒抓的日子不知道；2026-12-17 當沖改成一週抓一次）
+pub fn zero_fill_between(v: &[Option<f64>]) -> Col {
+    let last = v.iter().rposition(Option::is_some);
+    let mut out = zero_fill_after_start(v);
+    if let Some(l) = last {
+        for x in out.iter_mut().skip(l + 1) {
+            *x = None;
+        }
+    }
+    out
+}
+
 /// v / 移動平均(n) − 1
 pub fn gap_to_ma(v: &[Option<f64>], n: usize) -> Col {
     zip_with(v, &rolling(v, n, mean), |x, m| x / m - 1.0)
@@ -152,6 +164,14 @@ pub fn rolling_ratio(num: &[Option<f64>], den: &[Option<f64>], n: usize) -> Col 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zero_fill_between_stops_after_the_last_value() {
+        let v = [None, Some(2.0), None, Some(3.0), None, None];
+        assert_eq!(zero_fill_after_start(&v), vec![None, Some(2.0), Some(0.0), Some(3.0), Some(0.0), Some(0.0)]);
+        assert_eq!(zero_fill_between(&v), vec![None, Some(2.0), Some(0.0), Some(3.0), None, None]);
+        assert_eq!(zero_fill_between(&[None, None]), vec![None, None]);
+    }
+
     use super::*;
 
     fn d(s: &str) -> NaiveDate {

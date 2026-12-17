@@ -5,7 +5,7 @@
 //! 記錄的是實際拿到的最後一筆資料日期，而不是請求的結束日，避免在當天收盤資料
 //! 尚未公布時就把今天標記為已同步。
 
-use chrono::{Days, NaiveDate};
+use chrono::{Datelike, Days, NaiveDate};
 use fincial_storage::{StockStorage, Storage, StorageError};
 
 use crate::finmind::{self, FinMindClient, FinMindError};
@@ -50,6 +50,42 @@ pub async fn sync_securities(
 
 /// 決定增量請求的起始日：已同步過就從下一天開始，否則從 `default_start`。
 /// 回傳 `None` 表示已同步到 `today`，不需要請求。
+/// 一週查一次的資料集裡的小資料集（季報三種、股利政策、暫停融券、當沖）
+const WEEKLY_SERIES: [&str; 6] = [
+    stock_series::FINANCIALS.key,
+    stock_series::BALANCE_SHEET.key,
+    stock_series::CASH_FLOW.key,
+    stock_series::DIVIDEND_POLICY.key,
+    stock_series::SHORT_SUSPENSION.key,
+    stock_series::DAY_TRADING.key,
+];
+/// 一週查一次的資料：上次查是哪一天（sync_log 的資料集名稱後面加這個）
+pub const CHECKED_SUFFIX: &str = "#checked";
+/// 日 K 看到參考價對不上的最後一天（除權息、減資）
+pub const PRICE_EVENT: &str = "TaiwanStockPrice#event";
+pub const WEEK_DAYS: i64 = 7;
+
+/// 這一檔每週哪一天查（0–6），照股票代號分散
+pub fn weekly_phase(stock_id: &str) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in stock_id.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h % 7) as i64
+}
+
+/// 一週查一次的資料今天要不要查：沒查過、滿一週、今天是這檔的那一天（上次查的隔天起），
+/// 或日 K 在上次查的那天以後看到參考價對不上
+pub fn weekly_due(stock_id: &str, today: NaiveDate, checked: Option<NaiveDate>, event: Option<NaiveDate>) -> bool {
+    let Some(c) = checked else { return true };
+    if event.is_some_and(|e| e >= c) {
+        return true;
+    }
+    let days = (today - c).num_days();
+    days >= WEEK_DAYS || (days >= 1 && weekly_phase(stock_id) == i64::from(today.num_days_from_ce()).rem_euclid(7))
+}
+
 pub fn next_range(
     last_synced: Option<NaiveDate>,
     default_start: NaiveDate,
@@ -225,10 +261,24 @@ impl StockDataset {
     pub fn min_gap_days(self) -> i64 {
         match self {
             StockDataset::Revenue => 30,
-            StockDataset::CapitalReduction => 7,
             StockDataset::Series(spec) => spec.min_gap_days,
             _ => 0,
         }
+    }
+
+    /// 很少有新資料、或頁面和上線的模型沒用到的資料集（2026-12-17 使用者同意「很少變的資料改成一週抓一次」）：
+    /// 每檔每週查一次（照股票代號分散到一週的 7 天），不是每晚都查。減資原本就是一週查一次，現在也分散
+    pub fn weekly(self) -> bool {
+        match self {
+            StockDataset::Dividend | StockDataset::CapitalReduction | StockDataset::Revenue => true,
+            StockDataset::Series(spec) => WEEKLY_SERIES.contains(&spec.key),
+            _ => false,
+        }
+    }
+
+    /// 日 K 看到參考價對不上（除權息、減資那天）時馬上補查的：價格還原不會晚
+    pub fn follows_price_events(self) -> bool {
+        matches!(self, StockDataset::Dividend | StockDataset::CapitalReduction)
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
@@ -291,6 +341,15 @@ pub async fn sync_stock_dataset(
     {
         return Ok(SyncReport::up_to_date(dataset, stock_id, Some(last)));
     }
+    // 2026-12-17：很少變的資料一週查一次（照代號分散）；除權息結果、減資在日 K 看到參考價對不上時馬上補查
+    let checked_key = format!("{dataset}{CHECKED_SUFFIX}");
+    if ds.weekly() {
+        let checked = store.last_synced(&checked_key, stock_id)?;
+        let event = if ds.follows_price_events() { store.last_synced(PRICE_EVENT, stock_id)? } else { None };
+        if !weekly_due(stock_id, today, checked, event) {
+            return Ok(SyncReport::up_to_date(dataset, stock_id, last));
+        }
+    }
     let end = delisted_on.map_or(today, |d| d.min(today));
     let Some((start, end)) = next_range(last, default_start, end) else {
         return Ok(SyncReport::up_to_date(dataset, stock_id, last));
@@ -298,7 +357,13 @@ pub async fn sync_stock_dataset(
 
     let (written, last_date) = match ds {
         StockDataset::Price => {
-            let v = client.daily_bars(stock_id, start, end).await?;
+            // 2026-12-17：多抓已經有的最後一天（同一次請求），拿它的收盤看新的日子參考價對不對得上（除權息、減資）
+            let from = last.filter(|l| *l < start).unwrap_or(start);
+            let (v, events) = client.daily_bars_and_events(stock_id, from, end).await?;
+            if let Some(e) = events.iter().max() {
+                store.set_last_synced(PRICE_EVENT, stock_id, *e)?;
+            }
+            let v: Vec<_> = v.into_iter().filter(|b| b.date >= start).collect();
             (store.upsert_daily_bars(&v)?, v.iter().map(|x| x.date).max())
         }
         StockDataset::Dividend => {
@@ -349,6 +414,9 @@ pub async fn sync_stock_dataset(
     };
     if let Some(m) = mark {
         store.set_last_synced(dataset, stock_id, m)?;
+    }
+    if ds.weekly() {
+        store.set_last_synced(&checked_key, stock_id, today)?;
     }
     Ok(SyncReport {
         dataset,
@@ -416,9 +484,43 @@ mod tests {
     #[test]
     fn low_frequency_gaps() {
         assert_eq!(StockDataset::Revenue.min_gap_days(), 30);
-        assert_eq!(StockDataset::CapitalReduction.min_gap_days(), 7);
+        assert_eq!(StockDataset::CapitalReduction.min_gap_days(), 0, "2026-12-17 起改成一週查一次（分散）");
         assert_eq!(StockDataset::Price.min_gap_days(), 0);
         assert_eq!(StockDataset::Series(&stock_series::FINANCIALS).min_gap_days(), 121);
         assert_eq!(StockDataset::Series(&stock_series::LENDING).min_gap_days(), 0);
+    }
+
+    #[test]
+    fn rarely_changing_data_is_checked_once_a_week_spread_over_the_days() {
+        // 每晚都抓的：日 K、法人、融資融券、本益比、外資持股、借券成交、借券賣出餘額
+        let daily: Vec<&str> = [StockDataset::Price].into_iter().chain(StockDataset::DETAIL).filter(|d| !d.weekly()).map(|d| d.key()).collect();
+        assert_eq!(daily.len(), 7, "{daily:?}");
+        assert!(StockDataset::Series(&stock_series::DAY_TRADING).weekly() && StockDataset::Series(&stock_series::SHORT_SUSPENSION).weekly());
+        assert!(!StockDataset::Series(&stock_series::LENDING).weekly() && !StockDataset::Price.weekly());
+        assert!(StockDataset::Dividend.follows_price_events() && StockDataset::CapitalReduction.follows_price_events() && !StockDataset::Revenue.follows_price_events());
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        // 沒查過就查；查過的隔天起，一週裡只有這檔的那一天查；滿一週一定查
+        assert!(weekly_due("2330", d("2026-12-18"), None, None));
+        assert!(!weekly_due("2330", d("2026-12-17"), Some(d("2026-12-17")), None), "今天查過了");
+        let due: Vec<bool> = (18..25).map(|day| weekly_due("2330", d(&format!("2026-12-{day}")), Some(d("2026-12-17")), None)).collect();
+        // 一週裡的那一天，加上滿 7 天那天（上次剛好是這檔的那一天時，兩個是同一天：一週只查一次）
+        assert!((1..=2).contains(&due.iter().filter(|x| **x).count()), "{due:?}");
+        assert!(due[6], "滿 7 天一定查");
+        assert!(weekly_due("2330", d("2026-12-24"), Some(d("2026-12-17")), None));
+        // 150 檔分散到 7 天，每天大約 150 / 7 檔
+        let ids: Vec<String> = (1101..1251).map(|i| i.to_string()).collect();
+        for day in 18..25 {
+            let n = ids.iter().filter(|s| weekly_due(s, d(&format!("2026-12-{day}")), Some(d("2026-12-17")), None)).count();
+            assert!((8..=40).contains(&n) || day == 24, "12-{day}：{n} 檔");
+        }
+        // 日 K 看到參考價對不上：那天以後還沒查過就馬上查（隔天再查一次，接住晚公布的）
+        assert!(weekly_due("2330", d("2026-12-18"), Some(d("2026-12-17")), Some(d("2026-12-18"))));
+        assert!(weekly_due("2330", d("2026-12-19"), Some(d("2026-12-18")), Some(d("2026-12-18"))));
+        // 真的資料：台積電 2026-12-10、8299 2026-12-15 除息那天漲跌是 0
+        assert!(crate::finmind::price_event(2120.0, 2110.0, 0.0));
+        assert!(crate::finmind::price_event(1495.0, 1420.0, 0.0));
+        assert!(!crate::finmind::price_event(2130.0, 2120.0, -10.0), "平常的日子對得上");
+        assert!(!crate::finmind::price_event(1420.0, 1560.0, 140.0));
+        assert!(!crate::finmind::price_event(0.0, 10.0, 0.0) && !crate::finmind::price_event(10.0, 0.0, 0.0), "沒有成交的不算");
     }
 }
