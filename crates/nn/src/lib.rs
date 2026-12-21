@@ -433,6 +433,128 @@ fn listwise_rows<'a>(net: &Mlp, rows: impl Iterator<Item = &'a [f64]>, pos: usiz
     w * loss
 }
 
+/// 一題的候選一起算用的暫存（2026-12-21 起，每題重複用）：每一層的值按「特徵 × 候選」排，同一個特徵的各候選接在一起
+#[derive(Debug, Default)]
+struct Batch {
+    /// acts[0] 是輸入、acts[l+1] 是第 l 層輸出（轉換以後）
+    acts: Vec<Vec<f64>>,
+    /// 第 l 層轉換以前
+    zs: Vec<Vec<f64>>,
+    /// e^(分數 − 最高分)
+    e: Vec<f64>,
+    delta: Vec<f64>,
+    next: Vec<f64>,
+    /// 一層的輸入一列一列排（加梯度用）
+    rowin: Vec<f64>,
+}
+
+/// 和 [`listwise_rows`] 算出來一個位元都不差，只是同一題的候選並排算（2026-12-21）：
+/// 每個候選的每個數字都用一樣的算式、一樣的加法順序（連 `.sum()` 從哪個數開始加都照抄，一項一項往後加），
+/// 只是把很多候選的同一步排在一起，CPU 一個指令能做好幾個候選；梯度也照候選的順序一個一個加。
+/// `x` 是一列一列的特徵（每列 `net.n_in()` 個）接在一起
+fn listwise_batch(net: &Mlp, x: &[f64], pos: usize, w: f64, g: Option<&mut Grads>, b: &mut Batch) -> f64 {
+    let n_in = net.n_in();
+    let rows = x.len() / n_in;
+    let x = &x[..rows * n_in];
+    // f64 的 .sum() 從哪個數開始加（照抄，連 0 的正負號都一樣）
+    let start: f64 = std::iter::empty::<f64>().sum();
+    let nl = net.layers.len();
+    b.acts.resize_with(nl + 1, Vec::new);
+    b.zs.resize_with(nl, Vec::new);
+    let a0 = &mut b.acts[0];
+    a0.clear();
+    a0.resize(n_in * rows, 0.0);
+    for (r, xr) in x.chunks_exact(n_in).enumerate() {
+        for (i, v) in xr.iter().enumerate() {
+            a0[i * rows + r] = *v;
+        }
+    }
+    for (li, l) in net.layers.iter().enumerate() {
+        let (done, rest) = b.acts.split_at_mut(li + 1);
+        let input = &done[li];
+        let z = &mut b.zs[li];
+        z.clear();
+        z.resize(l.n_out * rows, start);
+        for (o, zo) in z.chunks_exact_mut(rows).enumerate() {
+            // 每個候選：起點，依序加上 w·x，最後加 b（和 b + Σ w·x 一樣）
+            for (i, xi) in input.chunks_exact(rows).enumerate() {
+                let wv = l.w[o * l.n_in + i];
+                for (acc, xv) in zo.iter_mut().zip(xi) {
+                    *acc += wv * xv;
+                }
+            }
+            let bo = l.b[o];
+            for v in zo.iter_mut() {
+                *v = bo + *v;
+            }
+        }
+        let a = &mut rest[0];
+        a.clear();
+        a.extend(z.iter().map(|&v| l.act.apply(v)));
+    }
+    let s = &b.acts[nl][..rows];
+    let m = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    b.e.clear();
+    b.e.extend(s.iter().map(|v| (v - m).exp()));
+    let zsum: f64 = b.e.iter().copied().sum();
+    let loss = -(s[pos] - m - zsum.ln());
+    if let Some(g) = g {
+        let last = nl - 1;
+        let act = net.layers[last].act;
+        b.delta.clear();
+        b.delta.extend((0..rows).map(|r| {
+            let p = b.e[r] / zsum;
+            let d = w * (p - if r == pos { 1.0 } else { 0.0 });
+            d * act.deriv(b.zs[last][r], b.acts[nl][r])
+        }));
+        for l in (0..nl).rev() {
+            let layer = &net.layers[l];
+            // 這一層的輸入一列一列排；梯度照候選的順序一個一個加（每個梯度加的順序和一列一列算時一樣）
+            let rowin: &[f64] = if l == 0 {
+                x
+            } else {
+                b.rowin.clear();
+                b.rowin.resize(layer.n_in * rows, 0.0);
+                for (i, col) in b.acts[l].chunks_exact(rows).enumerate() {
+                    for (r, v) in col.iter().enumerate() {
+                        b.rowin[r * layer.n_in + i] = *v;
+                    }
+                }
+                &b.rowin
+            };
+            for (r, xin) in rowin.chunks_exact(layer.n_in).enumerate() {
+                for o in 0..layer.n_out {
+                    let dv = b.delta[o * rows + r];
+                    g.b[l][o] += dv;
+                    for (gw, xv) in g.w[l][o * layer.n_in..(o + 1) * layer.n_in].iter_mut().zip(xin) {
+                        *gw += dv * xv;
+                    }
+                }
+            }
+            if l > 0 {
+                let prev = net.layers[l - 1].act;
+                b.next.clear();
+                b.next.resize(layer.n_in * rows, start);
+                for (i, acc) in b.next.chunks_exact_mut(rows).enumerate() {
+                    for (o, dcol) in b.delta.chunks_exact(rows).enumerate() {
+                        let wv = layer.w[o * layer.n_in + i];
+                        for (a, dv) in acc.iter_mut().zip(dcol) {
+                            *a += wv * dv;
+                        }
+                    }
+                    let zp = &b.zs[l - 1][i * rows..(i + 1) * rows];
+                    let ap = &b.acts[l][i * rows..(i + 1) * rows];
+                    for ((a, z), y) in acc.iter_mut().zip(zp).zip(ap) {
+                        *a *= prev.deriv(*z, *y);
+                    }
+                }
+                std::mem::swap(&mut b.delta, &mut b.next);
+            }
+        }
+    }
+    w * loss
+}
+
 /// 訓練用的一題一題候選，用到時才把特徵寫出來（2026-12-15 省記憶體：書庫自我進化一次訓練 6 個配方，
 /// 每個配方先把 2 萬題、每題上百個候選的特徵全部放進記憶體，要多用 2 GB 左右）。
 /// 和先放好 [`Group`] 的 [`train_listwise`] 算出來一模一樣（同樣的數字、同樣的順序）
@@ -471,12 +593,19 @@ pub fn train_listwise_from(net: &mut Mlp, data: &(impl GroupSource + ?Sized), cf
     let n = (0..data.len()).map(|i| data.weight(i)).sum::<f64>().max(1e-12);
     let mut hist = Vec::with_capacity(cfg.epochs);
     let mut buf: Vec<f64> = Vec::new();
+    // 一題的候選一起算（2026-12-21 起；和一列一列算一個位元都不差，見 listwise_batch）
+    let mut batch = Batch::default();
+    let together = net.n_in() > 0 && net.layers.last().is_some_and(|l| l.n_out == 1);
     for _ in 0..cfg.epochs {
         let mut g = net.zero_grads();
         let total: f64 = (0..data.len())
             .map(|i| {
                 let pos = data.fill(i, &mut buf);
-                listwise_rows(net, buf.chunks_exact(n_in), pos, data.weight(i), Some(&mut g))
+                if together {
+                    listwise_batch(net, &buf, pos, data.weight(i), Some(&mut g), &mut batch)
+                } else {
+                    listwise_rows(net, buf.chunks_exact(n_in), pos, data.weight(i), Some(&mut g))
+                }
             })
             .sum();
         g.scale(1.0 / n);
@@ -510,6 +639,109 @@ pub fn scores(net: &Mlp, xs: &[Vec<f64>]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2026-12-21 以前的前向：每一列配置新的記憶體（拿來對照）
+    fn old_trace(net: &Mlp, x: &[f64]) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+        let mut zs = Vec::new();
+        let mut acts = vec![x.to_vec()];
+        for l in &net.layers {
+            let input = acts.last().expect("至少有輸入");
+            let z: Vec<f64> = (0..l.n_out).map(|o| l.b[o] + l.w[o * l.n_in..(o + 1) * l.n_in].iter().zip(input).map(|(w, x)| w * x).sum::<f64>()).collect();
+            let a: Vec<f64> = z.iter().map(|&v| l.act.apply(v)).collect();
+            zs.push(z);
+            acts.push(a);
+        }
+        (zs, acts)
+    }
+
+    /// 2026-12-21 以前的反向（拿來對照）
+    fn old_backward(net: &Mlp, zs: &[Vec<f64>], acts: &[Vec<f64>], dout: &[f64], g: &mut Grads) {
+        let last = net.layers.len() - 1;
+        let mut delta: Vec<f64> = dout.iter().enumerate().map(|(o, d)| d * net.layers[last].act.deriv(zs[last][o], acts[last + 1][o])).collect();
+        for l in (0..net.layers.len()).rev() {
+            let layer = &net.layers[l];
+            let input = &acts[l];
+            for o in 0..layer.n_out {
+                g.b[l][o] += delta[o];
+                let row = &mut g.w[l][o * layer.n_in..(o + 1) * layer.n_in];
+                for (gw, x) in row.iter_mut().zip(input) {
+                    *gw += delta[o] * x;
+                }
+            }
+            if l > 0 {
+                let prev = &net.layers[l - 1];
+                delta = (0..layer.n_in)
+                    .map(|i| {
+                        let s: f64 = (0..layer.n_out).map(|o| layer.w[o * layer.n_in + i] * delta[o]).sum();
+                        s * prev.act.deriv(zs[l - 1][i], acts[l][i])
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    /// 2026-12-21 以前的訓練（拿來對照）
+    fn old_train(net: &mut Mlp, groups: &[Group], cfg: TrainConfig) -> Vec<f64> {
+        let mut opt = Adam::new(net, cfg.lr, cfg.wd);
+        let n = groups.iter().map(|g| g.w).sum::<f64>().max(1e-12);
+        let mut hist = Vec::new();
+        for _ in 0..cfg.epochs {
+            let mut g = net.zero_grads();
+            let total: f64 = groups
+                .iter()
+                .map(|grp| {
+                    let traces: Vec<(Vec<Vec<f64>>, Vec<Vec<f64>>)> = grp.x.iter().map(|x| old_trace(net, x)).collect();
+                    let s: Vec<f64> = traces.iter().map(|t| t.1.last().expect("有輸出")[0]).collect();
+                    let m = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let z: f64 = s.iter().map(|v| (v - m).exp()).sum();
+                    let loss = -(s[grp.pos] - m - z.ln());
+                    for (i, t) in traces.iter().enumerate() {
+                        let p = (s[i] - m).exp() / z;
+                        let d = grp.w * (p - if i == grp.pos { 1.0 } else { 0.0 });
+                        old_backward(net, &t.0, &t.1, &[d], &mut g);
+                    }
+                    grp.w * loss
+                })
+                .sum();
+            g.scale(1.0 / n);
+            opt.step(net, &g);
+            hist.push(total / n);
+        }
+        hist
+    }
+
+    /// 2026-12-21 訓練改成同一題的候選並排算、暫存重複用：和原本一列一列的寫法訓練出來的權重、每輪損失一個位元都不差
+    #[test]
+    fn batched_training_is_bit_for_bit_like_before() {
+        let shapes: [(&[usize], &[Act]); 4] = [
+            (&[6, 12, 1], &[Act::Tanh, Act::Linear]),
+            (&[6, 8, 5, 1], &[Act::Relu, Act::Tanh, Act::Linear]),
+            (&[6, 4, 1], &[Act::Sigmoid, Act::Linear]),
+            (&[6, 1], &[Act::Linear]),
+        ];
+        for (k, (sizes, acts)) in shapes.into_iter().enumerate() {
+            let mut rng = Rng::new(100 + k as u64);
+            let groups: Vec<Group> = (0..60)
+                .map(|j| {
+                    let rows = if j % 13 == 0 { 100 } else { 1 + j % 9 };
+                    let x: Vec<Vec<f64>> = (0..rows).map(|_| (0..6).map(|_| rng.normal() * 3.0).collect()).collect();
+                    Group { x, pos: (j * 7) % rows, w: if j % 4 == 0 { 2.0 } else { 1.0 } }
+                })
+                .collect();
+            let cfg = TrainConfig { epochs: 40, lr: 0.02, wd: 1e-4 };
+            let mut a = Mlp::new(sizes, acts, 7 + k as u64);
+            let mut b = a.clone();
+            let mut c = a.clone();
+            let ha = old_train(&mut a, &groups, cfg);
+            let hb = train_listwise_from(&mut b, groups.as_slice(), cfg);
+            let hc = train_listwise(&mut c, &groups, cfg);
+            let bits = |n: &Mlp| n.layers.iter().flat_map(|l| l.w.iter().chain(&l.b)).map(|v| v.to_bits()).collect::<Vec<u64>>();
+            assert_eq!(bits(&a), bits(&b), "形狀 {k}：權重一個位元都不差");
+            assert_eq!(bits(&a), bits(&c), "形狀 {k}");
+            assert_eq!(ha.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), hb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "形狀 {k}：每輪損失");
+            assert_eq!(ha.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), hc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "形狀 {k}");
+        }
+    }
 
     #[test]
     fn training_from_a_source_matches_prepared_groups() {

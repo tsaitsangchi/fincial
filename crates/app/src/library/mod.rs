@@ -245,6 +245,9 @@ pub struct Round {
     /// AI 核心各個工作這一輪的成績
     #[serde(default)]
     pub core: Vec<CoreReport>,
+    /// 這一圈各階段花的秒數（2026-12-21 起記；只是量時間，不影響任何決定）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<(String, f64)>,
     /// 這一圈的輸入（第 17 節第 5 條）：程式、讀完的書、回饋、採用中的設定算出來的代號；一樣就是沒有新東西
     #[serde(default)]
     pub inputs: String,
@@ -1578,10 +1581,37 @@ fn round_marked(dir: &Path, store: Option<&SqliteStorage>, trigger: &str, _mark:
     r
 }
 
+/// 量一圈各階段花的時間（只記下來看，不影響任何決定）
+pub(crate) struct Laps {
+    last: Instant,
+    pub(crate) v: Vec<(String, f64)>,
+}
+
+impl Laps {
+    pub(crate) fn new() -> Self {
+        Laps { last: Instant::now(), v: Vec::new() }
+    }
+
+    /// 從上一次記到現在的秒數（四捨五入到 0.1 秒）記成 `name`
+    pub(crate) fn lap(&mut self, name: &str) {
+        let now = Instant::now();
+        self.v.push((name.to_string(), ((now - self.last).as_secs_f64() * 10.0).round() / 10.0));
+        self.last = now;
+    }
+}
+
+/// 各階段花的時間印成一行（不到 0.5 秒的不印）
+fn phases_text(v: &[(String, f64)]) -> String {
+    v.iter().filter(|(_, s)| *s >= 0.5).map(|(n, s)| format!("{n} {s:.0} 秒")).collect::<Vec<_>>().join("、")
+}
+
 fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Result<Round> {
+    let mut laps = Laps::new();
     let lib = Library::load(dir);
+    laps.lap("載入書庫");
     let mut state = lib.state.clone();
     let quiz = index::make_quiz(&lib.index, &lib.books);
+    laps.lap("出題");
     let mut sc = Scratch::default();
     let mut r = Round {
         at: now_text(),
@@ -1602,8 +1632,17 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
     // BM25 設定的 20 組只看 A 半的成績來挑，只考 A 半就好（第 10 節：只是比較快，挑出來的一樣）
     let quiz_a: Vec<Question> = quiz.iter().filter(|q| q.half == 0).cloned().collect();
     // 這一輪開始時在用的方法（AI 核心有採用的話也算進去）；決策 1–3 從只用 BM25 開始比
-    r.before = index::score(lib.retriever().as_ref(), &lib.index, &quiz, &mut sc);
+    // 2026-12-21：有現任時記下每題的名次，成績從名次算（和直接考一樣，index 的測試 ranks_give_the_same_score_as_scoring）；
+    // 決策 1–3 都沒有改設定時，後面「現任考一次」直接用這份名次（一模一樣，省一次全部題目的重新排序）
+    let start_ranks: Option<Vec<index::Rank>> =
+        lib.core.as_ref().map(|c| index::ranks(&rerank::Reranker { base: lib.bm25(), core: c, books: &lib.books }, &lib.index, &quiz, c.list_len()));
+    r.before = match &start_ranks {
+        Some(rk) => index::score_from_ranks(&quiz, rk),
+        None => index::score(lib.retriever().as_ref(), &lib.index, &quiz, &mut sc),
+    };
+    laps.lap("現在的方法考一次");
     let mut now = measure(state.params, &state.aliases, &state.boosts, &mut sc);
+    laps.lap("只用 BM25 考一次");
     if !quiz.is_empty() {
         // 決策 1：BM25 設定（A 半挑最好的，B 半要進步 1 個百分點以上、B 半至少 30 題才換）
         let mut best = (state.params, now.a.recall());
@@ -1620,6 +1659,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
             }
         }
         r.grid_best = Some(best.0);
+        laps.lap("BM25 的 20 組設定（A 半）");
         if best.0 != state.params {
             let s = measure(best.0, &state.aliases, &state.boosts, &mut sc);
             if s.b.n >= GATE_MIN_B && s.b.recall() - now.b.recall() >= GATE_SWITCH - 1e-12 {
@@ -1646,6 +1686,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         } else {
             r.decisions.push(format!("找段落的設定維持 k1 {}、b {}（試過 20 種，現在的最好）", state.params.k1, state.params.b));
         }
+        laps.lap("BM25 設定換不換");
         // 決策 2：書裡新學到的中外文對照（B 半退步不到 0.5 個百分點才採用）
         let have: HashSet<(String, String)> = state.aliases.iter().cloned().collect();
         let mut cands: Vec<(String, String)> = lib.books.iter().flat_map(|b| b.aliases.iter().cloned()).filter(|a| !have.contains(a)).collect();
@@ -1663,6 +1704,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
                 r.decisions.push(format!("書裡學到的 {} 組中外文對照讓 B 半退步（{} → {}），不採用", cands.len(), pct(now.b.recall()), pct(s.b.recall())));
             }
         }
+        laps.lap("中外文對照");
         // 決策 3：回饋（有幫助／不是我要的）變成加減分
         let fb: Vec<Boost> = feedback_boosts(dir).into_iter().filter(|b| !state.boosts.contains(b)).collect();
         if !fb.is_empty() {
@@ -1680,6 +1722,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
                 r.decisions.push(format!("{} 則回饋的加減分讓 B 半退步，不採用", fb.len()));
             }
         }
+        laps.lap("回饋加減分");
         // 決策 4：AI 核心（純 Rust 小神經網路）重新排序，一代接一代（第 7、8 節）：
         // 挑戰者從現任接著訓練；挑戰者、現任都要比只用 BM25 高 1 個百分點以上（B 半至少 30 題）才能用；
         // 兩個都過，挑戰者要在 B 半比現任多答對至少 1 題才換
@@ -1714,6 +1757,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         // 第 13 節：之前連續幾圈沒換代（3 圈以上就放大突變）
         let stuck = stuck_rounds(&state.rounds);
         let ev = rerank::evolve(&base, &lib.books, &quiz, champion.as_ref().map(|c| &c.0), &helpful, &stats, &elite, seed, stuck);
+        laps.lap("AI 核心演化");
         for (ops, won) in &ev.ops {
             for o in ops {
                 let e = state.evo_ops.entry(o.key().to_string()).or_insert([0, 0]);
@@ -1738,7 +1782,11 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         rep.parent = champion.as_ref().filter(|_| rep.trained).map(|c| c.1);
         // 現任、挑戰者各考一次（每題記名次：算 recall@3，也拿來一題一題比）
         // 各用自己的候選（第 12、13 節：段數＋補上的鄰段）；答案不在裡面的算 0
-        let champ_r = champion.as_ref().map(|(c, _)| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &quiz, c.list_len()));
+        let unchanged = state.params == lib.state.params && state.aliases == lib.state.aliases && state.boosts == lib.state.boosts;
+        let champ_r = champion.as_ref().map(|(c, _)| match start_ranks {
+            Some(rk) if unchanged && lib.core.as_ref().is_some_and(|lc| lc.net == c.net && lc.genome == c.genome) => rk,
+            _ => index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &quiz, c.list_len()),
+        });
         let chall_r = net.as_ref().map(|c| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &quiz, c.list_len()));
         let champ_s = champ_r.as_ref().map(|r| index::score_from_ranks(&quiz, r));
         let chall_s = chall_r.as_ref().map(|r| index::score_from_ranks(&quiz, r));
@@ -1747,6 +1795,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
             _ => None,
         };
         rep.paired = paired;
+        laps.lap("現任和挑戰者各考一次");
         // 第 14 節：B 半每種題型各自一題一題比
         rep.kinds = match (&champ_r, &chall_r) {
             (Some(a), Some(b)) => index::paired_by_kind(&quiz, a, b),
@@ -1846,6 +1895,8 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         r.rules_registered = reg;
         r.rules_tested = tested;
     }
+    laps.lap("規則");
+    r.phases = laps.v;
     // 行動：存下採用的設定和這一輪的紀錄（最多留 200 輪）
     let mut fresh = load_state(dir);
     fresh.params = state.params;
@@ -2108,6 +2159,12 @@ pub fn learn_as(dir: &Path, store: &SqliteStorage, trigger: &str) -> Result<Vec<
         ));
         lines.extend(r.decisions.iter().cloned());
         lines.push(format!("規則：這次新登記 {} 條、檢驗 {} 條", r.rules_registered, r.rules_tested));
+        if !r.phases.is_empty() {
+            lines.push(format!("各階段：{}", phases_text(&r.phases)));
+        }
+        for c in r.core.iter().filter(|c| !c.phases.is_empty()) {
+            lines.push(format!("AI 核心演化裡面：{}", phases_text(&c.phases)));
+        }
     }
     // 換個說法
     let mut state = load_state(dir);

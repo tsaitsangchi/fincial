@@ -403,6 +403,9 @@ pub struct CoreReport {
     /// B 半各問法的題數（第 16 節，只記錄）：定義題、短問題、長問題
     #[serde(default)]
     pub forms: Vec<(String, usize)>,
+    /// 演化各階段花的秒數（2026-12-21 起記；只是量時間，不影響任何決定）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<(String, f64)>,
 }
 
 /// 一種題目的答案在 BM25 前幾段裡（第 12 節，只記錄，不拿來決定任何事）
@@ -475,6 +478,9 @@ pub struct Trial {
     pub loss_last: f64,
     /// 這一輪的第一名（挑戰者）
     pub won: bool,
+    /// 訓練加上 A2 考試花的秒數（2026-12-21 起記；只是量時間）
+    #[serde(default)]
+    pub secs: f64,
 }
 
 /// 一題準備好的資料（第 13 節）：四種標題加權各自的前 100 段（第 14 節再加「覆蓋」的三種，見 [`list_index`]），加上每種的前 20 個的前一段、後一段；
@@ -614,7 +620,8 @@ fn split_genome(start: &Genome) -> Genome {
 /// （分數比第一名、前後段在不在候選裡），訓練一題一題用到時才照配方的特徵寫出來。
 /// 寫出來的和 [`Prepped::features`] 再 [`Genome::pick`] 一模一樣；原本 6 個配方同時把 2 萬題的特徵全部放好，要多用 2 GB 左右
 struct TrainSet<'a> {
-    mask: Vec<bool>,
+    /// 用到的特徵（依序；2026-12-21 起先列好，每題每輪不用再一個一個看開關）
+    on: Vec<usize>,
     items: Vec<TrainItem<'a>>,
 }
 
@@ -643,7 +650,7 @@ impl<'a> TrainSet<'a> {
                 Some(TrainItem { p, rows: pk.rows, top, near, pos, w: if p.hard { g.hard } else { 1.0 } })
             })
             .collect();
-        TrainSet { mask: g.mask.iter().copied().take(N_FEAT).collect(), items }
+        TrainSet { on: g.mask.iter().take(N_FEAT).enumerate().filter(|(_, m)| **m).map(|(f, _)| f).collect(), items }
     }
 }
 
@@ -661,7 +668,7 @@ impl fincial_nn::GroupSource for TrainSet<'_> {
         let it = &self.items[i];
         for (rank, &row) in it.rows.iter().enumerate() {
             let base = &it.p.x[row as usize * N_FEAT..(row as usize + 1) * N_FEAT];
-            for (f, _) in self.mask.iter().enumerate().filter(|(_, on)| **on) {
+            for &f in &self.on {
                 x.push(match f {
                     0 => it.top[rank],
                     1 => 1.0 / (1.0 + rank as f64),
@@ -807,8 +814,10 @@ pub fn evolve(
     seed: u64,
     stuck: usize,
 ) -> Evolved {
+    let mut laps = super::Laps::new();
     let mut rep = CoreReport { job: JOB.into(), name: JOB_NAME.into(), warm: champion.is_some(), stuck, ..Default::default() };
     rep.reach = reach(base, quiz);
+    laps.lap("候選範圍");
     rep.forms = [QForm::Def, QForm::Short, QForm::Long]
         .into_iter()
         .map(|f| (f.name().to_string(), quiz.iter().filter(|q| q.half == 1 && q_form(&q.q) == f).count()))
@@ -832,6 +841,7 @@ pub fn evolve(
         rep.skipped += usize::from(x.answer.is_none());
         data.push(x);
     }
+    laps.lap("A 半準備候選");
     rep.groups = data.iter().filter(|p| p.answer.is_some()).count();
     rep.hard = data.iter().filter(|p| p.answer.is_some() && p.hard).count();
     rep.a2_n = data.iter().filter(|p| p.a2).count();
@@ -851,7 +861,9 @@ pub fn evolve(
         data.push(p);
         rep.feedback += 1;
     }
+    laps.lap("回饋題");
     if rep.groups < MIN_TRAIN {
+        rep.phases = laps.v;
         rep.note = format!("A 半能訓練的題目只有 {} 題（要 {MIN_TRAIN} 題），這一輪不訓練", rep.groups);
         return Evolved { core: None, report: rep, ops: Vec::new(), cross: Vec::new() };
     }
@@ -884,8 +896,10 @@ pub fn evolve(
         force: if try_cover { vec![Op::TMatch] } else { Vec::new() },
         extra,
     };
+    laps.lap("找卡點");
     let pop = evolve::population_directed(&start, MUTANTS, seed, stats, elite, &[], &dir);
     let trained: Vec<(Mlp, Trial, usize, f64)> = evolve::par_map(&pop, |cand| {
+        let t0 = std::time::Instant::now();
         let (g, ops) = (&cand.genome, &cand.ops);
         // 接著學：形狀、亂數都一樣就從現任的權重；只加特徵、加寬就從現任長大（第 11 節）；其他從頭學
         let warm = champion.filter(|c| g.continues(&c.genome));
@@ -926,6 +940,7 @@ pub fn evolve(
             a2_reach: seen as f64 / n,
             loss_last: hist.last().copied().unwrap_or_default(),
             won: false,
+            secs: (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         };
         (core.net, trial, hits, hist.first().copied().unwrap_or_default())
     });
@@ -936,6 +951,7 @@ pub fn evolve(
             b.1.a2_mrr.total_cmp(&a.1.a2_mrr).then(b.2.cmp(&a.2)).then(a.1.weights.cmp(&b.1.weights)).then(i.cmp(&j))
         })
         .unwrap_or(0);
+    laps.lap(&format!("訓練、比較 {} 個配方", pop.len()));
     let champ_mrr = trained[0].1.a2_mrr;
     let ops: Vec<(Vec<Op>, bool)> =
         pop.iter().zip(&trained).skip(1).filter(|(c, _)| !c.cross).map(|(c, t)| (c.ops.clone(), t.1.a2_mrr > champ_mrr)).collect();
@@ -953,6 +969,7 @@ pub fn evolve(
     rep.genome_text = genome.to_text();
     rep.mutation = trial.mutation.clone();
     rep.population = population;
+    rep.phases = laps.v;
     Evolved { core: Some(Core { net, genome }), report: rep, ops, cross }
 }
 
@@ -1258,7 +1275,10 @@ mod tests {
         let ev = evolve(&base, &books, &quiz, None, &[], &none, &[], 7, 0);
         let again = evolve(&base, &books, &quiz, None, &[], &none, &[], 7, 0);
         assert_eq!(ev.core, again.core, "同樣的題目、同樣的種子，結果一樣");
-        assert_eq!(ev.report.population, again.report.population);
+        // 花的秒數每次不同（只是量時間），比的時候不看
+        let no_secs = |v: &[Trial]| v.iter().map(|t| Trial { secs: 0.0, ..t.clone() }).collect::<Vec<_>>();
+        assert_eq!(no_secs(&ev.report.population), no_secs(&again.report.population));
+        assert!(ev.report.phases.iter().any(|(n, _)| n == "A 半準備候選"), "{:?}", ev.report.phases);
         let rep = ev.report;
         assert_eq!(rep.population.len(), 1 + MUTANTS, "預設配方＋5 個突變：{:?}", rep.population);
         // 第 13 節：先找卡點；固定有只改第一步（段數、鄰段、標題加權其中一個）的突變；A 半每題都算到；答案在前幾段的紀錄加得起來
