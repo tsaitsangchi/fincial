@@ -238,6 +238,16 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// 大盤拐點燈號（crates/app/src/marketturn.rs；docs/preregistration/turning_point_light.md）：價量、乖離、波動三模組與預警，
+    /// 寫資料庫旁的 turning_points.json，兩個預警機率記進預測對帳、燈號記進 light_log。ml/turning_points.py 的 Rust 版
+    TurningPoints {
+        /// 寫到這個檔（預設：資料庫旁的 turning_points.json）
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// 不寫資料庫（只寫檔；比對用）
+        #[arg(long)]
+        no_record: bool,
+    },
     /// 一致性檢查（crates/app/src/consistency.rs）：同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳記下的數字，
     /// 寫資料庫旁的 consistency.json（「系統健康」顯示）；只檢查、不改數字。ml/consistency_check.py 的 Rust 版
     ConsistencyCheck {
@@ -573,6 +583,14 @@ async fn main() -> Result<()> {
         Command::MarketCalendar { out } => market_calendar(&store, &cli.db, out).await?,
         Command::ExportLiveRecord { dir, keep } => export_live_record(&cli.db, dir, keep)?,
         Command::LiveCalibration { out } => live_calibration(&cli.db, out)?,
+        Command::TurningPoints { out, no_record } => {
+            let dir = daily::data_dir(&cli.db);
+            let out = out.unwrap_or_else(|| dir.join(fincial_app::marketturn::FILE));
+            let (_, lines) = fincial_app::marketturn::run(&cli.db, &dir, &out, !no_record)?;
+            for line in lines {
+                println!("{line}");
+            }
+        }
         Command::ConsistencyCheck { out } => {
             let dir = daily::data_dir(&cli.db);
             let out = out.unwrap_or_else(|| dir.join(fincial_app::consistency::FILE));

@@ -26,6 +26,7 @@
 | **實際結果檢討**（2026-12-17 換） | `fincial live-review`（`crates/app/src/livereview.rs`）：寫 `data/live_review.json` |
 | **一致性檢查**（2026-12-17 換） | `fincial consistency-check`（`crates/app/src/consistency.rs`）：寫 `data/consistency.json` |
 | **備份實際紀錄**（2026-12-17 換） | `fincial export-live-record`（`crates/app/src/liverecord.rs`） |
+| **拐點燈號（大盤）**（2026-12-21 換） | `fincial turning-points`（`crates/app/src/marketturn.rs`）：寫 `data/turning_points.json`、兩個預警機率記進預測對帳、燈號記進 light_log |
 
 ### 形狀比對的圖庫怎麼換的（2026-12-14，有實測）
 
@@ -84,12 +85,31 @@
 - Rust 讀 JSON 不認得 `NaN`：要讀的檔裡有 `NaN` 時 Rust 那一步會失敗，每晚改跑 Python 備案（紀錄裡寫「（Python 備案）」）。
 - 每晚的這五步 2026-12-17 起先跑 Rust，失敗才跑 Python。
 
+### 拐點燈號（大盤）怎麼換的（2026-12-21，有實測）
+
+- 同一份資料（2026-12-18，兩邊都不寫資料庫），`turning_points.json` 約 107 KB：
+  - 和邏輯迴歸無關的部分逐位元組相同：指標、10%／20% 轉折、規則 R1–R4v 的狀態和評分（及格率、回測、擇時可行機率）、
+    確認價位、轉向的機會、燈號、持有、最近的切換。
+  - 邏輯迴歸（和個股拐點燈號一樣，Rust 用牛頓法算到最佳解，scikit-learn 的 lbfgs 會提早停）：今天的 8 個機率最多差 0.0045
+    （轉空預警 51.6% → 51.5%、轉多預警 26.1% → 26.6%）；轉多預警的可行機率 95.75% → 95.7%（2,000 次抽樣差 1 次）。
+  - 決定都一樣：選 R3 漲跌 10% 轉折、乖離模組不用、歷史結果條件、R5／R6 的評分、燈號灰、趨勢規則藍燈、持有 00632R。
+- 速度：Rust 2.4–3.2 秒、最多 19 MB；Python 10.2 秒、最多 305 MB。
+- 每晚的「拐點燈號」2026-12-21 起跑 `fincial turning-points`，失敗時改跑 `ml/turning_points.py`（紀錄裡寫「拐點燈號（Python 備案）」）。
+
+### 滾動標準差改成和 pandas 逐位元組一樣（2026-12-21，有實測）
+
+- `stockturn::pd::rolling_std` 原本每個視窗直接算，和 pandas 的 `rolling(w).std()` 最後一位會差一點（上面「個股拐點燈號」寫的 1.1e-14）。
+- 改成照 pandas 3.1.1 的原始碼（`pandas/_libs/window/aggregations.pyx` 的 `roll_var`）：無限大先當成空值；Welford 加 Kahan 補償；
+  一次更新以後平方和掉到原本的 1e3 × ε 以下就把整個視窗重新加一次；變異數是負的時標準差是 0。
+- 和 pandas 逐列比：579 檔的日報酬 × 20、60 日共 4,380,300 列，2,000 組隨機資料（常重複、有空值、大小差很多），全部一樣。
+- 影響：大盤拐點燈號的 z20、每天合理的波動變成逐位元組相同；個股拐點燈號和 Python 不同的地方從 1,191 處降到 245 處（剩下的都是邏輯迴歸的機率），
+  `chart_compare.json`、`turn_curve_backfill.json` 逐位元組相同。
+
 ## 還是 Python 的每晚步驟（建議的順序）
 
 | 步驟 | 程式 | 行數 | 說明 |
 |---|---|---|---|
 | 大盤方向機率 | `ml/direction_today.py` | 52 | 小 |
-| 拐點燈號（大盤） | `ml/turning_points.py` | 539 | |
 | 紙上交易 | `ml/paper_trade.py` | 832 | |
 | 每月重訓 | `ml/stock_direction.py`、`ml/big_down.py`、`ml/free_turning.py` | 376、102、422 | 用到 scikit-learn 的邏輯迴歸（Rust 已經有對得上的版本） |
 

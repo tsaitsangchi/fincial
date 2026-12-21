@@ -129,7 +129,7 @@ impl Calibration {
         self.shifts.iter().find(|(k, _)| k == kind).map_or(0.0, |x| x.1)
     }
 
-    fn adjust(&self, kind: &str, p: &J) -> J {
+    pub fn adjust(&self, kind: &str, p: &J) -> J {
         let a = self.a(kind);
         match p.f64() {
             Some(v) if a != 0.0 => J::Num(odds_shift(v, a)),

@@ -26,6 +26,7 @@ pub mod calendar;
 pub mod liverecord;
 pub mod livecal;
 pub mod livereview;
+pub mod marketturn;
 
 use chrono::NaiveDate;
 use serde::Serialize;

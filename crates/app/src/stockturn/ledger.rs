@@ -211,6 +211,20 @@ pub fn record_lights(w: &Connection, rows: &[(String, String, String, i64)]) -> 
     Ok(rows.len())
 }
 
+/// 當天頁面上的燈號，連持有一起記 (date, id, light, state, holding)；同一天只留第一次（大盤燈號用，ml/prediction_ledger.py 的 record_lights）
+pub fn record_lights_holding(w: &Connection, rows: &[(String, String, String, i64, Option<String>)]) -> Result<usize> {
+    w.execute_batch(LIGHT_SCHEMA)?;
+    let tx = w.unchecked_transaction()?;
+    {
+        let mut st = tx.prepare("INSERT OR IGNORE INTO light_log (date, id, light, state, holding) VALUES (?,?,?,?,?)")?;
+        for r in rows {
+            st.execute((&r.0, &r.1, &r.2, r.3, &r.4))?;
+        }
+    }
+    tx.commit()?;
+    Ok(rows.len())
+}
+
 const CURVE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS turn_curve_log (
     date    TEXT    NOT NULL,
     id      TEXT    NOT NULL,
@@ -245,6 +259,18 @@ mod tests {
     fn curve_text_matches_python_json_dumps() {
         // Python：json.dumps([0.1234, 0.2, 1.0, 0.0])
         assert_eq!(curve_text(&[0.1234, 0.2, 1.0, 0.0]), "[0.1234, 0.2, 1.0, 0.0]");
+    }
+
+    #[test]
+    fn lights_with_holding_keep_the_first_row_of_the_day() {
+        // ml/prediction_ledger.py 的 record_lights：(date, id, light, state, holding)，同一天只留第一次
+        let w = Connection::open_in_memory().unwrap();
+        let row = |light: &str, holding: &str| ("2026-12-18".to_string(), "TAIEX".to_string(), light.to_string(), -1, Some(holding.to_string()));
+        record_lights_holding(&w, &[row("灰", "00632R")]).unwrap();
+        record_lights_holding(&w, &[row("紅", "0050")]).unwrap();
+        let got: (String, i64, Option<String>) =
+            w.query_row("SELECT light, state, holding FROM light_log WHERE date = '2026-12-18' AND id = 'TAIEX'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(got, ("灰".to_string(), -1, Some("00632R".to_string())));
     }
 
     #[test]

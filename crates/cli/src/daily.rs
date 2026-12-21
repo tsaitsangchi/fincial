@@ -208,10 +208,15 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
             step(&mut log, "自動校正（Python 備案）", python(py, "ml/live_calibration.py", &opts.db), None);
         }
     }
+    // 拐點燈號（價量、乖離、波動三模組與預警；結果寫入 data/turning_points.json，預警機率納入預測對帳）。
+    // Rust（crates/app/src/marketturn.rs，2026-12-21 起）；失敗時改跑 Python 的 ml/turning_points.py
+    let out = dir.join(format!("turning_points_{today}.txt"));
+    if !fincial(&mut log, "拐點燈號", &["turning-points"], Some(&out))
+        && let Some(py) = &opts.python
+    {
+        step(&mut log, "拐點燈號（Python 備案）", python(py, "ml/turning_points.py", &opts.db), Some(&out));
+    }
     if let Some(py) = &opts.python {
-        // 拐點燈號（價量、乖離、波動三模組與預警；結果寫入 data/turning_points.json，預警機率納入預測對帳）
-        let out = dir.join(format!("turning_points_{today}.txt"));
-        step(&mut log, "拐點燈號", python(py, "ml/turning_points.py", &opts.db), Some(&out));
         // 不花錢轉折五項的模型（短期反彈）：每 30 天重建資料、重新訓練（--if-stale）
         let mut cmd = python(py, "ml/free_turning.py", &opts.db);
         cmd.arg("--if-stale");
