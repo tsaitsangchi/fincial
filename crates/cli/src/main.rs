@@ -854,11 +854,12 @@ fn coder(db: &std::path::Path, cmd: CoderCommand) -> Result<()> {
         }
         CoderCommand::Write { ask } => {
             let ask = ask.join(" ");
-            let r = coder::load_bench(&dir).and_then(|b| b.adopted()).map_or(coder::RECIPES[0], |(r, _)| r);
+            let (model, r, need) = coder::live_model(&dir).map_or((coder::MODEL, coder::RECIPES[0], coder::NEED_MB), |x| (x.0, x.1, x.4));
             let tools = coder::Tools::find()?;
-            let mut ollama = coder::Ollama::ensure(coder::NEED_MB)?;
+            let mut ollama = coder::Ollama::ensure(need)?;
             let docs = coder::Docs::load(&dir);
-            let w = coder::write(&tools, &docs, coder::MODEL, &r, &ask, None, std::time::Duration::from_secs(coder::TASK_SECS))?;
+            println!("用 {model} 寫");
+            let w = coder::write(&tools, &docs, model, &r, &ask, None, std::time::Duration::from_secs(coder::TASK_SECS))?;
             ollama.stop();
             println!("{}；{:.0} 秒、改了 {} 次；{}", r.describe(), w.secs, w.fixes, if w.compiles { "編譯通過（只編譯，沒有執行）" } else { "編譯沒有通過" });
             println!("```rust\n{}\n```", w.code);

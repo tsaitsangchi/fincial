@@ -15,6 +15,7 @@ pub mod check_cases;
 pub mod explain;
 pub mod tasks;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -993,13 +994,91 @@ pub struct Answer {
     pub rate: f64,
     pub n: usize,
     pub note: String,
+    /// 這次用的本機模型
+    pub model: String,
 }
 
-/// 寫程式的功能開了沒有：考完試、有上線的配方才開。回傳（配方、B 半通過率、B 半題數）
+/// 寫程式的功能開了沒有：考完試、有上線的配方才開。回傳（配方、B 半通過率、B 半題數）。
+/// 用哪個模型照 [`big_passed`]：8b 過了就是 8b 的紀錄，不然是 3b 的
 pub fn status(dir: &Path) -> Option<(Recipe, f64, usize)> {
+    if let Some(big) = big_passed(dir) {
+        return Some((big.recipe, big.rate, big.n));
+    }
+    small_status(dir)
+}
+
+fn small_status(dir: &Path) -> Option<(Recipe, f64, usize)> {
     let b = load_bench(dir)?;
     let (r, rate) = b.adopted()?;
     Some((r, rate, b.gate.as_ref().map_or(0, |g| g.n)))
+}
+
+/// 8b 考過了第 5 條的考試條件（docs/preregistration/rust_writer.md「qwen3:8b」）
+#[derive(Debug, Clone, Copy)]
+pub struct BigPassed {
+    pub recipe: Recipe,
+    pub rate: f64,
+    pub n: usize,
+    /// B 半通過的題數：8b 上線的配方、3b 上線的配方
+    pub pass_big: usize,
+    pub pass_small: usize,
+    /// 逐題比（通過 1、沒過 0）的 t
+    pub t: f64,
+}
+
+/// 大腦寫程式改用 8b 的考試條件（第 5 條第一點）：8b 考完了、它上線的配方在 B 半通過的題數比 3b 上線的配方多，
+/// 而且同一份 B 半一題一題比 t ≥ 2。記憶體的條件（第二點）在開模型的時候看（[`live_model`]）
+pub fn big_passed(dir: &Path) -> Option<BigPassed> {
+    let small = load_bench(dir)?;
+    let big = load_bench_for(dir, BIG_MODEL)?;
+    if small.finished.is_empty() || big.finished.is_empty() {
+        return None;
+    }
+    let (gs, gb) = (small.gate.as_ref()?, big.gate.as_ref()?);
+    let rows = |b: &Bench, recipe: u8| -> BTreeMap<String, bool> {
+        b.rows.iter().filter(|r| r.recipe == recipe && r.half == 1).map(|r| (r.task.clone(), r.pass)).collect()
+    };
+    let (xs, xb) = (rows(&small, gs.adopted), rows(&big, gb.adopted));
+    let tasks: Vec<&String> = xb.keys().filter(|k| xs.contains_key(*k)).collect();
+    let b: Vec<bool> = tasks.iter().map(|k| xb[*k]).collect();
+    let s: Vec<bool> = tasks.iter().map(|k| xs[*k]).collect();
+    let t = paired_t(&b, &s)?;
+    let (pass_big, pass_small) = (b.iter().filter(|x| **x).count(), s.iter().filter(|x| **x).count());
+    if pass_big <= pass_small || t < 2.0 {
+        return None;
+    }
+    let (recipe, rate) = big.adopted()?;
+    Some(BigPassed { recipe, rate, n: gb.n, pass_big, pass_small, t })
+}
+
+/// 本機模型現在載入了哪些（名稱、佔的記憶體 MB）；Ollama 沒開是空的
+fn loaded_models() -> Vec<(String, u64)> {
+    let Ok(t) = http("GET", "/api/ps", None, Duration::from_secs(3)) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<Value>(&t) else { return Vec::new() };
+    v["models"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|m| Some((m["name"].as_str()?.to_string(), m["size"].as_u64()? / 1_048_576))).collect())
+        .unwrap_or_default()
+}
+
+/// 這次寫程式用哪個模型：(模型, 配方, B 半通過率, B 半題數, 開模型前要的可用記憶體 MB, 說明)。
+/// 8b 過了考試條件、而且開得了（已經載入，或可用記憶體加上現在載入的模型 ≥ [`BIG_NEED_MB`]）就用 8b；
+/// 不然照舊用 3b（記憶體不夠時在說明裡寫清楚）
+pub fn live_model(dir: &Path) -> Option<(&'static str, Recipe, f64, usize, u64, String)> {
+    let small = small_status(dir);
+    let Some(big) = big_passed(dir) else {
+        let (r, rate, n) = small?;
+        return Some((MODEL, r, rate, n, NEED_MB, String::new()));
+    };
+    let loaded = loaded_models();
+    let avail = mem_available_mb();
+    let freed: u64 = loaded.iter().map(|x| x.1).sum();
+    if loaded.iter().any(|(m, _)| m == BIG_MODEL) || avail + freed >= BIG_NEED_MB {
+        return Some((BIG_MODEL, big.recipe, big.rate, big.n, BIG_NEED_MB, String::new()));
+    }
+    let (r, rate, n) = small?;
+    let why = format!("這次可用記憶體只有 {avail} MB，開不了大模型（{BIG_MODEL} 要 {BIG_NEED_MB} MB），改用小模型 {MODEL}。");
+    Some((MODEL, r, rate, n, NEED_MB, why))
 }
 
 /// 大腦用上線的配方寫一段程式（沒有骨架、沒有測試），在沙盒裡編譯檢查（不執行）
@@ -1008,11 +1087,11 @@ pub fn answer(dir: &Path, q: &str) -> Result<Answer> {
     if q.is_empty() {
         bail!("要寫什麼？例如「用 Rust 寫一個函式，把字串反轉」");
     }
-    let Some((r, rate, n)) = status(dir) else {
-        bail!("寫程式的功能考完試才開（事先登記在 docs/preregistration/rust_writer.md）");
-    };
     let Ok(_busy) = BUSY.try_lock() else {
         bail!("大腦正在寫另一段程式，請等它寫完再問");
+    };
+    let Some((model, r, rate, n, need_mb, why)) = live_model(dir) else {
+        bail!("寫程式的功能考完試才開（事先登記在 docs/preregistration/rust_writer.md）");
     };
     let tools = Tools::find()?;
     {
@@ -1023,12 +1102,12 @@ pub fn answer(dir: &Path, q: &str) -> Result<Answer> {
             }
         } else {
             *live = None;
-            *live = Some((Ollama::ensure(NEED_MB)?, Instant::now()));
+            *live = Some((Ollama::ensure(need_mb)?, Instant::now()));
             start_reaper();
         }
     }
     let docs = docs_for(dir);
-    let w = write(&tools, &docs, MODEL, &r, q, None, Duration::from_secs(TASK_SECS));
+    let w = write(&tools, &docs, model, &r, q, None, Duration::from_secs(TASK_SECS));
     if let Some((_, t)) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         *t = Instant::now();
     }
@@ -1036,11 +1115,11 @@ pub fn answer(dir: &Path, q: &str) -> Result<Answer> {
     log_answer(dir, q, &w);
     let pct = rate * 100.0;
     let note = if rate < 0.5 {
-        format!("常寫錯，只當參考：考試的 B 半 {n} 題只通過 {pct:.0}%。只在沙盒裡編譯過、沒有執行；用之前請自己看過、測過。")
+        format!("{why}用 {model} 寫的，常寫錯，只當參考：考試的 B 半 {n} 題只通過 {pct:.0}%。只在沙盒裡編譯過、沒有執行；用之前請自己看過、測過。")
     } else {
-        format!("考試的 B 半 {n} 題通過 {pct:.0}%。只在沙盒裡編譯過、沒有執行；用之前請自己看過、測過。")
+        format!("{why}用 {model} 寫的：考試的 B 半 {n} 題通過 {pct:.0}%。只在沙盒裡編譯過、沒有執行；用之前請自己看過、測過。")
     };
-    Ok(Answer { code: w.code, compiles: w.compiles, errors: w.errors, fixes: w.fixes, secs: w.secs, refs: w.refs, recipe: r.describe(), rate, n, note })
+    Ok(Answer { code: w.code, compiles: w.compiles, errors: w.errors, fixes: w.fixes, secs: w.secs, refs: w.refs, recipe: r.describe(), rate, n, note, model: model.into() })
 }
 
 fn docs_for(dir: &Path) -> Arc<Docs> {
@@ -1137,6 +1216,36 @@ mod tests {
     fn hidden_tests_wrap_the_code() {
         let s = with_tests("pub fn f() {}", "#[test] fn t() { f(); }");
         assert!(s.starts_with("pub fn f() {}") && s.contains("mod fincial_hidden") && s.contains("use super::*;") && s.contains("fn close("));
+    }
+
+    #[test]
+    fn big_model_only_after_it_beats_the_small_one() {
+        let dir = std::env::temp_dir().join(format!("fincial_big_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bench = |model: &str, passes: &[bool]| Bench {
+            why: "t".into(),
+            model: model.into(),
+            finished: "x".into(),
+            rows: passes.iter().enumerate().map(|(i, p)| Row { recipe: 1, task: format!("t{i}"), half: 1, pass: *p, ..Default::default() }).collect(),
+            gate: Some(Gate { champion: 1, n: passes.len(), adopted: 1, ..Default::default() }),
+            ..Default::default()
+        };
+        let small: Vec<bool> = (0..24).map(|i| i < 4).collect();
+        save_bench(&dir, &bench(MODEL, &small)).unwrap();
+        assert!(big_passed(&dir).is_none(), "8b 還沒考");
+        // 8b 多過 2 題：t 不到 2，不換
+        let close: Vec<bool> = (0..24).map(|i| i < 6).collect();
+        save_bench(&dir, &bench(BIG_MODEL, &close)).unwrap();
+        assert!(big_passed(&dir).is_none());
+        // 8b 多過 11 題、沒有一題比 3b 差：換（2026-12-18 的考試就是這樣：15／24 對 4／24）
+        let big: Vec<bool> = (0..24).map(|i| i < 15).collect();
+        save_bench(&dir, &bench(BIG_MODEL, &big)).unwrap();
+        let b = big_passed(&dir).expect("過了");
+        assert_eq!((b.pass_big, b.pass_small, b.n), (15, 4, 24));
+        assert!(b.t >= 2.0);
+        assert_eq!(status(&dir).map(|x| x.2), Some(24));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

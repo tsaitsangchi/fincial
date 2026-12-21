@@ -1002,7 +1002,8 @@ impl Brain {
         let status = self.dir.as_deref().and_then(crate::coder::status);
         match status {
             Some((r, rate, n)) => {
-                let mut reply = BrainReply::new("code", "我用電腦裡的本機模型寫 Rust，大約 1–2 分鐘")
+                let model = if self.dir.as_deref().and_then(crate::coder::big_passed).is_some() { crate::coder::BIG_MODEL } else { crate::coder::MODEL };
+                let mut reply = BrainReply::new("code", format!("我用電腦裡的本機模型（{model}）寫 Rust，大約 1–2 分鐘，最多 5 分鐘"))
                     .section(
                         Section::new("怎麼寫")
                             .line(format!("{}。參考資料是書庫裡的 Rust 官方文件。", r.describe()))
@@ -1010,7 +1011,7 @@ impl Brain {
                             .fact("考試的 B 半通過", format!("{:.0}%（{n} 題）", rate * 100.0), "有實測"),
                     )
                     .suggest(&["Rust 的 ownership 是什麼", "用 Rust 寫一個函式，算 N 日移動平均"]);
-                reply.note = Some(if rate < 0.5 { "常寫錯，只當參考；用之前請自己看過、測過。" } else { "本機小模型寫的；用之前請自己看過、測過。" }.into());
+                reply.note = Some(if rate < 0.5 { "常寫錯，只當參考；用之前請自己看過、測過。" } else { "本機模型寫的；用之前請自己看過、測過。" }.into());
                 reply
             }
             None => {
