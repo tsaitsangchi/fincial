@@ -1027,11 +1027,18 @@ const CORE_CODE: [&str; 7] = [
 /// 第 17 節第 5 條：一圈的輸入算出來的代號（程式、讀完的書和讀完的時間、「有幫助」的回饋、採用中的設定）。
 /// 只讀目錄檔、回饋檔、設定檔，不用載入書庫
 fn round_inputs(dir: &Path, state: &LoopState) -> String {
+    round_inputs_from(&load_catalog(dir), dir, state)
+}
+
+/// 和 [`round_inputs`] 一樣，讀完的書照 `cat` 算。一圈記的是載入書庫那一刻的目錄檔（`Library::catalog`）：
+/// 載入可能要幾分鐘，這中間才讀完的書這一圈沒有用到，不能算進去，不然下一圈會以為它們已經跑過
+/// （2026-12-17 13:45 那一圈就有 2 本是這樣）
+fn round_inputs_from(cat: &Catalog, dir: &Path, state: &LoopState) -> String {
     let mut s = String::new();
     for c in CORE_CODE {
         s.push_str(&format!("{:x};", index::fnv(c)));
     }
-    let mut read: Vec<String> = load_catalog(dir).books.iter().filter(|m| m.status == Status::Read).map(|m| format!("{}@{}", m.id, m.read_at)).collect();
+    let mut read: Vec<String> = cat.books.iter().filter(|m| m.status == Status::Read).map(|m| format!("{}@{}", m.id, m.read_at)).collect();
     read.sort();
     s.push_str(&read.join(","));
     for h in feedback_helpful(dir) {
@@ -1582,8 +1589,8 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         books: lib.books.len(),
         passages: lib.index.docs.len(),
         questions: quiz.len(),
-        // 第 17 節第 5 條：這一圈開始時的輸入
-        inputs: round_inputs(dir, &lib.state),
+        // 第 17 節第 5 條：這一圈開始時的輸入（讀完的書照載入時的目錄檔）
+        inputs: round_inputs_from(&lib.catalog, dir, &lib.state),
         ..Default::default()
     };
     let measure_on = |qs: &[Question], p: Params, aliases: &[(String, String)], boosts: &[Boost], sc: &mut Scratch| {
@@ -2913,6 +2920,13 @@ mod tests {
             assert!(idle_reason(&dir, t).is_some_and(|w| w.contains("這一圈不跑")), "{t}");
         }
         assert!(idle_reason(&dir, "手動：第 17 節第一次").is_none());
+        // 載入書庫以後才讀完的書：這一圈沒用到，記的輸入不算它，下一圈照樣要跑
+        let lib = Library::load(&dir);
+        let mut later = load_catalog(&dir);
+        later.books.push(BookMeta { id: "later".into(), name: "later.txt".into(), status: Status::Read, read_at: "2026-12-17 13:50".into(), ..Default::default() });
+        assert_eq!(round_inputs_from(&lib.catalog, &dir, &lib.state), round_inputs(&dir, &lib.state), "目錄檔沒變時兩個一樣");
+        assert_ne!(round_inputs_from(&later, &dir, &lib.state), round_inputs_from(&lib.catalog, &dir, &lib.state), "多讀完一本，輸入就不一樣");
+        drop(lib);
         // 有新的回饋就跑
         let id = load_catalog(&dir).books[0].id.clone();
         fs::write(dir.join(FEEDBACK_FILE), format!("{{\"q\":\"閒置名詞00是什麼\",\"vote\":1,\"refs\":[{{\"book\":\"{id}\",\"passage\":0}}]}}\n")).unwrap();
