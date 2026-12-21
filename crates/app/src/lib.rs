@@ -21,6 +21,11 @@ pub mod evaluate;
 pub mod risk;
 pub mod library;
 pub mod coder;
+pub mod consistency;
+pub mod calendar;
+pub mod liverecord;
+pub mod livecal;
+pub mod livereview;
 
 use chrono::NaiveDate;
 use serde::Serialize;

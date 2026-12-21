@@ -224,6 +224,44 @@ enum Command {
         #[arg(long, env = "FINCIAL_WEB_PASSWORD", hide_env_values = true)]
         password: Option<String>,
     },
+    /// 台股休市日（證交所公布的開休市日期＋過去實際沒有交易的平日；crates/app/src/calendar.rs）：
+    /// 寫資料庫旁的 market_holidays.json，連不上時沿用上次的資料。ml/market_calendar.py 的 Rust 版
+    MarketCalendar {
+        /// 寫到這個檔（也從這個檔讀上次的資料；預設：資料庫旁的 market_holidays.json）
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// 實際結果檢討（docs/preregistration/live_review.md；crates/app/src/livereview.rs）：上線後的實際結果和模型說的比較，
+    /// 寫資料庫旁的 live_review.json；正式檢討日的結果存進資料庫。ml/live_review.py 的 Rust 版
+    LiveReview {
+        /// 寫到這個檔（預設：資料庫旁的 live_review.json）
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// 一致性檢查（crates/app/src/consistency.rs）：同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳記下的數字，
+    /// 寫資料庫旁的 consistency.json（「系統健康」顯示）；只檢查、不改數字。ml/consistency_check.py 的 Rust 版
+    ConsistencyCheck {
+        /// 寫到這個檔（預設：資料庫旁的 consistency.json）
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// 上線後自動校正（docs/preregistration/live_calibration.md；crates/app/src/livecal.rs）：用到期的預測對帳看每一種機率
+    /// 是不是整體偏高或偏低，寫資料庫旁的 live_calibration.json（產生頁面機率的步驟讀）。ml/live_calibration.py 的 Rust 版
+    LiveCalibration {
+        /// 寫到這個檔（預設：資料庫旁的 live_calibration.json）
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// 備份實際紀錄（每天記下、事後無法重做的表；crates/app/src/liverecord.rs）：存一份 gzip 壓縮的 SQLite 到
+    /// 資料庫旁 live_backup.json 設定的資料夾（沒有設定時略過）。ml/export_live_record.py 的 Rust 版
+    ExportLiveRecord {
+        /// 存到這個資料夾（預設照 live_backup.json）
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// 保留最近幾份（預設照 live_backup.json，沒寫是 7）
+        #[arg(long)]
+        keep: Option<usize>,
+    },
     /// 備份資料庫：產生一致的快照、檢查完整性，只保留最近幾份（可在同步進行中執行）
     Backup {
         /// 備份目錄（預設為資料庫所在目錄下的 backups；建議放在另一顆硬碟或雲端同步資料夾）
@@ -532,6 +570,25 @@ async fn main() -> Result<()> {
             println!("共 {} 條序列", shown.len());
         }
         Command::Show { stock_id, last } => show(&store, &stock_id, last)?,
+        Command::MarketCalendar { out } => market_calendar(&store, &cli.db, out).await?,
+        Command::ExportLiveRecord { dir, keep } => export_live_record(&cli.db, dir, keep)?,
+        Command::LiveCalibration { out } => live_calibration(&cli.db, out)?,
+        Command::ConsistencyCheck { out } => {
+            let dir = daily::data_dir(&cli.db);
+            let out = out.unwrap_or_else(|| dir.join(fincial_app::consistency::FILE));
+            let res = fincial_app::consistency::run(&cli.db, &dir, &out)?;
+            for line in fincial_app::consistency::report(&res) {
+                println!("{line}");
+            }
+        }
+        Command::LiveReview { out } => {
+            let dir = daily::data_dir(&cli.db);
+            let out = out.unwrap_or_else(|| dir.join(fincial_app::livereview::FILE));
+            let review = fincial_app::livereview::run(&cli.db, &dir, &out)?;
+            for line in fincial_app::livereview::report(&review) {
+                println!("{line}");
+            }
+        }
         Command::Backup { dir, keep } => {
             let dir = dir.unwrap_or_else(|| daily::data_dir(&cli.db).join("backups"));
             backup(&store, &dir, keep)?
@@ -956,6 +1013,72 @@ fn backup(store: &SqliteStorage, dir: &std::path::Path, keep: usize) -> Result<(
         std::fs::remove_file(p)?;
         println!("刪除舊備份 {}", p.display());
     }
+    Ok(())
+}
+
+/// 休市日（ml/market_calendar.py 的 Rust 版）：證交所今年、明年的表＋加權指數沒有日 K 的平日
+async fn market_calendar(store: &SqliteStorage, db: &std::path::Path, out: Option<PathBuf>) -> Result<()> {
+    use chrono::Datelike;
+    use fincial_app::calendar as cal;
+    let out = out.unwrap_or_else(|| daily::data_dir(db).join(cal::FILE));
+    let prev = cal::read_prev_scheduled(&out)?;
+    let today = taiwan_today();
+    let twse = fincial_data::twse::Twse::new().map_err(anyhow::Error::msg)?;
+    let mut fetched = Vec::new();
+    for year in [today.year(), today.year() + 1] {
+        let got = match twse.holiday_schedule(year).await {
+            Ok(v) => cal::parse_schedule(&v, year),
+            Err(e) => Err(e),
+        };
+        fetched.push((year, got));
+    }
+    let traded: std::collections::BTreeSet<String> =
+        store.daily_bars("TAIEX", Some(cal::past_from()), None)?.iter().map(|b| b.date.to_string()).collect();
+    let b = cal::build(prev, &fetched, &traded, today)?;
+    for l in &b.lines {
+        println!("{l}");
+    }
+    cal::write(&out, &b.holidays)?;
+    println!("已寫入 {}：過去 {} 天、之後 {} 天；接下來：{}", out.display(), b.past, b.future, b.upcoming.join("、"));
+    Ok(())
+}
+
+/// 上線後自動校正（ml/live_calibration.py 的 Rust 版）
+fn live_calibration(db: &std::path::Path, out: Option<PathBuf>) -> Result<()> {
+    use fincial_app::livecal as lc;
+    let out = out.unwrap_or_else(|| daily::data_dir(db).join(lc::FILE));
+    let (rows, cal) = lc::load(db)?;
+    // 和 Python 的 date.today() 一樣用本機的日期
+    let res = lc::run(&rows, &cal, chrono::Local::now().date_naive());
+    let tmp = out.with_extension("json.tmp");
+    std::fs::write(&tmp, lc::to_json(&res)).with_context(|| format!("寫不進 {}", tmp.display()))?;
+    std::fs::rename(&tmp, &out).with_context(|| format!("改不了名 {}", out.display()))?;
+    let as_of = res.get("as_of").str().unwrap_or("None").to_string();
+    println!("自動校正（{as_of} 的資料；規則 {}）：已調整 {} 種", lc::RULE, res.get("applied").arr().len());
+    for (k, v) in res.get("kinds").entries() {
+        println!("- {k}：{}", v.get("text").str().unwrap_or(""));
+    }
+    Ok(())
+}
+
+/// 備份實際紀錄（ml/export_live_record.py 的 Rust 版）
+fn export_live_record(db: &std::path::Path, dir: Option<PathBuf>, keep: Option<usize>) -> Result<()> {
+    use fincial_app::liverecord as lr;
+    let cfg_path = daily::data_dir(db).join(lr::CONFIG);
+    let cfg = lr::read_config(&cfg_path)?;
+    let (dest, keep) = match (dir, cfg) {
+        (Some(d), c) => (d, keep.or(c.map(|c| c.keep)).unwrap_or(7)),
+        (None, Some(c)) => (c.dir, keep.unwrap_or(c.keep)),
+        (None, None) => {
+            println!("沒有設定備份資料夾（{}），略過", cfg_path.display());
+            return Ok(());
+        }
+    };
+    let r = lr::export(db, &dest, keep, taiwan_today())?;
+    println!("已備份實際紀錄到 {}（{:.1} MB）；保留最近 {keep} 份，刪除 {} 份舊的", r.out.display(), r.bytes as f64 / 1e6, r.removed);
+    let counts: Vec<String> =
+        r.counts.iter().map(|(t, n)| format!("{t} {}", fincial_app::warrantjob::commas(usize::try_from(*n).unwrap_or(0)))).collect();
+    println!("{}", counts.join("、"));
     Ok(())
 }
 

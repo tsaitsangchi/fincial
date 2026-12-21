@@ -21,6 +21,11 @@
 | **個股拐點燈號**（2026-12-14 換） | `fincial stock-turning`（`crates/app/src/stockturn/`）；寫 `data/stock_turning.json`、`chart_compare.json`、預測對帳。Rust 失敗時每晚改跑 `ml/stock_turning.py` |
 | **權證組合**（2026-12-15 換） | `fincial warrants`（`crates/app/src/warrantjob/`；抓資料在 `crates/data/src/twse.rs`）：寫 `data/warrants_top.json`、`warrants_by_stock.json`、權證報價和紙上交易。`--cached`（沿用上次的報價重算）、`--relist`（重新查詢全部權證）、`--dry-run`（不寫資料庫）。暫存是 `warrants_candidates.json`、`warrants_official.json`（Python 版的 `.pkl` 不動）。Rust 失敗時每晚改跑 `ml/warrants.py` |
 | **AI 核心的個股波動**（2026-12-15 新增，一開始就是 Rust） | `fincial ai-vol`（`crates/app/src/stockvol_ai.rs`）：寫 risk_predictions 的 `ai_vol_20`；個股線圖的灰色範圍用它（Rust 和 Python 備案都讀它） |
+| **休市日**（2026-12-17 換） | `fincial market-calendar`（`crates/app/src/calendar.rs`；抓證交所休市日在 `crates/data/src/twse.rs`）：寫 `data/market_holidays.json` |
+| **自動校正**（2026-12-17 換） | `fincial live-calibration`（`crates/app/src/livecal.rs`）：寫 `data/live_calibration.json` |
+| **實際結果檢討**（2026-12-17 換） | `fincial live-review`（`crates/app/src/livereview.rs`）：寫 `data/live_review.json` |
+| **一致性檢查**（2026-12-17 換） | `fincial consistency-check`（`crates/app/src/consistency.rs`）：寫 `data/consistency.json` |
+| **備份實際紀錄**（2026-12-17 換） | `fincial export-live-record`（`crates/app/src/liverecord.rs`） |
 
 ### 形狀比對的圖庫怎麼換的（2026-12-14，有實測）
 
@@ -72,17 +77,19 @@
 - 速度：`--cached` 7 秒（Python 142 秒）、連線 279 秒（Python 459 秒）、`--relist` 14 秒（Python 21 秒）。
 - 每晚的「權證組合」步驟 2026-12-15 起跑 `fincial warrants`，失敗時改跑 `ml/warrants.py`（紀錄裡寫「權證組合（Python 備案）」）。
 
+### 休市日、自動校正、實際結果檢討、一致性檢查、備份實際紀錄怎麼換的（2026-12-17，有實測）
+
+- 同一份資料上，Rust 和 Python 寫出的檔逐位元組相同（只有執行時間 `run_at` 不同），印出的文字也一樣。
+  - 一致性檢查：真的資料（5,143 位元組，14 一致、1 提醒、1 不一致）之外，另外做了 4 份假資料（很多不一致、空的、兩種跟著大盤的 ETF），也都一樣。
+- Rust 讀 JSON 不認得 `NaN`：要讀的檔裡有 `NaN` 時 Rust 那一步會失敗，每晚改跑 Python 備案（紀錄裡寫「（Python 備案）」）。
+- 每晚的這五步 2026-12-17 起先跑 Rust，失敗才跑 Python。
+
 ## 還是 Python 的每晚步驟（建議的順序）
 
 | 步驟 | 程式 | 行數 | 說明 |
 |---|---|---|---|
 | 大盤方向機率 | `ml/direction_today.py` | 52 | 小 |
-| 休市日 | `ml/market_calendar.py` | 82 | 小（要上網抓證交所休市日） |
-| 備份實際紀錄 | `ml/export_live_record.py` | 90 | 小 |
-| 自動校正 | `ml/live_calibration.py` | 279 | 好幾個步驟都讀它的結果 |
 | 拐點燈號（大盤） | `ml/turning_points.py` | 539 | |
-| 實際結果檢討 | `ml/live_review.py` | 332 | |
-| 一致性檢查 | `ml/consistency_check.py` | 645 | |
 | 紙上交易 | `ml/paper_trade.py` | 832 | |
 | 每月重訓 | `ml/stock_direction.py`、`ml/big_down.py`、`ml/free_turning.py` | 376、102、422 | 用到 scikit-learn 的邏輯迴歸（Rust 已經有對得上的版本） |
 

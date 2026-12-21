@@ -179,11 +179,17 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     // 超過 30 天才重建，放在個股拐點燈號之前
     fincial(&mut log, "形狀比對圖庫", &["shape-library"], None);
 
-    // 紙上交易（研究用、需要 Python）：先算今天的大盤方向機率（操作建議頁使用），
-    // 再依各策略版本的規則產生當天名單並評估已完成的部位
+    // 休市日（證交所公布的休市日＋過去實際沒有交易的平日）：換股日、持有天數與健康檢查使用；網路失敗時沿用上次的資料。
+    // 2026-12-17 起用 Rust（crates/app/src/calendar.rs，和 ml/market_calendar.py 寫的檔逐位元組比對過，docs/RUST_MIGRATION.md）；
+    // Rust 失敗時改跑 Python 版
+    if !fincial(&mut log, "更新休市日", &["market-calendar"], None) {
+        if let Some(py) = &opts.python {
+            step(&mut log, "更新休市日（Python 備案）", python(py, "ml/market_calendar.py", &opts.db), None);
+        }
+    }
+
+    // 需要 Python 的步驟：個股方向、大盤大跌每月重訓，再算今天的大盤方向機率（操作建議頁使用）
     if let Some(py) = &opts.python {
-        // 休市日（證交所公布的休市日＋過去實際沒有交易的平日）：換股日、持有天數與健康檢查使用；網路失敗時沿用上次的資料
-        step(&mut log, "更新休市日", python(py, "ml/market_calendar.py", &opts.db), None);
         // 個股方向與大盤大跌模型：每 30 天重新訓練（--if-stale：未過期時立即結束），結果記在 data/model_history.json
         let mut cmd = python(py, "ml/stock_direction.py", &opts.db);
         cmd.arg("--if-stale");
@@ -192,10 +198,17 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         cmd.arg("--if-stale");
         step(&mut log, "大盤大跌模型（每月重訓）", cmd, None);
         step(&mut log, "大盤方向機率", python(py, "ml/direction_today.py", &opts.db), None);
-        // 照上線結果自動校正（docs/preregistration/live_calibration.md）：用到期的預測對帳算每一種機率要不要整體調高或調低，
-        // 結果寫入 data/live_calibration.json。放在產生頁面機率的步驟（拐點燈號、紙上交易、個股拐點燈號）之前；
-        // 失敗時這些步驟沿用前一次的結果（一致性檢查會提醒）
-        step(&mut log, "自動校正（照上線結果）", python(py, "ml/live_calibration.py", &opts.db), None);
+    }
+    // 照上線結果自動校正（docs/preregistration/live_calibration.md）：用到期的預測對帳算每一種機率要不要整體調高或調低，
+    // 結果寫入 data/live_calibration.json。放在產生頁面機率的步驟（拐點燈號、紙上交易、個股拐點燈號）之前；
+    // 失敗時這些步驟沿用前一次的結果（一致性檢查會提醒）。2026-12-17 起用 Rust（crates/app/src/livecal.rs，
+    // 和 ml/live_calibration.py 寫的檔逐位元組比對過）；Rust 失敗時改跑 Python 版
+    if !fincial(&mut log, "自動校正（照上線結果）", &["live-calibration"], None) {
+        if let Some(py) = &opts.python {
+            step(&mut log, "自動校正（Python 備案）", python(py, "ml/live_calibration.py", &opts.db), None);
+        }
+    }
+    if let Some(py) = &opts.python {
         // 拐點燈號（價量、乖離、波動三模組與預警；結果寫入 data/turning_points.json，預警機率納入預測對帳）
         let out = dir.join(format!("turning_points_{today}.txt"));
         step(&mut log, "拐點燈號", python(py, "ml/turning_points.py", &opts.db), Some(&out));
@@ -203,6 +216,7 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         let mut cmd = python(py, "ml/free_turning.py", &opts.db);
         cmd.arg("--if-stale");
         step(&mut log, "短期反彈模型（每月重訓）", cmd, None);
+        // 紙上交易：依各策略版本的規則產生當天名單並評估已完成的部位
         let out = dir.join(format!("paper_report_{today}.txt"));
         step(&mut log, "紙上交易", python(py, "ml/paper_trade.py", &opts.db), Some(&out));
     }
@@ -227,17 +241,30 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         }
     }
 
-    if let Some(py) = &opts.python {
-        // 實際結果檢討（預測對帳、燈號、紙上交易、權證和模型說的比較；docs/preregistration/live_review.md）：
-        // 放在最後，才有當天全部的紀錄；正式檢討日的結果存進資料庫
-        let out = dir.join(format!("live_review_{today}.txt"));
-        step(&mut log, "實際結果檢討", python(py, "ml/live_review.py", &opts.db), Some(&out));
-        // 一致性檢查（同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳記下的數字；data/consistency.json，
-        // 「系統健康」顯示）：放在所有產生頁面數字的步驟之後；只檢查、不改數字
-        let out = dir.join(format!("consistency_{today}.txt"));
-        step(&mut log, "一致性檢查", python(py, "ml/consistency_check.py", &opts.db), Some(&out));
-        // 每天記下、事後無法重做的實際紀錄，另存一份到 WSL 以外的資料夾（data/live_backup.json 設定；沒設定時略過）
-        step(&mut log, "備份實際紀錄", python(py, "ml/export_live_record.py", &opts.db), None);
+    // 實際結果檢討（預測對帳、燈號、紙上交易、權證和模型說的比較；docs/preregistration/live_review.md）：
+    // 放在最後，才有當天全部的紀錄；正式檢討日的結果存進資料庫。2026-12-17 起用 Rust（crates/app/src/livereview.rs，
+    // 和 ml/live_review.py 寫的檔逐位元組比對過）；Rust 失敗時改跑 Python 版
+    let out = dir.join(format!("live_review_{today}.txt"));
+    if !fincial(&mut log, "實際結果檢討", &["live-review"], Some(&out)) {
+        if let Some(py) = &opts.python {
+            step(&mut log, "實際結果檢討（Python 備案）", python(py, "ml/live_review.py", &opts.db), Some(&out));
+        }
+    }
+    // 一致性檢查（同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳記下的數字；data/consistency.json，
+    // 「系統健康」顯示）：放在所有產生頁面數字的步驟之後；只檢查、不改數字。2026-12-17 起用 Rust（crates/app/src/consistency.rs，
+    // 和 ml/consistency_check.py 寫出的檔除了執行時間以外一個位元組都一樣）；Rust 失敗時改跑 Python 版
+    let out = dir.join(format!("consistency_{today}.txt"));
+    if !fincial(&mut log, "一致性檢查", &["consistency-check"], Some(&out)) {
+        if let Some(py) = &opts.python {
+            step(&mut log, "一致性檢查（Python 備案）", python(py, "ml/consistency_check.py", &opts.db), Some(&out));
+        }
+    }
+    // 每天記下、事後無法重做的實際紀錄，另存一份到 WSL 以外的資料夾（data/live_backup.json 設定；沒設定時略過）。
+    // 2026-12-17 起用 Rust（crates/app/src/liverecord.rs，和 ml/export_live_record.py 存的內容逐列比對過）；Rust 失敗時改跑 Python 版
+    if !fincial(&mut log, "備份實際紀錄", &["export-live-record"], None) {
+        if let Some(py) = &opts.python {
+            step(&mut log, "備份實際紀錄（Python 備案）", python(py, "ml/export_live_record.py", &opts.db), None);
+        }
     }
 
     // 書庫的閉環：讀完排隊的書 → 自我測驗 → AI 核心（小神經網路）一代接一代 → 規則先登記再檢驗 → 學換個說法、

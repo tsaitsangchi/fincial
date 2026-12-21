@@ -20,6 +20,8 @@ pub const TPEX_ISSUE: &str = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_is
 pub const TPEX_DAILY: &str = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_daily_quts";
 /// 上櫃收盤行情（全部上櫃證券，含權證）：上櫃權證的最後買價、賣價，上櫃股票的收盤價
 pub const TPEX_CLOSE: &str = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes";
+/// 證交所開休市日期（一年一份；休市日 `fincial market-calendar` 用）
+const HOLIDAY: &str = "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule";
 
 pub struct Twse {
     client: reqwest::Client,
@@ -66,6 +68,11 @@ impl Twse {
             Value::Array(v) => Ok(v),
             _ => Err(format!("{url} 回應的不是清單")),
         }
+    }
+
+    /// 證交所公布的 year 年開休市日期（還沒公布的年份會回傳別年的表）
+    pub async fn holiday_schedule(&self, year: i32) -> Result<Value, String> {
+        self.get_json(&format!("{HOLIDAY}?date={year}0101&response=json"), 30).await
     }
 
     /// 證交所每日收盤行情（date：YYYY-MM-DD；kind：0999、0999P、ALLBUT0999）

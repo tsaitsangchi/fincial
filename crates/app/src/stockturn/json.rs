@@ -190,6 +190,151 @@ pub fn py_float(x: f64) -> String {
     if neg { format!("-{body}") } else { body }
 }
 
+/// Python 的 json.dumps(v, ensure_ascii=False, indent=…)：indent = Some(n) 時換行、每層縮排 n 格（分隔是 "," 和 ": "）；
+/// None 時寫成一行（分隔是 ", " 和 ": "）。小數照 Python 的 repr，NaN／無限大寫成 NaN／Infinity（Python 預設 allow_nan=True）
+pub fn py_dumps(v: &J, indent: Option<usize>) -> String {
+    let mut s = String::new();
+    write_py(v, indent, 0, &mut s);
+    s
+}
+
+fn py_newline(indent: Option<usize>, level: usize, s: &mut String) {
+    if let Some(n) = indent {
+        s.push('\n');
+        s.extend(std::iter::repeat_n(' ', n * level));
+    }
+}
+
+fn push_json_str(t: &str, s: &mut String) {
+    s.push('"');
+    for c in t.chars() {
+        match c {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            '\n' => s.push_str("\\n"),
+            '\r' => s.push_str("\\r"),
+            '\t' => s.push_str("\\t"),
+            '\u{8}' => s.push_str("\\b"),
+            '\u{c}' => s.push_str("\\f"),
+            c if (c as u32) < 0x20 => s.push_str(&format!("\\u{:04x}", c as u32)),
+            c => s.push(c),
+        }
+    }
+    s.push('"');
+}
+
+fn write_py(v: &J, indent: Option<usize>, level: usize, s: &mut String) {
+    let sep = if indent.is_some() { "," } else { ", " };
+    match v {
+        J::Null => s.push_str("null"),
+        J::Bool(b) => s.push_str(if *b { "true" } else { "false" }),
+        J::Int(i) => s.push_str(&i.to_string()),
+        J::Num(x) => s.push_str(&py_float(*x)),
+        J::Str(t) => push_json_str(t, s),
+        J::Arr(a) if a.is_empty() => s.push_str("[]"),
+        J::Obj(m) if m.is_empty() => s.push_str("{}"),
+        J::Arr(a) => {
+            s.push('[');
+            for (k, e) in a.iter().enumerate() {
+                if k > 0 {
+                    s.push_str(sep);
+                }
+                py_newline(indent, level + 1, s);
+                write_py(e, indent, level + 1, s);
+            }
+            py_newline(indent, level, s);
+            s.push(']');
+        }
+        J::Obj(m) => {
+            s.push('{');
+            for (k, (key, e)) in m.iter().enumerate() {
+                if k > 0 {
+                    s.push_str(sep);
+                }
+                py_newline(indent, level + 1, s);
+                push_json_str(key, s);
+                s.push_str(": ");
+                write_py(e, indent, level + 1, s);
+            }
+            py_newline(indent, level, s);
+            s.push('}');
+        }
+    }
+}
+
+/// Python 的 str(x)（f-string 裡沒有格式時）：None、True、1.0、nan
+pub fn py_text(v: &J) -> String {
+    match v {
+        J::Null => "None".into(),
+        J::Bool(b) => if *b { "True" } else { "False" }.into(),
+        J::Int(i) => i.to_string(),
+        J::Num(x) if x.is_nan() => "nan".into(),
+        J::Num(x) if x.is_infinite() => if *x > 0.0 { "inf" } else { "-inf" }.into(),
+        J::Num(x) => py_float(*x),
+        J::Str(s) => s.clone(),
+        other => py_dumps(other, None),
+    }
+}
+
+/// Python 的 repr(x)（印出 dict、list 時；字串用單引號，含單引號又不含雙引號時用雙引號）
+pub fn py_repr(v: &J) -> String {
+    match v {
+        J::Str(s) => {
+            let q = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+            let mut out = String::from(q);
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if c == q => {
+                        out.push('\\');
+                        out.push(c);
+                    }
+                    c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push(q);
+            out
+        }
+        J::Arr(a) => format!("[{}]", a.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
+        J::Obj(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{}: {}", py_repr(&J::Str(k.clone())), py_repr(v))).collect::<Vec<_>>().join(", ")),
+        other => py_text(other),
+    }
+}
+
+/// Python 的 f"{x:.{prec}f}"（plus：f"{x:+.{prec}f}"）；Rust 和 Python 一樣照二進位的實際值四捨六入五成雙
+pub fn py_fixed(x: f64, prec: usize, plus: bool) -> String {
+    if x.is_nan() {
+        return format!("{}nan", if plus { "+" } else { "" });
+    }
+    if x.is_infinite() {
+        return format!("{}inf", if x < 0.0 { "-" } else if plus { "+" } else { "" });
+    }
+    let sign = if plus && !x.is_sign_negative() { "+" } else { "" };
+    format!("{sign}{x:.prec$}")
+}
+
+/// Python 的 f"{x:.{prec}%}"（先乘 100 再照小數位數四捨五入）
+pub fn py_pct(x: f64, prec: usize, plus: bool) -> String {
+    format!("{}%", py_fixed(x * 100.0, prec, plus))
+}
+
+/// Python 的 f"{n:,}"
+pub fn py_commas(n: i64) -> String {
+    let s = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{out}") } else { out }
+}
+
 /// Python 的 round(x, n)：照二進位的實際值四捨六入五成雙
 pub fn py_round(x: f64, n: usize) -> f64 {
     if !x.is_finite() {
