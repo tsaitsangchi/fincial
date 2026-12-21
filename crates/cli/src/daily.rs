@@ -188,7 +188,8 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         }
     }
 
-    // 需要 Python 的步驟：個股方向、大盤大跌每月重訓，再算今天的大盤方向機率（操作建議頁使用）
+    // 需要 Python 的模型訓練：個股方向、大盤大跌每月重訓，梯度提升樹存成 JSON（「樹存成檔、Rust 算」）。
+    // 產生頁面機率的步驟（大盤方向機率、紙上交易）都是 Rust，讀這裡存的模型檔
     if let Some(py) = &opts.python {
         // 個股方向與大盤大跌模型：每 30 天重新訓練（--if-stale：未過期時立即結束），結果記在 data/model_history.json
         let mut cmd = python(py, "ml/stock_direction.py", &opts.db);
@@ -197,7 +198,17 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         let mut cmd = python(py, "ml/big_down.py", &opts.db);
         cmd.arg("--if-stale");
         step(&mut log, "大盤大跌模型（每月重訓）", cmd, None);
-        step(&mut log, "大盤方向機率", python(py, "ml/direction_today.py", &opts.db), None);
+        // 梯度提升樹的訓練照舊用 Python（2026-12-21 使用者決定「樹存成檔、Rust 算」）：大盤方向的 GBDT 每晚重新訓練、
+        // 紙上交易的 GBDT 每月一次（這個月的已經有了就立刻結束），存成 JSON 給 Rust 算機率（crates/app/src/gbdt.rs）
+        step(&mut log, "樹模型訓練（Python）", python(py, "ml/gbdt_train.py", &opts.db), None);
+    }
+    // 大盤方向機率（操作建議頁使用；data/direction_today.json）。2026-12-21 起用 Rust（crates/app/src/dirtoday.rs）：
+    // GBDT 和 Python 逐位元組相同，邏輯迴歸解到最佳解（Python 的 lbfgs 提早停，差 0.07% 以內）；
+    // 樹檔不是今天的或其他失敗時改跑 Python 版
+    if !fincial(&mut log, "大盤方向機率", &["direction-today"], None) {
+        if let Some(py) = &opts.python {
+            step(&mut log, "大盤方向機率（Python 備案）", python(py, "ml/direction_today.py", &opts.db), None);
+        }
     }
     // 照上線結果自動校正（docs/preregistration/live_calibration.md）：用到期的預測對帳算每一種機率要不要整體調高或調低，
     // 結果寫入 data/live_calibration.json。放在產生頁面機率的步驟（拐點燈號、紙上交易、個股拐點燈號）之前；
@@ -221,9 +232,22 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         let mut cmd = python(py, "ml/free_turning.py", &opts.db);
         cmd.arg("--if-stale");
         step(&mut log, "短期反彈模型（每月重訓）", cmd, None);
-        // 紙上交易：依各策略版本的規則產生當天名單並評估已完成的部位
-        let out = dir.join(format!("paper_report_{today}.txt"));
-        step(&mut log, "紙上交易", python(py, "ml/paper_trade.py", &opts.db), Some(&out));
+    }
+    // 紙上交易（各策略版本的股票期貨名單、評估與汰換、操作建議頁的方向機率、預測對帳、週報）。2026-12-21 起用 Rust
+    // （crates/app/src/paper；和 ml/paper_trade.py 在 12-18 與 12-17 月換股日兩個情境的資料庫副本上逐項比對過：
+    // 名單、口數、汰換、預測對帳、三個輸出檔和印出的文字都相同，docs/RUST_MIGRATION.md）。樹模型不是這個月的
+    // （ml/gbdt_train.py paper 沒跑成）或其他失敗時改跑 Python 版。月換股日要更新股票期貨流動性名單時，
+    // Rust 版呼叫 Python 的 ml/stock_futures_check.py（還沒改寫；沒有 Python 時沿用上一份名單）
+    let out = dir.join(format!("paper_report_{today}.txt"));
+    let py_arg = opts.python.as_ref().and_then(|p| p.to_str()).map(str::to_string);
+    let mut args = vec!["paper-trade"];
+    if let Some(p) = &py_arg {
+        args.extend(["--python", p.as_str()]);
+    }
+    if !fincial(&mut log, "紙上交易", &args, Some(&out))
+        && let Some(py) = &opts.python
+    {
+        step(&mut log, "紙上交易（Python 備案）", python(py, "ml/paper_trade.py", &opts.db), Some(&out));
     }
 
     // 個股拐點燈號與名單（Rust，crates/app/src/stockturn；data/stock_turning.json、chart_compare.json、預測對帳）。

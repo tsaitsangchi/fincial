@@ -1,4 +1,4 @@
-//! 操作建議：紙上交易各策略最新一次的名單（`ml/paper_trade.py` 每天寫入資料庫旁的 `paper_trading.json`），
+//! 操作建議：紙上交易各策略最新一次的名單（`fincial paper-trade`（crates/app/src/paper，原 `ml/paper_trade.py`）每天寫入資料庫旁的 `paper_trading.json`），
 //! 加上股票名稱、最後收盤價與每口名目金額。
 //!
 //! 這裡只讀取與整理，不產生新的訊號；訊號的規則與歷史可行機率都在 Python 端（版本建立後不再修改）。

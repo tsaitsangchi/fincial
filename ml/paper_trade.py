@@ -28,6 +28,7 @@ import pandas as pd
 import c6
 import direction_model as dmod
 import futures_strategies as fs
+import gbdt_export as ge
 import market_calendar as mc
 import market_model as mm
 import prediction_ledger as pl
@@ -36,6 +37,7 @@ import stock_model as s1
 
 OUT = Path("data/paper_trading.json")
 MODEL = Path("data/paper_gbdt.pkl")
+GBDT_JSON = Path("data/paper_gbdt.json")  # 同一個模型存成 JSON，給 Rust 算分數（ml/gbdt_export.py）
 HOLD_A = 10
 # 策略版本：建立後規則不再修改；要調整就新增版本（C2、C3…），各版本只用建立之後的紙上交易結果評估。
 STRATEGIES = {
@@ -254,9 +256,20 @@ def refresh_futures_list(today: pd.Timestamp, dates: np.ndarray) -> str | None:
     return f"股票期貨流動性名單已更新（生效日 {ds}）：{len(ids)} 檔"
 
 
+def pick(x: pd.DataFrame, held: set, n: int, buffer: int, ascending: bool) -> pd.DataFrame:
+    """同 stock_model.pick（先保留仍在前 `buffer` 名的持股，再依名次補滿 `n` 檔），但同分時照原本的順序（代號順序）。
+    2026-12-21 起：numpy 的 quicksort 遇到同分時順序不固定（SIMD 排序網路），Rust 版（crates/app/src/paper）照抄不了，
+    兩邊都改成穩定排序；規則本來就沒有規定同分怎麼排。"""
+    ordered = x.sort_values("score", ascending=ascending, kind="stable")
+    top_buffer = ordered.head(buffer)
+    keep = top_buffer[top_buffer["stock_id"].isin(held)]
+    fill = ordered[~ordered["stock_id"].isin(keep["stock_id"])].head(n - len(keep))
+    return pd.concat([keep, fill]).head(n)
+
+
 def lot_pick(x: pd.DataFrame, prev: set[str], capital: float, price: dict[str, float], ascending: bool) -> list[tuple[str, int]]:
     """C3：在前 30 名內（上一期持股優先）依序挑出口數合理的股票，回傳 [(股票, 口數)]，最多 10 檔。"""
-    cand = x.sort_values("score", ascending=ascending)["stock_id"].head(C3_BUFFER).tolist()
+    cand = x.sort_values("score", ascending=ascending, kind="stable")["stock_id"].head(C3_BUFFER).tolist()
     target = capital / fs.N_SIDE
     out = []
     for s in [c for c in cand if c in prev] + [c for c in cand if c not in prev]:
@@ -273,9 +286,9 @@ def lot_pick(x: pd.DataFrame, prev: set[str], capital: float, price: dict[str, f
     return out
 
 
-def scores_today(raw: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
-    """最近 5 個交易日的 GBDT 分數（每月重新訓練一次，訓練資料與最後一天間隔 purge 天數）。"""
-    data = s1.prepare(raw, feats)
+def paper_model(data: pd.DataFrame, feats: list[str]):
+    """紙上交易的 GBDT（每月重新訓練一次，訓練資料與最後一天間隔 purge 天數）。
+    訓練過、或 JSON 還不是這個月的時候，也存成 JSON 給 Rust 算分數（ml/gbdt_export.py；ml/gbdt_train.py paper）。"""
     last_day = data["day"].max()
     key = (str(data["date"].max().to_period("M")), len(feats))
     model = None
@@ -291,6 +304,17 @@ def scores_today(raw: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
         model = HistGradientBoostingClassifier(max_depth=4, learning_rate=0.05, max_iter=300, min_samples_leaf=500,
                                                l2_regularization=1.0, early_stopping=False, random_state=0).fit(tr[cols], tr["beat"])
         MODEL.write_bytes(pickle.dumps((key, model)))
+    if not GBDT_JSON.exists() or json.loads(GBDT_JSON.read_text()).get("key") != list(key):
+        ge.save(model, GBDT_JSON, cols, key=list(key))
+    return model
+
+
+def scores_today(raw: pd.DataFrame, feats: list[str]) -> pd.DataFrame:
+    """最近 5 個交易日的 GBDT 分數（模型見 paper_model）。"""
+    data = s1.prepare(raw, feats)
+    last_day = data["day"].max()
+    model = paper_model(data, feats)
+    cols = [f"r_{f}" for f in feats]
     recent = data[data["day"] > last_day - 5].copy()
     recent["score"] = model.predict_proba(recent[cols])[:, 1]
     smooth = recent.groupby("stock_id")["score"].mean()
@@ -353,8 +377,8 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict, closes: pd.DataFr
             hold = hold_to_next_expiry(today)
         if not due:
             continue
-        longs = s1.pick(sc, prev_l, fs.N_SIDE, 30, ascending=False)["stock_id"].tolist()
-        shorts = s1.pick(sc, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
+        longs = pick(sc, prev_l, fs.N_SIDE, 30, ascending=False)["stock_id"].tolist()
+        shorts = pick(sc, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
         insert(strategy, "long", longs, score_map, hold)
         insert(strategy, "short", shorts, score_map, hold)
         msgs.append(f"{strategy}：做多 {'、'.join(longs)}｜做空 {'、'.join(shorts)}（持有 {hold} 日）")
@@ -370,13 +394,13 @@ def generate(con, raw, feats, dates: np.ndarray, prices: dict, closes: pd.DataFr
             x["rev_high_12"] = c6.high_asof(c6.revenue_high(con), today, x["stock_id"]).reindex(x["stock_id"]).to_numpy()
             x["score"] = c6.score(x, c6.industries(con) if strategy == "C6" else None, refined=True)
         hold = hold_to_next_expiry(today)
-        longs = s1.pick(x, prev_l, fs.N_SIDE, 30, ascending=False)["stock_id"].tolist()
+        longs = pick(x, prev_l, fs.N_SIDE, 30, ascending=False)["stock_id"].tolist()
         if strategy == "C8":  # 做空：C4 反向 50% ＋ 借券看空 50%（分數越低越先放空，與其他策略一致）
             sbl = sum(0.5 * x[f].rank(pct=True).fillna(0.5) for f in C8_SBL if f in x) if all(f in x for f in C8_SBL) else 0.5
             xs = x.assign(score=-(0.5 * (1 - x["score"].rank(pct=True)) + 0.5 * sbl))
-            shorts = s1.pick(xs, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
+            shorts = pick(xs, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
         else:
-            shorts = s1.pick(x, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
+            shorts = pick(x, prev_s, fs.N_SIDE, 30, ascending=True)["stock_id"].tolist()
         cmap = dict(zip(x["stock_id"], x["score"]))
         insert(strategy, "long", longs, cmap, hold)
         insert(strategy, "short", shorts, cmap, hold)
@@ -593,7 +617,7 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
         lo = feas
         if C5_CHECK.exists():  # 只用當時已有股票期貨的股票（較少倖存者偏差）
             lo = min(feas, json.loads(C5_CHECK.read_text())["當時名單"]["2015–2022（主要檢驗）"]["C4"]["可行機率"])
-        x = c1_composite(pool, con, ds, C4_WEIGHTS).sort_values("score")
+        x = c1_composite(pool, con, ds, C4_WEIGHTS).sort_values("score", kind="stable")
         grp = lambda r: "1-5" if r <= 5 else "6-10"  # noqa: E731
         longs, shorts = x["stock_id"].tail(fs.N_SIDE)[::-1].tolist(), x["stock_id"].head(fs.N_SIDE).tolist()
         out["stocks"] = {"strategy": "C4", "horizon": hold_to_next_expiry(pd.Timestamp(ds)), "feasibility": [lo, feas], "method": "rank",
@@ -632,7 +656,7 @@ def direction_today(con, raw: pd.DataFrame, sc: pd.DataFrame, ds: str) -> dict:
             excess = lambda p: next((b[2] for b in bins if p <= b[1]), bins[-1][2] if bins else None)  # noqa: E731
             excess_se = lambda p: next((b[3] for b in bins if p <= b[1] and len(b) > 3), None)  # noqa: E731
             praw = lambda r: r.p_rel_raw if cal.active else r.p_rel  # noqa: E731
-            probs = probs.sort_values("p_rel")
+            probs = probs.sort_values("p_rel", kind="stable")
             mk_item = lambda r, flip: {"stock_id": r.stock_id, "p": float(1 - r.p_rel if flip else r.p_rel), "p_up": float(r.p_up),  # noqa: E731
                                        "excess": excess(praw(r)),
                                        **{f"p{h}": float(1 - getattr(r, f"p{h}") if flip else getattr(r, f"p{h}")) for h in dm.get("horizons", {})}}

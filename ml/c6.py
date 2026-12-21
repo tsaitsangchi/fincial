@@ -41,7 +41,9 @@ def revenue_high(con: sqlite3.Connection) -> pd.DataFrame:
         prior = full.shift(1).rolling(11, min_periods=11).max()
         v = (full / prior).reindex(g.index)
         out.append(pd.DataFrame({"stock_id": sid, "published": pd.to_datetime(g["published"]), "rev_high_12": v.to_numpy()}))
-    t = pd.concat(out).dropna().sort_values(["published"])
+    # 穩定排序（2026-12-21 起）：同一天公布的照原本的順序（同一檔是月份由舊到新），下面的 keep="last" 才一定是最新月份；
+    # numpy 的 quicksort 遇到同一天時順序不固定，Rust 版（crates/app/src/paper）照抄不了
+    t = pd.concat(out).dropna().sort_values(["published"], kind="stable")
     return t.drop_duplicates(["stock_id", "published"], keep="last")  # 同日公布多個月份時取最後一筆（最新月份）
 
 

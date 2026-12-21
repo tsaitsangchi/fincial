@@ -248,6 +248,24 @@ enum Command {
         #[arg(long)]
         no_record: bool,
     },
+    /// 今天的大盤方向機率（10、20 日上漲機率；crates/app/src/dirtoday.rs，ml/direction_today.py 的 Rust 版）：
+    /// 寫資料庫旁的 direction_today.json。GBDT 用 Python 每晚訓練、存成 JSON 的樹（ml/gbdt_train.py market）
+    DirectionToday {
+        /// 寫到這個檔（預設：資料庫旁的 direction_today.json）
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// 紙上交易（crates/app/src/paper）：依各策略版本的規則產生今天的股票期貨名單、評估已完成的部位、自動汰換，
+    /// 算操作建議頁的方向機率與預測對帳，寫資料庫旁的 paper_trading.json、stock_direction_today.json 和當週的週報。
+    /// ml/paper_trade.py 的 Rust 版（樹模型由 ml/gbdt_train.py paper 每月訓練、存成 JSON）
+    PaperTrade {
+        /// 只評估：不產生名單、不記錄今天的機率
+        #[arg(long)]
+        report: bool,
+        /// 月換股日更新股票期貨流動性名單用的 Python（執行 ml/stock_futures_check.py；沒有時沿用上一份名單）
+        #[arg(long)]
+        python: Option<PathBuf>,
+    },
     /// 一致性檢查（crates/app/src/consistency.rs）：同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳記下的數字，
     /// 寫資料庫旁的 consistency.json（「系統健康」顯示）；只檢查、不改數字。ml/consistency_check.py 的 Rust 版
     ConsistencyCheck {
@@ -587,6 +605,21 @@ async fn main() -> Result<()> {
             let dir = daily::data_dir(&cli.db);
             let out = out.unwrap_or_else(|| dir.join(fincial_app::marketturn::FILE));
             let (_, lines) = fincial_app::marketturn::run(&cli.db, &dir, &out, !no_record)?;
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        Command::DirectionToday { out } => {
+            let dir = daily::data_dir(&cli.db);
+            let out = out.unwrap_or_else(|| dir.join(fincial_app::dirtoday::FILE));
+            let (_, lines) = fincial_app::dirtoday::run(&cli.db, &dir, &out)?;
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        Command::PaperTrade { report, python } => {
+            let dir = daily::data_dir(&cli.db);
+            let lines = fincial_app::paper::run(&cli.db, &dir, &fincial_app::paper::Opts { report, python })?;
             for line in lines {
                 println!("{line}");
             }

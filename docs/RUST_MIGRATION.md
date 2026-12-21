@@ -27,6 +27,9 @@
 | **一致性檢查**（2026-12-17 換） | `fincial consistency-check`（`crates/app/src/consistency.rs`）：寫 `data/consistency.json` |
 | **備份實際紀錄**（2026-12-17 換） | `fincial export-live-record`（`crates/app/src/liverecord.rs`） |
 | **拐點燈號（大盤）**（2026-12-21 換） | `fincial turning-points`（`crates/app/src/marketturn.rs`）：寫 `data/turning_points.json`、兩個預警機率記進預測對帳、燈號記進 light_log |
+| **梯度提升樹算機率**（2026-12-21） | `crates/app/src/gbdt.rs`：讀 `ml/gbdt_train.py` 存的樹（JSON），算出的機率和 scikit-learn 逐位元組相同。訓練照舊用 Python（使用者「樹存成檔、Rust 算」） |
+| **大盤方向機率**（2026-12-21 換） | `fincial direction-today`（`crates/app/src/dirtoday.rs`）：寫 `data/direction_today.json` |
+| **紙上交易**（2026-12-21 換） | `fincial paper-trade`（`crates/app/src/paper/`）：股票期貨名單（paper_signals／paper_lots）、評估與汰換、操作建議頁的方向機率、預測對帳，寫 `data/paper_trading.json`、`stock_direction_today.json`、`weekly/週報_*.md`。`--report`（只評估） |
 
 ### 形狀比對的圖庫怎麼換的（2026-12-14，有實測）
 
@@ -105,13 +108,38 @@
 - 影響：大盤拐點燈號的 z20、每天合理的波動變成逐位元組相同；個股拐點燈號和 Python 不同的地方從 1,191 處降到 245 處（剩下的都是邏輯迴歸的機率），
   `chart_compare.json`、`turn_curve_backfill.json` 逐位元組相同。
 
+### 大盤方向機率、紙上交易怎麼換的（2026-12-21，有實測）
+
+- 梯度提升樹：使用者 2026-12-21 選「樹存成檔、Rust 算」。訓練照舊用 scikit-learn（`ml/gbdt_train.py`：大盤方向每晚、紙上交易每月），
+  樹存成 JSON（`ml/gbdt_export.py`），`crates/app/src/gbdt.rs` 用樹算機率，和 `predict_proba` 逐位元組相同（`crates/cli/examples/gbdt_parity.rs`）。
+- 大盤方向機率：梯度提升樹的機率逐位元組相同；邏輯迴歸 Rust 解到最佳解（scikit-learn 的 lbfgs 會提早停），差 0.07% 以內。
+- 紙上交易：兩份資料庫副本上 Rust 和 Python 各跑一次，全部逐位元組相同：
+  - 12-18（重新產生當天的名單：B 高波動的 10 檔）：paper_signals 541 列、paper_lots 181 列、paper_status 14 列、
+    預測對帳 14,965 列（含 12-10 以後到期的重新對帳）、`paper_trading.json` 56,524 位元組、`stock_direction_today.json`、週報、印出的 17 行。
+  - 12-17 月換股日（拿掉 12-18 的資料）：A2、C1、C2（台指期貝他對沖）、C4、C6（產業內排名）、C7、C8（借券）的名單，
+    C3／C5 五種資金的整數口數，預測對帳 13,729 列、`paper_trading.json` 53,394 位元組、印出的 28 行，也全部相同。
+  - 速度：Rust 4.4–5 秒、最多 100 MB；Python 64–66 秒、最多 2.7 GB。
+- 要逐位元組相同，照抄了這些算法（有實測）：
+  - Python 3.12 內建 `sum()` 加小數是 Neumaier 補償加總（`sum([0.1, 0.2, 0.3, 1e16, -1e16, 0.7])` = 1.2999999999999998）；
+  - pandas：`DataFrame.mean(axis=1)` 照欄位順序一個一個加；`groupby().mean()` 是 Kahan；`rank(pct=True)` 同分取平均名次；
+    `qcut` 的切點是 `np.percentile(p, q×100)`（線性內插、重複的切點拿掉）；pandas 3 的 `pct_change()` 不補空值；
+  - numpy：`M @ c`（OpenBLAS 0.3 Haswell 的 dgemv_t）每 4 列一組用 FMA，剩下的列和最後 1–3 個元素各有各的加法順序；
+    一維內積少於 16 個時是一個一個加（大跌模型 12 個特徵）；`np.exp` 和 Rust 的 `exp` 相同（這台沒有 AVX-512）；
+  - 拔靴的亂數照 numpy 的 `default_rng(0)`，各策略照名稱順序共用同一個。
+- 兩邊一起改的地方（2026-12-21）：分數同分時的順序。numpy 的 quicksort 遇到同分順序不固定（SIMD 排序網路，3,000 次有 2,950 次和
+  傳統的 introsort 不同），Rust 照抄不了；規則本來就沒有規定同分怎麼排，所以 `ml/paper_trade.py` 的挑股、`ml/c6.py` 的營收新高都改成穩定排序
+  （同分照代號順序）。`ml/c6.py` 這個修正也讓「同一天公布多個月份取最新月份」一定成立（原本 quicksort 可能把順序打亂）。
+- 月換股日要更新股票期貨流動性名單時，Rust 版呼叫 Python 的 `ml/stock_futures_check.py`（還沒改寫；沒有 Python 時沿用上一份名單）。
+- 每晚的「大盤方向機率」「紙上交易」2026-12-21 起先跑 Rust，失敗才跑 Python（紀錄裡寫「（Python 備案）」）。
+  紙上交易的樹檔不是這個月的時候（`ml/gbdt_train.py paper` 沒跑成）Rust 會停下來，改跑 Python。
+
 ## 還是 Python 的每晚步驟（建議的順序）
 
 | 步驟 | 程式 | 行數 | 說明 |
 |---|---|---|---|
-| 大盤方向機率 | `ml/direction_today.py` | 52 | 小 |
-| 紙上交易 | `ml/paper_trade.py` | 832 | |
-| 每月重訓 | `ml/stock_direction.py`、`ml/big_down.py`、`ml/free_turning.py` | 376、102、422 | 用到 scikit-learn 的邏輯迴歸（Rust 已經有對得上的版本） |
+| 樹模型訓練 | `ml/gbdt_train.py` | 72 | 使用者決定照舊用 Python（「樹存成檔、Rust 算」） |
+| 每月重訓 | `ml/stock_direction.py`、`ml/big_down.py`、`ml/free_turning.py` | 376、102、422 | 邏輯迴歸 Rust 已經有對得上的版本；個股方向模型是梯度提升樹＋isotonic 校準 |
+| 股票期貨流動性名單 | `ml/stock_futures_check.py` | 137 | 每月換股日一次，由 Rust 的紙上交易呼叫 |
 
 ## AI 核心的股票檢驗
 
