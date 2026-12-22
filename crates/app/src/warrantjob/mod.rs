@@ -1,6 +1,7 @@
 //! 權證組合（ml/warrants.py 的 Rust 版，2026-12-15 起；使用者要求「權證這一步改成 Rust」）：
 //! - 跨式／勒式：同一標的的認購＋認售（張數比讓 Delta 中性），每檔標的取可行機率最高的一組，前 10 名做紙上交易；
-//! - 方向型：和操作建議的做多、做空同樣的挑法（紅色系燈號買認購、綠色系燈號買認售），每檔股票自己的認購、認售前 5 名；
+//! - 方向型：操作建議的做多、做空就是這份名單。2026-12-22 起由核心 AI 挑（看好 10 檔買認購、不看好 10 檔買認售，
+//!   crate::stockrank::live）；排名太舊或沒有時照以前的挑法（紅色系燈號買認購、綠色系燈號買認售）。另外有每檔股票自己的認購、認售前 5 名；
 //! - 每個標的還在交易的全部權證和第一個不符合的條件（頁面的權證清單、查權證）。
 //!
 //! 寫資料庫旁的 warrants_top.json、warrants_by_stock.json。抓資料（證交所、櫃買中心）在 fincial-data 的 twse.rs，
@@ -26,6 +27,7 @@ use chrono::NaiveDate;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use crate::stockrank::live::{Ranking, MAX_AGE};
 use crate::stockturn::json::{jo, J};
 
 /// 持有交易日數（使用者 2026-12-04 要求從 20 改成 15）
@@ -285,9 +287,7 @@ pub fn finish(
     let ctx = score::ScoreCtx { dists: &dists, vol: &cand.vol, vol_of: &vol_of, spot: &cand.spot, names };
     let as_of = cand.quote_date.as_deref().map(dashed);
     let mut out = score::score_json(&ctx, &best, w.len(), as_of, lines);
-    let lights = score::read_lights(dir)?;
-    out.set("directional", score::directional(&groups, &ctx, &lights, lines));
-    out.set("reasons", reasons_json());
+    // 全部權證和原因（還沒開始交易的另外標）：頁面的權證清單、名單上沒有符合條件權證的股票要說為什麼
     let list = match off {
         Some(o) if !o.off.is_empty() => {
             let mut v = cand.allw.clone();
@@ -297,10 +297,30 @@ pub fn finish(
         }
         _ => cand.allw.clone(),
     };
+    let lights = score::read_lights(dir)?;
+    let ranking = usable_ranking(conn, dir, lights.as_of.str().or(out.get("as_of").str()), lines);
+    out.set("directional", score::directional(&groups, &ctx, &lights, ranking.as_ref(), &list, lines));
+    out.set("reasons", reasons_json());
     let as_of = out.get("as_of").clone();
     let counts = lists::stock_lists(&list, &as_of, names, &lights.chart, off.and_then(|o| o.otc), &dir.join(LIST_OUT), lines)?;
     out.set("by_stock", counts);
     Ok(out)
+}
+
+/// 核心 AI 今天的排名；沒有、讀不懂或太舊時是 None（名單照以前的挑法，不要因為這一步讓整個權證步驟失敗）
+fn usable_ranking(conn: &Connection, dir: &Path, day: Option<&str>, lines: &mut Vec<String>) -> Option<Ranking> {
+    let got = Ranking::read(dir).and_then(|r| match (r, day.and_then(|d| d.parse().ok())) {
+        (Some(r), Some(d)) => Ok(r.usable_on(conn, d)?.then_some(r).ok_or_else(|| format!("排名不是最近 {MAX_AGE} 個交易日的（燈號是 {d} 的）"))),
+        (None, _) => Ok(Err("還沒有排名".to_string())),
+        (_, None) => Ok(Err("不知道今天是哪一天的資料".to_string())),
+    });
+    let why = match got {
+        Ok(Ok(r)) => return Some(r),
+        Ok(Err(why)) => why,
+        Err(e) => format!("{e:#}"),
+    };
+    lines.push(format!("  核心 AI 的名單這次不能用（{why}），先照以前的挑法（燈號和一個月的機會）"));
+    None
 }
 
 /// --cached：沿用上次抓的報價重算機率（不連線、不更新紙上交易）

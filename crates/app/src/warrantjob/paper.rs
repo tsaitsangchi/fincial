@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::score::DIR_RULE;
 use super::{Warrant, FEE, H, TAX};
+use crate::stockrank::live::RULE;
 use crate::stockturn::json::{jo, J};
 use crate::stockturn::nprng::{boot_p, Pcg64};
 use crate::stockturn::pd::np_sum;
@@ -284,7 +284,7 @@ pub fn paper_update(db: &Connection, qd: &str, q: &HashMap<String, Quote>, top: 
 }
 
 /// 方向型名單的紙上交易：下一個交易日收盤以賣價進場，持有滿天數後收盤以買價賣出；同時記錄標的價格
-pub fn dir_paper_update(db: &Connection, qd: &str, q: &HashMap<String, Quote>, spot: &BTreeMap<String, f64>, top: &[J]) -> Result<String> {
+pub fn dir_paper_update(db: &Connection, qd: &str, q: &HashMap<String, Quote>, spot: &BTreeMap<String, f64>, top: &[J], rule: &str) -> Result<String> {
     db.execute_batch(DIR_SCHEMA)?;
     add_columns(db)?;
     let pos = calendar(db)?;
@@ -323,12 +323,15 @@ pub fn dir_paper_update(db: &Connection, qd: &str, q: &HashMap<String, Quote>, s
         )?;
         settled += 1;
     }
+    // 名單上沒有符合條件權證的股票沒有東西可以買，不記（名次照樣留著）
+    let mut added = 0;
     {
         let mut st = tx.prepare(
             "INSERT OR IGNORE INTO warrant_dir_paper (signal_date, rank, stock_id, code, side, pred_feasibility, pred_mean, pred_p_win, \
              pred_p_dir, hold_days, rule, status) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11, '待進場')",
         )?;
-        for (k, c) in top.iter().enumerate() {
+        for (k, c) in top.iter().enumerate().filter(|(_, c)| c.at(&["leg", "code"]).str().is_some()) {
+            added += 1;
             st.execute(params![
                 qd,
                 (k + 1) as i64,
@@ -340,12 +343,12 @@ pub fn dir_paper_update(db: &Connection, qd: &str, q: &HashMap<String, Quote>, s
                 c.get("p_win").f64(),
                 c.get("chance").f64(),
                 H as i64,
-                DIR_RULE
+                rule
             ])?;
         }
     }
     tx.commit()?;
-    Ok(format!("方向型紙上交易：今天結算 {settled} 筆，新增名單 {} 檔", top.len()))
+    Ok(format!("方向型紙上交易：今天結算 {settled} 筆，新增名單 {added} 檔"))
 }
 
 /// pandas 的 Series.mean()：NaN 當 0 加（numpy 的兩兩加總），除以不是 NaN 的筆數
@@ -516,7 +519,7 @@ fn dir_stats(t: &[&DirRow], rng: &mut Pcg64) -> J {
     out
 }
 
-/// 方向型名單紙上交易的結果：只算現在的挑法；之前的挑法各自放在 olds（新的在前）
+/// 方向型名單紙上交易的結果：只算現在的挑法（核心 AI，2026-12-22 起）；之前的挑法各自放在 olds（新的在前）
 pub fn dir_paper_summary(db: &Connection, rng: &mut Pcg64) -> Result<J> {
     if !table_exists(db, "warrant_dir_paper")? {
         return Ok(J::obj());
@@ -547,11 +550,14 @@ pub fn dir_paper_summary(db: &Connection, rng: &mut Pcg64) -> Result<J> {
     if t.is_empty() {
         return Ok(J::obj());
     }
-    let cur: Vec<&DirRow> = t.iter().filter(|r| r.rule == DIR_RULE).collect();
+    let cur: Vec<&DirRow> = t.iter().filter(|r| r.rule == RULE).collect();
     let mut out = if cur.is_empty() { J::obj() } else { dir_stats(&cur, rng) };
+    if !cur.is_empty() {
+        out.set("rule", RULE);
+    }
     let mut rules: Vec<&str> = Vec::new();
     for r in &t {
-        if r.rule != DIR_RULE && !rules.contains(&r.rule.as_str()) {
+        if r.rule != RULE && !rules.contains(&r.rule.as_str()) {
             rules.push(&r.rule);
         }
     }
@@ -584,6 +590,35 @@ pub fn dir_paper_summary(db: &Connection, rng: &mut Pcg64) -> Result<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 名單上沒有權證的股票不記，其他的照名單的位置記，挑法記的是當天用的那一種
+    #[test]
+    fn stocks_without_a_warrant_are_not_bought() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE warrant_quotes (date TEXT, code TEXT); INSERT INTO warrant_quotes VALUES ('2026-12-18', '070002'), ('2026-12-22', '070001');").unwrap();
+        let item = |id: &str, side: &str, leg: J| jo! { "stock_id" => id, "side" => side, "feasibility" => 0.3, "mean" => 0.0, "p_win" => 0.4, "chance" => 0.55, "leg" => leg };
+        let top = [
+            item("2603", "看多", jo! { "code" => "070001" }),
+            item("2337", "看多", J::Null),
+            item("3533", "看空", jo! { "code" => "07001P" }),
+        ];
+        let line = dir_paper_update(&db, "2026-12-22", &HashMap::new(), &BTreeMap::new(), &top, RULE).unwrap();
+        assert!(line.ends_with("新增名單 2 檔"), "{line}");
+        let rows: Vec<(i64, String, String)> = db
+            .prepare("SELECT rank, code, rule FROM warrant_dir_paper ORDER BY rank")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, [(1, "070001".into(), RULE.into()), (3, "07001P".into(), RULE.into())]);
+        // 現在的挑法自己算，以前的挑法放在 olds
+        db.execute("INSERT INTO warrant_dir_paper (signal_date, rank, stock_id, code, side, hold_days, rule, status) VALUES ('2026-12-18', 1, '2376', '070002', '看多', 15, '方向機率', '持有中')", []).unwrap();
+        let s = dir_paper_summary(&db, &mut Pcg64::new(0)).unwrap();
+        assert_eq!((s.get("rule").str(), s.get("pending").f64(), s.get("first_signal").str()), (Some(RULE), Some(2.0), Some("2026-12-22")));
+        let olds = s.get("olds").arr();
+        assert_eq!((olds.len(), olds[0].get("rule").str(), olds[0].get("holding").f64()), (1, Some("照方向機率挑"), Some(1.0)));
+    }
 
     #[test]
     fn open_codes_include_directional_holdings() {

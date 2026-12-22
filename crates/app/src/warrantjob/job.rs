@@ -388,7 +388,8 @@ pub async fn run_live<S: Source>(src: &S, db: &Path, o: &Opts, say: &mut dyn FnM
     let summary_db = match &rw {
         Some(c) => {
             say(&paper::paper_update(c, &qd, &q.map, out.get("top").arr())?);
-            say(&paper::dir_paper_update(c, &qd, &q.map, &cand.spot, out.at(&["directional", "top"]).arr())?);
+            let rule = out.at(&["directional", "rule"]).str().unwrap_or_default().to_string();
+            say(&paper::dir_paper_update(c, &qd, &q.map, &cand.spot, out.at(&["directional", "top"]).arr(), &rule)?);
             c
         }
         None => &conn,

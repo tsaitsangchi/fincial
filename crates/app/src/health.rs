@@ -147,6 +147,7 @@ pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
         ("個股面板", store.latest_panel_date()?),
         ("紙上交易與方向機率", json_date(dir, crate::ADVICE_FILE, "as_of")),
         ("個股燈號", json_date(dir, crate::STOCK_TURNING_FILE, "as_of")),
+        ("核心 AI 的名單", json_date(dir, crate::stockrank::live::OUT, "as_of")),
         ("權證報價", json_date(dir, crate::WARRANTS_FILE, "as_of")),
         ("實際結果檢討", json_date(dir, crate::LIVE_REVIEW_FILE, "as_of")),
         ("一致性檢查", json_date(dir, CONSISTENCY_FILE, "as_of")),

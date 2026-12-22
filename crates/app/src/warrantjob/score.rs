@@ -1,6 +1,7 @@
 //! 可行機率（ml/warrants.py 的 score、leg_eval、directional）：
 //! - 跨式／勒式：每檔標的找出最好的「認購＋認售」配對（張數比讓 Delta 中性），依可行機率、再依平均報酬排序；
-//! - 方向型：紅色系燈號的股票裡一個月後上漲的機會最高的買認購、綠色系燈號的下跌的機會最高的買認售，各前 10 檔；
+//! - 方向型：核心 AI 看好的 10 檔買認購、不看好的 10 檔買認售（2026-12-22 起）；沒有核心 AI 的排名時照以前的挑法：
+//!   紅色系燈號的股票裡一個月後上漲的機會最高的買認購、綠色系燈號的下跌的機會最高的買認售，各前 10 檔。
 //!   每檔股票自己的認購、認售前 5 名（each）。
 //! 股價分布不押方向（預測波動相近的歷史報酬，平均調成 0）；權證的貴度（隱含波動率）不變；用買價賣、扣交易稅。
 
@@ -14,12 +15,13 @@ use super::blas::{dot_fma, onehot_matmul};
 use super::bs::{bs_vec, delta};
 use super::dist::{nearest_h, vol_to_expiry, Dist, Dists, LONG_H};
 use super::frac::limit_denominator;
-use super::{Warrant, FEE, H, TAX, TOP};
+use super::{reasons_json, Warrant, FEE, H, OK, REASON_KEYS, TAX, TOP};
+use crate::stockrank::live::{Ranking, Tested, RULE};
 use crate::stockturn::json::{jo, py_round, J};
 use crate::stockturn::nprng::Pcg64;
 use crate::stockturn::pd::{np_mean, np_median, np_sum};
 
-/// 方向型名單的挑法（2026-12-09 起）
+/// 以前的挑法（2026-12-09 到 12-21）；2026-12-22 起照核心 AI 的排名（[`RULE`]），只有排名太舊或沒有時才用這個
 pub const DIR_RULE: &str = "方向機率";
 /// 方向機率看幾個交易日後
 pub const DIR_HORIZON: i64 = 20;
@@ -408,11 +410,62 @@ pub fn read_lights(dir: &Path) -> Result<Lights> {
 
 type Side<'a> = (Vec<&'a Warrant>, Vec<f64>, Vec<f64>, Vec<f64>);
 
-/// 方向型名單、每檔股票的前 5 名、灰燈的參考（directional）
+/// 這檔股票那一邊為什麼沒有符合條件的權證：市場上有幾檔、各是什麼原因（頁面和 AI 對話直接顯示；
+/// 使用者 2026-12-15 問過「為什麼没有對應的認售權証?」，不能只寫沒有）
+fn why_none(sid: &str, call: bool, all: &[Warrant]) -> String {
+    let kind = if call { "認購" } else { "認售" };
+    let mine: Vec<&Warrant> = all.iter().filter(|w| w.call == call && w.stock_id.as_deref() == Some(sid)).collect();
+    if mine.is_empty() {
+        return format!("市場上沒有這檔的{kind}權證");
+    }
+    let reasons = reasons_json();
+    let why: Vec<String> = REASON_KEYS
+        .iter()
+        .filter_map(|k| {
+            let n = mine.iter().filter(|w| w.reason.as_deref() == Some(*k)).count();
+            let text = if *k == OK { "符合條件，但這檔沒有風險模型、算不出可行機率" } else { reasons.get(k).str().unwrap_or(k) };
+            (n > 0).then(|| format!("{n} 檔{text}"))
+        })
+        .collect();
+    format!("市場上有 {} 檔{kind}權證，都不能用：{}", mine.len(), why.join("、"))
+}
+
+/// 核心 AI 名單的一檔（印在每晚的紀錄）
+fn rank_line(p: &J) -> String {
+    let call = p.get("side").str() == Some("看多");
+    let pc = |k: &str| p.get(k).f64().map_or("—".to_string(), |v| format!("{:.0}%", v * 100.0));
+    let leg = p.get("leg");
+    let warrant = if leg.is_null() {
+        format!("沒有符合條件的{}權證（{}）", if call { "認購" } else { "認售" }, p.get("why").str().unwrap_or(""))
+    } else {
+        format!(
+            "{} {}（賣價 {}，成交 {:.0} 張），可行 {}",
+            leg.get("code").str().unwrap_or(""),
+            leg.get("name").str().unwrap_or(""),
+            leg.get("ask").f64().unwrap_or(0.0),
+            leg.get("volume").f64().unwrap_or(0.0),
+            pc("feasibility")
+        )
+    };
+    format!(
+        "  核心 AI｜{}｜第 {} 名 {} {}｜一個月往這個方向的機會 {}（和平常比，另外算的）｜{warrant}",
+        if call { "看好" } else { "不看好" },
+        p.get("rank").f64().unwrap_or(0.0),
+        p.get("stock_id").str().unwrap_or(""),
+        p.get("stock_name").str().unwrap_or(""),
+        pc("chance"),
+    )
+}
+
+/// 方向型名單、每檔股票的前 5 名、灰燈的參考（directional）。
+/// `ranking`：核心 AI 的排名（使用者 2026-12-22「換成核心 AI」）：看好 10 檔買認購、不看好 10 檔買認售，不看燈號；
+/// 沒有符合條件權證的股票也留在名單上（檢驗的就是這 10 檔），寫出為什麼沒有（從全部權證 `all` 查）。沒有排名時照以前的挑法（[`DIR_RULE`]）
 pub fn directional(
     groups: &BTreeMap<String, Vec<&Warrant>>,
     c: &ScoreCtx,
     lights: &Lights,
+    ranking: Option<&Ranking>,
+    all: &[Warrant],
     lines: &mut Vec<String>,
 ) -> J {
     let mut sides_of: BTreeMap<String, HashMap<bool, Side>> = BTreeMap::new();
@@ -449,6 +502,8 @@ pub fn directional(
         let v = if k == 0 { u.0 } else { u.1 };
         if call { v } else { 1.0 - v }
     };
+    // 一個月往這個方向的機會：個股燈號頁的數字，那邊沒有驗證過的寫沒有
+    let maybe = |sid: &str, call: bool, k: usize| lights.ups.contains_key(sid).then(|| chance(sid, call, k));
     let base = lights.base.f64();
     let pick = |sid: &str, call: bool| -> J {
         let (legs, feas, mean, pwin) = &sides_of[sid][&call];
@@ -495,8 +550,8 @@ pub fn directional(
             "stock_id" => sid,
             "stock_name" => c.names.get(sid).cloned().unwrap_or_default(),
             "side" => if call { "看多" } else { "看空" },
-            "chance" => chance(sid, call, 0),
-            "chance_raw" => chance(sid, call, 1),
+            "chance" => maybe(sid, call, 0),
+            "chance_raw" => maybe(sid, call, 1),
             "chance_base" => base.map(|b| if call { b } else { 1.0 - b }),
             "spot" => c.spot.get(sid).copied(),
             "pred_vol" => c.vol_of[sid],
@@ -508,6 +563,73 @@ pub fn directional(
             },
         }
     };
+    // 核心 AI 的名單
+    if let Some(r) = ranking {
+        let mut top: Vec<J> = Vec::new();
+        let mut pools = [0usize; 2];
+        for (i, (call, picks)) in [(true, r.top().iter().collect::<Vec<_>>()), (false, r.bottom())].into_iter().enumerate() {
+            for s in picks {
+                let sid = s.stock_id.as_str();
+                let mut item = if sides_of.get(sid).is_some_and(|x| x.contains_key(&call)) {
+                    pools[i] += 1;
+                    pick(sid, call)
+                } else {
+                    jo! {
+                        "expiry" => J::Null,
+                        "stock_id" => sid,
+                        "stock_name" => c.names.get(sid).cloned().unwrap_or_else(|| s.stock_name.clone()),
+                        "side" => if call { "看多" } else { "看空" },
+                        "chance" => maybe(sid, call, 0),
+                        "chance_raw" => maybe(sid, call, 1),
+                        "chance_base" => base.map(|b| if call { b } else { 1.0 - b }),
+                        "spot" => c.spot.get(sid).copied(),
+                        "pred_vol" => c.vol_of.get(sid).copied(),
+                        "feasibility" => J::Null, "mean" => J::Null, "p_win" => J::Null, "candidates" => 0,
+                        "leg" => J::Null,
+                        "why" => why_none(sid, call, all),
+                    }
+                };
+                item.set("rank", s.rank);
+                item.set("score", s.score);
+                lines.push(rank_line(&item));
+                top.push(item);
+            }
+        }
+        let tested = |t: &Tested| {
+            jo! {
+                "from" => i64::from(t.from), "to" => i64::from(t.to), "days" => t.days, "all_up" => t.all_up, "top_up" => t.top_up,
+                "bottom_up" => t.bottom_up, "all_ret" => t.all_ret, "top_ret" => t.top_ret, "bottom_ret" => t.bottom_ret,
+            }
+        };
+        return jo! {
+            "rule" => RULE,
+            "horizon_days" => DIR_HORIZON,
+            "base" => lights.base.clone(),
+            "stocks" => sides_of.len(),
+            "top" => J::Arr(top),
+            "each" => J::Obj(each),
+            "reference" => J::obj(),
+            "ties" => J::obj(),
+            "calls_pool" => pools[0],
+            "puts_pool" => pools[1],
+            "light_rule" => false,
+            "light_kind" => "future",
+            "light_as_of" => lights.as_of.clone(),
+            "rank_as_of" => r.as_of.to_string(),
+            "rank_n" => r.stocks.len(),
+            "rank_pool" => r.pool,
+            "model_year" => i64::from(r.model_year),
+            // 每一檔排第幾（1 = 最看好）；沒有排的另外寫原因
+            "ranks" => J::Obj(r.stocks.iter().map(|s| (s.stock_id.clone(), J::Int(s.rank as i64))).collect()),
+            "left_out" => J::Obj(r.left_out.iter().map(|l| (l.stock_id.clone(), J::Str(l.why.clone()))).collect()),
+            "tested" => tested(&r.tested),
+            "tested_recent" => tested(&r.tested_recent),
+            "note" => "做法（2026-12-22 起，你決定「換成核心 AI」）：核心 AI 每天把選股範圍的股票和同一天其他股票比，排出誰比較會漲、誰比較弱；\
+                       最看好的 10 檔買認購、最不看好的 10 檔買認售，不看燈號。看好、不看好是和其他股票比，不看好不等於會跌。\
+                       一個月的機會照舊是個股燈號頁的數字（和平常比）。權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）；\
+                       沒有符合條件權證的股票照樣列出來。可行機率不押方向，只看權證本身貴不貴，只供參考；假設權證的貴度不變；機率沒算手續費。",
+        };
+    }
     let rank = |ids: &mut Vec<&String>, call: bool| {
         ids.sort_by(|a, b| {
             np_cmp(-py_round(chance(a, call, 0), 4), -py_round(chance(b, call, 0), 4))
@@ -602,6 +724,57 @@ pub fn directional(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 核心 AI 的名單：照排名列、沒有符合條件權證的股票也留著；沒有排名時才用以前的挑法
+    #[test]
+    fn the_ai_list_keeps_stocks_without_warrants() {
+        use crate::stockrank::live::{LeftOut, Ranked, TESTED, TESTED_RECENT};
+        let stocks = (0..60)
+            .map(|i| Ranked { stock_id: format!("{}", 1101 + i), stock_name: format!("股{i}"), rank: i + 1, score: 3.0 - i as f64 / 10.0 })
+            .collect();
+        let r = Ranking {
+            as_of: "2026-12-21".parse().unwrap(),
+            made_at: String::new(),
+            model_year: 2026,
+            model_made: String::new(),
+            examples: 1,
+            pool: 150,
+            stocks,
+            left_out: vec![LeftOut { stock_id: "7769".into(), stock_name: "新股".into(), why: "上市不到 750 個交易日".into() }],
+            checked: 1,
+            different: 0,
+            tested: TESTED,
+            tested_recent: TESTED_RECENT,
+        };
+        // 1101 紅、1160（最後一名）也紅：名單不看燈號；1102 沒有驗證過的機會
+        let ups = HashMap::from([("1101".to_string(), (0.6, 0.61)), ("1160".to_string(), (0.58, 0.58))]);
+        let side = HashMap::from([("1101".to_string(), 1), ("1160".to_string(), 1)]);
+        let lights = Lights { base: J::Num(0.54), ups, as_of: J::Str("2026-12-21".into()), side, chart: Vec::new() };
+        let dists = Dists { short: HashMap::new(), long: HashMap::new() };
+        let (vol_of, spot, names) = (HashMap::from([("1101".to_string(), 0.3)]), BTreeMap::from([("1101".to_string(), 50.0)]), HashMap::new());
+        let c = ScoreCtx { dists: &dists, vol: &[], vol_of: &vol_of, spot: &spot, names: &names };
+        let mut lines = Vec::new();
+        // 1160 有兩檔認售都不能用；1159 只有認購
+        let w = |id: &str, call: bool, reason: &str| Warrant { stock_id: Some(id.into()), call, reason: Some(reason.into()), ..Warrant::default() };
+        let all = [w("1160", false, "days"), w("1160", false, "money"), w("1160", true, "days"), w("1159", true, "volume")];
+        let d = directional(&BTreeMap::new(), &c, &lights, Some(&r), &all, &mut lines);
+        assert_eq!((d.get("rule").str(), d.get("rank_n").f64(), d.at(&["left_out", "7769"]).str()), (Some(RULE), Some(60.0), Some("上市不到 750 個交易日")));
+        let top = d.get("top").arr();
+        let ids = |s: &str| top.iter().filter(|x| x.get("side").str() == Some(s)).filter_map(|x| x.get("stock_id").str()).collect::<Vec<_>>();
+        assert_eq!(ids("看多"), (1101..1111).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert_eq!(ids("看空"), (1151..1161).rev().map(|i| i.to_string()).collect::<Vec<_>>(), "最不看好的在前");
+        assert!(top.iter().all(|x| x.get("leg").is_null()) && lines.iter().filter(|l| l.contains("沒有符合條件的認售權證")).count() == 10);
+        assert_eq!((top[0].get("chance").f64(), top[0].get("rank").f64(), top[0].get("spot").f64()), (Some(0.6), Some(1.0), Some(50.0)));
+        assert!(top[1].get("chance").is_null() && top[1].get("spot").is_null());
+        assert_eq!((top[10].get("chance").f64(), top[10].get("rank").f64()), (Some(1.0 - 0.58), Some(60.0)));
+        assert_eq!(
+            top[10].get("why").str(),
+            Some("市場上有 2 檔認售權證，都不能用：1 檔快到期（離最後交易日不到 40 天）、1 檔價內外超過 25%")
+        );
+        assert_eq!((top[11].get("why").str(), top[0].get("why").str()), (Some("市場上沒有這檔的認售權證"), Some("市場上沒有這檔的認購權證")));
+        let old = directional(&BTreeMap::new(), &c, &lights, None, &all, &mut lines);
+        assert_eq!((old.get("rule").str(), old.get("top").arr().len()), (Some(DIR_RULE), 0));
+    }
 
     #[test]
     fn crc_seeds_like_python() {

@@ -6,6 +6,7 @@
 //!
 //! 和 Python 版寫出的檔一個位元組都一樣：numpy 的亂數（default_rng(20261202)）、兩兩加總、pandas 的平均
 //! （空值當 0 加總再除以個數）、numpy 的工作日推算、Python 的小數寫法都照抄。
+//! 2026-12-22 加的核心 AI 名單兩項（`rank_items`）只有這裡有。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -15,6 +16,7 @@ use anyhow::{Context, Result};
 use chrono::{Datelike, Months, NaiveDate, Weekday};
 use rusqlite::Connection;
 
+use crate::stockrank::live::{self, Outcome, TESTED_RECENT};
 use crate::stockturn::json::{J, py_dumps, py_fixed as fixed, py_pct as pct, py_text as pystr};
 use crate::stockturn::nprng::Pcg64;
 use crate::stockturn::pattern::Returns;
@@ -630,22 +632,81 @@ fn paper_items(con: &Connection, ctx: &Ctx, data_dir: &Path) -> Result<Vec<J>> {
     Ok(out)
 }
 
+/// 核心 AI 的名單（2026-12-22 起；docs/preregistration/stock_rank_ai_core.md）：看好、不看好 10 檔一個月後上漲的比例和同一天全部股票的比。
+/// 預期用檢驗裡 2021 年以後的（比全部年份小）。上漲的算法和檢驗時一樣：20 個交易日後還原除權息的收盤價比較高
+fn rank_items(con: &Connection, ctx: &Ctx) -> Result<Vec<J>> {
+    let all = live::outcomes(con)?;
+    let days: Vec<&str> = all.keys().map(String::as_str).filter(|d| ctx.pos.contains_key(*d)).collect();
+    let hz: BTreeMap<&str, i64> = days.iter().map(|d| (*d, LIGHT_H as i64)).collect();
+    let due = |d: &str| ctx.pos[d] + LIGHT_H <= ctx.last;
+    let t = &TESTED_RECENT;
+    let mut out = Vec::new();
+    for (name, word, expected, gain) in [
+        ("核心 AI 看好的 10 檔：比同一天全部股票容易漲（一個月後）", "多", t.top_up - t.all_up, (|o| o.top - o.all) as fn(&Outcome) -> f64),
+        ("核心 AI 不看好的 10 檔：比同一天全部股票不容易漲（一個月後）", "少", t.all_up - t.bottom_up, |o| o.all - o.bottom),
+    ] {
+        let stats: BTreeMap<&str, f64> = days.iter().filter_map(|d| Some((*d, gain(all[*d].as_ref()?)))).collect();
+        let x: Vec<f64> = periods(&days, &hz, &ctx.pos)
+            .into_iter()
+            .filter(|q| due(q[q.len() - 1]) && q.iter().any(|d| stats.contains_key(d)))
+            .map(|q| np_mean(&q.iter().filter_map(|d| stats.get(d).copied()).collect::<Vec<_>>()))
+            .collect();
+        let mut item = J::obj();
+        item.set("group", "名單");
+        item.set("name", name);
+        item.set("type", "rank");
+        item.set("horizon", LIGHT_H);
+        item.set("expected_backtest", expected);
+        item.update(judge(&x, expected));
+        if days.is_empty() {
+            item.set("compare", "從下一次每日更新開始記錄");
+            out.push(item);
+            continue;
+        }
+        item.set("first", days[0]);
+        item.set("resolved", stats.len());
+        item.set("pending", days.len() - stats.len());
+        item.set("overdue", 0);
+        let points = |v: f64| format!("{:.1} 個百分點", v * 100.0);
+        let compare = match item.get("actual").f64() {
+            Some(a) => format!(
+                "上漲的比例比同一天全部股票{} {}（檢驗時 2021 年以後{word} {}）",
+                match (a >= 0.0, word) {
+                    (true, w) => w,
+                    (false, "多") => "少",
+                    (false, _) => "多",
+                },
+                points(a.abs()),
+                points(expected)
+            ),
+            None => format!("已記錄 {} 天，第一批 {LIGHT_H} 個交易日後對答案（檢驗時 2021 年以後{word} {}）", days.len(), points(expected)),
+        };
+        item.set("compare", compare);
+        if (py_int(item.get("periods"), 0) as usize) < MIN_JUDGE {
+            item.set("ready_by", ctx.eta(days[0], (MIN_JUDGE * LIGHT_H) as i64));
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
 /// 權證組合與方向型權證：沿用原規則（滿 6 個月才算可行機率），顯示實際 vs 預估
 fn warrant_items(con: &Connection) -> Result<Vec<J>> {
     // Python 版共用一個 default_rng(0)，先算方向型、再算權證組合
     let mut rng = Pcg64::new(0);
     let d = paper::dir_paper_summary(con, &mut rng)?;
     let combo = paper::paper_summary(con, &mut rng)?;
-    // 方向型 2026-12-09 起照方向機率挑、放 15 天；之前的挑法（12-04 到 12-08 照虛線挑、放 15 天，12-03 以前照方向模型挑、放 20 天）
-    // 各自另外列（照舊結算，不混在一起）
+    // 方向型 2026-12-22 起由核心 AI 挑、放 15 天；之前的挑法（12-21 以前照方向機率挑、放 15 天，12-04 到 12-08 照虛線挑、放 15 天，
+    // 12-03 以前照方向模型挑、放 20 天）各自另外列（照舊結算，不混在一起）
     let when = |rule: &str| match rule {
+        "照方向機率挑" => "12-21 以前",
         "照虛線挑" => "12-04 到 12-08 ",
         "照方向模型挑" => "12-03 以前",
         _ => "",
     };
     let now = J::Obj(d.entries().iter().filter(|(k, _)| k != "olds").cloned().collect());
     let mut list: Vec<(String, J)> =
-        vec![("權證組合（跨式）".into(), combo), ("方向型權證（照方向機率挑、放 15 天）".into(), now)];
+        vec![("權證組合（跨式）".into(), combo), ("方向型權證（核心 AI 挑、放 15 天）".into(), now)];
     for o in d.get("olds").arr() {
         let rule = pystr(o.get("rule"));
         let hold = if o.has("hold_days") { pystr(o.get("hold_days")) } else { "—".into() };
@@ -756,6 +817,7 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path) -> Result<J> {
     };
     let mut items = ledger_items(&con, &ctx)?;
     items.push(stock_light_item(&con, &ctx, data_dir)?);
+    items.extend(rank_items(&con, &ctx)?);
     let mut review = J::obj();
     review.set("as_of", ctx.cal[ctx.last].as_str());
     review.set("since", START);
@@ -901,6 +963,29 @@ mod tests {
         v.set("f", f);
         assert_eq!(py_dumps(&v, None), expected::DUMPS_COMPACT);
         assert_eq!(py_dumps(&v, Some(1)), expected::DUMPS_INDENT);
+    }
+
+    /// 核心 AI 名單的對帳：每 20 個交易日算一期，看好多漲、不看好少漲都是正的
+    #[test]
+    fn ai_list_items() {
+        use crate::stockrank::live::tests::{date, sample};
+        let ctx = |n: i64| {
+            let cal: Vec<String> = (0..n).map(date).collect();
+            Ctx { pos: cal.iter().enumerate().map(|(i, d)| (d.clone(), i)).collect(), last: cal.len() - 1, cal, holidays: HashSet::new() }
+        };
+        let empty = rank_items(&Connection::open_in_memory().unwrap(), &ctx(5)).unwrap();
+        assert!(empty.len() == 2 && empty.iter().all(|i| i.get("compare").str() == Some("從下一次每日更新開始記錄") && i.get("status").str() == Some("累積中")));
+        // 第 0、5 天同一期（到第 25 天才算完）；第 21 天是下一期，還沒到期
+        let items = rank_items(&sample(30, &[0, 5, 21]), &ctx(30)).unwrap();
+        let get = |i: usize, k: &str| items[i].get(k).f64();
+        assert_eq!((get(0, "periods"), get(0, "resolved"), get(0, "pending"), get(0, "actual")), (Some(1.0), Some(2.0), Some(1.0), Some(0.5)));
+        assert_eq!(get(1, "actual"), Some(0.5));
+        assert_eq!(items[0].get("compare").str(), Some("上漲的比例比同一天全部股票多 50.0 個百分點（檢驗時 2021 年以後多 5.2 個百分點）"));
+        assert_eq!(items[1].get("compare").str(), Some("上漲的比例比同一天全部股票少 50.0 個百分點（檢驗時 2021 年以後少 2.6 個百分點）"));
+        // 還沒到期：只說記了幾天、什麼時候有第一批
+        let items = rank_items(&sample(10, &[0]), &ctx(10)).unwrap();
+        assert!(items[0].get("compare").str().unwrap().starts_with("已記錄 1 天，第一批 20 個交易日後對答案"), "{:?}", items[0].get("compare"));
+        assert!(items[0].get("ready_by").str().is_some());
     }
 
     #[test]

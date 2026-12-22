@@ -267,6 +267,12 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         }
     }
 
+    // 核心 AI 的名單（Rust，crates/app/src/stockrank/live.rs；2026-12-22 名單的檢驗通過，使用者決定「換成核心 AI」）：
+    // 把選股範圍由最看好排到最不看好，權證步驟（操作建議的做多、做空和對應的權證）用它挑。平常幾秒鐘；每年第一個交易日重新訓練
+    // （約 5 分鐘、2.5 GB，記憶體不夠時會等書庫閉環做完）。失敗時權證步驟先用最近 5 個交易日內的排名，再沒有就照以前的挑法
+    let out = dir.join(format!("stock_rank_{today}.txt"));
+    fincial(&mut log, "核心 AI 的名單", &["stock-rank"], Some(&out));
+
     // 權證組合（權證組合頁籤）：證交所、櫃買中心的權證條件與收盤報價，需要網路（Rust，crates/app/src/warrantjob）。
     // 2026-12-15 起用 Rust（和 ml/warrants.py 用同一份資料、同一天連線抓的資料逐欄比對過，docs/RUST_MIGRATION.md）；
     // Rust 失敗時改跑 Python 版
