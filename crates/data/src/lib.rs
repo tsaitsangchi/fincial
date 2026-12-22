@@ -3,6 +3,7 @@
 pub mod ebooks;
 pub mod finmind;
 pub mod market;
+pub mod official;
 pub mod options;
 pub mod stock;
 pub mod stock_series;

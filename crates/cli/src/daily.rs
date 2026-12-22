@@ -146,7 +146,8 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
             fincial(&mut log, "同步自選清單", &["sync", "watchlist", "--wait"], None);
         }
     }
-    fincial(&mut log, "更新選股範圍", &["universe"], None);
+    // 這個月的候選池決定後就不變（2026-12-22：每晚多存全市場日 K，後來補到的資料不讓名單在月中換人）
+    fincial(&mut log, "更新選股範圍", &["universe", "--keep-current"], None);
     fincial(&mut log, "大盤特徵", &["market-features"], None);
     // 之後 5 個交易日漲、盤整、跌的機會（docs/preregistration/market_3way_5d.md）：寫 market_next5.json、記預測對帳
     fincial(&mut log, "5 天漲跌機會", &["market-next5"], None);

@@ -114,6 +114,19 @@ impl<'a> UniverseBuilder<'a> {
     }
 }
 
+/// 最近一期的候選池已經決定過（`stored` 裡有同一個調整日、同樣大小的名單）就沿用，回傳有沒有沿用；
+/// 其他月份不動。之後要再用 [`select`] 給名次。
+pub fn keep_decided(members: &mut Vec<UniverseMember>, stored: &[UniverseMember], pool: usize) -> bool {
+    let Some(latest) = members.iter().map(|m| m.rebalance_date).max() else { return false };
+    let decided: Vec<UniverseMember> = stored.iter().filter(|m| m.rebalance_date == latest).cloned().collect();
+    if decided.len() != pool {
+        return false;
+    }
+    members.retain(|m| m.rebalance_date != latest);
+    members.extend(decided);
+    true
+}
+
 /// 標記資料完整性，並在每個調整日依流動性名次給完整的股票最終名次（前 `size` 名）。
 /// `is_complete(股票, 調整日)` 只能使用調整日當天以前的資料。
 pub fn select(members: &mut [UniverseMember], size: usize, is_complete: impl Fn(&str, NaiveDate) -> bool) {
@@ -138,6 +151,23 @@ mod tests {
     use rust_decimal::Decimal;
 
     use super::*;
+
+    #[test]
+    fn this_months_pool_stays_once_decided() {
+        let m = |date: &str, id: &str, k: u32| UniverseMember { rebalance_date: d(date), stock_id: id.into(), liquidity_rank: k, avg_turnover: 100.0 / f64::from(k), complete: false, rank: None };
+        let stored = [m("2026-10-30", "1", 1), m("2026-10-30", "2", 2), m("2026-11-30", "1", 1), m("2026-11-30", "3", 2)];
+        // 後來補到資料：4 應該排進 10 月和 11 月。10 月照新的，11 月（最近一期）沿用決定過的
+        let mut now = vec![m("2026-10-30", "1", 1), m("2026-10-30", "4", 2), m("2026-11-30", "1", 1), m("2026-11-30", "4", 2)];
+        assert!(keep_decided(&mut now, &stored, 2));
+        select(&mut now, 1, |id, _| id != "1");
+        let ids: Vec<(&str, Option<u32>)> = now.iter().map(|x| (x.stock_id.as_str(), x.rank)).collect();
+        assert_eq!(ids, [("1", None), ("4", Some(1)), ("1", None), ("3", Some(1))], "名次照現在的資料齊不齊重新給");
+        // 新的一期還沒決定過，或名單大小改了：照新的算
+        let mut next = vec![m("2026-11-30", "4", 1), m("2026-12-31", "5", 1)];
+        assert!(!keep_decided(&mut next, &stored, 2));
+        assert_eq!(next[0].stock_id, "4", "已經不是最近一期的月份照新的");
+        assert!(!keep_decided(&mut now, &stored, 3));
+    }
 
     fn d(s: &str) -> NaiveDate {
         fincial_core::parse_date(s).unwrap()

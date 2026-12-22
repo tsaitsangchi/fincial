@@ -75,6 +75,9 @@ enum Command {
         /// 平均成交金額的視窗（交易日）
         #[arg(long, default_value_t = fincial_features::universe::DEFAULT_WINDOW)]
         window: usize,
+        /// 最近一期的候選池已經決定過就沿用（每晚用：名單不在月中換人）
+        #[arg(long)]
+        keep_current: bool,
     },
     /// 建立個股面板：選股範圍內每檔、每日的特徵與 10／20／40 日標籤（寫入 stock_panel 資料表）
     StockFeatures,
@@ -435,6 +438,18 @@ enum SyncCommand {
         /// 額度用完時等待後自動繼續，而不是停止
         #[arg(long)]
         wait: bool,
+        /// 不用證交所、櫃買中心的全市場資料，全部向 FinMind 逐檔抓（2026-12-21 以前的做法）
+        #[arg(long)]
+        finmind_only: bool,
+    },
+    /// 把某幾天存過的成交量、法人買賣改成官方定稿的數字（當天太早同步，會存到還沒定稿的）。不加 --write 只試算
+    FinalNumbers {
+        /// 哪一天，可多個，例如 2026-11-26 2026-11-30
+        #[arg(required = true)]
+        days: Vec<NaiveDate>,
+        /// 真的改資料庫；舊數字先存到資料庫旁的 repairs/
+        #[arg(long)]
+        write: bool,
     },
 }
 
@@ -571,15 +586,20 @@ async fn main() -> Result<()> {
                 SyncCommand::AllPrices { start, wait } => {
                     stocks::sync_all_prices(&client, &mut store, start, taiwan_today(), wait).await?
                 }
-                SyncCommand::Universe { current, only, start, wait } => {
-                    stocks::sync_universe(&client, &mut store, current, only.as_deref(), start, taiwan_today(), wait)
+                SyncCommand::FinalNumbers { days, write } => {
+                    let dir = daily::data_dir(&cli.db);
+                    stocks::final_numbers(&mut store, &days, taiwan_today(), write, &dir).await?
+                }
+                SyncCommand::Universe { current, only, start, wait, finmind_only } => {
+                    let dir = daily::data_dir(&cli.db);
+                    stocks::sync_universe(&client, &mut store, current, only.as_deref(), start, taiwan_today(), wait, !finmind_only, &dir)
                         .await?
                 }
                 SyncCommand::Watchlist { start, wait } => stocks::sync_watchlist(&client, &mut store, start, taiwan_today(), wait).await?,
                 SyncCommand::Options { start, wait } => stocks::sync_options(&client, &mut store, start, taiwan_today(), wait).await?,
             }
         }
-        Command::Universe { size, pool, window } => stocks::build_universe(&mut store, size, pool, window)?,
+        Command::Universe { size, pool, window, keep_current } => stocks::build_universe(&mut store, size, pool, window, keep_current)?,
         Command::StockFeatures => stocks::build_stock_panel(&mut store)?,
         Command::ShapeLibrary { force, as_of, t30_as_of, built, out } => shape_library(&cli.db, force, as_of, t30_as_of, built, out)?,
         Command::StockTurning { out, dry_run } => stock_turning(&cli.db, out, dry_run)?,

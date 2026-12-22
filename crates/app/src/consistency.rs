@@ -5,7 +5,7 @@
 //!
 //! 只檢查、不改任何數字。結果寫入資料庫旁的 `consistency.json`，「系統健康」顯示；有「不一致」時整塊標紅。
 //! 每一項：一致（沒問題）、提醒（說得通，但要知道）、不一致（同一件事兩個數字，或資料出錯）。
-//! 和 Python 版寫出的檔除了執行時間（run_at）以外一個位元組都一樣。
+//! 和 Python 版寫出的檔除了執行時間（run_at）以外一個位元組都一樣（2026-12-22 加的「每日資料來源」只有這裡有）。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -27,6 +27,8 @@ const W_FILE: &str = "warrants_top.json";
 const TP_FILE: &str = "turning_points.json";
 /// 照上線結果自動校正
 const CAL_FILE: &str = "live_calibration.json";
+/// 每日資料的官方來源這次補了什麼、和 FinMind 抽查的結果（fincial sync universe，2026-12-22 起；Python 版沒有這一項）
+pub const OFFICIAL_FILE: &str = "official_sync.json";
 /// 大盤之後 5 個交易日的三個機會（fincial market-next5）
 const N5_FILE: &str = "market_next5.json";
 /// 和 crates/features/src/next5.rs 的 KIND_UP、KIND_DOWN 相同
@@ -1314,6 +1316,35 @@ fn ai_band(con: &Connection, st: &J, cc: &J, risk_date: Option<&str>) -> Result<
     Ok(result(name, OK, format!("{} 檔一般股票的灰色範圍都照 AI 核心的波動畫（{rd}），和資料庫一致。", used.len()), vec![]))
 }
 
+/// 每日資料的來源（2026-12-22 起先用證交所、櫃買中心的全市場資料）：有沒有補到最新、每晚抽 3 檔和 FinMind 比對的結果。
+/// 沒有這個檔（還沒用過官方來源）就沒有這一項
+fn official_source(o: &J, as_of: Option<&str>) -> Option<J> {
+    let name = "每日資料來源（證交所、櫃買中心）";
+    if !o.has("run_at") {
+        return None;
+    }
+    let texts = |v: &J| v.arr().iter().map(py_text).collect::<Vec<_>>();
+    let sample = o.get("sample");
+    let different = texts(sample.get("different"));
+    if !different.is_empty() {
+        let why = format!("抽 {} 檔和 FinMind 比對，{} 的資料有 {} 項不一樣（頁面用的是官方的）。", sample.get("stocks").arr().len(), py_text(sample.get("day")), different.len());
+        return Some(result(name, BAD, why, different));
+    }
+    let through = py_text(o.get("through"));
+    let notes = texts(o.get("notes"));
+    if as_of.is_some_and(|d| d > through.as_str()) {
+        return Some(result(name, NOTE, format!("最近一次用官方來源是補到 {through}；之後的每日資料是向 FinMind 逐檔抓的（內容相同，只是比較慢）。"), notes));
+    }
+    if !notes.is_empty() {
+        return Some(result(name, NOTE, "有些資料這次沒有用官方來源，改向 FinMind 逐檔抓（內容相同，只是比較慢）。", notes));
+    }
+    let checked = match sample.get("same") {
+        J::Int(n) => format!("抽 {} 檔和 FinMind 比對，{n} 項都一樣。", sample.get("stocks").arr().len()),
+        _ => "這次沒有要補的，所以沒有抽查。".to_string(),
+    };
+    Some(result(name, OK, format!("每日資料（日 K、法人、融資融券、本益比、外資持股、借券）用官方的全市場資料，補到 {through}；{checked}"), vec![]))
+}
+
 // ---------------------------------------------------------------- 主程式
 
 /// 檢查一次，寫到 out（預設資料庫旁的 consistency.json），回傳寫出的內容
@@ -1342,7 +1373,12 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path) -> Result<J> {
         let (k, v) = row?;
         ext.insert(k, v);
     }
-    let checks = vec![
+    let as_of = [st.get("as_of"), cc.get("as_of"), pt.get("direction").get("date")]
+        .into_iter()
+        .filter(|v| v.truthy())
+        .map(py_text)
+        .max();
+    let mut checks = vec![
         dates(&st, &cc, &pt, &w, &risk, &tpj, &n5),
         market(&pt, &mk),
         stock_up(&st, &pt),
@@ -1360,15 +1396,11 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path) -> Result<J> {
         ranges(&st, &cc, &pt, &w),
         ai_band(&con, &st, &cc, risk.1.as_deref())?,
     ];
+    checks.extend(official_source(&r(OFFICIAL_FILE)?, as_of.as_deref()));
     let mut counts = J::obj();
     for k in [OK, NOTE, BAD] {
         counts.set(k, checks.iter().filter(|c| c.get("status").str() == Some(k)).count());
     }
-    let as_of = [st.get("as_of"), cc.get("as_of"), pt.get("direction").get("date")]
-        .into_iter()
-        .filter(|v| v.truthy())
-        .map(py_text)
-        .max();
     let mut res = J::obj();
     res.set("as_of", as_of);
     res.set("run_at", chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
@@ -1409,6 +1441,23 @@ mod tests {
         assert_eq!(code_name('7'), Some("深綠"));
         assert_eq!(code_name('-'), None);
         assert_eq!(light_side(Some("淺紅")), Some(1));
+    }
+
+    #[test]
+    fn the_official_source_is_reported() {
+        let check = |json: &str, as_of: &str| official_source(&serde_json::from_str(json).unwrap(), Some(as_of));
+        let status = |c: Option<J>| c.map(|c| (py_text(c.get("status")), py_text(c.get("detail"))));
+        assert!(check("{}", "2026-12-22").is_none(), "還沒用過官方來源");
+        let good = r#"{"run_at": "2026-12-22 22:31:02", "through": "2026-12-22", "notes": [], "sample": {"day": "2026-12-22", "stocks": ["2330", "2317", "2454"], "same": 21, "different": []}}"#;
+        let (s, d) = status(check(good, "2026-12-22")).unwrap();
+        assert!(s == OK && d.contains("21 項都一樣"), "{d}");
+        assert_eq!(status(check(good, "2026-12-23")).unwrap().0, NOTE, "隔天沒有再用官方來源");
+        let slow = good.replace(r#""notes": []"#, r#""notes": ["2026-12-22 融資融券（證交所）：回應 503"]"#);
+        assert_eq!(status(check(&slow, "2026-12-22")).unwrap().0, NOTE);
+        let wrong = good.replace(r#""different": []"#, r#""different": ["2330 本益比"]"#);
+        assert_eq!(status(check(&wrong, "2026-12-22")).unwrap().0, BAD);
+        let nothing = r#"{"run_at": "2026-12-22 22:31:02", "through": "2026-12-22", "notes": [], "sample": null}"#;
+        assert_eq!(status(check(nothing, "2026-12-22")).unwrap().0, OK);
     }
 
     #[test]

@@ -276,6 +276,11 @@ impl StockDataset {
         }
     }
 
+    /// 每個交易日都有一筆的（不是一週查一次的那些）：每晚先用證交所、櫃買中心的全市場資料補（[`crate::official`]）
+    pub fn daily(self) -> bool {
+        !self.weekly()
+    }
+
     /// 日 K 看到參考價對不上（除權息、減資那天）時馬上補查的：價格還原不會晚
     pub fn follows_price_events(self) -> bool {
         matches!(self, StockDataset::Dividend | StockDataset::CapitalReduction)
