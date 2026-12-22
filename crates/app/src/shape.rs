@@ -112,14 +112,19 @@ pub struct Frame {
 }
 
 pub fn stock_frame(conn: &Connection, sid: &str, until: Option<NaiveDate>) -> Result<Option<Frame>> {
+    frame_from(conn, sid, START, until, MIN_BARS)
+}
+
+/// [`stock_frame`]，自己決定從哪一天開始、至少幾天
+pub fn frame_from(conn: &Connection, sid: &str, start: &str, until: Option<NaiveDate>, min_bars: usize) -> Result<Option<Frame>> {
     let end = until.map_or_else(|| "9999-12-31".to_string(), |d| d.to_string());
     let mut st = conn.prepare_cached(
         "SELECT date, volume, close FROM daily_bars WHERE stock_id = ?1 AND date >= ?2 AND date <= ?3 AND close > 0 AND volume > 0 ORDER BY date",
     )?;
     let bars: Vec<(String, f64, f64)> =
-        st.query_map([sid, START, end.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        st.query_map([sid, start, end.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
     let days: Vec<&String> = bars.iter().map(|b| &b.0).collect();
-    if days.len() < MIN_BARS {
+    if days.len() < min_bars {
         return Ok(None);
     }
     let r = adj_returns(conn, sid)?;
@@ -209,6 +214,17 @@ pub fn first_turn(state: &[f64], h: usize) -> Vec<f64> {
 
 /// 一檔股票的樣本（`vol`：風險模型每天的 20 日波動預測；`member`：那天在不在個股面板）
 pub fn samples_of(sid: &str, fr: &Frame, vol: Option<&HashMap<NaiveDate, f64>>, member: impl Fn(NaiveDate) -> bool) -> Vec<Sample> {
+    samples_at(sid, fr, vol, (LOOK..fr.close.len()).step_by(EVERY), member)
+}
+
+/// [`samples_of`]，自己決定哪幾天（`ks`：這檔股票自己的第幾個交易日，至少 [`LOOK`]）
+pub fn samples_at(
+    sid: &str,
+    fr: &Frame,
+    vol: Option<&HashMap<NaiveDate, f64>>,
+    ks: impl IntoIterator<Item = usize>,
+    member: impl Fn(NaiveDate) -> bool,
+) -> Vec<Sample> {
     let c = &fr.close;
     let n = c.len();
     let sig = rolling_sig(c, SIG_WIN);
@@ -217,7 +233,7 @@ pub fn samples_of(sid: &str, fr: &Frame, vol: Option<&HashMap<NaiveDate, f64>>, 
     let lc: Vec<f64> = c.iter().map(|v| v.ln()).collect();
     let scale = (20.0f64 / 252.0).sqrt();
     let mut out = Vec::new();
-    for k in (LOOK..n).step_by(EVERY) {
+    for k in ks {
         let dt = fr.dates[k];
         if !member(dt) || !sig[k].is_finite() || sig[k] <= 0.0 {
             continue;

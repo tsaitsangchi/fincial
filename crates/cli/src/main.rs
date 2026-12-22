@@ -140,6 +140,20 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// 核心 AI 的名單（docs/preregistration/stock_rank_ai_core.md，2026-12-22 名單的檢驗通過、使用者決定「換成核心 AI」）：
+    /// 把選股範圍的股票由最看好排到最不看好，寫資料庫旁的 stock_rank.json，並記下每一檔的名次（20 個交易日後對答案）。
+    /// 一年訓練一次（換年份或模型檔不見時自動訓練，約 5 分鐘、2.5 GB 記憶體），平常每晚幾秒鐘
+    StockRank {
+        /// 讀寫 stock_rank.json 和模型檔的資料夾（預設：資料庫旁）
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// 只算、只印，不寫檔也不記資料庫（需要訓練時模型還是會存）
+        #[arg(long)]
+        dry_run: bool,
+        /// 今年的模型已經有了也重新訓練
+        #[arg(long)]
+        retrain: bool,
+    },
     /// 每日風險報告：讀取 risk_models 的係數計算風險，寫入 risk_predictions
     Risk {
         /// 使用指定的模型版本（預設為最新訓練的版本）
@@ -495,6 +509,23 @@ fn ai_vol(store: &mut SqliteStorage, db: &std::path::Path, dry_run: bool, force:
     Ok(())
 }
 
+fn stock_rank(db: &std::path::Path, dir: Option<PathBuf>, dry_run: bool, retrain: bool) -> Result<()> {
+    use fincial_app::stockrank::live;
+    let t0 = std::time::Instant::now();
+    let o = live::Opts {
+        dir: dir.unwrap_or_else(|| daily::data_dir(db)),
+        dry_run,
+        retrain,
+        // 留兩個執行緒給網站和同時在跑的書庫閉環
+        threads: std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(2)).max(1),
+        now: Utc::now().with_timezone(&FixedOffset::east_opt(8 * 3600).expect("固定時區")).naive_local(),
+    };
+    let r = live::run(db, &o, &|s: &str| println!("{s}"))?;
+    live::report(&r).iter().for_each(|l| println!("{l}"));
+    println!("核心 AI 的名單：{:.0} 秒", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
 fn stock_turning(db: &std::path::Path, out: Option<PathBuf>, dry_run: bool) -> Result<()> {
     use fincial_app::stockturn;
     let t0 = std::time::Instant::now();
@@ -604,6 +635,7 @@ async fn main() -> Result<()> {
         Command::ShapeLibrary { force, as_of, t30_as_of, built, out } => shape_library(&cli.db, force, as_of, t30_as_of, built, out)?,
         Command::StockTurning { out, dry_run } => stock_turning(&cli.db, out, dry_run)?,
         Command::AiVol { dry_run, force } => ai_vol(&mut store, &cli.db, dry_run, force)?,
+        Command::StockRank { dir, dry_run, retrain } => stock_rank(&cli.db, dir, dry_run, retrain)?,
         Command::Warrants { cached, relist, dir, dry_run, any_date } => warrants::run(&cli.db, cached, relist, dir, dry_run, any_date).await?,
         Command::Risk { model_version, date, catch_up, json } => risk::report(&mut store, model_version.as_deref(), date, catch_up, json)?,
         Command::Decide { target_vol, holdings, json } => decide::report(&store, target_vol, &holdings, json)?,
