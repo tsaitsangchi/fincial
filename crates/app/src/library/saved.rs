@@ -13,12 +13,12 @@
 //! 建一次很快，存了反而把全書庫的那份擠掉。
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,10 @@ pub const MIN_BOOKS: usize = 100;
 /// 存檔格式的版本（格式改了就加一）
 const FORMAT: u32 = 1;
 const META: &str = "meta.json";
+/// 正在建索引的鎖檔（[`build_lock`]）；名字以 `.` 開頭，清舊索引時不會碰到
+const BUILD_LOCK: &str = ".build.lock";
+/// 等別的程式建好最多等這麼久（建一次約 3 分鐘）
+const BUILD_WAIT: Duration = Duration::from_secs(20 * 60);
 
 /// 影響索引內容的原始碼：改了任何一個字，存好的索引就不用（重新建）
 fn code_stamp() -> u64 {
@@ -159,6 +163,24 @@ fn file_sum(path: &Path) -> io::Result<(u64, u64)> {
 /// 存好的這一份在哪裡（`data_dir` 是 data/）
 pub fn path_of(data_dir: &Path, key: &str) -> PathBuf {
     data_dir.join(DIR).join(key)
+}
+
+/// 同時只有一個程式在建索引：拿到鎖才建，丟掉這個值（或程式結束）就放開。拿到以後要再看一次有沒有存好的，
+/// 剛才等的那個程式多半已經建好、存好了。
+/// 2026-12-22：每晚 AI 核心那一圈提早和同步同時跑以後，程式有更新的晚上會和剛重開的網頁版一起重建，各要約 3 分鐘、2.4 GB。
+/// 等太久或這個檔案系統不能鎖就回傳 `None`，照舊自己建（結果一樣，只是多花時間）
+pub fn build_lock(data_dir: &Path) -> Option<File> {
+    let root = data_dir.join(DIR);
+    fs::create_dir_all(&root).ok()?;
+    let f = OpenOptions::new().create(true).truncate(false).write(true).open(root.join(BUILD_LOCK)).ok()?;
+    let start = Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Some(f),
+            Err(TryLockError::WouldBlock) if start.elapsed() < BUILD_WAIT => std::thread::sleep(Duration::from_millis(300)),
+            Err(_) => return None,
+        }
+    }
 }
 
 /// 把建好的索引存起來（已經有人存好同一份就不再存）。回傳存好的資料夾

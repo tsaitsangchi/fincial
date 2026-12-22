@@ -237,7 +237,8 @@ fn simulate(spec: &RuleSpec, frame: &Frame, from: NaiveDate, to: NaiveDate) -> (
         return (Vec::new(), Vec::new());
     };
     let mut nav = 1.0;
-    let mut pos: HashMap<String, f64> = HashMap::new();
+    // 照代號排（BTreeMap）：加總的順序固定，同樣的資料每次算出來一個位元都不差（2026-12-22；原本小數第 15 位以後每次不同）
+    let mut pos: BTreeMap<String, f64> = BTreeMap::new();
     let mut month = None;
     let mut out = Vec::new();
     let mut n_picks = Vec::new();
@@ -252,7 +253,7 @@ fn simulate(spec: &RuleSpec, frame: &Frame, from: NaiveDate, to: NaiveDate) -> (
             n_picks.push(n);
             let chosen: Vec<usize> = if n >= MIN_PICKS { (0..rows.len()).filter(|&i| pk[i]).collect() } else { (0..rows.len()).collect() };
             let w = if chosen.is_empty() { 0.0 } else { nav / chosen.len() as f64 };
-            let target: HashMap<&str, f64> = chosen.iter().map(|&i| (rows[i].stock_id.as_str(), w)).collect();
+            let target: BTreeMap<&str, f64> = chosen.iter().map(|&i| (rows[i].stock_id.as_str(), w)).collect();
             let mut names: Vec<String> = pos.keys().cloned().collect();
             for k in target.keys() {
                 if !pos.contains_key(*k) {
@@ -260,7 +261,7 @@ fn simulate(spec: &RuleSpec, frame: &Frame, from: NaiveDate, to: NaiveDate) -> (
                 }
             }
             let (mut buys, mut sells) = (0.0, 0.0);
-            let mut next: HashMap<String, f64> = HashMap::new();
+            let mut next: BTreeMap<String, f64> = BTreeMap::new();
             for name in names {
                 let prev = pos.get(&name).copied().unwrap_or(0.0);
                 let mut new = target.get(name.as_str()).copied().unwrap_or(0.0);

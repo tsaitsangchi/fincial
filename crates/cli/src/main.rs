@@ -350,6 +350,9 @@ enum LibraryCommand {
         /// 這一圈的原因，記在每一輪的紀錄裡（每晚的工作不用給，預設「每晚」）
         #[arg(long, default_value = "每晚")]
         why: String,
+        /// 分兩段跑（每日更新用，前段和同步同時跑）：不讀股市資料的部分先做；標準輸入收到一行 go，才做規則檢驗、重問和大腦考題
+        #[arg(long, hide = true)]
+        hold: bool,
     },
     /// 列出書庫
     List,
@@ -1001,11 +1004,21 @@ fn library(store: &SqliteStorage, db: &std::path::Path, cmd: LibraryCommand) -> 
                 }
             }
         }
-        LibraryCommand::Learn { why } => {
+        LibraryCommand::Learn { why, hold } => {
             let t = std::time::Instant::now();
-            let lines = lib::learn_as(&dir, store, &why)?;
-            let mem = lib::peak_memory_gb().map(|g| format!("，最多用 {g:.1} GB 記憶體")).unwrap_or_default();
-            println!("書庫閉環完成（{:.0} 秒{mem}）：", t.elapsed().as_secs_f64());
+            let waited = std::cell::Cell::new(std::time::Duration::ZERO);
+            let wait = || {
+                let w = std::time::Instant::now();
+                let go = daily::wait_for_go(&mut std::io::stdin().lock());
+                waited.set(w.elapsed());
+                go
+            };
+            if hold {
+                // 和每日更新的其他步驟同時跑：讓它們先用 CPU
+                lib::lower_priority();
+            }
+            let lines = lib::learn_held(&dir, store, &why, if hold { Some(&wait) } else { None })?;
+            println!("{}", daily::learn_done(t.elapsed(), lib::peak_memory_gb(), hold.then(|| waited.get())));
             for l in lines {
                 println!("  {l}");
             }

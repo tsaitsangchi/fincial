@@ -2747,7 +2747,7 @@ async function loadHealth() {
   }
   if (d?.steps?.length) {
     detail.push(simpleTable([["步驟"], ["結果"], ["開始"], ["秒數", "num"]],
-      d.steps.map((s) => [[s.name], [s.ok ? "成功" : "失敗", s.ok ? "" : "neg"], [s.started.slice(11)], [String(s.seconds), "num"]])));
+      d.steps.map((s) => [[s.early ? `${s.name}（和同步同時跑）` : s.name], [s.ok ? "成功" : "失敗", s.ok ? "" : "neg"], [s.started.slice(11)], [String(s.seconds), "num"]])));
   }
   detail.push(Object.assign(document.createElement("p"), {
     className: "muted small", textContent: "預期日期已扣掉國定假日（颱風假等臨時休市事先不知道）；落後 2 個交易日以上標為可能過期。"

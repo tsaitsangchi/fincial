@@ -1080,7 +1080,7 @@ fn nightly_recent(rounds: &[Round], now: NaiveDateTime) -> bool {
 }
 
 /// 第 17 節第 8 條：背景讀書、跑一圈用比較低的優先順序。Linux 的 nice 是每個執行緒自己的，這個執行緒之後開的執行緒也一樣低
-fn lower_priority() {
+pub fn lower_priority() {
     #[cfg(target_os = "linux")]
     // SAFETY: setpriority 只改呼叫的這個執行緒的 nice 值，沒有傳指標
     unsafe {
@@ -1296,15 +1296,20 @@ impl Library {
         // 書沒變（代號一樣）就用存好的索引，不重新建（2026-12-17：建一次 2–3 分鐘、最多約 2.4 GB）
         let save_to = spill_to && books.len() >= save_min;
         let key = saved::key(&sums);
-        let mut index = match save_to.then(|| saved::load(dir, &key, &books)).flatten() {
+        let saved_one = || save_to.then(|| saved::load(dir, &key, &books)).flatten();
+        let mut index = match saved_one() {
             Some(ix) => ix,
             None => {
-                let ix = Index::build(&books);
-                // 存起來給下次用，這次也改用存好的那份（對應進來、用到才讀）
-                match save_to.then(|| saved::save(dir, &key, &ix).ok().and_then(|_| saved::load(dir, &key, &books))).flatten() {
-                    Some(back) => back,
-                    None => ix,
-                }
+                // 同時只有一個程式在建（2026-12-22）：別人正在建就等他存好，直接用那一份
+                let _building = save_to.then(|| saved::build_lock(dir)).flatten();
+                saved_one().unwrap_or_else(|| {
+                    let ix = Index::build(&books);
+                    // 存起來給下次用，這次也改用存好的那份（對應進來、用到才讀）
+                    match save_to.then(|| saved::save(dir, &key, &ix).ok().and_then(|_| saved::load(dir, &key, &books))).flatten() {
+                        Some(back) => back,
+                        None => ix,
+                    }
+                })
             }
         };
         if spill_to {
@@ -1916,6 +1921,25 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
     Ok(r)
 }
 
+/// 分兩段跑時（[`learn_held`]）後段補做的規則檢驗，條數和時間補進這一圈的紀錄。
+/// 用 [`library`] 載入的那份書，後面重問、大腦考題也用同一份，不會多載入一次
+fn late_rules(dir: &Path, store: &SqliteStorage, r: &mut Round) -> Result<()> {
+    let mut laps = Laps::new();
+    let lib = library(dir);
+    laps.lap("後段載入書庫");
+    (r.rules_registered, r.rules_tested) = rule_tests(dir, store, &lib.books)?;
+    laps.lap("規則");
+    r.phases.retain(|(n, _)| n != "規則"); // 前段沒有做規則，記的是 0 秒
+    r.phases.extend(laps.v);
+    with_lock(dir, || {
+        let mut state = load_state(dir);
+        if let Some(x) = state.rounds.iter_mut().rev().find(|x| x.at == r.at && x.trigger == r.trigger) {
+            *x = r.clone();
+        }
+        write_json(&dir.join(LOOP_FILE), &state, true)
+    })
+}
+
 /// 書裡的規則登記、檢驗；回傳（這次新登記幾條, 這次檢驗幾條）
 fn rule_tests(dir: &Path, store: &SqliteStorage, books: &[Arc<Book>]) -> Result<(usize, usize)> {
     let today = Local::now().date_naive();
@@ -2121,6 +2145,16 @@ pub fn learn(dir: &Path, store: &SqliteStorage) -> Result<Vec<String>> {
 
 /// 和 [`learn`] 一樣，但這一圈的原因（記在紀錄裡）由呼叫的人給，例如手動跑的「手動：第 12 節第一次」
 pub fn learn_as(dir: &Path, store: &SqliteStorage, trigger: &str) -> Result<Vec<String>> {
+    learn_held(dir, store, trigger, None)
+}
+
+/// 和 [`learn_as`] 一樣，但可以分成前後兩段（2026-12-22 起每晚這樣跑，前段和同步同時跑）：
+/// - 前段：讀排隊的書、一輪閉環（出題、考試、AI 核心演化）。只讀書庫的檔案、不讀股市資料，提早跑結果一樣。
+/// - 後段：書裡的規則檢驗（讀當天的個股面板）、換個說法、重問以前問不到的、大腦固定考題（讀當天的頁面資料）。
+///
+/// 前段做完、存好以後叫 `hold` 等著：它回 true（當天的資料都寫好了）才做後段；回 false（每日更新中途停了，資料不完整）
+/// 就到這裡為止，前段的結果已經存好。給 `None` 就一路做完
+pub fn learn_held(dir: &Path, store: &SqliteStorage, trigger: &str, hold: Option<&dyn Fn() -> bool>) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     // 感知：排隊的書。網頁版（或桌面程式）開著就交給它的背景工作讀，這裡不搶；
     // 沒開的時候這裡讀，最多讀 LEARN_READ_BUDGET（讀完手上那本才停），剩下的下次再讀
@@ -2145,10 +2179,23 @@ pub fn learn_as(dir: &Path, store: &SqliteStorage, trigger: &str) -> Result<Vec<
         }
     }
     // 第 17 節第 6 條：自動的一圈沒有新東西就不跑（手動的一定跑）
-    if let Some(why) = idle_reason(dir, trigger) {
+    let idle = idle_reason(dir, trigger);
+    let mut done = match idle {
+        Some(_) => None,
+        // 分兩段跑時，規則檢驗留到後段
+        None => Some(round(dir, hold.is_none().then_some(store), trigger)?),
+    };
+    let go = hold.is_none_or(|wait| wait());
+    if go
+        && hold.is_some()
+        && let Some(r) = &mut done
+    {
+        late_rules(dir, store, r)?;
+    }
+    if let Some(why) = idle {
         lines.push(format!("自我測驗：{why}"));
-    } else {
-        let r = round(dir, Some(store), trigger)?;
+    }
+    if let Some(r) = done {
         lines.push(format!(
             "自我測驗：{} 本書、{} 段、{} 題；B 半答對率 {} → {}",
             r.books,
@@ -2165,6 +2212,10 @@ pub fn learn_as(dir: &Path, store: &SqliteStorage, trigger: &str) -> Result<Vec<
         for c in r.core.iter().filter(|c| !c.phases.is_empty()) {
             lines.push(format!("AI 核心演化裡面：{}", phases_text(&c.phases)));
         }
+    }
+    if !go {
+        lines.push("每日更新中途停了：規則檢驗、重問以前問不到的、大腦固定考題這次不做（前面的結果已經存好）".into());
+        return Ok(lines);
     }
     // 換個說法
     let mut state = load_state(dir);

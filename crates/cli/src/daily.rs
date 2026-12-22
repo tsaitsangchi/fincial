@@ -5,14 +5,15 @@
 //!
 //! - 每一步以子程序執行本程式的其他指令：某一步失敗（例如額度用完）不會中斷，
 //!   用已有的資料繼續產生報告，下次會自動補齊。
+//! - 書庫閉環不讀股市資料的前段和同步同時跑（[`Early`]，2026-12-22）；其他步驟照順序一個接一個。
 //! - 同一時間只會有一個在跑：`<資料目錄>/logs/daily.lock` 檔案鎖（與 `flock` 指令相容），
 //!   拿不到時最多等 4 小時。
 //! - 紀錄：`<資料目錄>/logs/daily_YYYY-MM-DD.log`；報告：`<資料目錄>/risk_report_YYYY-MM-DD.txt`。
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -121,19 +122,24 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     if let Some(e) = opts.catch_up {
         log.line(&format!("--- 補跑：{e} 22:30 的每日更新沒有開始或中途中斷；同步只抓到 {e}（之後的日子留給正常排程）"));
     }
-    // 執行本程式的子指令；stdout 寫到 `out`（預設為紀錄檔）
-    let fincial = |log: &mut Log, name: &str, args: &[&str], out: Option<&Path>| -> bool {
+    let command = |args: &[&str]| -> Command {
         let mut cmd = Command::new(&exe);
         cmd.arg("--db").arg(&db).args(args);
         if let Some(e) = opts.catch_up {
             cmd.env(fincial_data::finmind::SYNC_UNTIL_ENV, e.to_string());
         }
-        step(log, name, cmd, out)
+        cmd
     };
+    // 執行本程式的子指令；stdout 寫到 `out`（預設為紀錄檔）
+    let fincial = |log: &mut Log, name: &str, args: &[&str], out: Option<&Path>| -> bool { step(log, name, command(args), out) };
 
+    // 書庫閉環的前段（讀排隊的書、出題考試、AI 核心演化，有跑的晚上約 40 分鐘）只讀書庫的檔案，和同步同時跑；
+    // 讀當天股市資料的後段等到原本的位置才做
+    let mut learning = None;
     if opts.skip_sync {
         log.line("--- 略過同步（--skip-sync）");
     } else {
+        learning = Early::start(&mut log, LEARN, command(&["library", "learn", "--hold"]), logs.join("library_learn.part"));
         fincial(&mut log, "同步大盤", &["sync", "market"], None);
         fincial(&mut log, "同步選股範圍個股", &["sync", "universe", "--current", "--wait"], None);
         if !store.watchlist()?.is_empty() {
@@ -297,8 +303,12 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     }
 
     // 書庫的閉環：讀完排隊的書 → 自我測驗 → AI 核心（小神經網路）一代接一代 → 規則先登記再檢驗 → 學換個說法、
-    // 重問以前問不到的（docs/LIBRARY.md）；在大腦重讀資料之前，大腦讀到的是這一輪的結果
-    fincial(&mut log, "書庫閉環", &["library", "learn"], None);
+    // 重問以前問不到的（docs/LIBRARY.md）；在大腦重讀資料之前，大腦讀到的是這一輪的結果。
+    // 前段在同步的時候就先開始了：這裡等它做完，再讓它做讀當天資料的後段；沒有提早開始的（--skip-sync、啟動失敗）在這裡一次做完
+    match learning {
+        Some(e) => e.finish(&mut log),
+        None => fincial(&mut log, LEARN, &["library", "learn"], None),
+    };
 
     // 大腦重讀資料並學習（資料庫每個資料表、每個資料檔、實驗紀錄 → brain.json；「AI 對話」分頁使用）：
     // 放在所有產生頁面資料的步驟之後，學到的是當天最後的狀態
@@ -361,6 +371,96 @@ fn run_step(log: &mut Log, name: &str, mut cmd: Command, out: Option<&Path>) -> 
     }
 }
 
+/// 書庫閉環這一步的名稱
+const LEARN: &str = "書庫閉環";
+/// 每日更新寫這一行給提早開始的程式：當天的資料都寫好了，可以做後段
+const GO: &str = "go";
+
+/// 提早在背景開始的一步（2026-12-22，使用者說「先做同時跑」）。書庫閉環的前段只讀書庫的檔案，不讀股市資料，
+/// 所以從同步開始就和其他步驟同時跑（低優先順序，不搶），結果和照順序跑一樣，有跑一圈的晚上不用排在最後面多等。
+///
+/// - 輸出先寫到自己的檔，做完再接進紀錄檔，不會和別的步驟混在一起。
+/// - 做完前段就等著，[`Early::finish`] 送一行 `go` 才做後段。每日更新中途停了（管子斷了、沒有收到 `go`）就不做後段，
+///   不會用只更新到一半的資料。
+struct Early {
+    name: &'static str,
+    child: Child,
+    out: PathBuf,
+    started: String,
+    t0: Instant,
+}
+
+impl Early {
+    /// 在背景開始；開不起來時回傳 `None`，呼叫的人照原本的順序跑
+    fn start(log: &mut Log, name: &'static str, mut cmd: Command, out: PathBuf) -> Option<Self> {
+        let child = (|| -> Result<Child> {
+            let file = File::create(&out)?;
+            Ok(cmd.stdin(Stdio::piped()).stdout(file.try_clone()?).stderr(file).spawn()?)
+        })();
+        match child {
+            Ok(child) => {
+                log.line(&format!("--- {name}：前段先在背景開始，和同步同時跑 {}", now()));
+                Some(Self { name, child, out, started: now(), t0: Instant::now() })
+            }
+            Err(e) => {
+                log.line(&format!("--- {name}：不能提早開始（{e}），照原本的順序在後面跑"));
+                None
+            }
+        }
+    }
+
+    /// 當天的資料都寫好了：讓它做後段、等它結束，輸出接進紀錄檔，記成一步
+    fn finish(mut self, log: &mut Log) -> bool {
+        log.line(&format!("--- {} {}（前段 {} 就開始了，和同步同時跑）", self.name, now(), self.started));
+        if let Some(mut pipe) = self.child.stdin.take() {
+            let _ = writeln!(pipe, "{GO}"); // 它已經結束（例如失敗）時寫不進去，看下面的結束代碼
+        }
+        let done = self.child.wait();
+        let text = std::fs::read(&self.out).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let _ = log.file.write_all(text.as_bytes());
+        let _ = std::fs::remove_file(&self.out);
+        let ok = match done {
+            Ok(s) if s.success() => true,
+            Ok(_) => {
+                log.line(&format!("!!! {} 失敗（繼續下一步）", self.name));
+                false
+            }
+            Err(e) => {
+                log.line(&format!("!!! {} 等不到結果：{e}（繼續下一步）", self.name));
+                false
+            }
+        };
+        if !ok {
+            log.failed.push(self.name.to_string());
+        }
+        // 秒數不算中間等當天資料的時間；沒有做完的話用開始到現在
+        let seconds = learn_seconds(&text).unwrap_or_else(|| self.t0.elapsed().as_secs_f64().round());
+        log.steps.push(serde_json::json!({ "name": self.name, "ok": ok, "started": self.started, "seconds": seconds, "early": true }));
+        log.save_status(true);
+        ok
+    }
+}
+
+/// 提早開始的程式做完前段後在這裡等：收到一行 `go` 回傳 true；管子斷了（每日更新中途停了）回傳 false
+pub fn wait_for_go(input: &mut impl BufRead) -> bool {
+    let mut line = String::new();
+    input.read_line(&mut line).is_ok() && line.trim() == GO
+}
+
+/// 書庫閉環做完印的第一行。`waited` 是中間等當天資料的時間（提早開始的才有），不算在秒數裡
+pub fn learn_done(total: Duration, memory_gb: Option<f64>, waited: Option<Duration>) -> String {
+    let secs = total.saturating_sub(waited.unwrap_or_default()).as_secs_f64();
+    let mem = memory_gb.map(|g| format!("，最多用 {g:.1} GB 記憶體")).unwrap_or_default();
+    let held = waited.map(|w| format!("；中間等當天的股市資料 {:.0} 秒，不算在內", w.as_secs_f64())).unwrap_or_default();
+    format!("{LEARN}完成（{secs:.0} 秒{mem}{held}）：")
+}
+
+/// 從 [`learn_done`] 印的那一行讀出秒數
+fn learn_seconds(text: &str) -> Option<f64> {
+    let rest = text.lines().find_map(|l| l.strip_prefix(&format!("{LEARN}完成（")))?;
+    rest.split(" 秒").next()?.parse().ok()
+}
+
 /// Python 子程序：資料庫路徑以 FINCIAL_DB 傳入（ml/ 的程式都讀這個環境變數）。
 fn python(py: &Path, script: &str, db: &Path) -> Command {
     let mut cmd = Command::new(py);
@@ -370,4 +470,92 @@ fn python(py: &Path, script: &str, db: &Path) -> Command {
 
 fn now() -> String {
     chrono::Local::now().format("%F %T").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_done_line_gives_back_the_worked_seconds() {
+        let line = learn_done(Duration::from_secs(3700), Some(2.25), Some(Duration::from_secs(1300)));
+        assert_eq!(line, "書庫閉環完成（2400 秒，最多用 2.2 GB 記憶體；中間等當天的股市資料 1300 秒，不算在內）：");
+        assert_eq!(learn_seconds(&format!("前面的字\n{line}\n  自我測驗：…")), Some(2400.0));
+        assert_eq!(learn_seconds(&learn_done(Duration::from_secs(21), None, None)), Some(21.0));
+        assert_eq!(learn_seconds("Error: 書庫正在忙，請稍後再試"), None);
+    }
+
+    #[test]
+    fn only_a_go_line_lets_the_second_half_run() {
+        assert!(wait_for_go(&mut "go\n".as_bytes()));
+        assert!(!wait_for_go(&mut "".as_bytes()), "管子斷了");
+        assert!(!wait_for_go(&mut "停\n".as_bytes()));
+    }
+
+    #[cfg(unix)]
+    fn log_in(dir: &Path) -> Log {
+        std::fs::create_dir_all(dir).unwrap();
+        Log {
+            file: OpenOptions::new().create(true).append(true).open(dir.join("daily.log")).unwrap(),
+            failed: Vec::new(),
+            steps: Vec::new(),
+            started: now(),
+            status: dir.join("status.json"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    /// 前段和別的步驟同時跑；後段等到 go；輸出整段接在自己的標題下面
+    #[cfg(unix)]
+    #[test]
+    fn an_early_step_runs_alongside_and_waits_for_go() {
+        let dir = std::env::temp_dir().join(format!("fincial-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut log = log_in(&dir);
+        let half = dir.join("half");
+        let script = format!("touch '{}'; read x; [ \"$x\" = go ] && echo '書庫閉環完成（7 秒）：' && echo '  後段做了'", half.display());
+        let e = Early::start(&mut log, LEARN, sh(&script), dir.join("part")).expect("開得起來");
+        // 別的步驟看得到前段已經做完：真的是同時跑
+        let wait = format!("for i in $(seq 100); do [ -f '{}' ] && echo 同步完成 && exit 0; sleep 0.05; done; exit 1", half.display());
+        assert!(step(&mut log, "同步", sh(&wait), None));
+        assert!(e.finish(&mut log));
+        let text = std::fs::read_to_string(dir.join("daily.log")).unwrap();
+        let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("紀錄裡沒有「{s}」：{text}"));
+        assert!(at("前段先在背景開始") < at("--- 同步 ") && at("同步完成") < at("就開始了") && at("就開始了") < at("後段做了"));
+        assert_eq!(log.steps.iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), ["同步", LEARN]);
+        assert_eq!((&log.steps[1]["seconds"], &log.steps[1]["ok"], &log.steps[1]["early"]), (&7.0.into(), &true.into(), &true.into()));
+        assert!(log.failed.is_empty() && !dir.join("part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 失敗照樣記下、繼續；開不起來就回傳 None；中途停了不做後段
+    #[cfg(unix)]
+    #[test]
+    fn an_early_step_can_fail_or_be_dropped() {
+        let dir = std::env::temp_dir().join(format!("fincial-early-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut log = log_in(&dir);
+        let e = Early::start(&mut log, LEARN, sh("echo 壞了 >&2; exit 3"), dir.join("part")).unwrap();
+        assert!(!e.finish(&mut log));
+        assert_eq!(log.failed, [LEARN]);
+        assert_eq!(log.steps[0]["ok"], false);
+        assert!(std::fs::read_to_string(dir.join("daily.log")).unwrap().contains("壞了\n!!! 書庫閉環 失敗"));
+        assert!(Early::start(&mut log, LEARN, Command::new(dir.join("沒有這個程式")), dir.join("part")).is_none());
+        // 每日更新中途停了：管子斷了，讀到的不是 go
+        let seen = dir.join("seen");
+        let e = Early::start(&mut log, LEARN, sh(&format!("read x; echo \"[$x]\" > '{}'", seen.display())), dir.join("part")).unwrap();
+        drop(e);
+        let text = (0..100).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            std::fs::read_to_string(&seen).ok().filter(|t| !t.is_empty())
+        });
+        assert_eq!(text.as_deref(), Some("[]\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
