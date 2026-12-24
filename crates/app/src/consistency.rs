@@ -638,7 +638,8 @@ fn warrant_lights(st: &J, w: &J) -> J {
 
 /// 核心 AI 的名單（2026-12-22 起）：權證、操作建議用的就是排名檔的前 10 檔和後 10 檔（順序也一樣），
 /// 名單上寫的機會就是個股燈號的，記進資料庫的名次和排名檔一樣；
-/// 續看的（2026-12-23 起，名單加緩衝）照記下來的名次另外推一次，哪幾檔、哪一天進名單的都要一樣
+/// 續看的（2026-12-23 起，名單加緩衝）照記下來的名次另外推一次，哪幾檔、哪一天進名單的都要一樣；
+/// 不看好名單旁邊的參考（2026-12-24 起，買得到認售權證的）照排名檔、燈號、每檔的認售權證另外找一次
 fn rank_list(con: &Connection, st: &J, w: &J, rk: &J) -> Result<J> {
     let name = LIST_CHECK;
     let dd = w.get("directional");
@@ -699,7 +700,18 @@ fn rank_list(con: &Connection, st: &J, w: &J, rk: &J) -> Result<J> {
         .filter_map(|x| Some((sid_of(x), val(x.get("prob").get("up"))?)))
         .collect();
     let fresh = dd.get("light_as_of") == st.get("as_of");
-    for c in top.iter().chain(kept).filter(|_| fresh) {
+    let refs = dd.get("reference").get("看空").arr();
+    if fresh && dd.get("reference").has("看空") {
+        let listed: HashSet<String> = top.iter().chain(kept).map(sid_of).collect();
+        let green: HashSet<String> = all_stocks(st).into_iter().filter(|x| light_side(sval(x.get("light"))) == Some(-1)).map(sid_of).collect();
+        let puts = |id: &str| val(dd.get("each").get(id).get("n_puts")).unwrap_or(0.0) > 0.0;
+        let want: Vec<String> = ids.iter().rev().filter(|id| !listed.contains(*id) && green.contains(*id) && puts(id)).take(10).cloned().collect();
+        let got: Vec<String> = refs.iter().map(sid_of).collect();
+        if got != want {
+            bad.push(format!("認售權證的參考：權證寫 {}；照名次、燈號和認售權證找是 {}", or_none(&got), or_none(&want)));
+        }
+    }
+    for c in top.iter().chain(kept).chain(refs).filter(|_| fresh) {
         let want = ups.get(&sid_of(c)).map(|u| if c.get("side").str() == Some("看多") { *u } else { 1.0 - u });
         let written = val(c.get("chance"));
         if written.is_some() != want.is_some() || written.zip(want).is_some_and(|(a, b)| (a - b).abs() > SAME) {
@@ -751,10 +763,11 @@ fn rank_list(con: &Connection, st: &J, w: &J, rk: &J) -> Result<J> {
         name,
         OK,
         format!(
-            "看好、不看好各 {n} 檔就是核心 AI 排名（{day}，{} {} 檔）的前 {n} 名和最後 {n} 名{}，機會和個股燈號相同；操作建議的做多、做空直接用這份名單。{}",
+            "看好、不看好各 {n} 檔就是核心 AI 排名（{day}，{} {} 檔）的前 {n} 名和最後 {n} 名{}{}，機會和個股燈號相同；操作建議的做多、做空直接用這份名單。{}",
             val(rk.get("range")).map_or("選股範圍".into(), |n| format!("成交金額前 {n:.0} 名裡的")),
             ids.len(),
             if kept.is_empty() { String::new() } else { format!("，另外續看 {} 檔（進過名單、還在前 {} 名，照記下來的名次重算一樣）", kept.len(), keep::KEEP) },
+            if refs.is_empty() { String::new() } else { format!("，旁邊附上買得到認售權證的參考 {} 檔（照名次另外找一次一樣）", refs.len()) },
             if logged.is_empty() { "這一天的名次沒有記進對帳（下一個交易日開盤後才算的不記）。" } else { "名次已經記下，20 個交易日後對答案。" }
         ),
         vec![],
@@ -1837,6 +1850,24 @@ mod tests {
         assert_eq!(check(&con, w(&dated), &rk2).0, BAD, "漏了續看的");
         rk2["list_before"] = serde_json::json!(null);
         assert_eq!(check(&con, kept("1111", "2026-12-21"), &rk2).0, BAD, "上一份名單的日子不對");
+        // 不看好名單旁邊的參考：1150 灰燈、1149 綠燈但沒有認售權證、1148 和 1146 綠燈又有 → 只能是 1148、1146
+        let lit_stock = |id: &str, light: &str, up: f64| serde_json::json!({"stock_id": id, "light": light, "prob": {"up": up, "up_label": "有歷史驗證"}});
+        let st3 = serde_json::json!({"as_of": "2026-12-22", "watch": [], "stocks": [up("1101", 0.6), up("1160", 0.58), lit_stock("1150", "灰", 0.5),
+            lit_stock("1149", "淺綠", 0.48), lit_stock("1148", "淺綠", 0.47), lit_stock("1146", "綠", 0.49)]});
+        let with = |rows: &[(&str, f64)]| {
+            let mut v = w(&top);
+            v["directional"]["each"] = serde_json::json!({"1150": {"n_puts": 2}, "1149": {"n_puts": 0}, "1148": {"n_puts": 1}, "1146": {"n_puts": 3}, "1160": {"n_puts": 1}});
+            v["directional"]["reference"] = serde_json::json!({"看空": rows.iter().map(|(id, p)| serde_json::json!({"stock_id": id, "side": "看空", "chance": p})).collect::<Vec<_>>()});
+            let c = rank_list(&con, &parse(st3.clone()), &parse(v), &parse(rk.clone())).unwrap();
+            (py_text(c.get("status")), py_text(c.get("detail")))
+        };
+        con.execute("DELETE FROM stock_rank_log", []).unwrap();
+        let (s, d) = with(&[("1148", 1.0 - 0.47), ("1146", 1.0 - 0.49)]);
+        assert!(s == OK && d.contains("買得到認售權證的參考 2 檔"), "{s} {d}");
+        assert_eq!(with(&[("1146", 1.0 - 0.49), ("1148", 1.0 - 0.47)]).0, BAD, "沒有照名次排");
+        assert_eq!(with(&[("1150", 0.5), ("1148", 1.0 - 0.47), ("1146", 1.0 - 0.49)]).0, BAD, "灰燈的不能放");
+        assert_eq!(with(&[]).0, BAD, "漏了");
+        assert_eq!(with(&[("1148", 0.47), ("1146", 1.0 - 0.49)]).0, BAD, "機會要寫下跌的");
         // 名單不看燈號：紅燈的在不看好名單也不算錯
         let lit = parse(serde_json::json!({"stocks": [{"stock_id": "1160", "light": "紅"}], "watch": []}));
         let c = warrant_lights(&lit, &parse(w(&top)));

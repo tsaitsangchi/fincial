@@ -848,18 +848,45 @@ function directionTop(lights, ids, up) {
 
 // src：名單來自權證的方向型名單時是 { pool }（各邊有符合條件權證的檔數），自己排時是 null
 // 每檔對應的權證（做多、做空名單和灰燈的參考共用）：items 是權證分頁方向型名單的項目（directional.top、reference）
-function legTable(items, lights, chanceName = null) {
-  const cols = [["股票"], ...(chanceName ? [["燈號"], [chanceName, "num"]] : []), ["權證"], ["履約價", "num"], ["價內外", "num"], ["到期"],
-    ["買進價", "num"], ["成交（張）", "num"], ["可行機率", "num"]];
+function legTable(items, lights, chanceName = null, withRank = false) {
+  // 有名次的（不看好名單旁邊的參考）權證緊接在股票後面：手機上不用往右滑就看得到是哪一檔
+  const mix = (chance, leg) => (withRank ? [...leg, ...chance] : [...chance, ...leg]);
+  const cols = [...(withRank ? [["名次", "num"]] : []), ["股票"], ...mix(chanceName ? [["燈號"], [chanceName, "num"]] : [], [["權證"]]),
+    ["履約價", "num"], ["價內外", "num"], ["到期"], ["買進價", "num"], ["成交（張）", "num"], ["可行機率", "num"]];
   return simpleTable(cols, items.map((w) => {
     const l = w.leg ?? {};
     const x = lights?.get(w.stock_id);
-    return [[`${w.stock_id} ${x?.name ?? w.stock_name ?? ""}`],
-      ...(chanceName ? [[x?.light ?? "—"], [w.chance == null ? "—" : pct(w.chance), "num"]] : []),
-      [w.leg ? `${l.code ?? ""} ${l.name ?? ""}` : "沒有符合條件的"], [w.leg ? priceFmt(l.strike) : "—", "num"], [l.moneyness == null ? "—" : moneyText(l.moneyness), "num"],
+    return [...(withRank ? [[String(w.rank ?? "—"), "num"]] : []), [`${w.stock_id} ${x?.name ?? w.stock_name ?? ""}`],
+      ...mix(chanceName ? [[lightText(x, null, false)], [w.chance == null ? "—" : pct(w.chance), "num"]] : [],
+        [[w.leg ? `${l.code ?? ""} ${l.name ?? ""}` : "沒有符合條件的"]]),
+      [w.leg ? priceFmt(l.strike) : "—", "num"], [l.moneyness == null ? "—" : moneyText(l.moneyness), "num"],
       [l.last_day ?? "—"], [l.ask == null ? "—" : l.ask.toFixed(2), "num"], [l.volume == null ? "—" : fmtNum(Math.round(l.volume)), "num"],
       [w.feasibility == null ? "—" : pct(w.feasibility), "num"]];
   }));
+}
+
+// 不看好名單旁邊的參考（使用者 2026-12-24「附上當參考」；docs/preregistration/stock_range_300.md）：名次也在後面、燈號是綠色系、
+// 買得到認售權證的，最多 10 檔（directional.reference 的「看空」，權證步驟挑好的）。只照名次由最後面往前找，不看權證貴不貴；
+// 名單、名次、紙上交易都不變。操作建議的做空名單和權證分頁共用。以前的檔沒有這一欄：什麼都不多說
+const putRefs = (d) => (byAi(d) ? d.reference?.["看空"] ?? null : null);
+function putReference(d, lights, asOf = null, title = "h4") {
+  const items = putRefs(d);
+  if (!items) return [];
+  const el = (tag, textContent, className = "") => Object.assign(document.createElement(tag), { className, textContent });
+  if (!items.length) {
+    return [el(title, "參考：名次也在後面、買得到認售權證的股票"), el("p", "今天沒有：名單以外、燈號是綠色系的股票，都沒有符合條件的認售權證。", "muted small")];
+  }
+  const span = (list) => {
+    const v = list.map((c) => c.chance).filter((x) => x != null);
+    const [lo, hi] = [pct(Math.min(...v)), pct(Math.max(...v))];
+    return !v.length ? "—" : lo === hi ? lo : `${lo}–${hi}`;
+  };
+  return [el(title, `參考：名次也在後面、買得到認售權證的 ${items.length} 檔（不在不看好名單上${asOf ? `；${asOf} 收盤的報價` : ""}）`),
+    legTable(items, lights, "一個月後下跌的機會", true),
+    el("p", "名單上的股票常常沒有認售權證，所以另外列這幾檔（2026-12-24 起，你要求的）；名單和名次都沒有變。"
+      + "照名次由最後面往前找，燈號要是綠色系、有符合條件的認售權證，最多 10 檔；權證貴不貴不影響。"
+      + `一個月後下跌的機會 ${span(items)}，名單上的 10 檔是 ${span(d.top.filter((c) => c.side === "看空"))}${d.base == null ? "" : `，平常約 ${pct(1 - d.base)}`}。`
+      + "機會和燈號有歷史驗證；「只挑買得到認售權證的」沒有另外驗證過，所以只當參考，也不做紙上交易。買認售要股價真的跌才會賺；可行機率只看權證本身貴不貴。不是投資建議。", "muted small")];
 }
 
 function directionTable(title, rows, up, lights, beatName, base, src = null, cc = null, uni = null) {
@@ -972,6 +999,7 @@ function directionTable(title, rows, up, lights, beatName, base, src = null, cc 
           + `可行機率只看權證本身貴不貴，不押方向，只供參考。每檔可行機率最高的 5 檔在「個股燈號」線圖下方，全部的權證在「權證」分頁的「查權證」。不是投資建議。`,
       }));
   }
+  if (ai && !up) wrap.append(...putReference(ai, lights, src.as_of));
   return wrap;
 }
 
@@ -1519,6 +1547,12 @@ async function loadWarrants() {
     }));
   }
   if (r.directional?.top?.length) cards.push(directionalCard(r.directional, r.directional_paper, r.horizon, lights));
+  const refs = putReference(r.directional, lights, null, "h2");
+  if (refs.length) {
+    const card = Object.assign(document.createElement("div"), { className: "card" });
+    card.append(...refs);
+    cards.push(card);
+  }
   cards.push(warrantPaperCard(r.paper, r.horizon));
   if (r.groups?.length) {
     const card = document.createElement("div");
@@ -1897,7 +1931,8 @@ async function loadSummary() {
     const has = (label) => rows.some((r) => r[0][0] === label);
     const noDir = [["方向型・看好", "方向型看好"], ["方向型・不看好", "方向型不看好"]].filter(([l]) => !has(l)).map(([, t]) => t);
     const gone = (noDir.length ? `今天${noDir.join("、")}沒有符合條件的權證。` : "")
-      + (has("跨式") ? "" : "今天跨式沒有可行機率 50% 以上的（跨式不押方向，只看貴不貴，不建議的不列）。");
+      + (has("跨式") ? "" : "今天跨式沒有可行機率 50% 以上的（跨式不押方向，只看貴不貴，不建議的不列）。")
+      + (putRefs(w.directional)?.length ? `名次也在後面、買得到認售權證的 ${putRefs(w.directional).length} 檔，另外列在「操作建議」的做空名單下面當參考。` : "");
     cards.push(summaryCard(`權證（放 ${w.horizon ?? 15} 個交易日；跨式不列不建議的；方向型只看方向，權證貴不貴不影響）`, [
       rows.length ? simpleTable([["類型"], ["股票"], ["燈號"], ["一個月往這個方向的機會（有歷史驗證）", "num"], ["權證"],
         ["可行機率", "num"], ["平均報酬", "num"]], rows)
@@ -3085,7 +3120,8 @@ function stockWarrants(wt, id, x) {
       ? "權證的漲跌只照這檔平常的漲跌幅度推算，不押會漲還是會跌"
         + (aiRank ? `；核心 AI 和同一天其他股票比，這檔排第 ${aiRank} 名（共 ${wt.directional.rank_n} 檔，第 1 名最看好），`
           + (inList ? `在${inList.side === "看多" ? "看好名單上（買認購；也是操作建議的做多）" : "不看好名單上（買認售；也是操作建議的做空）"}`
-            + (inList.kept ? `，是續看的（${listedText(inList)}，還在${edgeOf(inList.side === "看多", wt.directional.keep)}，先不用換）` : "") : "不在看好或不看好的名單裡")
+            + (inList.kept ? `，是續看的（${listedText(inList)}，還在${edgeOf(inList.side === "看多", wt.directional.keep)}，先不用換）` : "") : "不在看好或不看好的名單裡"
+            + (putRefs(wt.directional)?.some((c) => c.stock_id === id) ? "，列在不看好名單旁邊的參考裡（燈號是綠色系、買得到認售權證）" : ""))
           : `；核心 AI 沒有排這檔${wt.directional.left_out?.[id] ? `（${wt.directional.left_out[id]}）` : wt.directional.range ? `（不在成交金額前 ${wt.directional.range} 名裡）` : "（不在選股範圍）"}`)
       : wt.directional.rule === "方向機率" || wt.directional.rule === "虛線"
       ? "權證的漲跌只照這檔平常的漲跌幅度推算，不押會漲還是會跌"

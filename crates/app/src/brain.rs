@@ -1406,9 +1406,14 @@ impl Brain {
         if d["rule"].as_str() == Some(RULE) {
             return match (self.ai_rank(id), d["left_out"][id].as_str()) {
                 (Some((k, n)), _) => format!(
-                    "不在今天的操作建議（權證）名單：核心 AI 把{} {n} 檔由最看好排到最不看好，這檔第 {k} 名；前 10 名看好、最後 10 名不看好，中間的兩邊都不挑{}。",
+                    "不在今天的操作建議（權證）名單：核心 AI 把{} {n} 檔由最看好排到最不看好，這檔第 {k} 名；前 10 名看好、最後 10 名不看好，中間的兩邊都不挑{}。{}",
                     range_text(d),
                     if d["keep"].is_u64() { "（進過名單、還在前 20 名或最後 20 名的才續看）" } else { "" },
+                    if d["reference"]["看空"].as_array().into_iter().flatten().any(|c| c["stock_id"].as_str() == Some(id)) {
+                        "它列在不看好名單旁邊的參考裡：燈號是綠色系，又買得到認售權證。"
+                    } else {
+                        ""
+                    }
                 ),
                 (None, Some(why)) => format!("不在今天的操作建議（權證）名單：這檔{why}，核心 AI 沒有排。"),
                 (None, None) => format!("不在今天的操作建議（權證）名單：核心 AI 只排{}股票，這檔不在裡面。", range_text(d)),
@@ -1973,23 +1978,7 @@ impl Brain {
             let kept = if limit >= 10 { also("kept", s) } else { Vec::new() };
             for (k, c) in rows.iter().take(limit).chain(&kept).enumerate() {
                 let id = c["stock_id"].as_str().unwrap_or("");
-                let leg = &c["leg"];
-                let warrant = match leg["name"].as_str() {
-                    None => format!("沒有符合條件的{}權證（{}）", kind(s), c["why"].as_str().unwrap_or("今天的報價裡沒有")),
-                    Some(name) => {
-                        let about: Vec<String> = [
-                            leg["code"].as_str().map(|v| format!("代號 {v}")),
-                            num(&leg["strike"]).map(|v| format!("履約價 {}", price(v))),
-                            leg["last_day"].as_str().map(|v| format!("到期 {v}")),
-                            num(&leg["ask"]).map(|v| format!("賣價 {v:.2} 元")),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect();
-                        let about = if about.is_empty() { String::new() } else { format!("（{}）", about.join("、")) };
-                        format!("{}權證 {name}{about}，可行機率 {}", kind(s), num(&c["feasibility"]).map_or("—".into(), pct))
-                    }
-                };
+                let warrant = list_warrant(c, kind(s));
                 let x = self.entry(id);
                 let when = if k >= rows.len().min(limit) {
                     format!("（續看，{} 進名單）", self.list_day(c))
@@ -2085,7 +2074,16 @@ impl Brain {
             r = r.section(section("看多"));
         }
         if side != Some("看多") {
-            r = r.section(section("看空"));
+            // 不看好名單旁邊的參考（2026-12-24 起，使用者「附上當參考」）：問不看好那一邊時列出來，兩邊一起問時只說有
+            let refs = also_reference(d, |id| self.light_ok(id, &lights));
+            let short = section("看空");
+            r = if refs.is_empty() {
+                r.section(short)
+            } else if side.is_some() && limit >= 10 {
+                r.section(short).section(self.put_reference(&refs))
+            } else {
+                r.section(short.line(format!("另外有 {} 檔名次也在後面、買得到認售權證的（不在名單上），問「不看好的認售權證」會列出來當參考。", refs.len())))
+            };
         }
         let mut how = Section::new("怎麼挑的").line(format!(
             "核心 AI（學過去例子的神經網路和決策樹，一起投票）每天把{} {n} 檔互相比（看股價走勢、營收、外資、融資等），由最看好排到最不看好；\
@@ -2123,6 +2121,26 @@ impl Brain {
             .uses(SLOT_DAYS, day_count(q).is_none_or(|n| n as i64 == hold));
         r.note = Some(ADVICE_NOTE.into());
         r
+    }
+
+    /// 不看好名單旁邊的參考：名次也在後面、燈號是綠色系、買得到認售權證的（權證步驟挑好的，和頁面同一份）
+    fn put_reference(&self, refs: &[&Value]) -> Section {
+        let mut sec = Section::new(format!("參考：名次也在後面、買得到認售權證的 {} 檔（不在不看好名單上）", refs.len()));
+        for c in refs {
+            let id = c["stock_id"].as_str().unwrap_or("");
+            sec = sec.fact(
+                format!("第 {} 名　{id} {}", c["rank"].as_u64().unwrap_or(0), c["stock_name"].as_str().unwrap_or("")),
+                format!(
+                    "{}；一個月後比現在低的機會 {}；燈號 {}",
+                    list_warrant(c, "認售"),
+                    num(&c["chance"]).map_or("—".into(), pct),
+                    self.entry(id).and_then(|x| x["light"].as_str()).unwrap_or("—")
+                ),
+                REFERENCE,
+            );
+        }
+        sec.line("名單上的股票常常沒有認售權證，所以另外列這幾檔（2026-12-24 起，你要求的）；名單和名次都沒有變。")
+            .line("照名次由最後面往前找，燈號要是綠色系、有符合條件的認售權證，最多 10 檔；權證貴不貴不影響。機會和燈號有歷史驗證，「只挑買得到認售權證的」沒有另外驗證過，所以只當參考。")
     }
 
     /// 權證的問題：賣權（認售）、買權（認購）的名單，或認購＋認售一起買的權證組合。
@@ -3270,6 +3288,30 @@ fn light_side(lights: &[&str]) -> Option<&'static str> {
 
 fn asks_warrant(q: &str) -> bool {
     has_any(q, WARRANT_WORDS) || contains_word(q, "PUT") || contains_word(q, "CALL")
+}
+
+/// 名單上一檔的權證：名稱、代號、履約價、到期、賣價、可行機率；沒有符合條件的寫為什麼
+fn list_warrant(c: &Value, kind: &str) -> String {
+    let leg = &c["leg"];
+    let Some(name) = leg["name"].as_str() else {
+        return format!("沒有符合條件的{kind}權證（{}）", c["why"].as_str().unwrap_or("今天的報價裡沒有"));
+    };
+    let about: Vec<String> = [
+        leg["code"].as_str().map(|v| format!("代號 {v}")),
+        num(&leg["strike"]).map(|v| format!("履約價 {}", price(v))),
+        leg["last_day"].as_str().map(|v| format!("到期 {v}")),
+        num(&leg["ask"]).map(|v| format!("賣價 {v:.2} 元")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let about = if about.is_empty() { String::new() } else { format!("（{}）", about.join("、")) };
+    format!("{kind}權證 {name}{about}，可行機率 {}", num(&c["feasibility"]).map_or("—".into(), pct))
+}
+
+/// 權證步驟挑好的「不看好名單旁邊的參考」（`directional.reference` 的看空）；問到燈號時只留那幾種燈的
+fn also_reference(d: &Value, ok: impl Fn(&str) -> bool) -> Vec<&Value> {
+    d["reference"]["看空"].as_array().into_iter().flatten().filter(|c| ok(c["stock_id"].as_str().unwrap_or(""))).collect()
 }
 
 /// 去掉股票名稱以後只剩問權證的字（「權證」「認購權證」「的認售權證有哪些」）：短的股票名稱這時也當成股票
@@ -4761,6 +4803,29 @@ mod tests {
         let one = text(&k.ask("3661 在名單嗎", &BrainCtx::default()));
         assert!(one.contains("今天離開不看好名單：12/2 進名單，今天第 70 名，掉出最後 20 名。"), "{one}");
         assert_eq!(k.ask("續看是什麼", &BrainCtx::default()).kind, "glossary");
+        // 不看好名單旁邊的參考：問不看好那一邊時列出來；兩邊一起問只說有幾檔；名單的檔數不變
+        k.wt["directional"]["reference"] = json!({"看空": [{"stock_id": "2330", "stock_name": "台積電", "side": "看空", "rank": 88, "chance": 0.52, "feasibility": 0.03,
+            "reference": true, "leg": {"name": "台積電售01", "code": "07001P", "last_day": "2027-02-01", "strike": 2200.0, "ask": 1.5}}]});
+        for q in ["不看好的認售權證", "做空名單"] {
+            let r = k.ask(q, &BrainCtx::default());
+            let t = text(&r);
+            assert!(r.headline.starts_with("不看好（買認售權證）名單：今天 1 檔（核心 AI 挑的"), "{}", r.headline);
+            for want in [
+                "參考：名次也在後面、買得到認售權證的 1 檔（不在不看好名單上）",
+                "第 88 名　2330 台積電：認售權證 台積電售01（代號 07001P、履約價 2200、到期 2027-02-01、賣價 1.50 元），可行機率 3%；一個月後比現在低的機會 52%；燈號 ",
+                "「只挑買得到認售權證的」沒有另外驗證過，所以只當參考。",
+            ] {
+                assert!(t.contains(want), "{q} 沒有「{want}」：\n{t}");
+            }
+        }
+        let t = text(&k.ask("今天的做多做空名單", &BrainCtx::default()));
+        assert!(t.contains("另外有 1 檔名次也在後面、買得到認售權證的（不在名單上），問「不看好的認售權證」會列出來當參考。") && !t.contains("第 88 名"), "{t}");
+        assert!(!text(&k.ask("看好的認購權證", &BrainCtx::default())).contains("買得到認售權證"));
+        k.wt["directional"]["kept"] = json!([]);
+        k.wt["directional"]["ranks"]["2330"] = json!(88);
+        let one = text(&k.ask("2330 在名單嗎", &BrainCtx::default()));
+        assert!(one.contains("這檔第 88 名") && one.contains("它列在不看好名單旁邊的參考裡：燈號是綠色系，又買得到認售權證。"), "{one}");
+        k.wt["directional"]["reference"] = json!({});
         assert!(ask("做空名單").headline.starts_with("不看好（買認售權證）名單：今天 1 檔（核心 AI 挑的"));
         assert_eq!(ask("做空名單").sections.iter().filter(|s| s.title.starts_with("看好")).count(), 0);
         assert!(text(&ask("紅燈的做多名單")).contains("名單照核心 AI 的名次挑；這 1 檔裡"));

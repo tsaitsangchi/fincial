@@ -6,7 +6,7 @@
 //! 股價分布不押方向（預測波動相近的歷史報酬，平均調成 0）；權證的貴度（隱含波動率）不變；用買價賣、扣交易稅。
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
@@ -17,7 +17,7 @@ use super::dist::{nearest_h, vol_to_expiry, Dist, Dists, LONG_H};
 use super::frac::limit_denominator;
 use super::{reasons_json, Warrant, FEE, H, OK, REASON_KEYS, TAX, TOP};
 use crate::stockrank::keep::KEEP;
-use crate::stockrank::live::{Ranking, Tested, RULE};
+use crate::stockrank::live::{Ranked, Ranking, Tested, RULE};
 use crate::stockturn::json::{jo, py_round, J};
 use crate::stockturn::nprng::Pcg64;
 use crate::stockturn::pd::{np_mean, np_median, np_sum};
@@ -431,6 +431,15 @@ fn why_none(sid: &str, call: bool, all: &[Warrant]) -> String {
     format!("市場上有 {} 檔{kind}權證，都不能用：{}", mine.len(), why.join("、"))
 }
 
+/// 不看好名單旁邊的參考（使用者 2026-12-24「附上當參考」：名單上的股票常常沒有認售權證）：由最後一名往前找，
+/// 不在名單、也不是續看的，燈號是綠色系、買得到認售權證的，最多 10 檔。只照名次，不看權證貴不貴；
+/// 名單、續看、紙上交易都不變（docs/preregistration/stock_range_300.md）
+fn put_reference<'a>(r: &'a Ranking, green: impl Fn(&str) -> bool, has_put: impl Fn(&str) -> bool) -> Vec<&'a Ranked> {
+    let listed: HashSet<&str> =
+        r.top().iter().chain(r.bottom()).chain(r.kept(true)).chain(r.kept(false)).map(|s| s.stock_id.as_str()).collect();
+    r.stocks.iter().rev().filter(|s| !listed.contains(s.stock_id.as_str()) && green(&s.stock_id) && has_put(&s.stock_id)).take(TOP).collect()
+}
+
 /// 核心 AI 名單的一檔（印在每晚的紀錄）
 fn rank_line(p: &J) -> String {
     let call = p.get("side").str() == Some("看多");
@@ -452,7 +461,15 @@ fn rank_line(p: &J) -> String {
     format!(
         "  核心 AI｜{}{}｜第 {} 名 {} {}｜一個月往這個方向的機會 {}｜{warrant}",
         if call { "看好" } else { "不看好" },
-        if p.get("kept").truthy() { format!("（續看，{since} 進名單）") } else if p.get("new").truthy() { "（今天新進）".into() } else { String::new() },
+        if p.get("reference").truthy() {
+            "（參考，不在名單上）".into()
+        } else if p.get("kept").truthy() {
+            format!("（續看，{since} 進名單）")
+        } else if p.get("new").truthy() {
+            "（今天新進）".into()
+        } else {
+            String::new()
+        },
         p.get("rank").f64().unwrap_or(0.0),
         p.get("stock_id").str().unwrap_or(""),
         p.get("stock_name").str().unwrap_or(""),
@@ -464,7 +481,7 @@ fn rank_line(p: &J) -> String {
 /// `ranking`：核心 AI 的排名（使用者 2026-12-22「換成核心 AI」）：看好 10 檔買認購、不看好 10 檔買認售，不看燈號；
 /// 沒有符合條件權證的股票也留在名單上（檢驗的就是這 10 檔），寫出為什麼沒有（從全部權證 `all` 查）。沒有排名時照以前的挑法（[`DIR_RULE`]）。
 /// 名單加緩衝（使用者 2026-12-23「名單加緩衝」）：進過名單、還在前 20 名的另外放在 `kept`（續看），今天離開的在 `gone`；
-/// `top` 還是各 10 檔，權證紙上交易、對答案都照舊只看 `top`
+/// `top` 還是各 10 檔，權證紙上交易、對答案都照舊只看 `top`；`reference` 的「看空」是不看好名單旁邊的參考（[`put_reference`]）
 pub fn directional(
     groups: &BTreeMap<String, Vec<&Warrant>>,
     c: &ScoreCtx,
@@ -607,6 +624,17 @@ pub fn directional(
                 if k < first { &mut top } else { &mut kept }.push(item);
             }
         }
+        let refs: Vec<J> = put_reference(r, |sid| agree(sid, false), |sid| sides_of.get(sid).is_some_and(|x| x.contains_key(&false)))
+            .into_iter()
+            .map(|s| {
+                let mut item = pick(&s.stock_id, false);
+                item.set("rank", s.rank);
+                item.set("score", s.score);
+                item.set("reference", true);
+                lines.push(rank_line(&item));
+                item
+            })
+            .collect();
         let gone: Vec<J> = r
             .gone
             .iter()
@@ -641,7 +669,7 @@ pub fn directional(
                 }
             }),
             "each" => J::Obj(each),
-            "reference" => J::obj(),
+            "reference" => jo! { "看空" => J::Arr(refs) },
             "ties" => J::obj(),
             "calls_pool" => pools[0],
             "puts_pool" => pools[1],
@@ -847,6 +875,13 @@ mod tests {
             Some("市場上有 2 檔認售權證，都不能用：1 檔快到期（離最後交易日不到 40 天）、1 檔價內外超過 25%")
         );
         assert_eq!((top[11].get("why").str(), top[0].get("why").str()), (Some("市場上沒有這檔的認售權證"), Some("市場上沒有這檔的認購權證")));
+        // 不看好名單旁邊的參考：由最後一名往前，跳過名單上的（最後 10 名）和續看的（1149），要綠色系又買得到認售權證；最多 10 檔
+        let got = |green: &dyn Fn(&str) -> bool, has_put: &dyn Fn(&str) -> bool| put_reference(&r, green, has_put).iter().map(|s| s.stock_id.clone()).collect::<Vec<_>>();
+        assert_eq!(got(&|_| true, &|_| true), ["1150", "1148", "1147", "1146", "1145", "1144", "1143", "1142", "1141", "1140"]);
+        assert_eq!(got(&|id| id != "1150", &|id| ["1160", "1150", "1149", "1145", "1120", "1115", "1102"].contains(&id)), ["1145", "1120"], "名單上、續看的、不是綠燈的都不放");
+        assert!(got(&|_| false, &|_| true).is_empty());
+        assert_eq!((d.get("reference").has("看空"), d.at(&["reference", "看空"]).arr().len()), (true, 0), "沒有認售權證的都不放");
+        assert!(rank_line(&jo! {"side" => "看空", "reference" => true, "rank" => 50, "stock_id" => "1150", "stock_name" => "股49"}).contains("不看好（參考，不在名單上）｜第 50 名 1150 股49"));
         let old = directional(&BTreeMap::new(), &c, &lights, None, &all, &mut lines);
         assert_eq!((old.get("rule").str(), old.get("top").arr().len()), (Some(DIR_RULE), 0));
     }
