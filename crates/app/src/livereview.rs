@@ -16,7 +16,8 @@ use anyhow::{Context, Result};
 use chrono::{Datelike, Months, NaiveDate, Weekday};
 use rusqlite::Connection;
 
-use crate::stockrank::live::{self, Outcome, TESTED_RECENT};
+use crate::stockrank::live::{self, KEEP_TESTED, Outcome, TESTED_RECENT};
+use crate::stockrank::{keep, lists};
 use crate::stockturn::json::{J, py_dumps, py_fixed as fixed, py_pct as pct, py_text as pystr};
 use crate::stockturn::nprng::Pcg64;
 use crate::stockturn::pattern::Returns;
@@ -47,8 +48,8 @@ pub const MILESTONES: [(&str, &str); 5] = [
     ("滿 12 個月", "2027-12-01"),
 ];
 /// prediction_ledger.SELF_RESOLVED：每天固定天數、自己對答案的機會
-const SELF_RESOLVED: [&str; 6] =
-    ["確認轉向", "線圖比對", "5 日漲 ≥ 2%", "5 日跌 ≤ −2%", "大盤 10 日內", "大盤 30 日內"];
+const SELF_RESOLVED: [&str; 7] =
+    ["確認轉向", "線圖比對", "5 日漲 ≥ 2%", "5 日跌 ≤ −2%", "大盤 10 日內", "大盤 30 日內", "核心 AI 的排名"];
 /// 和 Python 版建表的語法相同（ml/prediction_ledger.py 的 SCHEMA、LIGHT_SCHEMA，ml/live_review.py 的 SNAP_SCHEMA）
 const PL_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS prediction_log (
@@ -634,19 +635,28 @@ fn paper_items(con: &Connection, ctx: &Ctx, data_dir: &Path) -> Result<Vec<J>> {
 }
 
 /// 核心 AI 的名單（2026-12-22 起；docs/preregistration/stock_rank_ai_core.md）：看好、不看好 10 檔一個月後上漲的比例和同一天全部股票的比。
-/// 預期用檢驗裡 2021 年以後的（比全部年份小）。上漲的算法和檢驗時一樣：20 個交易日後還原除權息的收盤價比較高
+/// 預期用檢驗裡 2021 年以後的（比全部年份小）。上漲的算法和檢驗時一樣：20 個交易日後還原除權息的收盤價比較高。
+/// 續看的（2026-12-23 起；docs/preregistration/stock_list_buffer.md）另外一項，兩邊一起算：看好的多漲、不看好的少漲，平均多好
 fn rank_items(con: &Connection, ctx: &Ctx) -> Result<Vec<J>> {
     let all = live::outcomes(con)?;
-    let days: Vec<&str> = all.keys().map(String::as_str).filter(|d| ctx.pos.contains_key(*d)).collect();
-    let hz: BTreeMap<&str, i64> = days.iter().map(|d| (*d, LIGHT_H as i64)).collect();
+    // 哪些日子有續看的（第一天沒有）
+    let kept: HashSet<String> = keep::history(con, None)?
+        .into_iter()
+        .filter(|(_, s)| s.iter().any(|h| h.len() > lists::N))
+        .map(|(d, _)| d.to_string())
+        .collect();
     let due = |d: &str| ctx.pos[d] + LIGHT_H <= ctx.last;
     let t = &TESTED_RECENT;
     let mut out = Vec::new();
     for (name, word, expected, gain) in [
-        ("核心 AI 看好的 10 檔：比同一天全部股票容易漲（一個月後）", "多", t.top_up - t.all_up, (|o| o.top - o.all) as fn(&Outcome) -> f64),
-        ("核心 AI 不看好的 10 檔：比同一天全部股票不容易漲（一個月後）", "少", t.all_up - t.bottom_up, |o| o.all - o.bottom),
+        ("核心 AI 看好的 10 檔：比同一天全部股票容易漲（一個月後）", "多", t.top_up - t.all_up, (|o| Some(o.top - o.all)) as fn(&Outcome) -> Option<f64>),
+        ("核心 AI 不看好的 10 檔：比同一天全部股票不容易漲（一個月後）", "少", t.all_up - t.bottom_up, |o| Some(o.all - o.bottom)),
+        (KEPT_ITEM, "好", KEEP_TESTED.gain_recent, |o| o.kept),
     ] {
-        let stats: BTreeMap<&str, f64> = days.iter().filter_map(|d| Some((*d, gain(all[*d].as_ref()?)))).collect();
+        let days: Vec<&str> =
+            all.keys().map(String::as_str).filter(|d| ctx.pos.contains_key(*d) && (name != KEPT_ITEM || kept.contains(*d))).collect();
+        let hz: BTreeMap<&str, i64> = days.iter().map(|d| (*d, LIGHT_H as i64)).collect();
+        let stats: BTreeMap<&str, f64> = days.iter().filter_map(|d| Some((*d, gain(all[*d].as_ref()?)?))).collect();
         let x: Vec<f64> = periods(&days, &hz, &ctx.pos)
             .into_iter()
             .filter(|q| due(q[q.len() - 1]) && q.iter().any(|d| stats.contains_key(d)))
@@ -670,6 +680,12 @@ fn rank_items(con: &Connection, ctx: &Ctx) -> Result<Vec<J>> {
         item.set("overdue", 0);
         let points = |v: f64| format!("{:.1} 個百分點", v * 100.0);
         let compare = match item.get("actual").f64() {
+            Some(a) if name == KEPT_ITEM => format!(
+                "照看好、不看好的方向，比同一天全部股票{} {}（檢驗時 2021 年以後好 {}）",
+                if a >= 0.0 { "好" } else { "差" },
+                points(a.abs()),
+                points(expected)
+            ),
             Some(a) => format!(
                 "上漲的比例比同一天全部股票{} {}（檢驗時 2021 年以後{word} {}）",
                 match (a >= 0.0, word) {
@@ -690,6 +706,9 @@ fn rank_items(con: &Connection, ctx: &Ctx) -> Result<Vec<J>> {
     }
     Ok(out)
 }
+
+/// 續看的那一項（[`rank_items`]）
+const KEPT_ITEM: &str = "核心 AI 續看的（進過名單、還在前 20 名）：照看好、不看好的方向，比同一天全部股票好（一個月後）";
 
 /// 權證組合與方向型權證：沿用原規則（滿 6 個月才算可行機率），顯示實際 vs 預估
 fn warrant_items(con: &Connection) -> Result<Vec<J>> {
@@ -975,18 +994,29 @@ mod tests {
             Ctx { pos: cal.iter().enumerate().map(|(i, d)| (d.clone(), i)).collect(), last: cal.len() - 1, cal, holidays: HashSet::new() }
         };
         let empty = rank_items(&Connection::open_in_memory().unwrap(), &ctx(5)).unwrap();
-        assert!(empty.len() == 2 && empty.iter().all(|i| i.get("compare").str() == Some("從下一次每日更新開始記錄") && i.get("status").str() == Some("累積中")));
+        assert!(empty.len() == 3 && empty.iter().all(|i| i.get("compare").str() == Some("從下一次每日更新開始記錄") && i.get("status").str() == Some("累積中")));
         // 第 0、5 天同一期（到第 25 天才算完）；第 21 天是下一期，還沒到期
         let items = rank_items(&sample(30, &[0, 5, 21]), &ctx(30)).unwrap();
         let get = |i: usize, k: &str| items[i].get(k).f64();
         assert_eq!((get(0, "periods"), get(0, "resolved"), get(0, "pending"), get(0, "actual")), (Some(1.0), Some(2.0), Some(1.0), Some(0.5)));
         assert_eq!(get(1, "actual"), Some(0.5));
-        assert_eq!(items[0].get("compare").str(), Some("上漲的比例比同一天全部股票多 50.0 個百分點（檢驗時 2021 年以後多 5.2 個百分點）"));
-        assert_eq!(items[1].get("compare").str(), Some("上漲的比例比同一天全部股票少 50.0 個百分點（檢驗時 2021 年以後少 2.6 個百分點）"));
+        assert_eq!(items[0].get("compare").str(), Some("上漲的比例比同一天全部股票多 50.0 個百分點（檢驗時 2021 年以後多 5.4 個百分點）"));
+        assert_eq!(items[1].get("compare").str(), Some("上漲的比例比同一天全部股票少 50.0 個百分點（檢驗時 2021 年以後少 3.1 個百分點）"));
         // 還沒到期：只說記了幾天、什麼時候有第一批
         let items = rank_items(&sample(10, &[0]), &ctx(10)).unwrap();
         assert!(items[0].get("compare").str().unwrap().starts_with("已記錄 1 天，第一批 20 個交易日後對答案"), "{:?}", items[0].get("compare"));
         assert!(items[0].get("ready_by").str().is_some());
+        assert_eq!(items[2].get("compare").str(), Some("從下一次每日更新開始記錄"), "第一天沒有續看的");
+        // 第 5 天：第 1 名（漲）換到第 11 名、最後一名（跌）換到倒數第 11 名，變成續看的
+        let con = sample(30, &[0, 5]);
+        for (a, b) in [(1, 11), (60, 50)] {
+            for (x, y) in [(a, 999), (b, a), (999, b)] {
+                con.execute("UPDATE stock_rank_log SET rank = ?2 WHERE date = ?3 AND rank = ?1", rusqlite::params![x, y, date(5)]).unwrap();
+            }
+        }
+        let items = rank_items(&con, &ctx(30)).unwrap();
+        assert_eq!((items[2].get("resolved").f64(), items[2].get("actual").f64(), items[0].get("resolved").f64()), (Some(1.0), Some(0.5), Some(2.0)));
+        assert_eq!(items[2].get("compare").str(), Some("照看好、不看好的方向，比同一天全部股票好 50.0 個百分點（檢驗時 2021 年以後好 5.6 個百分點）"));
     }
 
     #[test]

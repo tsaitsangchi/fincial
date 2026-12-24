@@ -417,6 +417,7 @@ dependencies = [
  "fincial-core",
  "fincial-data",
  "fincial-features",
+ "fincial-nn",
  "fincial-storage",
  "flate2",
  "libc",

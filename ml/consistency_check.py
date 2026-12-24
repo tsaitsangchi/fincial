@@ -129,10 +129,11 @@ def stock_up(st: dict, pt: dict) -> dict:
     if not listed:
         return result(name, NOTE, "名單上沒有股票，沒有檢查。")
     missing = [sid for sid in listed if probs.get(sid, {}).get("up") is None]
+    by = "照核心 AI 的排名" if st.get("light_rule") == stt.AI_RULE else "線圖比對"
     if missing:
-        return result(name, NOTE, f"今日重點、操作建議和個股燈號都用同一個上漲機會（線圖比對）；名單上 {len(missing)} 檔在個股燈號沒有這個數字，"
+        return result(name, NOTE, f"今日重點、操作建議和個股燈號都用同一個上漲機會（{by}）；名單上 {len(missing)} 檔在個股燈號沒有這個數字，"
                                   "頁面顯示「—」。", missing)
-    return result(name, OK, f"今日重點、操作建議和個股燈號都用同一個上漲機會（線圖比對，有歷史驗證）；名單上 {len(listed)} 檔都有數字。")
+    return result(name, OK, f"今日重點、操作建議和個股燈號都用同一個上漲機會（{by}，有歷史驗證）；名單上 {len(listed)} 檔都有數字。")
 
 
 def stock_beat(st: dict, pt: dict, w: dict) -> dict:
@@ -405,7 +406,9 @@ def future_lights(st: dict, tpj: dict, n5: dict) -> dict:
         elif x.get("light_from"):
             continue  # 反向 ETF 照標的反過來（備案）：在「連動的 ETF」檢查
         else:
-            want = stt.stock_light(p.get("up"), base) if p.get("up_label") == "有歷史驗證" else None
+            # 照核心 AI 排名的和照線圖比對的，平常的比例不一樣：每檔寫自己的
+            own = x["light_base"] if x.get("light_base") is not None else base
+            want = stt.stock_light(p.get("up"), own) if p.get("up_label") == "有歷史驗證" else None
         n += 1
         if x.get("light") != want:
             bad.append(f"{x['stock_id']} {x.get('name', '')}：燈號{lname(x.get('light'))}，照機會應該是{lname(want)}")
@@ -451,9 +454,11 @@ def light_history(con, st: dict) -> dict:
     log = {(d, i): v for d, i, v in con.execute(f"SELECT date, id, light FROM light_log WHERE id != 'TAIEX' AND date IN ({q})", days)
            if v in code}  # 2026-12-07 以前的記錄是舊規則的名稱，不比
     same = 0
+    # 換成照核心 AI 排名的那一天（2026-12-21 的資料）：頁面重算過，當天先記的是以前的算法
+    redone = st.get("light_rule") == stt.AI_RULE and days[-1] < stt.AI_FROM
     for sid, s in (lh.get("stocks") or {}).items():
         for k, d in enumerate(days):
-            if recon[k] or (d, sid) not in log:
+            if recon[k] or (d, sid) not in log or (redone and d == days[-1]):
                 continue
             if s[k] != code.get(log[(d, sid)]):
                 bad.append(f"{sid}：{d} 歷程是{back.get(s[k], '沒有')}，每天的記錄是{log[(d, sid)]}")

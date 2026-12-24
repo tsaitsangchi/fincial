@@ -7,8 +7,8 @@ use anyhow::Result;
 use chrono::NaiveDate;
 use rusqlite::Connection;
 
-use super::frames;
 use super::json::{py_float, J};
+use super::{airank, frames};
 use super::probs::{kind_scen, Item, CURVE_DAYS, H, H30, H5, SCEN_H, TURN20, TURN30, TURN5, UP20, UP30};
 use crate::shape;
 
@@ -50,12 +50,18 @@ pub fn chart_rows(day: &str, stocks: &[Item], charts: &J, ck: &super::probs::Che
     let mut rows = Vec::new();
     for x in stocks {
         let p = x.j.get("prob");
-        if p.get("turn_shape").is_null() || p.get("turn_label").str() == Some("僅供參考") {
-            continue;
-        }
         let sid = x.sid();
         let lr = p.get("live_raw");
         let f = |k: &str| p.get(k).f64().unwrap_or(f64::NAN);
+        // 頁面上的機會（照核心 AI 的排名；2026-12-22 的資料起）；線圖比對的照舊記在下面，以後可以比哪一種準
+        let by_ai = airank::ranked(p);
+        if by_ai && day >= airank::LOGGED_FROM {
+            rows.push(LedgerRow::new(day, airank::UP20, sid, H, f("up"), p.get("up_base"), lr.get("up_ai")));
+            rows.push(LedgerRow::new(day, airank::UP30, sid, H30, f("up30"), p.get("up30_base"), lr.get("up30_ai")));
+        }
+        if p.get("turn_shape").is_null() || p.get("turn_label").str() == Some("僅供參考") {
+            continue;
+        }
         rows.push(LedgerRow::new(day, TURN20, sid, H, f("turn"), tc.get("平常比例（2012–2015）"), lr.get("turn")));
         if !p.get("turn5").is_null() && starts_verified(p.get("turn5_label")) && day >= TURN5_FROM {
             rows.push(LedgerRow::new(day, TURN5, sid, H5, f("turn5"), wc.get("平常比例（2012–2015）"), lr.get("turn5")));
@@ -63,11 +69,13 @@ pub fn chart_rows(day: &str, stocks: &[Item], charts: &J, ck: &super::probs::Che
         if !p.get("turn30").is_null() && starts_verified(p.get("turn30_label")) && day >= TURN30_FROM {
             rows.push(LedgerRow::new(day, TURN30, sid, CURVE_DAYS, f("turn30"), base30, lr.get("turn30")));
         }
-        if !p.get("up_raw").is_null() {
-            rows.push(LedgerRow::new(day, UP20, sid, H, f("up"), ck.ud.get("平常上漲比例（2016–2020）"), lr.get("up")));
+        let (up, raw, up30, raw30) =
+            if by_ai { ("up_chart", "up_chart_raw", "up30_chart", "up30_chart_raw") } else { ("up", "up_raw", "up30", "up30_raw") };
+        if !p.get(raw).is_null() {
+            rows.push(LedgerRow::new(day, UP20, sid, H, f(up), ck.ud.get("平常上漲比例（2016–2020）"), lr.get("up")));
         }
-        if !p.get("up30_raw").is_null() {
-            rows.push(LedgerRow::new(day, UP30, sid, H30, f("up30"), ck.ud30.get("平常上漲比例（2016–2020）"), lr.get("up30")));
+        if !p.get(raw30).is_null() {
+            rows.push(LedgerRow::new(day, UP30, sid, H30, f(up30), ck.ud30.get("平常上漲比例（2016–2020）"), lr.get("up30")));
         }
         for s in charts.get(sid).get("scenarios").arr() {
             let name = s.get("name").str().unwrap_or("");
@@ -111,7 +119,7 @@ pub fn record_rows(w: &Connection, rows: &[LedgerRow]) -> Result<usize> {
 pub type Resolved = (String, String, String, f64, String);
 
 fn chart_kinds() -> Vec<String> {
-    [TURN20, TURN5, TURN30, UP20, UP30].iter().map(|s| (*s).to_string()).chain(frames::SCEN.iter().map(|n| kind_scen(n))).collect()
+    [TURN20, TURN5, TURN30, UP20, UP30, airank::UP20, airank::UP30].iter().map(|s| (*s).to_string()).chain(frames::SCEN.iter().map(|n| kind_scen(n))).collect()
 }
 
 /// chart_rows 記下的機會到期後對答案（各股票自己的交易日、還原收盤價；和各自檢驗的標籤相同）。
@@ -175,7 +183,7 @@ fn answers(conn: &Connection, done: bool) -> Result<Vec<Resolved>> {
             let k = k as usize;
             let y = if kind == TURN20 || kind == TURN5 || kind == TURN30 {
                 state[k + 1..k + 1 + h].iter().any(|s| *s != state[k])
-            } else if kind == UP20 || kind == UP30 {
+            } else if [UP20, UP30, airank::UP20, airank::UP30].contains(&kind.as_str()) {
                 c[k + h] > c[k]
             } else {
                 let first = c[k + HALF] > c[k];
@@ -271,6 +279,44 @@ mod tests {
         let got: (String, i64, Option<String>) =
             w.query_row("SELECT light, state, holding FROM light_log WHERE date = '2026-12-18' AND id = 'TAIEX'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         assert_eq!(got, ("灰".to_string(), -1, Some("00632R".to_string())));
+    }
+
+    /// 2026-12-22 的資料起，頁面上的機會照核心 AI 的排名：新的種類記頁面的數字，線圖比對的照舊記進原本的種類，兩種不混在一起
+    #[test]
+    fn ranked_chances_get_their_own_kinds_from_the_first_night() {
+        use super::super::{json::jo, probs::Checks};
+        let up_base = |v: f64| jo! {"平常上漲比例（2016–2020）" => v};
+        let ck = Checks {
+            turn: jo! {"stock" => jo! {"turn" => jo! {"平常比例（2012–2015）" => 0.3}}},
+            ud: up_base(0.53),
+            ud30: up_base(0.54),
+            chart: jo! {},
+            week: jo! {},
+            turn30: jo! {},
+            band: jo! {},
+            dir_today: jo! {},
+        };
+        let item = |prob: J| Item { j: jo! {"stock_id" => "4979", "prob" => prob}, shape: None, own: Vec::new(), chart_close: None, chart_start: None };
+        let ranked = item(jo! {
+            "up" => 0.476, "up_base" => 0.525, "up30" => 0.467, "up30_base" => 0.53, "up_by" => airank::BY,
+            "up_chart" => 0.59, "up_chart_raw" => 0.6, "up30_chart" => 0.552, "up30_chart_raw" => 0.56,
+            "turn" => 0.328, "turn_shape" => 0.3, "turn_label" => "有歷史驗證"
+        });
+        let get = |rows: &[LedgerRow], kind: &str| rows.iter().find(|r| r.kind == kind).map(|r| (r.p, r.base, r.horizon));
+        let rows = chart_rows("2026-12-22", &[ranked], &jo! {}, &ck);
+        assert_eq!(get(&rows, airank::UP20), Some((0.476, Some(0.525), 20)));
+        assert_eq!(get(&rows, airank::UP30), Some((0.467, Some(0.53), 30)));
+        assert_eq!((get(&rows, UP20), get(&rows, UP30)), (Some((0.59, Some(0.53), 20)), Some((0.552, Some(0.54), 30))));
+        assert_eq!(rows.len(), 5, "還有一個月內轉向的那一筆");
+        assert!(chart_kinds().iter().any(|k| k == airank::UP20) && chart_kinds().iter().any(|k| k == airank::UP30), "到期要會對答案");
+        // 換燈號以前的日子重跑：只有線圖比對的
+        let ranked = item(jo! {"up" => 0.476, "up30" => 0.467, "up_by" => airank::BY, "up_chart" => 0.59, "up_chart_raw" => 0.6, "up30_chart" => 0.552, "up30_chart_raw" => 0.56, "turn_shape" => 0.3});
+        let rows = chart_rows("2026-12-21", &[ranked], &jo! {}, &ck);
+        assert!(get(&rows, airank::UP20).is_none() && get(&rows, UP20).is_some_and(|r| r.0 == 0.59));
+        // 排名沒有接上：頁面的數字就是線圖比對的
+        let plain = item(jo! {"up" => 0.55, "up_raw" => 0.56, "up30" => 0.56, "up30_raw" => 0.57, "turn_shape" => 0.3});
+        let rows = chart_rows("2026-12-22", &[plain], &jo! {}, &ck);
+        assert!(get(&rows, airank::UP20).is_none() && get(&rows, UP20).is_some_and(|r| r.0 == 0.55));
     }
 
     #[test]

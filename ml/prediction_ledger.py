@@ -156,7 +156,7 @@ def record_curves(con, rows: list[tuple]) -> int:
 #   （各股票自己的交易日、收盤對收盤，和各自檢驗的標籤相同；docs/preregistration/live_review.md 2026-12-03 補充）
 # - Rust 的 `fincial market-next5`：大盤 5 日漲 ≥ 2%、跌 ≤ −2%（docs/preregistration/market_3way_5d.md），
 #   和 10 日內、30 日內曾經漲、跌超過 5.7%、9.8%（docs/preregistration/market_light_30d.md）
-SELF_RESOLVED = ("確認轉向", "線圖比對", "5 日漲 ≥ 2%", "5 日跌 ≤ −2%", "大盤 10 日內", "大盤 30 日內")
+SELF_RESOLVED = ("確認轉向", "線圖比對", "5 日漲 ≥ 2%", "5 日跌 ≤ −2%", "大盤 10 日內", "大盤 30 日內", "核心 AI 的排名")
 
 
 def due_index(kind_id: str, i: int, horizon: int) -> int:

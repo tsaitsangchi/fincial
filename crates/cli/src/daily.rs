@@ -257,6 +257,13 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         step(&mut log, "紙上交易（Python 備案）", python(py, "ml/paper_trade.py", &opts.db), Some(&out));
     }
 
+    // 核心 AI 的排名（Rust，crates/app/src/stockrank/live.rs；2026-12-22 名單的檢驗通過，使用者決定「換成核心 AI」）：
+    // 把選股範圍由最看好排到最不看好。放在個股燈號之前：每檔一個月後上漲的機會和燈號照這個排名（docs/preregistration/stock_light_rank.md，
+    // 名單和燈號同一把尺）；權證步驟（操作建議的做多、做空和對應的權證）也用它挑。平常幾秒鐘；1 月、7 月的第一個交易日重新訓練
+    // （約 10 分鐘、2 GB，記憶體不夠時會等書庫閉環做完）。失敗時燈號和名單都先用最近 5 個交易日內的排名，再沒有就照以前的算法
+    let out = dir.join(format!("stock_rank_{today}.txt"));
+    fincial(&mut log, "核心 AI 的名單", &["stock-rank"], Some(&out));
+
     // 個股拐點燈號與名單（Rust，crates/app/src/stockturn；data/stock_turning.json、chart_compare.json、預測對帳）。
     // 放在紙上交易之後：它讀紙上交易剛寫好的當天個股方向機率（data/stock_direction_today.json），否則會用到前一天的。
     // 2026-12-14 起用 Rust（和 ml/stock_turning.py 逐欄比對過，docs/RUST_MIGRATION.md）；Rust 失敗時改跑 Python 版
@@ -266,12 +273,6 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
             step(&mut log, "個股拐點燈號（Python 備案）", python(py, "ml/stock_turning.py", &opts.db), Some(&out));
         }
     }
-
-    // 核心 AI 的名單（Rust，crates/app/src/stockrank/live.rs；2026-12-22 名單的檢驗通過，使用者決定「換成核心 AI」）：
-    // 把選股範圍由最看好排到最不看好，權證步驟（操作建議的做多、做空和對應的權證）用它挑。平常幾秒鐘；每年第一個交易日重新訓練
-    // （約 5 分鐘、2.5 GB，記憶體不夠時會等書庫閉環做完）。失敗時權證步驟先用最近 5 個交易日內的排名，再沒有就照以前的挑法
-    let out = dir.join(format!("stock_rank_{today}.txt"));
-    fincial(&mut log, "核心 AI 的名單", &["stock-rank"], Some(&out));
 
     // 權證組合（權證組合頁籤）：證交所、櫃買中心的權證條件與收盤報價，需要網路（Rust，crates/app/src/warrantjob）。
     // 2026-12-15 起用 Rust（和 ml/warrants.py 用同一份資料、同一天連線抓的資料逐欄比對過，docs/RUST_MIGRATION.md）；

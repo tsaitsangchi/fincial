@@ -64,6 +64,9 @@ NEXT5 = Path("data/market_next5.json")  # 大盤燈號過去 30 個交易日（R
 KIND_TURN = "個股 20 日內確認轉向（全部股票）"
 KIND_UP = "個股 20 日後上漲（線圖比對，全部股票）"
 KIND_UP30, H30 = "個股 30 日後上漲（線圖比對，全部股票）", 30
+# 頁面上的上漲機會 2026-12-22 起照核心 AI 的排名（ai_rank；和 Rust 的 crates/app/src/stockturn/airank.rs 相同），從這一天的資料開始記
+AI_RANK, AI_FROM, AI_BY, AI_RULE = Path("data/stock_rank.json"), "2026-12-22", "核心 AI", "ai_rank20"
+AI_MAX_AGE, AI_MIN_STOCKS = 5, 50
 # 一週內確認轉向：12-02 的機會是 12-03 收盤後才算出來的，不記；從 12-03 的資料開始記（docs/preregistration/turn_week.md）
 KIND_TURN5, H5, TURN5_FROM = "個股 5 日內確認轉向（全部股票）", 5, "2026-12-03"
 # 接下來 30 個交易日每一天以前確認轉向的機會（docs/preregistration/turn_30.md，第 5、10、20、30 天有歷史驗證）：
@@ -83,6 +86,38 @@ SCEN_H, HALF = 30, 15
 
 def kind_scen(name: str) -> str:
     return f"個股 30 日走勢：{name}（線圖比對，全部股票）"
+
+
+def ai_rank(stocks: list[dict], last) -> dict | None:
+    """核心 AI 排過的股票，上漲的機會換成照名次換算的（docs/preregistration/stock_light_rank.md；使用者 2026-12-22 問
+    「為什麼不看好不是綠燈」：名單和燈號要用同一把尺）。每檔的機會由 Rust 的 stock-rank 算好寫在 AI_RANK；線圖比對的搬到
+    up_chart、up30_chart。排名不能用（沒有檔、超過 5 個交易日、以前的格式）時不動，回傳 None。"""
+    r = json.loads(AI_RANK.read_text()) if AI_RANK.exists() else {}
+    if r.get("usual") is None or r.get("usual30") is None or len(r.get("stocks") or []) < AI_MIN_STOCKS:
+        return None
+    a, b = sorted((r["as_of"], str(last.date())))
+    con = sqlite3.connect(f"file:{s1.DB}?mode=ro", uri=True)
+    age = con.execute("SELECT COUNT(*) FROM daily_bars WHERE stock_id = 'TAIEX' AND date > ? AND date <= ?", (a, b)).fetchone()[0]
+    con.close()
+    if age > AI_MAX_AGE:
+        return None
+    cal = lc.load()
+    of = {s["stock_id"]: s for s in r["stocks"]}
+    for x in stocks:
+        s = of.get(x["stock_id"])
+        if s is None or s.get("up") is None or s.get("up30") is None:
+            continue
+        p = x["prob"]
+        for k in ("up", "up30"):
+            p.update({f"{k}_chart": p.get(k), f"{k}_chart_raw": p.get(f"{k}_raw"), f"{k}_chart_label": p.get(f"{k}_label")})
+        p.update({"up": cal.adjust(lc.AI_UP20, s["up"]), "up_raw": None, "up_label": "有歷史驗證", "up_by": AI_BY, "up_rank": s["rank"],
+                  "up_n": len(r["stocks"]), "up_base": r["usual"],
+                  "up30": cal.adjust(lc.AI_UP30, s["up30"]), "up30_raw": None, "up30_label": "有歷史驗證", "up30_base": r["usual30"]})
+        if cal.active:
+            p["live_raw"] = {**(p.get("live_raw") or {}), "up_ai": s["up"], "up30_ai": s["up30"]}
+        why = s.get("reasons") or []
+        x["rank_why"] = {"up": [w["what"] for w in why if w["effect"] > 0], "down": [w["what"] for w in why if not w["effect"] > 0]}
+    return r
 
 
 def live_calibrate(cal, x: dict, chart: dict | None) -> None:
@@ -564,19 +599,24 @@ def chart_rows(day: str, stocks: list[dict], charts: dict) -> list[tuple]:
     rows = []
     for x in stocks:
         p = x.get("prob") or {}
-        if p.get("turn_shape") is None or p.get("turn_label") == "僅供參考":
-            continue
         sid = x["stock_id"]
         lr = p.get("live_raw") or {}  # 自動校正之前的數字（有調整的日子才有；預測對帳記成 p_raw）
+        by_ai = p.get("up_by") == AI_BY  # 頁面上的機會照核心 AI 的排名；線圖比對的照舊記在下面，以後可以比哪一種準
+        if by_ai and day >= AI_FROM:
+            rows.append((day, lc.AI_UP20, sid, H, float(p["up"]), p["up_base"], lr.get("up_ai")))
+            rows.append((day, lc.AI_UP30, sid, H30, float(p["up30"]), p["up30_base"], lr.get("up30_ai")))
+        if p.get("turn_shape") is None or p.get("turn_label") == "僅供參考":
+            continue
         rows.append((day, KIND_TURN, sid, H, float(p["turn"]), tc.get("平常比例（2012–2015）"), lr.get("turn")))
         if p.get("turn5") is not None and str(p.get("turn5_label", "")).startswith("有歷史驗證") and day >= TURN5_FROM:
             rows.append((day, KIND_TURN5, sid, H5, float(p["turn5"]), wc.get("平常比例（2012–2015）"), lr.get("turn5")))
         if p.get("turn30") is not None and str(p.get("turn30_label", "")).startswith("有歷史驗證") and day >= TURN30_FROM:
             rows.append((day, KIND_TURN30, sid, CURVE_DAYS, float(p["turn30"]), base30, lr.get("turn30")))
-        if p.get("up_raw") is not None:
-            rows.append((day, KIND_UP, sid, H, float(p["up"]), ud.get("平常上漲比例（2016–2020）"), lr.get("up")))
-        if p.get("up30_raw") is not None:  # 30 天上漲（2026-12-03 起）
-            rows.append((day, KIND_UP30, sid, H30, float(p["up30"]), ud30.get("平常上漲比例（2016–2020）"), lr.get("up30")))
+        c = "_chart" if by_ai else ""
+        if p.get(f"up{c}_raw") is not None:
+            rows.append((day, KIND_UP, sid, H, float(p[f"up{c}"]), ud.get("平常上漲比例（2016–2020）"), lr.get("up")))
+        if p.get(f"up30{c}_raw") is not None:  # 30 天上漲（2026-12-03 起）
+            rows.append((day, KIND_UP30, sid, H30, float(p[f"up30{c}"]), ud30.get("平常上漲比例（2016–2020）"), lr.get("up30")))
         for s in (charts.get(sid) or {}).get("scenarios", []):
             rows.append((day, kind_scen(s["name"]), sid, SCEN_H, float(s["p"]), sb.get(s["name"]), s.get("p_raw")))
     return rows
@@ -590,7 +630,7 @@ def resolve_chart(con) -> int:
     - 上漲：第 20（30 天上漲是第 30）個交易日的收盤 > 當天（ml/chart_up_down_check.py）。
     - 四種走勢：第 15 個交易日的收盤比當天高或低、第 30 個比第 15 個高或低（ml/chart_compare_check.py）。"""
     import turn_probability_check as tpc
-    kinds = [KIND_TURN, KIND_TURN5, KIND_TURN30, KIND_UP, KIND_UP30, *(kind_scen(n) for n in SCEN_NAMES)]
+    kinds = [KIND_TURN, KIND_TURN5, KIND_TURN30, KIND_UP, KIND_UP30, lc.AI_UP20, lc.AI_UP30, *(kind_scen(n) for n in SCEN_NAMES)]
     q = pd.read_sql(f"SELECT date, kind, id, horizon FROM prediction_log WHERE outcome IS NULL AND kind IN ({','.join('?' * len(kinds))})",
                     con, params=kinds)
     done = 0
@@ -607,7 +647,7 @@ def resolve_chart(con) -> int:
                 continue  # 還沒到期
             if r.kind in (KIND_TURN, KIND_TURN5, KIND_TURN30):
                 y = bool((state[k + 1:k + 1 + r.horizon] != state[k]).any())
-            elif r.kind in (KIND_UP, KIND_UP30):
+            elif r.kind in (KIND_UP, KIND_UP30, lc.AI_UP20, lc.AI_UP30):
                 y = bool(c[k + r.horizon] > c[k])
             else:
                 first, second = c[k + HALF] > c[k], c[k + SCEN_H] > c[k + HALF]
@@ -889,6 +929,7 @@ def main() -> None:
     watch = [{"stock_id": s_, "name": names.get(s_, ""), "light": info.get("light"),
               **{k: v for k, v in info.items() if k not in ("short", "light")}} for s_, info in latest_watch.items()]
     charts = future_probs(stocks + watch, names)
+    ai = ai_rank(stocks, last)
     # 燈號（使用者 2026-12-08 要求只說未來的機會；docs/preregistration/future_lights.md）：一個月後比現在高的機會和平常比。
     # 機會沒有歷史驗證（僅供參考）的不給燈號；跟著大盤燈號的 ETF 已經照大盤燈號（follow_market）
     light_base = json.loads(UD_CHECK.read_text()).get("平常上漲比例（2016–2020）") if UD_CHECK.exists() else None
@@ -896,10 +937,14 @@ def main() -> None:
         if x.get("light_from") == "TAIEX":
             continue
         p = x.get("prob") or {}
-        x["light"] = stock_light(p.get("up"), light_base) if p.get("up_label") == "有歷史驗證" else None
-        x["light_base"] = light_base if x["light"] else None
+        base = p["up_base"] if p.get("up_by") == AI_BY else light_base
+        x["light"] = stock_light(p.get("up"), base) if p.get("up_label") == "有歷史驗證" else None
+        x["light_base"] = base if x["light"] else None
+    if ai:
+        light_base = ai["usual"]
     order = {k: i for i, k in enumerate(LIGHTS)}
-    stocks.sort(key=lambda x: (order.get(x["light"], len(LIGHTS)), -((x.get("prob") or {}).get("up") or 0)))
+    # 機會一樣時照核心 AI 的名次（中間幾組的機會弄平了，名次還是有先後）
+    stocks.sort(key=lambda x: (order.get(x["light"], len(LIGHTS)), -((x.get("prob") or {}).get("up") or 0), (x.get("prob") or {}).get("up_rank") or 0))
     counts = {k: sum(x["light"] == k for x in stocks) for k in LIGHTS}
     for x in watch:  # 自選清單的 ETF：四種走勢只在一般股票上驗證過
         if x["stock_id"] in charts:
@@ -923,7 +968,9 @@ def main() -> None:
            "low": [item(s, "p_low") for s in low], "high": [item(s, "p_high") for s in high], "validation": val,
            "stocks": stocks, "counts": counts, "light_validation": lv, "rebound": rebound,
            # 燈號的算法：一個月後比現在高的機會和平常比（平常的比例 light_base；future_lights.md）
-           "light_rule": "future_up20", "light_base": light_base,
+           # 2026-12-22 起照核心 AI 的排名（ai_rank20）；排名沒有算出來時照線圖比對（future_up20）
+           "light_rule": AI_RULE if ai else "future_up20", "light_base": light_base,
+           "light_ai": {"rank_as_of": ai["as_of"], "n": len(ai["stocks"]), "from": AI_FROM, "tested": ai.get("light_tested")} if ai else None,
            # 過去 30 個交易日的燈號（每一天是那天說的機會換成的燈號；歷程卡與每檔線圖下方）
            "light_history": light_history(allx, stocks, watch, last),
            "breadth": breadth,

@@ -628,29 +628,35 @@ fn ends(scores: &BTreeMap<String, f64>) -> [Vec<String>; 2] {
 fn step_live(a: &Args) -> Result<()> {
     use std::ops::RangeInclusive;
     let model = live::Model::load(&a.work.join(live::MODEL_FILE))?;
-    println!("模型：{} 年、{} 個例子（到 {}）、{} 個網路", model.head.year, model.head.examples, model.head.through, model.nets.len());
-    // 檢驗存下的分數：2026 年的每一天（正式檢驗，items.csv）和最近一天（today_fast.json）
+    println!(
+        "模型：{}起用、{} 個例子（到 {}）、{} 個網路、{} 片森林",
+        model.head.since(),
+        model.head.examples,
+        model.head.through,
+        model.nets.len(),
+        model.forests.len()
+    );
+    // 檢驗存下的分數：模型那半年的每一天（加上提升樹以後的正式檢驗，stock_rank_trees 第二關的 trees_items.csv）
+    let to = model.head.from.checked_add_months(chrono::Months::new(6)).context("日期")?;
     let mut want: BTreeMap<chrono::NaiveDate, BTreeMap<String, f64>> = BTreeMap::new();
-    for line in std::fs::read_to_string(a.work.join("items.csv"))?.lines().skip(1) {
+    for line in std::fs::read_to_string(a.work.join("trees_items.csv"))?.lines().skip(1) {
         let mut f = line.split(',');
-        let (Some(day), Some(sid), Some(new)) = (f.next(), f.next(), f.next()) else { bail!("items.csv 有一行讀不懂") };
-        if day.starts_with(&format!("{}-", model.head.year)) {
-            want.entry(day.parse()?).or_default().insert(sid.to_string(), new.parse()?);
+        let (Some(day), Some(sid), Some(new)) = (f.next(), f.next(), f.next()) else { bail!("trees_items.csv 有一行讀不懂") };
+        let day: chrono::NaiveDate = day.parse()?;
+        if (model.head.from..to).contains(&day) {
+            want.entry(day).or_default().insert(sid.to_string(), new.parse()?);
         }
     }
-    // 一天要重讀 150 檔的全部歷史，很慢：平均挑 7 天，加上最近一天
+    // 一天要重讀 150 檔的全部歷史，很慢：平均挑 7 天，加上最後一天
     let every = want.len().div_ceil(7).max(1);
-    let keep: Vec<chrono::NaiveDate> = want.keys().copied().step_by(every).collect();
+    let keep: Vec<chrono::NaiveDate> = want.keys().copied().step_by(every).chain(want.keys().next_back().copied()).collect();
     want.retain(|d, _| keep.contains(d));
-    let formal = want.len();
-    let t = read(&a.work.join("today_fast.json"))?;
-    let day: chrono::NaiveDate = t["date"].as_str().context("today_fast.json 沒有日期")?.parse()?;
-    want.insert(day, t["items"].as_array().context("沒有 items")?.iter().map(|x| (x["sid"].as_str().unwrap_or("").to_string(), x["new"].as_f64().unwrap_or(f64::NAN))).collect());
     let days: Vec<chrono::NaiveDate> = want.keys().copied().collect();
-    println!("比 {} 天：{}～{}（正式檢驗 {formal} 天、最近一天）", days.len(), days[0], days[days.len() - 1]);
+    ensure!(!days.is_empty(), "檢驗裡沒有 {} 起的日子", model.head.from);
+    println!("比 {} 天：{}～{}", days.len(), days[0], days[days.len() - 1]);
     // 當沖資料：檢驗時的（當天就有）、上線用的（最多沿用 7 天）、都舊 2 天、都舊 4 天、完全沒有
     let ways: [(&str, RangeInclusive<usize>); 5] =
-        [("檢驗時的（當天就有）", data::SAME_DAY), ("上線用的（沿用最近的）", data::LAST_KNOWN), ("都舊 2 天", 2..=7), ("都舊 4 天", 4..=7), ("完全沒有", 1..=0)];
+        [("檢驗時的（當天就有）", data::SAME_DAY), ("上線用的（沿用最近的）", data::LAST_KNOWN), ("都舊 2 天", 2..=7), ("都舊 4 天", 4..=7), ("完全沒有", RangeInclusive::new(1, 0))];
     let jobs: Vec<(usize, usize)> = (0..days.len()).flat_map(|d| (0..ways.len()).map(move |w| (d, w))).collect();
     let t0 = Instant::now();
     let got = data::par(a.threads, &jobs, || Ok(()), |(), (d, w)| {
@@ -686,9 +692,18 @@ fn step_live(a: &Args) -> Result<()> {
             let (x, y) = (ends(s), ends(&want[day]));
             same_top += x[0].iter().filter(|i| y[0].contains(i)).count();
             same_bottom += x[1].iter().filter(|i| y[1].contains(i)).count();
+            // 上線用的那一種：哪一天、哪一檔換了，差多少
+            for (side, (now, then)) in ["看好", "不看好"].iter().zip(x.iter().zip(&y)).filter(|_| w == 1) {
+                let gap = |id: &String| format!("{id}（檢驗 {:.3}、現在 {:.3}）", want[day][id], s[id]);
+                let (gone, come): (Vec<_>, Vec<_>) =
+                    (then.iter().filter(|i| !now.contains(i)).map(gap).collect(), now.iter().filter(|i| !then.contains(i)).map(gap).collect());
+                if !gone.is_empty() {
+                    println!("    {day} {side}：{} → {}", gone.join("、"), come.join("、"));
+                }
+            }
         }
         println!(
-            "{name}：{n} 個分數、一個位元都不差的 {exact} 個、差最多 {worst:.2e}（最近一天 {worst_last:.2e}）、少了 {lost} 個；名單相同：看好 {same_top}/{}、不看好 {same_bottom}/{}",
+            "{name}：{n} 個分數、一個位元都不差的 {exact} 個、差最多 {worst:.2e}（最後一天 {worst_last:.2e}）、少了 {lost} 個；名單相同：看好 {same_top}/{}、不看好 {same_bottom}/{}",
             days.len() * 10,
             days.len() * 10
         );

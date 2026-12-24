@@ -24,6 +24,7 @@ use serde_json::Value;
 use crate::health::CONSISTENCY_FILE;
 use crate::next5::NEXT5_FILE;
 use crate::stockrank::live::RULE;
+use crate::stockturn::airank;
 use crate::{ADVICE_FILE, CHART_COMPARE_FILE, STATUS_FILE, STOCK_TURNING_FILE, TURNING_FILE, WARRANT_LIST_FILE, WARRANTS_FILE};
 
 /// 大腦學到的知識（資料庫旁）。
@@ -618,7 +619,7 @@ pub struct BrainCtx {
 /// 大腦的回答：一句話＋幾段事實；每個數字標明「有歷史驗證」或「僅供參考」（空白表示是資料，不是預測）。
 #[derive(Debug, Clone, Serialize)]
 pub struct BrainReply {
-    /// 問題的種類：stock、compare、market、list、rank、turn、accuracy、health、learned、experiments、glossary、help、unknown
+    /// 問題的種類：stock、compare、market、lights、list、rank、turn、accuracy、health、learned、experiments、glossary、help、unknown
     pub kind: String,
     pub headline: String,
     pub sections: Vec<Section>,
@@ -869,6 +870,10 @@ impl Brain {
         if has_any(q, ACCURACY_WORDS) {
             return self.accuracy();
         }
+        // 「為什麼都沒有綠燈」「今天有幾檔紅燈」：各燈號的檔數和怎麼定的（使用者 2026-12-22 問過）
+        if q.contains('燈') && has_any(q, LIGHT_COUNT_WORDS) && !asks_warrant(q) && !has_any(q, &["名單", "做多", "做空", "看好"]) {
+            return self.light_counts();
+        }
         let term = glossary_term(q);
         if let Some(t) = term
             && has_any(q, MEANING_WORDS)
@@ -996,6 +1001,41 @@ impl Brain {
             r = r.section(before);
         }
         Some(r.suggest(&["大盤現在怎樣", "燈號是什麼意思"]))
+    }
+
+    /// 今天各燈號有幾檔、為什麼是這樣
+    fn light_counts(&self) -> BrainReply {
+        let (st, day) = (&self.st, self.st["as_of"].as_str().unwrap_or(""));
+        let count = |l: &str| st["counts"][l].as_u64().unwrap_or(0);
+        let side = |ls: &[&str]| ls.iter().map(|l| count(l)).sum::<u64>();
+        let all = side(LIGHTS);
+        if all == 0 {
+            return BrainReply::new("lights", "還沒有個股燈號的資料（每晚的每日更新會產生）。");
+        }
+        let has: Vec<String> = LIGHTS.iter().filter(|l| count(l) > 0).map(|l| format!("{l} {} 檔", count(l))).collect();
+        let none: Vec<&str> = LIGHTS.iter().copied().filter(|l| count(l) == 0).collect();
+        let none = if none.is_empty() { String::new() } else { format!("；{}今天沒有", none.join("、")) };
+        let mut s = Section::new(format!("個股燈號（{day}，一個月後上漲的機會和平常比）"))
+            .fact("紅色系（比平常高）", format!("{} 檔", side(&LIGHTS[..3])), VERIFIED)
+            .fact("灰（差不多）", format!("{} 檔", count(LIGHTS[3])), VERIFIED)
+            .fact("綠色系（比平常低）", format!("{} 檔", side(&LIGHTS[4..])), VERIFIED);
+        let ups: Vec<f64> = st["stocks"].as_array().into_iter().flatten().filter_map(|x| num(&x["prob"]["up"])).collect();
+        if let (Some(base), Some(hi), Some(lo)) = (num(&st["light_base"]), ups.iter().copied().reduce(f64::max), ups.iter().copied().reduce(f64::min)) {
+            s = s.line(format!(
+                "今天機會最高的 {}、最低的 {}，平常 {}。差 2.5 個百分點以上才是淺紅、淺綠，7.5 以上才是紅、綠，12.5 以上才是深紅、深綠。",
+                pct(hi),
+                pct(lo),
+                pct(base)
+            ));
+        }
+        s = s.line(if st["light_rule"].as_str() == Some(airank::LIGHT_RULE) {
+            "個股燈號照核心 AI 的排名（和看好、不看好名單同一把尺）：排前面的是紅色系、中間的是灰、後面的是綠色系，每天各色的檔數差不多。綠色系是比其他股票弱，不是一定會跌；大盤會漲還是會跌看大盤燈號。"
+        } else {
+            "這次照線圖比對算（排名沒有接上）：每檔的機會都很接近平常，所以常常只有一種顏色，不代表全部都會漲或都會跌。"
+        });
+        BrainReply::new("lights", format!("今天個股 {all} 檔：{}{none}。大盤：{}。", has.join("、"), market_light_line(&self.tp, &self.n5)))
+            .section(s)
+            .suggest(&["做多名單", "做空名單", "大盤現在怎樣"])
     }
 
     /// 書庫的閉環學到的「換個說法」：這題以前問不到，後來改問成功的說法
@@ -1127,6 +1167,12 @@ impl Brain {
             let c = label(&p["up_label"], VERIFIED);
             next = next.fact("一個月（20 個交易日）後上漲的機會", pct(up), c).fact("一個月後下跌的機會", pct(1.0 - up), c);
         }
+        if let Some(place) = rank_place(x) {
+            next = next.line(format!("{place}；上漲、下跌的機會和燈號都照這個名次換算。"));
+            if let Some(why) = rank_why(x, x["light"].as_str().and_then(family) != Some(-1), true) {
+                next = next.line(format!("{why}。{WHY_NOTE}"));
+            }
+        }
         // 虛線走勢（2026-12-15 起，和頁面 app.js futureDash 相同）：照最像的 200 張線圖之後 30 個交易日的走勢畫，
         // 上漲虛線是每天的 75%、下跌虛線是 25%（chart_compare.json 的 dash）；粗細是上面的機會。位置只當參考
         let cd = &self.cc["stocks"][id];
@@ -1165,8 +1211,10 @@ impl Brain {
                 let mine = num(&p[key])?;
                 Some(1 + self.st["stocks"].as_array()?.iter().filter(|s| num(&s["prob"][key]).is_some_and(|v| v > mine)).count())
             };
+            // 照核心 AI 排名的，名次上面已經說了
             let parts: Vec<String> = [("up", "一個月上漲機會"), ("turn5", "一週內轉向機會")]
                 .iter()
+                .filter(|(key, _)| *key != "up" || !by_rank(x))
                 .filter_map(|(key, what)| rank(key).map(|r| format!("{what}排第 {r} 高")))
                 .collect();
             if !parts.is_empty() {
@@ -1211,23 +1259,44 @@ impl Brain {
 
         let mut lists = Section::new("名單");
         let d = &self.wt["directional"];
-        match d["top"].as_array().and_then(|a| a.iter().find(|c| c["stock_id"].as_str() == Some(id))) {
+        let on = |k: &str| d[k].as_array().and_then(|a| a.iter().find(|c| c["stock_id"].as_str() == Some(id)));
+        match on("top").or_else(|| on("kept")) {
             Some(c) => {
-                let (side, kind) = if c["side"].as_str() == Some("看空") { ("不看好（買認售）", "認售") } else { ("看好（買認購）", "認購") };
+                let bad = c["side"].as_str() == Some("看空");
+                let (side, kind) = if bad { ("不看好（買認售）", "認售") } else { ("看好（買認購）", "認購") };
                 let rank = self.ai_rank(id).map_or(String::new(), |(k, n)| format!("（核心 AI 排第 {k} 名，共 {n} 檔，第 1 名最看好）"));
+                // 續看：進過名單、還在前 20 名（crate::stockrank::keep）
+                let stay = if c["kept"].as_bool() == Some(true) { "的「續看」裡" } else { "" };
                 lists = lists.fact(
                     "操作建議（權證，放 15 個交易日）",
                     match c["leg"]["name"].as_str() {
-                        Some(w) => format!("在{side}名單{rank}；權證 {w}，可行機率 {}", num(&c["feasibility"]).map_or("—".into(), pct)),
-                        None => format!("在{side}名單{rank}；沒有符合條件的{kind}權證（{}）", c["why"].as_str().unwrap_or("今天的報價裡沒有")),
+                        Some(w) => format!("在{side}名單{stay}{rank}；權證 {w}，可行機率 {}", num(&c["feasibility"]).map_or("—".into(), pct)),
+                        None => format!("在{side}名單{stay}{rank}；沒有符合條件的{kind}權證（{}）", c["why"].as_str().unwrap_or("今天的報價裡沒有")),
                     },
                     REFERENCE,
                 );
+                if !stay.is_empty() {
+                    lists = lists.line(format!(
+                        "續看：{} 進名單，今天不在{}，但還在{}，所以先不用換；掉出去才離開名單。",
+                        self.list_day(c),
+                        if bad { "最後 10 名" } else { "前 10 名" },
+                        if bad { "最後 20 名" } else { "前 20 名" }
+                    ));
+                }
                 if d["rule"].as_str() == Some(RULE) {
-                    lists = lists.line("名單是和同一天其他股票比；上面的機會和燈號是和這檔平常比，兩邊可能不同。");
+                    lists = lists.line(if by_rank(x) {
+                        "名單、機會和燈號都照核心 AI 的排名（同一把尺）：看好的是紅色系、不看好的是綠色系。"
+                    } else {
+                        "名單是核心 AI 排的；機會和燈號這次照線圖比對（排名沒有接上），兩種算法可能不同邊。"
+                    });
                 }
             }
-            None if d.is_object() => lists = lists.line(self.why_not_listed(id, light)),
+            None if d.is_object() => {
+                if let Some(g) = on("gone") {
+                    lists = lists.line(self.gone_text(g));
+                }
+                lists = lists.line(self.why_not_listed(id, light));
+            }
             None => {}
         }
         if let Some(all) = self.wt["all"].as_array()
@@ -1313,6 +1382,21 @@ impl Brain {
         (d["rule"].as_str() == Some(RULE)).then(|| Some((d["ranks"][id].as_u64()?, d["rank_n"].as_u64()?))).flatten()
     }
 
+    /// 哪一天進名單的（「12/22」）
+    fn list_day(&self, c: &Value) -> String {
+        c["since"].as_str().map_or(String::new(), |d| short_date(d, self.wt["as_of"].as_str().unwrap_or("")))
+    }
+
+    /// 今天離開名單的一檔：哪一邊、哪一天進的、今天第幾名
+    fn gone_text(&self, g: &Value) -> String {
+        let (side, edge) = if g["side"].as_str() == Some("看空") { ("不看好", "最後 20 名") } else { ("看好", "前 20 名") };
+        format!(
+            "今天離開{side}名單：{} 進名單，今天{}。",
+            self.list_day(g),
+            g["rank"].as_u64().map_or("沒有排名".into(), |k| format!("第 {k} 名，掉出{edge}"))
+        )
+    }
+
     /// 不在操作建議（權證）名單的原因。核心 AI 挑的：排在中間，或沒有排；
     /// 以前的挑法：燈號那一邊沒有符合條件的權證，或方向機率排不進前 10，灰的兩邊都不挑
     fn why_not_listed(&self, id: &str, light: &str) -> String {
@@ -1320,7 +1404,8 @@ impl Brain {
         if d["rule"].as_str() == Some(RULE) {
             return match (self.ai_rank(id), d["left_out"][id].as_str()) {
                 (Some((k, n)), _) => format!(
-                    "不在今天的操作建議（權證）名單：核心 AI 把選股範圍的 {n} 檔由最看好排到最不看好，這檔第 {k} 名；前 10 名看好、最後 10 名不看好，中間的兩邊都不挑。"
+                    "不在今天的操作建議（權證）名單：核心 AI 把選股範圍的 {n} 檔由最看好排到最不看好，這檔第 {k} 名；前 10 名看好、最後 10 名不看好，中間的兩邊都不挑{}。",
+                    if d["keep"].is_u64() { "（進過名單、還在前 20 名或最後 20 名的才續看）" } else { "" }
                 ),
                 (None, Some(why)) => format!("不在今天的操作建議（權證）名單：這檔{why}，核心 AI 沒有排。"),
                 (None, None) => "不在今天的操作建議（權證）名單：核心 AI 只排選股範圍的股票，這檔不在裡面。".into(),
@@ -1853,12 +1938,12 @@ impl Brain {
     }
 
     /// 核心 AI 挑的做多、做空名單（2026-12-22 起，使用者決定「換成核心 AI」；crate::stockrank::live）：
-    /// 和同一天其他股票比，最看好、最不看好各 10 檔，不看燈號；沒有符合條件權證的股票照樣列出來
+    /// 和同一天其他股票比，最看好、最不看好各 10 檔（燈號照同一個排名亮）；沒有符合條件權證的股票照樣列出來
     fn rank_lists(&self, top: &[Value], side: Option<&str>, q: &str) -> BrainReply {
         let d = &self.wt["directional"];
         let lights = lights_of(q);
         let lt = show_all(&lights);
-        // 這份名單不看燈號：問「綠燈的做多名單」時照問的那一邊，只問燈號時兩邊都列
+        // 問「綠燈的做多名單」時照問的那一邊，只問燈號時兩邊都列
         let side = side.or_else(|| trend_of(q).map(|up| if up { "看多" } else { "看空" }));
         let hold = self.wt["horizon"].as_i64().unwrap_or(15);
         let limit = top_n(q).unwrap_or(10);
@@ -1866,6 +1951,10 @@ impl Brain {
         let kind = |s: &str| if s == "看多" { "認購" } else { "認售" };
         let picked = |s: &str| top.iter().filter(|c| c["side"].as_str() == Some(s)).collect::<Vec<_>>();
         let shown = |s: &str| picked(s).into_iter().filter(|c| self.light_ok(c["stock_id"].as_str().unwrap_or(""), &lights)).collect::<Vec<_>>();
+        // 續看（2026-12-23 起，使用者「名單加緩衝」；crate::stockrank::keep）：進過名單、還在前 20 名的，掉出去才離開
+        let also = |k: &str, s: &str| -> Vec<&Value> {
+            d[k].as_array().into_iter().flatten().filter(|c| c["side"].as_str() == Some(s) && self.light_ok(c["stock_id"].as_str().unwrap_or(""), &lights)).collect()
+        };
         // 檢驗的數字（權證步驟從核心 AI 的排名檔抄過來的）
         let (all_years, recent) = (&d["tested"], &d["tested_recent"]);
         let share = |t: &Value, k: &str| num(&t[k]).map_or("—".into(), pct);
@@ -1876,7 +1965,8 @@ impl Brain {
             let (title, word, key) = if up { ("看好：買認購", "比現在高", "top_up") } else { ("不看好：買認售", "比現在低", "bottom_up") };
             let mut sec = Section::new(format!("{title}，放 {hold} 個交易日"));
             let (all, rows) = (picked(s), shown(s));
-            for c in rows.iter().take(limit) {
+            let kept = if limit >= 10 { also("kept", s) } else { Vec::new() };
+            for (k, c) in rows.iter().take(limit).chain(&kept).enumerate() {
                 let id = c["stock_id"].as_str().unwrap_or("");
                 let leg = &c["leg"];
                 let warrant = match leg["name"].as_str() {
@@ -1895,18 +1985,48 @@ impl Brain {
                         format!("{}權證 {name}{about}，可行機率 {}", kind(s), num(&c["feasibility"]).map_or("—".into(), pct))
                     }
                 };
+                let x = self.entry(id);
+                let when = if k >= rows.len().min(limit) {
+                    format!("（續看，{} 進名單）", self.list_day(c))
+                } else if c["new"].as_bool() == Some(true) {
+                    "（今天新進）".into()
+                } else {
+                    String::new()
+                };
                 sec = sec.fact(
-                    format!("第 {} 名　{id} {}", c["rank"].as_u64().unwrap_or(0), c["stock_name"].as_str().unwrap_or("")),
+                    format!("第 {} 名　{id} {}{when}", c["rank"].as_u64().unwrap_or(0), c["stock_name"].as_str().unwrap_or("")),
                     format!(
-                        "{warrant}；一個月後{word}的機會 {}（和平常比，另外算的）；燈號 {}",
+                        "{warrant}；一個月後{word}的機會 {}；燈號 {}{}",
                         num(&c["chance"]).map_or("—".into(), pct),
-                        self.entry(id).map_or_else(|| "—".to_string(), light_of)
+                        x.and_then(|x| x["light"].as_str()).unwrap_or("—"),
+                        x.and_then(|x| rank_why(x, up, false)).map_or(String::new(), |w| format!("；{w}"))
                     ),
                     REFERENCE,
                 );
             }
             if !lights.is_empty() {
-                sec = sec.line(format!("名單不看燈號；這 {} 檔裡{lt}的有 {} 檔。", all.len(), rows.len()));
+                sec = sec.line(format!("名單照核心 AI 的名次挑；這 {} 檔裡{lt}的有 {} 檔。", all.len(), rows.len()));
+            }
+            // 名單上只寫接下來一個月的燈號；頁面上畫成轉折燈（箭頭）的另外說明，免得「不看好」和「由下轉上」看起來互相矛盾
+            if !kept.is_empty() {
+                sec = sec.line(format!("續看的 {} 檔：進過名單，今天不在{}，但還在{}，所以先不用換；掉出去才離開名單。", kept.len(),
+                    if up { "前 10 名" } else { "最後 10 名" }, if up { "前 20 名" } else { "最後 20 名" }));
+            }
+            let gone: Vec<String> = d["gone"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|g| g["side"].as_str() == Some(s))
+                .map(|g| format!("{} {}（{}）", g["stock_id"].as_str().unwrap_or(""), g["stock_name"].as_str().unwrap_or(""),
+                    g["rank"].as_u64().map_or("今天沒有排名".into(), |k| format!("第 {k} 名"))))
+                .collect();
+            if !gone.is_empty() && lights.is_empty() {
+                sec = sec.line(format!("今天離開名單的：{}。", gone.join("、")));
+            }
+            for x in rows.iter().take(limit).chain(&kept).filter_map(|c| self.entry(c["stock_id"].as_str()?)) {
+                if let Some(why) = arrow_why(x, self.st["as_of"].as_str().unwrap_or("")) {
+                    sec = sec.line(format!("{} {}在頁面上是 {}：{why}", x["stock_id"].as_str().unwrap_or(""), x["name"].as_str().unwrap_or(""), light_of(x)));
+                }
             }
             if rows.len() > limit {
                 sec = sec.line(format!("只列前 {limit} 檔；共 {} 檔。", rows.len()));
@@ -1937,17 +2057,22 @@ impl Brain {
         };
         let as_of = self.wt["as_of"].as_str().unwrap_or("");
         let pre = if lights.is_empty() { String::new() } else { format!("裡{lt}的股票") };
+        let count = |s: &str| {
+            let k = also("kept", s).len();
+            format!("{} 檔{}", shown(s).len(), if k > 0 { format!("，另外續看 {k} 檔") } else { String::new() })
+        };
         let headline = match side {
             Some(s) => format!(
-                "{}（買{}權證）名單{pre}：今天 {} 檔（核心 AI 挑的；{as_of} 的資料）。",
+                "{}（買{}權證）名單{pre}：今天 {}（核心 AI 挑的；{as_of} 的資料）。",
                 if s == "看多" { "看好" } else { "不看好" },
                 kind(s),
-                shown(s).len()
+                count(s)
             ),
             None => format!(
-                "操作建議的做多、做空名單{pre}（核心 AI 挑的，和權證名單相同；{as_of} 的資料）：看好 {} 檔、不看好 {} 檔。",
-                shown("看多").len(),
-                shown("看空").len()
+                "操作建議的做多、做空名單{pre}（核心 AI 挑的，和權證名單相同；{as_of} 的資料）：看好 {}{}不看好 {}。",
+                count("看多"),
+                if also("kept", "看多").is_empty() { "、" } else { "；" },
+                count("看空")
             ),
         };
         let mut r = BrainReply::new("list", headline);
@@ -1958,14 +2083,22 @@ impl Brain {
             r = r.section(section("看空"));
         }
         let mut how = Section::new("怎麼挑的").line(format!(
-            "核心 AI（學過去例子的神經網路）每天把選股範圍的 {n} 檔和同一天其他股票比（股價走勢、營收、外資、融資等），由最看好排到最不看好；\
-             前 10 名看好、最後 10 名不看好，不看燈號（2026-12-22 起，你決定換成核心 AI 挑的）。"
+            "核心 AI（學過去例子的神經網路和決策樹，一起投票）每天把選股範圍的 {n} 檔和同一天其他股票比（股價走勢、營收、外資、融資等），由最看好排到最不看好；\
+             前 10 名看好、最後 10 名不看好（2026-12-22 起，你決定換成核心 AI 挑的）。"
         ));
         if d["rank_as_of"].as_str().is_some_and(|v| v != as_of) {
             how = how.line(format!("這次用的是 {} 的排名（今天的沒有算出來）。", d["rank_as_of"].as_str().unwrap_or("")));
         }
+        if let Some(t) = keep_text(&d["keep_tested"]) {
+            how = how.line(t);
+        }
+        let same = self.st["light_rule"].as_str() == Some(airank::LIGHT_RULE);
         let how = how
-            .line("名單和燈號可能不同邊：名單是和同一天其他股票比，燈號和旁邊的機會是和這檔平常比。核心 AI 的檢驗只有名單通過，機會的數字沒有通過，所以機會照舊用原本驗證過的。")
+            .line(if same {
+                format!("旁邊的機會和燈號也是照這個排名換算的（同一把尺）：看好的是紅色系、不看好的是綠色系。{WHY_NOTE}")
+            } else {
+                "燈號和旁邊的機會這次照線圖比對（排名沒有接上），和名單是兩種算法，所以顏色可能不同。".to_string()
+            })
             .line("每檔列那一邊可行機率最高的權證；權證貴不貴不影響挑哪幾檔（你要求的：只看方向）。可行機率不押方向，只看權證本身貴不貴，只供參考。");
         // 建議的問題：這次列出來的第一檔
         let first = shown(side.unwrap_or("看多")).first().and_then(|c| c["stock_id"].as_str()).map(|id| format!("{id} 怎麼樣"));
@@ -2083,7 +2216,11 @@ impl Brain {
                 if lights.is_empty() { "還沒有今天的上漲、下跌機會（每晚的每日更新會產生）。".to_string() } else { format!("今天沒有{lt}的股票（{as_of} 的資料）。") },
             );
         }
-        rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+        // 機會一樣時照核心 AI 的名次（往下跌排時從最後一名起），再照股票代號
+        let place = |x: &Value| num(&x["prob"]["up_rank"]).map_or(0.0, |r| if up { r } else { -r });
+        rows.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(place(a.2).total_cmp(&place(b.2))).then(a.0.cmp(&b.0))
+        });
         // 有歷史驗證的最高值（反向 ETF 這類「僅供參考」的另外說）
         let best = rows.iter().filter(|r| label(&r.2["prob"][label_key], VERIFIED) == VERIFIED).map(|r| r.1).reduce(f64::max);
         let (top_id, top_p, top_x) = (rows[0].0.clone(), rows[0].1, rows[0].2);
@@ -2114,7 +2251,12 @@ impl Brain {
                 best.map(|b| format!("；有歷史驗證的{}", verified(b))).unwrap_or_default()
             ),
         };
-        let mut how = Section::new("怎麼看").line(format!("機會只分幾個等級，很多檔一樣，一樣的照股票代號排（和個股燈號頁「依{when}後{word}的機會」排序相同）。"));
+        let same = self.st["light_rule"].as_str() == Some(airank::LIGHT_RULE);
+        let mut how = Section::new("怎麼看").line(format!(
+            "{}機會只分幾個等級，很多檔一樣，一樣的照{}排（和個股燈號頁「依{when}後{word}的機會」排序相同）。",
+            if same { "機會照核心 AI 的名次換算（2026-12-22 起，和燈號、名單同一把尺）；" } else { "" },
+            if same { "核心 AI 的名次" } else { "股票代號" }
+        ));
         if let Some(d) = asked.filter(|d| *d != 20 && *d != 30) {
             how = how.line(format!(
                 "你問的是 {d} 天；系統只有一個月（20 個交易日）和 30 個交易日後的機會有歷史驗證（一週的 2026-12-09 檢驗沒有通過），所以這裡照{span}後的機會排。"
@@ -2125,7 +2267,9 @@ impl Brain {
             self.warrant_lines(how, up, no_warrant)
         } else {
             let list = if up { "做多名單" } else { "做空名單" };
-            how.line(if self.wt["directional"]["rule"].as_str() == Some(RULE) {
+            how.line(if self.wt["directional"]["rule"].as_str() == Some(RULE) && same {
+                format!("「{list}」就是同一個排名的{} 10 名，另外列出每檔對應的權證。", if up { "前" } else { "最後" })
+            } else if self.wt["directional"]["rule"].as_str() == Some(RULE) {
                 format!("「{list}」是另一種排法：核心 AI 和同一天其他股票比，不照這裡的機會排。")
             } else {
                 format!("想買賣權證的，看「{list}」：那份名單還要權證划算。")
@@ -2658,7 +2802,7 @@ const GLOSSARY: &[(&[&str], &str, &str)] = &[
     (
         &["灰燈", "灰"],
         "灰",
-        "漲跌的機會和平常差不多，方向沒有把握（大盤看之後 5 個交易日，個股看一個月後）。做多、做空名單 2026-12-22 起由核心 AI 和同一天其他股票比，不看燈號，所以灰的股票也可能在名單上。",
+        "漲跌的機會和平常差不多，方向沒有把握（大盤看之後 5 個交易日，個股看一個月後）。個股的燈號 2026-12-22 起照核心 AI 的排名：灰是排在中間的，不在看好、不看好的名單上。",
     ),
     (
         &["淺綠燈", "淺綠", "淡綠"],
@@ -2688,14 +2832,22 @@ const GLOSSARY: &[(&[&str], &str, &str)] = &[
     (
         &["燈號", "紅色系", "綠色系"],
         "燈號",
-        "燈號只說接下來的機會和平常比，不說過去的走勢（2026-12-08 起）：紅色系（深紅、紅、淺紅）是上漲的機會比平常高，綠色系（淺綠、綠、深綠）是下跌的機會比平常高，灰是差不多；深淺是差多少。大盤看之後 5 個交易日漲、跌超過 2% 的機會：漲的機會比平常多出的、減掉跌的機會比平常多出的，25 個百分點以上深紅、15 以上紅、5 以上淺紅，正負 5 以內灰，綠色系反過來。個股看一個月（20 個交易日）後比現在高的機會：比平常（約 54%）高 12.5 個百分點以上深紅、7.5 以上紅、2.5 以上淺紅，正負 2.5 以內灰；這個機會最低約 52%，所以個股幾乎不會出現綠色系。都有歷史驗證；這是機會，不是買賣建議。個股半紅半綠加箭頭的是轉折燈。2026-12-07 以前的燈號（綠燈、黃燈、紅燈、藍燈）說的是過去的趨勢，已經不用了。",
+        "燈號只說接下來的機會和平常比，不說過去的走勢（2026-12-08 起）：紅色系（深紅、紅、淺紅）是上漲的機會比平常高，綠色系（淺綠、綠、深綠）是下跌的機會比平常高，灰是差不多；深淺是差多少。大盤看之後 5 個交易日漲、跌超過 2% 的機會：漲的機會比平常多出的、減掉跌的機會比平常多出的，25 個百分點以上深紅、15 以上紅、5 以上淺紅，正負 5 以內灰，綠色系反過來。個股看一個月（20 個交易日）後比現在高的機會：比平常（約 53%）高 12.5 個百分點以上深紅、7.5 以上紅、2.5 以上淺紅，正負 2.5 以內灰，低 2.5 以上淺綠、7.5 以上綠、12.5 以上深綠；2026-12-22 起這個機會照核心 AI 的排名換算，和看好、不看好的名單同一把尺：排前面的是紅色系、中間的是灰、後面的是綠色系，每天各色的檔數差不多。個股的綠色系是比其他股票弱，不是一定會跌；大盤會漲還是會跌看大盤燈號。都有歷史驗證；這是機會，不是買賣建議。個股半紅半綠加箭頭的是轉折燈。2026-12-07 以前的燈號（綠燈、黃燈、紅燈、藍燈）說的是過去的趨勢，已經不用了。",
     ),
     (
         &["看好名單", "不看好名單", "核心 AI 的名單", "核心 AI 名單", "核心AI的名單", "核心AI名單", "核心 AI 的排名", "核心 AI 排名"],
         "看好、不看好名單（核心 AI 挑的）",
         "核心 AI 每天把選股範圍的股票和同一天其他股票比，由最看好排到最不看好：前 10 名看好、最後 10 名不看好（2026-12-22 起）。\
-         檢驗 2016–2026 年：看好的 10 檔一個月後 59% 上漲、全部股票 53%、不看好的 49%；2021 年以後是 56%、51%、49%。\
-         不看好是比其他股票弱，不等於會跌（檢驗裡平均還是漲 0.8%，全部股票漲 1.8%）。旁邊的機會和燈號是和這檔平常比，另外算的，可能不同邊。",
+         檢驗 2016–2026 年：看好的 10 檔一個月後 59% 上漲、全部股票 53%、不看好的 48%；2021 年以後是 56%、51%、48%。\
+         進過名單的，掉出前 20 名（不看好是最後 20 名）才離開，叫「續看」（2026-12-23 起）。\
+         不看好是比其他股票弱，不等於會跌（檢驗裡平均還是漲 0.6%，全部股票漲 1.8%）。旁邊的機會和燈號也照這個排名換算：看好的是紅色系、不看好的是綠色系。",
+    ),
+    (
+        &["續看", "名單緩衝", "名單的緩衝", "緩衝"],
+        "續看（名單的緩衝）",
+        "看好名單每天是核心 AI 的前 10 名。進過名單、今天掉到第 11～20 名的不馬上拿掉，叫「續看」；掉出前 20 名才離開。不看好那邊從最後面數，規則一樣（2026-12-23 起，你要求的）。\
+         這樣比較不會天天換股：檢驗裡換股次數剩三分之一到一半。續看的還是有優勢（有歷史驗證，2016–2026 年）：看好的續看一個月後 57% 上漲、同一天全部股票 53%、不看好的續看 48%。\
+         扣掉換股的手續費和稅，一週平均比一直換成前 10 名多 0.07%。這是機會，不是買賣建議。",
     ),
     (
         &["方向機率", "方向的機會"],
@@ -2888,10 +3040,12 @@ const SLOT_WARRANT: &str = "權證";
 const SLOT_DAYS: &str = "天數";
 /// 要檢查條件有沒有用上的回答（其他種類是問一檔股票、大盤或名詞，問題裡的燈號就是在問它）
 const CHECKED_KINDS: &[&str] = &["rank", "list", "turn"];
+/// 和「燈」一起問，就是問各燈號有幾檔
+const LIGHT_COUNT_WORDS: &[&str] = &["沒有", "怎麼沒", "幾檔", "多少檔", "幾支", "多少支", "幾隻", "都是", "全部", "全都"];
 /// 不懂的問題用來找「你可能想問」的例句
 const EXAMPLES: &[&str] = &[
     "台積電怎麼樣", "大盤現在怎樣", "會大跌嗎", "做多名單", "做空名單", "認售權證前 10 名", "認購權證", "權證組合", "一週內可能轉向的股票",
-    "15 天下跌前 10 名", "15 天上漲前 10 名", "下跌機會最高的股票", "上漲機會最高的股票", "紅色系 15 天上漲前 10 名的權證", "淺紅的股票有哪些",
+    "15 天下跌前 10 名", "有幾檔綠燈", "15 天上漲前 10 名", "下跌機會最高的股票", "上漲機會最高的股票", "紅色系 15 天上漲前 10 名的權證", "淺紅的股票有哪些",
     "系統準不準", "系統健康嗎", "你學了什麼", "技術指標有用嗎", "Graham 有用嗎", "燈號是什麼意思", "轉折燈是什麼意思", "可行機率是什麼",
     "你讀過哪些書", "大盤方向機率", "方向機率是什麼",
 ];
@@ -3688,7 +3842,44 @@ fn light_why(x: &Value) -> String {
     };
     let up = num(&x["prob"]["up"]).map_or("—".into(), pct);
     let base = num(&x["light_base"]).map_or(String::new(), |b| format!("（平常 {}）", pct(b)));
-    format!("{l}：一個月後{lead}——比現在高的機會 {up}{base}，有歷史驗證；{CHANCE_NOTE}")
+    let place = rank_place(x).map_or(String::new(), |p| format!("{p}；過去排在這裡的，"));
+    let weak = if !place.is_empty() && family(l) == Some(-1) { "；綠色系是比其他股票弱，不是一定會跌" } else { "" };
+    format!("{l}：{place}一個月後{lead}——比現在高的機會 {up}{base}，有歷史驗證{weak}；{CHANCE_NOTE}")
+}
+
+const WHY_NOTE: &str = "「拉高、拉低名次的」是核心 AI 看到的線索裡影響最大的幾個（和同一天其他股票比），不是漲跌的原因。";
+
+/// 這檔的機會和燈號是不是照核心 AI 的排名（2026-12-22 起；crate::stockturn::airank）
+fn by_rank(x: &Value) -> bool {
+    x["prob"]["up_by"].as_str() == Some(airank::BY)
+}
+
+/// 核心 AI 排第幾；沒有排的是 None
+fn rank_place(x: &Value) -> Option<String> {
+    let (k, n) = (x["prob"]["up_rank"].as_u64()?, x["prob"]["up_n"].as_u64()?);
+    by_rank(x).then(|| format!("核心 AI 和同一天其他股票比，這檔排第 {k} 名（共 {n} 檔，第 1 名最看好）"))
+}
+
+/// 為什麼排在這裡：拉高、拉低名次的線索（和頁面的 rankWhy 相同）；`first` 先寫拉高的，`both` 兩邊都寫
+fn rank_why(x: &Value, first: bool, both: bool) -> Option<String> {
+    let part = |up: bool| {
+        let v: Vec<&str> = x["rank_why"][if up { "up" } else { "down" }].as_array()?.iter().filter_map(Value::as_str).collect();
+        (!v.is_empty()).then(|| format!("拉{}名次的：{}", if up { "高" } else { "低" }, v.join("、")))
+    };
+    let parts: Vec<String> = [Some(first), both.then_some(!first)].into_iter().flatten().filter_map(part).collect();
+    (!parts.is_empty()).then(|| parts.join("；"))
+}
+
+/// 名單的緩衝是什麼、檢驗的結果（權證步驟從核心 AI 的排名檔抄過來的 `keep_tested`；沒有的是 None，以前的檔）
+fn keep_text(t: &Value) -> Option<String> {
+    let p = |k: &str| num(&t[k]).map(pct);
+    let week = |k: &str| num(&t[k]).map(|v| format!("{:.2}%", v * 100.0));
+    Some(format!(
+        "進過名單、今天掉到第 11～20 名的叫「續看」，掉出前 20 名（不看好是最後 20 名）才離開（2026-12-23 起，你要求的），比較不會天天換股。\
+         檢驗（{}–{} 年，有歷史驗證）：看好的續看一個月後 {} 上漲、不看好的續看 {}，同一天全部股票是 {}；\
+         扣掉換股的手續費和稅，一週平均比一直換成前 10 名多 {}（{} 年以後 {}）。",
+        t["from"].as_i64()?, t["to"].as_i64()?, p("good_up")?, p("bad_up")?, p("all_up")?, week("week_gain")?, t["recent"].as_i64()?, week("week_gain_recent")?
+    ))
 }
 
 /// 轉折燈（和頁面的 lightTurn 相同）：個股一週內確認轉向的機會 50% 以上、有歷史驗證，而且燈號不是跟著別的（ETF）。
@@ -3709,6 +3900,27 @@ fn light_of(x: &Value) -> String {
         Some(false) => format!("↑由下轉上（{color}）"),
         None => color.to_string(),
     }
+}
+
+/// 轉折燈在說什麼：已經走了一段、快到確認轉向的價位，不是接下來會漲或跌（使用者 2026-12-22 問「為什麼不看好卻是由下轉上」）；
+/// 和頁面的 arrowWhy 相同。不是轉折燈是 None
+fn arrow_why(x: &Value, as_of: &str) -> Option<String> {
+    let (way, end) = if turning(x)? { ("跌", "高") } else { ("漲", "低") };
+    let o = &x["position"];
+    let ratio = |a: &str, b: &str| Some((num(&o[a])? / num(&o[b]).filter(|v| *v > 0.0)? - 1.0).abs());
+    let place = match (ratio("latest", "ext_price"), ratio("confirm", "latest")) {
+        (Some(moved), Some(left)) => format!(
+            "：它從 {} 的{end}點已經{way}了 {}，再{way} {:.1}% 就算確認轉{way}。",
+            short_date(o["ext_date"].as_str().unwrap_or(""), as_of),
+            pct(moved),
+            left * 100.0
+        ),
+        _ => "。".into(),
+    };
+    Some(format!(
+        "一週內確認轉{way}的機會 {}（有歷史驗證）{place}說的是已經{way}的這一段，不是接下來會繼續{way}。",
+        pct(num(&x["prob"]["turn5"]).unwrap_or(f64::NAN))
+    ))
 }
 
 /// 一檔股票的燈號一句話：轉折燈先講一週內確認轉向的機會，再講燈號；其他是燈號和它說的機會
@@ -4448,6 +4660,27 @@ mod tests {
         assert_eq!(ask("寫一個 Python 程式").headline, "我只會寫 Rust");
     }
 
+    /// 名詞解釋裡寫的成績，和檢驗的常數是同樣的數字（重考以後常數換了，文字沒跟著改就會失敗）
+    #[test]
+    fn glossary_quotes_the_tested_numbers() {
+        use crate::stockrank::live::{KEEP_TESTED as K, TESTED as T, TESTED_RECENT as R};
+        let has = |title: &str, wants: &[String]| {
+            let text = GLOSSARY.iter().find(|g| g.1.starts_with(title)).unwrap().2;
+            for w in wants {
+                assert!(text.contains(w.as_str()), "「{title}」裡沒有「{w}」：\n{text}");
+            }
+        };
+        let (a, b) = ([T.top_up, T.all_up, T.bottom_up].map(pct), [R.top_up, R.all_up, R.bottom_up].map(pct));
+        has("看好、不看好名單", &[
+            format!("檢驗 {}–{} 年：看好的 10 檔一個月後 {} 上漲、全部股票 {}、不看好的 {}；{} 年以後是 {}、{}、{}。", T.from, T.to, a[0], a[1], a[2], R.from, b[0], b[1], b[2]),
+            format!("檢驗裡平均還是漲 {}，全部股票漲 {}", pct1(T.bottom_ret), pct1(T.all_ret)),
+        ]);
+        has("續看", &[
+            format!("看好的續看一個月後 {} 上漲、同一天全部股票 {}、不看好的續看 {}。", pct(K.good_up), pct(K.all_up), pct(K.bad_up)),
+            format!("一週平均比一直換成前 10 名多 {:.2}%。", K.week_gain * 100.0),
+        ]);
+    }
+
     /// 核心 AI 挑的名單：名次、權證、沒有權證的、檢驗的數字；不在名單的說排第幾
     #[test]
     fn ai_lists_say_rank_and_tested_numbers() {
@@ -4477,14 +4710,42 @@ mod tests {
             "不看好的 10 檔一個月後有 49% 上漲",
             "不等於會跌：檢驗裡這 10 檔一個月後平均還是 +0.8%（全部股票平均 +1.8%）",
             "1 檔沒有符合條件的認售權證",
-            "不看燈號",
+            "燈號和旁邊的機會這次照線圖比對（排名沒有接上）",
         ] {
             assert!(t.contains(want), "沒有「{want}」：\n{t}");
         }
         assert!(!t.contains("這次用的是"), "排名就是今天的");
+        assert!(!t.contains("續看"), "以前的檔沒有續看的");
+        // 名單加緩衝：續看的也列權證和哪一天進名單，寫出今天新進的、離開的
+        let mut k = brain();
+        k.wt["directional"] = b.wt["directional"].clone();
+        k.wt["directional"]["keep"] = json!(20);
+        k.wt["directional"]["keep_tested"] = serde_json::to_value(crate::stockrank::live::KEEP_TESTED).unwrap();
+        k.wt["directional"]["top"][0]["new"] = json!(true);
+        k.wt["directional"]["ranks"]["2330"] = json!(13);
+        k.wt["directional"]["kept"] = json!([{"stock_id": "2330", "stock_name": "台積電", "side": "看多", "rank": 13, "chance": 0.58, "feasibility": 0.4, "kept": true,
+            "since": "2026-12-01", "leg": {"name": "台積購09", "code": "070009", "last_day": "2027-04-01", "strike": 1600.0, "ask": 0.9}}]);
+        k.wt["directional"]["gone"] = json!([{"stock_id": "3661", "stock_name": "世芯-KY", "side": "看空", "since": "2026-12-02", "rank": 70}]);
+        let r = k.ask("今天的做多做空名單", &BrainCtx::default());
+        let t = text(&r);
+        assert_eq!(r.headline, "操作建議的做多、做空名單（核心 AI 挑的，和權證名單相同；2026-12-03 的資料）：看好 1 檔，另外續看 1 檔；不看好 1 檔。");
+        for want in [
+            "第 1 名　2454 聯發科（今天新進）：認購權證 聯發科購01",
+            "第 13 名　2330 台積電（續看，12/1 進名單）：認購權證 台積購09",
+            "續看的 1 檔：進過名單，今天不在前 10 名，但還在前 20 名，所以先不用換；掉出去才離開名單。",
+            "今天離開名單的：3661 世芯-KY（第 70 名）。",
+            "看好的續看一個月後 57% 上漲、不看好的續看 48%，同一天全部股票是 53%",
+        ] {
+            assert!(t.contains(want), "沒有「{want}」：\n{t}");
+        }
+        let one = text(&k.ask("2330 在名單嗎", &BrainCtx::default()));
+        assert!(one.contains("在看好（買認購）名單的「續看」裡（核心 AI 排第 13 名，共 99 檔，第 1 名最看好）；權證 台積購09") && one.contains("續看：12/1 進名單，今天不在前 10 名"), "{one}");
+        let one = text(&k.ask("3661 在名單嗎", &BrainCtx::default()));
+        assert!(one.contains("今天離開不看好名單：12/2 進名單，今天第 70 名，掉出最後 20 名。"), "{one}");
+        assert_eq!(k.ask("續看是什麼", &BrainCtx::default()).kind, "glossary");
         assert!(ask("做空名單").headline.starts_with("不看好（買認售權證）名單：今天 1 檔（核心 AI 挑的"));
         assert_eq!(ask("做空名單").sections.iter().filter(|s| s.title.starts_with("看好")).count(), 0);
-        assert!(text(&ask("紅燈的做多名單")).contains("名單不看燈號；這 1 檔裡"));
+        assert!(text(&ask("紅燈的做多名單")).contains("名單照核心 AI 的名次挑；這 1 檔裡"));
         assert_eq!(ask("不看好的認售權證").kind, "list");
         // 個股：在名單上（有權證、沒有權證）、排在中間、沒有排
         let list = |id: &str| text(&ask(&format!("{id} 在名單嗎")));
@@ -4499,6 +4760,50 @@ mod tests {
         // 用的是前一天的排名時要說
         b.wt["directional"]["rank_as_of"] = json!("2026-12-02");
         assert!(text(&b.ask("做多名單", &BrainCtx::default())).contains("這次用的是 2026-12-02 的排名（今天的沒有算出來）"));
+    }
+
+    /// 燈號照核心 AI 的排名（2026-12-22 起，使用者問「為什麼不看好不是綠燈」「華星光為什麼是不看好」）：
+    /// 名單、機會、燈號說同一件事，每一檔寫出拉高、拉低名次的線索
+    #[test]
+    fn ranked_lights_agree_with_the_lists_and_say_why() {
+        let mut b = brain();
+        let stock = |id: &str, name: &str, light: &str, up: f64, rank: u64, why: Value| {
+            json!({"stock_id": id, "name": name, "light": light, "light_base": 0.525, "state": 1, "rank_why": why,
+                   "prob": {"up": up, "up_label": VERIFIED, "up_by": airank::BY, "up_rank": rank, "up_n": 99}})
+        };
+        b.st["light_rule"] = json!(airank::LIGHT_RULE);
+        b.st["stocks"] = json!([
+            stock("2454", "聯發科", "淺紅", 0.5956, 1, json!({"up": ["月營收的年增率比 90% 的股票高"], "down": ["融資用掉的額度比 80% 的股票高"]})),
+            stock("3661", "世芯-KY", "淺綠", 0.4756, 99, json!({"up": [], "down": ["最近一個月的漲幅比 95% 的股票高", "殖利率比 88% 的股票低"]})),
+            stock("2330", "台積電", "灰", 0.518, 41, json!({"up": [], "down": []}))
+        ]);
+        b.cc = json!({});
+        b.wt["directional"] = json!({"rule": RULE, "rank_n": 99, "rank_as_of": "2026-12-03", "base": 0.525, "ranks": {"2454": 1, "2330": 41, "3661": 99},
+            "each": {}, "tested": {}, "tested_recent": {},
+            "top": [{"stock_id": "2454", "stock_name": "聯發科", "side": "看多", "rank": 1, "chance": 0.5956, "leg": null},
+                    {"stock_id": "3661", "stock_name": "世芯-KY", "side": "看空", "rank": 99, "chance": 0.5244, "leg": null}]});
+        let text = |q: &str| {
+            let r = b.ask(q, &BrainCtx::default());
+            let s = r.sections.iter().flat_map(|s| std::iter::once(s.title.clone()).chain(s.facts.iter().map(|f| format!("{}：{}", f.label, f.value))).chain(s.lines.clone()));
+            std::iter::once(r.headline.clone()).chain(s).collect::<Vec<_>>().join("\n")
+        };
+        let lists = text("今天的做多做空名單");
+        for want in [
+            "一個月後比現在高的機會 60%；燈號 淺紅；拉高名次的：月營收的年增率比 90% 的股票高",
+            "一個月後比現在低的機會 52%；燈號 淺綠；拉低名次的：最近一個月的漲幅比 95% 的股票高、殖利率比 88% 的股票低",
+            "看好的是紅色系、不看好的是綠色系",
+        ] {
+            assert!(lists.contains(want), "沒有「{want}」：\n{lists}");
+        }
+        assert!(!lists.contains("不看燈號") && !lists.contains("可能不同"), "{lists}");
+        let one = text("3661 怎麼樣");
+        assert!(one.contains("比現在高的機會 48%、比現在低 52%（平常 53%、47%）") && one.contains("燈號淺綠"), "{one}");
+        assert!(one.contains("這檔排第 99 名（共 99 檔，第 1 名最看好）；上漲、下跌的機會和燈號都照這個名次換算。"), "{one}");
+        assert!(one.contains("拉低名次的：最近一個月的漲幅比 95% 的股票高、殖利率比 88% 的股票低。"), "{one}");
+        assert!(light_why(&b.st["stocks"][1]).contains("綠色系是比其他股票弱，不是一定會跌"));
+        let down = text("下跌機會最高的股票");
+        assert!(down.contains("機會照核心 AI 的名次換算") && down.contains("「做空名單」就是同一個排名的最後 10 名"), "{down}");
+        assert!(text("綠燈是什麼意思").contains("綠"));
     }
 
     #[test]
@@ -5066,6 +5371,40 @@ mod tests {
         assert_eq!(values, ["當天跌 2.0%；當晚的燈號還沒有記錄", "當天沒有交易；收盤以後說灰，講的是那天以後一個月（20 個交易日）"]);
         // 沒有日期、或日期不在 30 天裡：照原本的回答
         assert!(["2330", "2330 1/5 的燈號"].iter().all(|q| !ask(q).headline.contains("當天自己的漲跌")));
+    }
+
+    /// 使用者 2026-12-22：「到目前為止都没有綠燈，是指全部都看多嗎?」
+    #[test]
+    fn asking_why_there_is_no_green_gets_todays_counts() {
+        let mut b = brain();
+        b.st["as_of"] = json!("2026-12-21");
+        b.st["light_rule"] = json!(airank::LIGHT_RULE);
+        b.st["light_base"] = json!(0.5254);
+        b.st["counts"] = json!({"深紅": 0, "紅": 0, "淺紅": 24, "灰": 42, "淺綠": 33, "綠": 0, "深綠": 0});
+        for q in ["為什麼都沒有綠燈", "到目前為止都没有綠燈，是指全部都看多嗎", "今天有幾檔紅燈"] {
+            let r = b.ask(q, &BrainCtx::default());
+            assert_eq!(r.kind, "lights", "{q}");
+            assert!(r.headline.starts_with("今天個股 99 檔：淺紅 24 檔、灰 42 檔、淺綠 33 檔；深紅、紅、綠、深綠今天沒有。"), "{}", r.headline);
+            let lines: Vec<&String> = r.sections.iter().flat_map(|s| &s.lines).collect();
+            assert!(lines.iter().any(|l| l.contains("不是一定會跌")), "{lines:?}");
+        }
+        assert_eq!(b.ask("綠燈是什麼意思", &BrainCtx::default()).kind, "glossary");
+        assert_eq!(b.ask("沒有綠燈的做空名單", &BrainCtx::default()).kind, "list");
+        // 排名沒有接上時不說「同一把尺」
+        b.st["light_rule"] = Value::Null;
+        let r = b.ask("為什麼都沒有綠燈", &BrainCtx::default());
+        assert!(serde_json::to_string(&r).unwrap().contains("不代表全部都會漲或都會跌"));
+    }
+
+    #[test]
+    fn the_arrow_is_explained_as_the_past_move() {
+        let x = json!({"stock_id": "9999", "light": "灰", "state": -1, "prob": {"turn5": 0.75, "turn5_label": "有歷史驗證"},
+            "position": {"latest": 180.0, "confirm": 181.8, "ext_price": 120.0, "ext_date": "2026-11-20"}});
+        let why = arrow_why(&x, "2026-12-21").unwrap();
+        assert_eq!(why, "一週內確認轉漲的機會 75%（有歷史驗證）：它從 11/20 的低點已經漲了 50%，再漲 1.0% 就算確認轉漲。說的是已經漲的這一段，不是接下來會繼續漲。");
+        let mut plain = x.clone();
+        plain["prob"]["turn5"] = json!(0.2);
+        assert!(arrow_why(&plain, "2026-12-21").is_none(), "不是轉折燈就不用說明");
     }
 
     #[test]

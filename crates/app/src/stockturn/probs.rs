@@ -59,7 +59,7 @@ impl Item {
         self.j.get("stock_id").str().unwrap_or("")
     }
 
-    fn prob(&mut self) -> &mut J {
+    pub(super) fn prob(&mut self) -> &mut J {
         self.j.get_mut("prob").expect("prob")
     }
 }

@@ -34,6 +34,16 @@ pub const UNIT: f64 = 3.464_101_615_137_754_6;
 const GENERIC: [&str; 3] = ["電子工業", "Index", "ETF"];
 const MIN_PEERS: usize = 3;
 
+/// 不給核心 AI 用的線索：過去的資料只抓了「到最近還熱門」的股票（當沖、借券賣出），或來源沒有留後來下市股票的（公告的現金股利），
+/// 所以在過去的年份，「有沒有資料」會洩漏這檔後來還紅不紅（2026-12-23 查出來的，docs/preregistration/stock_range_300.md）。
+/// 每一檔都當缺值；要等過去的資料補齊了才能再用
+pub const LEAKING: [&str; 4] = ["day_trade_ratio_20", "sbl_ratio", "sbl_chg_20", "cash_div_yield"];
+
+/// 核心 AI 用的個股線索（[`LEAKING`] 以外的）
+pub fn used() -> impl Iterator<Item = &'static str> {
+    FEATURE_NAMES.iter().copied().filter(|n| !LEAKING.contains(n))
+}
+
 /// 當天自己沒有資料就當缺值的欄
 const DAY_TRADE: &str = "day_trade_ratio_20";
 /// 當沖比例用幾天前的（從最近的找起，找到就用）：檢驗用當天的
@@ -316,6 +326,8 @@ pub struct PanelCheck {
     /// 只建一天時：幾檔的當沖已經同步到那天
     pub day_trade_ready: usize,
     pub different: Vec<(NaiveDate, String, &'static str, f64, f64)>,
+    /// 建整份時：「有沒有資料」可能洩漏後來的事的線索（哪一種後來、線索、那群的缺值比例、其他的）
+    pub telling: Vec<(&'static str, &'static str, f64, f64)>,
 }
 
 /// 要建哪些日子
@@ -486,7 +498,19 @@ fn gather(
     for (i, v) in industry_relative(&data, &industry, Row::hot).into_iter().enumerate() {
         data.x[i * WIDTH + IND] = v;
     }
+    if only.is_none() {
+        // 到最後還在候選池、還在交易（最後 60 個交易日有例子）的股票，和其他的比
+        let hot = pool.on(last_day);
+        let still_hot: Vec<bool> = data.sids.iter().map(|s| hot.is_some_and(|p| p.contains_key(s))).collect();
+        let mut still_here = vec![false; data.sids.len()];
+        data.rows.iter().filter(|r| r.day as usize + 60 / STEP >= data.days.len()).for_each(|r| still_here[r.sid as usize] = true);
+        let skip: Vec<bool> = data.sids.iter().map(|s| industry.get(s).is_some_and(|n| n.contains(NO_MARGIN))).collect();
+        for (what, later) in [("後來還熱門", still_hot), ("後來沒有下市", still_here)] {
+            check.telling.extend(telling(&data, &later, &skip).into_iter().map(|(name, a, b)| (what, name, a, b)));
+        }
+    }
     data.percentiles_from(0, 0..NB);
+    data.drop_leaking();
     Ok(data)
 }
 
@@ -615,6 +639,14 @@ pub(super) fn read_floats(f: &mut impl Read, len: usize) -> Result<Vec<f32>> {
 const MAGIC: &[u8; 8] = b"fcrank02";
 
 impl Dataset {
+    /// [`LEAKING`] 的欄全部當缺值（0，也就是最中間）
+    fn drop_leaking(&mut self) {
+        let cols: Vec<usize> = (0..N_STOCK).filter(|c| LEAKING.contains(&FEATURE_NAMES[*c])).collect();
+        for r in self.x.chunks_exact_mut(WIDTH) {
+            cols.iter().for_each(|c| r[*c] = 0.0);
+        }
+    }
+
     /// 第 `first` 列以後（要是某一天的第一列），`cols` 這些欄換成「在當天候選池裡排在第幾百分位」
     fn percentiles_from(&mut self, first: usize, cols: std::ops::Range<usize>) {
         let mut pool: Vec<f32> = Vec::new();
@@ -768,8 +800,41 @@ impl Dataset {
         if f.read(&mut [0u8; 1])? != 0 {
             bail!("資料檔後面還有東西");
         }
-        Ok(Self { days, sids, entry, rows, shape, x })
+        let mut data = Self { days, sids, entry, rows, shape, x };
+        data.drop_leaking();
+        Ok(data)
     }
+}
+
+/// 一個線索在兩群股票裡缺值的比例差這麼多，就可能洩漏後來的事。2026-12-23 量的（不含金融股）：真的會洩漏的四個，
+/// 兩種比法裡大的那個差 46～71 個百分點，其他的最多 25（外資持股比例：2011 年以前，後來下市的多半沒有）
+const TELLING: f64 = 0.3;
+/// 不拿來比的產業：本來就沒有毛利，缺值是當時就看得到的。後來下市的剛好有好幾家是金融股（新光金、中壽），一起比會誤報
+const NO_MARGIN: &str = "金融";
+
+/// 哪些線索「有沒有資料」就看得出這檔後來怎麼了：入選的列（名單從這裡挑），`later`（例如到最後還在候選池、還沒下市）的股票和
+/// 同一年其他的股票，缺值的比例差 [`TELLING`] 以上的（線索、`later` 的缺值比例、其他的）。同一年裡比，才不會把「那時候大家都還沒有這種資料」
+/// 算進去。`skip` 的股票（[`NO_MARGIN`]）不比；[`LEAKING`] 已經不用，不算
+fn telling(data: &Dataset, later: &[bool], skip: &[bool]) -> Vec<(&'static str, f64, f64)> {
+    // 年 → `later` 的、其他的：幾列、每個線索缺幾列
+    let mut years: BTreeMap<i32, [(f64, Vec<f64>); 2]> = BTreeMap::new();
+    for (r, x) in data.rows.iter().zip(data.x.chunks_exact(WIDTH)).filter(|(r, _)| r.panel && !skip[r.sid as usize]) {
+        let side = years.entry(data.days[r.day as usize].year()).or_insert_with(|| [0, 1].map(|_| (0.0, vec![0.0; N_STOCK])));
+        let (n, missing) = &mut side[usize::from(!later[r.sid as usize])];
+        *n += 1.0;
+        missing.iter_mut().zip(x).for_each(|(m, v)| *m += f64::from(u8::from(v.is_nan())));
+    }
+    let both: Vec<_> = years.values().filter(|y| y[0].0 > 0.0 && y[1].0 > 0.0).collect();
+    let n: f64 = both.iter().map(|y| y[1].0).sum();
+    // 每一年照其他的有幾列加權
+    let rate = |c: usize, k: usize| both.iter().map(|y| y[1].0 * y[k].1[c] / y[k].0).sum::<f64>() / n.max(1.0);
+    FEATURE_NAMES
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !LEAKING.contains(name))
+        .map(|(c, name)| (*name, rate(c, 0), rate(c, 1)))
+        .filter(|(_, a, b)| (a - b).abs() >= TELLING)
+        .collect()
 }
 
 /// 日曆第 `c` 天的線索用只到那天的資料算（`cut`：只到那天的價格），和用全部資料算的是不是一樣（沒有偷看）：
@@ -856,6 +921,40 @@ pub(super) mod tests {
     }
 
     /// 熱門和冷門分開排：冷門的全部大漲，答案的平均還是 0
+    #[test]
+    fn a_clue_that_is_only_there_for_survivors_is_flagged() {
+        // 40 檔、10 天；前 20 檔後來還在。第 3 個線索只有後來還在的有資料，第 5 個每一檔都有一成缺值
+        let mut data = dataset((0..10).flat_map(|day| (0..40).map(move |sid| row(day, sid, sid as u16 + 1, 0.1, 0.2))).collect());
+        data.x = vec![1.0; 400 * WIDTH];
+        data.rows.iter_mut().for_each(|r| r.panel = true);
+        for (i, r) in data.rows.iter().enumerate() {
+            if r.sid >= 20 {
+                data.x[i * WIDTH + 3] = f32::NAN;
+            }
+            if r.day == 4 {
+                data.x[i * WIDTH + 5] = f32::NAN;
+            }
+        }
+        let later: Vec<bool> = (0..40).map(|s| s < 20).collect();
+        let none = [false; 40];
+        assert_eq!(telling(&data, &later, &none), [(FEATURE_NAMES[3], 0.0, 1.0)]);
+        // 不拿來比的產業：其他的 20 檔裡有 15 檔是，剩下的還是看得出來；全部都是就沒得比
+        let skip = |from: u32| (0..40).map(|s| s >= from).collect::<Vec<bool>>();
+        assert_eq!(telling(&data, &later, &skip(25)), [(FEATURE_NAMES[3], 0.0, 1.0)]);
+        assert!(telling(&data, &later, &skip(20)).is_empty());
+        // 沒有入選的不管
+        data.rows.iter_mut().filter(|r| r.sid >= 20).for_each(|r| r.panel = false);
+        assert!(telling(&data, &later, &none).is_empty());
+        data.rows.iter_mut().for_each(|r| r.panel = true);
+        // 已經不用的不再提醒
+        let c = FEATURE_NAMES.iter().position(|n| *n == LEAKING[0]).unwrap();
+        (0..400).filter(|i| i % 40 >= 20).for_each(|i| data.x[i * WIDTH + c] = f32::NAN);
+        assert_eq!(telling(&data, &later, &none).len(), 1);
+        data.drop_leaking();
+        assert!((0..400).all(|i| data.x[i * WIDTH + c] == 0.0));
+        assert_eq!(used().count(), N_STOCK - LEAKING.len());
+    }
+
     #[test]
     fn hot_and_cold_are_ranked_apart() {
         let mut rows: Vec<Row> = (0..60).map(|i| row(0, i, if i < 30 { i as u16 + 1 } else { 0 }, if i < 30 { -0.1 + 0.001 * i as f32 } else { 0.5 + 0.001 * i as f32 }, 0.1)).collect();
@@ -962,6 +1061,9 @@ pub(super) mod tests {
         a.save(&p).unwrap();
         let b = Dataset::load(&p).unwrap();
         std::fs::remove_file(&p).unwrap();
+        // 以前存的檔裡會偷看的線索，讀進來就拿掉
+        assert!(a.x != b.x);
+        a.drop_leaking();
         assert!(a.days == b.days && a.sids == b.sids && a.entry == b.entry && a.rows == b.rows && a.shape == b.shape && a.x == b.x);
     }
 }

@@ -38,6 +38,8 @@ pub struct Config {
     pub wd: f64,
     /// 每一輪打亂順序用（網路的初始亂數在 [`Net::new`]）
     pub seed: u64,
+    /// 訓練時每個例子隨機遮住幾成的輸入（當 0），其他的照比例放大；預測時不遮。0 = 不遮
+    pub mask: f64,
 }
 
 /// 例子的表：`x` 一列 `width` 個數字，`cols` 是要給網路的欄
@@ -206,6 +208,7 @@ impl Net {
         assert_eq!(t.cols.len(), self.sizes[0]);
         let mut order = rows.to_vec();
         let mut rng = Rng::new(cfg.seed);
+        let mut hide = Rng::new(cfg.seed ^ 0x6d61_736b);
         let batch = cfg.batch.max(1);
         let steps = (order.len().div_ceil(batch) * cfg.epochs).max(1);
         let mut s = self.space();
@@ -221,6 +224,10 @@ impl Net {
             for part in order.chunks(batch) {
                 let n = part.len();
                 t.gather(part, &mut s.a[0]);
+                if cfg.mask > 0.0 {
+                    let more = (1.0 / (1.0 - cfg.mask)) as f32;
+                    s.a[0].iter_mut().for_each(|v| *v = if hide.uniform() < cfg.mask { 0.0 } else { *v * more });
+                }
                 self.forward(n, &mut s);
                 let k = 1.0 / n as f32;
                 s.d[top].clear();
@@ -330,7 +337,7 @@ mod tests {
             let ys: Vec<f64> = y.iter().map(|&a| f64::from(a)).collect();
             let cols: Vec<usize> = (0..p).collect();
             let t = Table { x: &x, width: p, cols: &cols };
-            let h = net.train(t, &rows, &y, &vec![1.0; n], Config { batch: n, epochs: 40, lr: 0.01, lr_end: 1.0, wd: 1e-3, seed: 1 });
+            let h = net.train(t, &rows, &y, &vec![1.0; n], Config { batch: n, epochs: 40, lr: 0.01, lr_end: 1.0, wd: 1e-3, seed: 1, mask: 0.0 });
             let h0 = crate::train_regression(&mut old, &xs, &ys, TrainConfig { epochs: 40, lr: 0.01, wd: 1e-3 });
             for (a, b) in h.iter().zip(&h0) {
                 assert!((a - b).abs() < 1e-4, "{hidden:?} {act:?} 損失 {a} {b}");
@@ -351,7 +358,7 @@ mod tests {
         let w: Vec<f32> = (0..n).map(|i| if i % 3 == 0 { 0.5 } else { 1.0 }).collect();
         let cols = [0, 1, 2, 4, 5, 8];
         let t = Table { x: &x, width: p, cols: &cols };
-        let cfg = Config { batch: 32, epochs: 3, lr: 0.003, lr_end: 0.1, wd: 1e-3, seed: 5 };
+        let cfg = Config { batch: 32, epochs: 3, lr: 0.003, lr_end: 0.1, wd: 1e-3, seed: 5, mask: 0.0 };
         let start = Net::new(cols.len(), &[16, 5], Act::Relu, 11);
         let (mut a, mut b, mut c) = (start.clone(), start.clone(), start);
         assert_eq!(a.train(t, &rows, &y, &w, cfg), b.train(t, &rows, &y, &w, cfg));
@@ -372,7 +379,7 @@ mod tests {
         let w: Vec<f32> = (0..n).map(|i| f32::from(u8::from(i < 3000))).collect();
         let rows: Vec<u32> = (0..n as u32).collect();
         let cols = [0, 1];
-        let cfg = Config { batch: 64, epochs: 25, lr: 0.01, lr_end: 0.1, wd: 0.0, seed: 2 };
+        let cfg = Config { batch: 64, epochs: 25, lr: 0.01, lr_end: 0.1, wd: 0.0, seed: 2, mask: 0.0 };
         let fit = |x: &[f32]| {
             let mut net = Net::new(2, &[16], Act::Tanh, 4);
             net.train(Table { x, width: p, cols: &cols }, &rows, &y, &w, cfg);
@@ -386,5 +393,33 @@ mod tests {
             *v = 1e6;
         }
         assert_eq!(fit(&x), net);
+    }
+
+    /// 兩個輸入講同一件事、第一個比較準：不遮的時候幾乎只靠第一個，隨機遮住以後兩個都會用，少了第一個也不會差太多
+    #[test]
+    fn hiding_inputs_while_training_spreads_the_trust() {
+        let n = 4000;
+        let mut r = Rng::new(3);
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        for _ in 0..n {
+            let v = r.normal();
+            x.extend([v as f32, (v + 0.5 * r.normal()) as f32]);
+            y.push(v as f32);
+        }
+        let rows: Vec<u32> = (0..n as u32).collect();
+        let t = Table { x: &x, width: 2, cols: &[0, 1] };
+        let fit = |mask: f64| {
+            let mut net = Net::new(2, &[16], Act::Relu, 4);
+            net.train(t, &rows, &y, &vec![1.0; n], Config { batch: 64, epochs: 20, lr: 0.01, lr_end: 0.1, wd: 0.0, seed: 2, mask });
+            net
+        };
+        let (plain, masked) = (fit(0.0), fit(0.3));
+        assert_eq!(masked, fit(0.3), "同樣的種子每次一樣");
+        // 考試的時候少了第一個輸入
+        let mut blind = x.clone();
+        blind.iter_mut().step_by(2).for_each(|v| *v = 0.0);
+        let err = |net: &Net, x: &[f32]| net.predict(Table { x, width: 2, cols: &[0, 1] }, &rows).iter().zip(&y).map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>() / n as f64;
+        assert!(err(&plain, &x) < 0.01 && err(&plain, &blind) > 0.9, "{} {}", err(&plain, &x), err(&plain, &blind));
+        assert!(err(&masked, &blind) < 0.75 * err(&plain, &blind), "{} {}", err(&masked, &blind), err(&plain, &blind));
     }
 }

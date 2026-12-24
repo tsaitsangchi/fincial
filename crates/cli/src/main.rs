@@ -140,9 +140,10 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// 核心 AI 的名單（docs/preregistration/stock_rank_ai_core.md，2026-12-22 名單的檢驗通過、使用者決定「換成核心 AI」）：
+    /// 核心 AI 的名單（docs/preregistration/stock_rank_ai_core.md，2026-12-22 名單的檢驗通過、使用者決定「換成核心 AI」；
+    /// 當晚加上提升樹，stock_rank_trees.md）：
     /// 把選股範圍的股票由最看好排到最不看好，寫資料庫旁的 stock_rank.json，並記下每一檔的名次（20 個交易日後對答案）。
-    /// 一年訓練一次（換年份或模型檔不見時自動訓練，約 5 分鐘、2.5 GB 記憶體），平常每晚幾秒鐘
+    /// 一年訓練兩次（1 月、7 月的第一個交易日，或模型檔不見時自動訓練，約 10 分鐘、2 GB 記憶體），平常每晚幾秒鐘
     StockRank {
         /// 讀寫 stock_rank.json 和模型檔的資料夾（預設：資料庫旁）
         #[arg(long)]
@@ -150,7 +151,7 @@ enum Command {
         /// 只算、只印，不寫檔也不記資料庫（需要訓練時模型還是會存）
         #[arg(long)]
         dry_run: bool,
-        /// 今年的模型已經有了也重新訓練
+        /// 這半年的模型已經有了也重新訓練
         #[arg(long)]
         retrain: bool,
     },

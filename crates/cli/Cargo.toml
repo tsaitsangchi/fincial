@@ -24,3 +24,7 @@ path = "src/main.rs"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"
+
+# 只有 examples/ 裡的檢驗程式用
+[dev-dependencies]
+fincial-nn = { version = "0.1.0", path = "../nn" }

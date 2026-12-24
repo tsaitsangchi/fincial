@@ -18,10 +18,10 @@
 | 大盤 5 天漲跌機會 | `fincial market-next5` |
 | AI 核心（小神經網路、自我進化、書庫找段落） | `crates/nn`、`crates/app/src/library/` |
 | **形狀比對的圖庫**（2026-12-14 換） | `fincial shape-library`（`crates/app/src/shape.rs`）；`ml/shape_analog.py` 讀 `data/shape_library.json`／`.bin` |
-| **個股拐點燈號**（2026-12-14 換） | `fincial stock-turning`（`crates/app/src/stockturn/`）；寫 `data/stock_turning.json`、`chart_compare.json`、預測對帳。Rust 失敗時每晚改跑 `ml/stock_turning.py` |
+| **個股拐點燈號**（2026-12-14 換） | `fincial stock-turning`（`crates/app/src/stockturn/`）；寫 `data/stock_turning.json`、`chart_compare.json`、預測對帳。燈號和上漲的機會 2026-12-22 起照核心 AI 的排名（`stockturn/airank.rs` 讀 `stock_rank.json`，排在 `fincial stock-rank` 之後）；Python 備案也讀同一個檔，比過 13,624 個值：燈號、機會、名次、理由 99 檔完全相同，不同的 241 個都是邏輯迴歸的機率。Rust 失敗時每晚改跑 `ml/stock_turning.py` |
 | **權證組合**（2026-12-15 換） | `fincial warrants`（`crates/app/src/warrantjob/`；抓資料在 `crates/data/src/twse.rs`）：寫 `data/warrants_top.json`、`warrants_by_stock.json`、權證報價和紙上交易。`--cached`（沿用上次的報價重算）、`--relist`（重新查詢全部權證）、`--dry-run`（不寫資料庫）。暫存是 `warrants_candidates.json`、`warrants_official.json`（Python 版的 `.pkl` 不動）。Rust 失敗時每晚改跑 `ml/warrants.py` |
 | **AI 核心的個股波動**（2026-12-15 新增，一開始就是 Rust） | `fincial ai-vol`（`crates/app/src/stockvol_ai.rs`）：寫 risk_predictions 的 `ai_vol_20`；個股線圖的灰色範圍用它（Rust 和 Python 備案都讀它） |
-| **核心 AI 的名單**（2026-12-22 新增，一開始就是 Rust） | `fincial stock-rank`（`crates/app/src/stockrank/`、`crates/nn/src/batch.rs`）：寫 `data/stock_rank.json`，名次記進 `stock_rank_log`；`fincial warrants` 用它挑看好、不看好各 10 檔。`--dry-run`（不寫入）、`--retrain`（重新訓練今年的模型） |
+| **核心 AI 的名單**（2026-12-22 新增，一開始就是 Rust） | `fincial stock-rank`（`crates/app/src/stockrank/`、`crates/nn/src/batch.rs`、`trees.rs`；神經網路和提升樹一起投票，1 月、7 月自動重新訓練）：寫 `data/stock_rank.json`，名次記進 `stock_rank_log`；`fincial warrants` 用它挑看好、不看好各 10 檔，加上續看的（`keep.rs`：進過名單、還在前 20 名，2026-12-23 起）。`--dry-run`（不寫入）、`--retrain`（重新訓練這半年的模型） |
 | **休市日**（2026-12-17 換） | `fincial market-calendar`（`crates/app/src/calendar.rs`；抓證交所休市日在 `crates/data/src/twse.rs`）：寫 `data/market_holidays.json` |
 | **自動校正**（2026-12-17 換） | `fincial live-calibration`（`crates/app/src/livecal.rs`）：寫 `data/live_calibration.json` |
 | **實際結果檢討**（2026-12-17 換） | `fincial live-review`（`crates/app/src/livereview.rs`）：寫 `data/live_review.json` |

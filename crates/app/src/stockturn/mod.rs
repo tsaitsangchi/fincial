@@ -10,6 +10,7 @@
 //! - [`ledger`]：預測對帳。
 //! - [`pd`]、[`nprng`]、[`json`]：pandas／numpy／scipy 的算法、numpy 的亂數、照順序的 JSON（結果和 Python 相同）。
 
+pub mod airank;
 pub mod analog;
 pub mod frames;
 pub mod history;
@@ -200,22 +201,33 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
     let ck = Checks::read(&data_dir)?;
     let cal = Calibration::load(&data_dir.join("live_calibration.json"));
     let mut charts = probs::future_probs(&conn, &lib, &ck, &cal, &mut items, &names)?;
+    // 核心 AI 排過的股票，上漲的機會照排名（2026-12-22 起；名單和燈號同一把尺）。排名沒有算出來時照舊用線圖比對
+    let ai = airank::apply(&conn, &data_dir, last, &cal, &mut items[..n_stocks])?;
     // 燈號：一個月後比現在高的機會和平常比；機會沒有歷史驗證的不給燈號；跟著大盤燈號的 ETF 已經照大盤燈號
-    let light_base = ck.ud.get("平常上漲比例（2016–2020）").clone();
+    let chart_base = ck.ud.get("平常上漲比例（2016–2020）").clone();
     for x in &mut items {
         if x.j.get("light_from").str() == Some("TAIEX") {
             continue;
         }
         let p = x.j.get("prob");
-        let light = if p.get("up_label").str() == Some("有歷史驗證") { probs::stock_light(p.get("up").f64(), light_base.f64()) } else { None };
+        let base = if airank::ranked(p) { p.get("up_base").clone() } else { chart_base.clone() };
+        let light = if p.get("up_label").str() == Some("有歷史驗證") { probs::stock_light(p.get("up").f64(), base.f64()) } else { None };
         x.j.set("light", light);
-        x.j.set("light_base", if light.is_some() { light_base.clone() } else { J::Null });
+        x.j.set("light_base", if light.is_some() { base } else { J::Null });
     }
+    let light_base = ai.as_ref().map_or(chart_base, |a| J::Num(a.usual));
     let watch: Vec<Item> = items.split_off(n_stocks);
     let mut stocks = items;
     let order = |x: &Item| x.j.get("light").str().and_then(|l| LIGHTS.iter().position(|k| *k == l)).unwrap_or(LIGHTS.len());
     let up_key = |x: &Item| -x.j.at(&["prob", "up"]).f64().filter(|v| *v != 0.0).unwrap_or(0.0);
-    stocks.sort_by(|a, b| order(a).cmp(&order(b)).then(up_key(a).partial_cmp(&up_key(b)).unwrap_or(std::cmp::Ordering::Equal)));
+    // 機會一樣時照核心 AI 的名次（中間幾組的機會弄平了，名次還是有先後）
+    let rank_key = |x: &Item| x.j.at(&["prob", "up_rank"]).f64().unwrap_or(0.0);
+    stocks.sort_by(|a, b| {
+        order(a)
+            .cmp(&order(b))
+            .then(up_key(a).partial_cmp(&up_key(b)).unwrap_or(std::cmp::Ordering::Equal))
+            .then(rank_key(a).total_cmp(&rank_key(b)))
+    });
     let counts = J::Obj(LIGHTS.iter().map(|k| ((*k).to_string(), J::from(stocks.iter().filter(|x| x.j.get("light").str() == Some(k)).count()))).collect());
     for x in &watch {
         if let Some(ch) = charts.get_mut(x.sid()) {
@@ -233,7 +245,18 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
         "threshold" => jo! {"低檔" => live.low.q90, "高檔" => live.high.q90},
         "low" => low.iter().map(|s| item(s, true)).collect::<Vec<_>>(), "high" => high.iter().map(|s| item(s, false)).collect::<Vec<_>>(),
         "validation" => val.clone(), "stocks" => J::Arr(stocks.iter().map(|x| x.j.clone()).collect()), "counts" => counts.clone(),
-        "light_validation" => lv.clone(), "rebound" => rebound.clone(), "light_rule" => "future_up20", "light_base" => light_base,
+        "light_validation" => lv.clone(), "rebound" => rebound.clone(), "light_rule" => if ai.is_some() { airank::LIGHT_RULE } else { "future_up20" }, "light_base" => light_base,
+        "light_ai" => ai.as_ref().map(|a| {
+            jo! {
+                "rank_as_of" => a.as_of.to_string(), "n" => a.n, "from" => airank::LOGGED_FROM,
+                "tested" => a.tested.map(|t| {
+                    jo! {
+                        "from" => i64::from(t.from), "to" => i64::from(t.to), "days" => t.days, "red" => t.red, "green" => t.green,
+                        "recent" => i64::from(t.recent), "red_recent" => t.red_recent, "green_recent" => t.green_recent,
+                    }
+                }),
+            }
+        }),
         "light_history" => hist, "breadth" => breadth, "watch" => J::Arr(watch.iter().map(|x| x.j.clone()).collect()),
     };
     std::fs::write(out_dir.join(OUT), out.pretty())?;

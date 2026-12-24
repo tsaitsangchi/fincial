@@ -13,7 +13,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 
+use crate::stockrank::keep;
 use crate::stockrank::live::{OUT as RANK_FILE, RULE};
+use crate::stockturn::airank;
 use crate::stockturn::json::{J, py_commas, py_dumps, py_fixed, py_pct, py_round, py_text};
 use crate::stockturn::ledger::chart_rows;
 use crate::stockturn::probs::{Checks, Item, LIGHTS, MARKET_LINKED, flip, risk_band, stock_light};
@@ -250,18 +252,19 @@ fn stock_up(st: &J, pt: &J) -> J {
     }
     let missing: Vec<String> =
         listed.iter().filter(|sid| probs.get(*sid).is_none_or(|p| p.get("up").is_null())).cloned().collect();
+    let by = if st.get("light_rule").str() == Some(airank::LIGHT_RULE) { "照核心 AI 的排名" } else { "線圖比對" };
     if !missing.is_empty() {
         return result(
             name,
             NOTE,
             format!(
-                "今日重點、操作建議和個股燈號都用同一個上漲機會（線圖比對）；名單上 {} 檔在個股燈號沒有這個數字，頁面顯示「—」。",
+                "今日重點、操作建議和個股燈號都用同一個上漲機會（{by}）；名單上 {} 檔在個股燈號沒有這個數字，頁面顯示「—」。",
                 missing.len()
             ),
             missing,
         );
     }
-    result(name, OK, format!("今日重點、操作建議和個股燈號都用同一個上漲機會（線圖比對，有歷史驗證）；名單上 {} 檔都有數字。", listed.len()), vec![])
+    result(name, OK, format!("今日重點、操作建議和個股燈號都用同一個上漲機會（{by}，有歷史驗證）；名單上 {} 檔都有數字。", listed.len()), vec![])
 }
 
 /// 「跑贏大盤（加權指數）的機會」：個股燈號、今日重點、操作建議、權證都來自同一個方向模型，應該完全相同
@@ -562,8 +565,30 @@ fn warrant_lights(st: &J, w: &J) -> J {
         return result(name, NOTE, "今天沒有方向型權證名單，沒有檢查。", vec![]);
     }
     if dd.get("rule").str() == Some(RULE) {
-        // 2026-12-22 起名單由核心 AI 挑（和同一天其他股票比），燈號是和這檔平常比：兩邊說的是不同的事，只數一數，不算對錯
+        // 2026-12-22 起名單由核心 AI 挑，燈號也照它的排名亮（同一把尺）：看好的要是紅色系、不看好的要是綠色系。
+        // 排名沒有算出來的日子，燈號照線圖比對，和名單是兩把尺，只數一數；上線結果自動校正過時顏色可能移動，只提醒
         let lights: HashMap<String, Option<i32>> = all_stocks(st).into_iter().map(|x| (sid_of(x), light_side(sval(x.get("light"))))).collect();
+        if st.get("light_rule").str() == Some(airank::LIGHT_RULE) {
+            // 續看的（第 11～20 名）排得出來的檔數少的時候可能是灰的，只要不是反方向的顏色
+            let ok = |c: &J| {
+                let way = if c.get("side").str() == Some("看多") { 1 } else { -1 };
+                let light = lights.get(&sid_of(c)).copied().flatten();
+                light == Some(way) || (c.get("kept").truthy() && light == Some(0))
+            };
+            let wrong: Vec<String> = top
+                .iter()
+                .chain(dd.get("kept").arr())
+                .filter(|c| !ok(c))
+                .map(|c| format!("{} {}（{}）", sid_of(c), py_text(c.get("stock_name")), if c.get("side").str() == Some("看多") { "看好" } else { "不看好" }))
+                .collect();
+            let moved = st.get("stocks").arr().iter().any(|x| !x.get("prob").get("live_raw").get("up_ai").is_null());
+            return if wrong.is_empty() {
+                result(name, OK, "名單和燈號都照核心 AI 的排名：看好的都是紅色系、不看好的都是綠色系。", vec![])
+            } else {
+                let why = if moved { "上漲的機會照上線結果校正過，顏色跟著移動。" } else { "名單和燈號用的可能不是同一天的排名。" };
+                result(name, if moved { NOTE } else { BAD }, format!("名單裡有 {} 檔的燈號不是那個方向的顏色：{why}", wrong.len()), wrong)
+            };
+        }
         let count = |side: &str| {
             let of = |v: i32| top.iter().filter(|c| c.get("side").str() == Some(side) && lights.get(&sid_of(c)).copied().flatten() == Some(v)).count();
             format!("紅色系 {}、灰 {}、綠色系 {}", of(1), of(0), of(-1))
@@ -572,7 +597,7 @@ fn warrant_lights(st: &J, w: &J) -> J {
             name,
             OK,
             format!(
-                "名單由核心 AI 挑，不看燈號：看好的燈號是{}；不看好的是{}。名單是和同一天其他股票比、燈號是和平常比，顏色不一樣不算錯。",
+                "名單由核心 AI 挑，燈號這次照線圖比對（排名沒有接上）：看好的燈號是{}；不看好的是{}。兩邊算法不同，顏色不一樣不算錯。",
                 count("看多"),
                 count("看空")
             ),
@@ -612,7 +637,8 @@ fn warrant_lights(st: &J, w: &J) -> J {
 }
 
 /// 核心 AI 的名單（2026-12-22 起）：權證、操作建議用的就是排名檔的前 10 檔和後 10 檔（順序也一樣），
-/// 名單上寫的機會就是個股燈號的，記進資料庫的名次和排名檔一樣
+/// 名單上寫的機會就是個股燈號的，記進資料庫的名次和排名檔一樣；
+/// 續看的（2026-12-23 起，名單加緩衝）照記下來的名次另外推一次，哪幾檔、哪一天進名單的都要一樣
 fn rank_list(con: &Connection, st: &J, w: &J, rk: &J) -> Result<J> {
     let name = LIST_CHECK;
     let dd = w.get("directional");
@@ -641,6 +667,31 @@ fn rank_list(con: &Connection, st: &J, w: &J, rk: &J) -> Result<J> {
             bad.push(format!("{side}：權證名單 {}；照排名應該是 {}", or_none(&got), or_none(&want)));
         }
     }
+    let kept = dd.get("kept").arr();
+    // 2026-12-22 以前的檔沒有續看的
+    if rk.has("list_before") {
+        let when: chrono::NaiveDate = day.parse().with_context(|| format!("排名檔的日期 {day}"))?;
+        let order: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let was = keep::before(con, when)?;
+        if rk.get("list_before").str() != was.as_ref().map(|w| w.0.to_string()).as_deref() {
+            bad.push(format!("排名檔寫上一份名單是 {} 的，照記下來的名次是 {}", py_text(rk.get("list_before")), was.as_ref().map_or("—".into(), |w| w.0.to_string())));
+        }
+        let sides = keep::next(was.as_ref().map(|w| &w.1), &order, when);
+        for (held, side) in sides.iter().zip(["看多", "看空"]) {
+            // 前 10 名以外的就是續看的；由這一邊的最前面排起
+            let mut want: Vec<(String, String)> =
+                order.iter().filter(|id| held.contains_key(**id)).map(|id| ((*id).to_string(), held[*id].to_string())).collect();
+            if side == "看空" {
+                want.reverse();
+            }
+            let got: Vec<(String, String)> =
+                top.iter().chain(kept).filter(|c| c.get("side").str() == Some(side)).map(|c| (sid_of(c), py_text(c.get("since")))).collect();
+            if got != want {
+                let text = |v: &[(String, String)]| or_none(&v.iter().map(|(id, d)| format!("{id}（{} 進）", d.get(5..).unwrap_or(d))).collect::<Vec<_>>());
+                bad.push(format!("{side}（加上續看的）：權證名單 {}；照記下來的名次應該是 {}", text(&got), text(&want)));
+            }
+        }
+    }
     // 名單上寫的機會就是個股燈號的機會（那邊沒有驗證過的寫沒有）
     let ups: HashMap<String, f64> = all_stocks(st)
         .into_iter()
@@ -648,15 +699,26 @@ fn rank_list(con: &Connection, st: &J, w: &J, rk: &J) -> Result<J> {
         .filter_map(|x| Some((sid_of(x), val(x.get("prob").get("up"))?)))
         .collect();
     let fresh = dd.get("light_as_of") == st.get("as_of");
-    for c in top.iter().filter(|_| fresh) {
+    for c in top.iter().chain(kept).filter(|_| fresh) {
         let want = ups.get(&sid_of(c)).map(|u| if c.get("side").str() == Some("看多") { *u } else { 1.0 - u });
         let written = val(c.get("chance"));
         if written.is_some() != want.is_some() || written.zip(want).is_some_and(|(a, b)| (a - b).abs() > SAME) {
             bad.push(format!("{} {}：權證寫 {}、個股燈號換算 {}", sid_of(c), py_text(c.get("stock_name")), pc(written), pc(want)));
         }
     }
+    // 個股燈號用的名次和機會就是排名檔的（自動校正過的另外記著調整前的）
+    let of: HashMap<String, &J> = stocks.iter().map(|x| (sid_of(x), x)).collect();
+    for x in st.get("stocks").arr().iter().filter(|x| airank::ranked(x.get("prob"))) {
+        let p = x.get("prob");
+        let told = val(p.get("live_raw").get("up_ai")).or(val(p.get("up")));
+        let (rank, up) = of.get(&sid_of(x)).map_or((None, None), |r| (val(r.get("rank")), val(r.get("up"))));
+        if val(p.get("up_rank")) != rank || told.zip(up).is_none_or(|(a, b)| (a - b).abs() > 1e-9) {
+            bad.push(format!("{} {}：個股燈號寫第 {} 名、機會 {}，排名檔是第 {} 名、{}", sid_of(x), name_of(x), py_text(p.get("up_rank")), pc(told),
+                rank.map_or("—".into(), |r| format!("{r:.0}")), pc(up)));
+        }
+    }
     if !bad.is_empty() {
-        return Ok(result(name, BAD, "權證、操作建議的名單和核心 AI 的排名對不起來。", bad));
+        return Ok(result(name, BAD, "權證、操作建議的名單或個股燈號，和核心 AI 的排名對不起來。", bad));
     }
     // 當天先記下的名次（對答案用，不會改）；排名重算過時可能不同，只提醒
     let have: i64 = con.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'stock_rank_log'", [], |r| r.get(0))?;
@@ -689,8 +751,9 @@ fn rank_list(con: &Connection, st: &J, w: &J, rk: &J) -> Result<J> {
         name,
         OK,
         format!(
-            "看好、不看好各 {n} 檔就是核心 AI 排名（{day}，選股範圍 {} 檔）的前 {n} 名和最後 {n} 名，機會和個股燈號相同；操作建議的做多、做空直接用這份名單。{}",
+            "看好、不看好各 {n} 檔就是核心 AI 排名（{day}，選股範圍 {} 檔）的前 {n} 名和最後 {n} 名{}，機會和個股燈號相同；操作建議的做多、做空直接用這份名單。{}",
             ids.len(),
+            if kept.is_empty() { String::new() } else { format!("，另外續看 {} 檔（進過名單、還在前 {} 名，照記下來的名次重算一樣）", kept.len(), keep::KEEP) },
             if logged.is_empty() { "這一天的名次沒有記進對帳（下一個交易日開盤後才算的不記）。" } else { "名次已經記下，20 個交易日後對答案。" }
         ),
         vec![],
@@ -962,7 +1025,8 @@ fn future_lights(con: &Connection, st: &J, tpj: &J, n5: &J) -> Result<J> {
             // 反向 ETF 照標的反過來（備案）：在「連動的 ETF」檢查
             continue;
         } else if p.get("up_label").str() == Some("有歷史驗證") {
-            stock_light(val(p.get("up")), base)
+            // 照核心 AI 排名的和照線圖比對的，平常的比例不一樣：每檔寫自己的
+            stock_light(val(p.get("up")), val(x.get("light_base")).or(base))
         } else {
             None
         };
@@ -1038,11 +1102,13 @@ fn light_history(con: &Connection, st: &J) -> Result<J> {
         }
     }
     let mut same = 0i64;
+    // 換成照核心 AI 排名的那一天（2026-12-21 的資料）：頁面重算過，當天先記的是以前的算法
+    let redone = st.get("light_rule").str() == Some(airank::LIGHT_RULE) && last_day.as_str() < airank::LOGGED_FROM;
     for (sid, s) in lh.get("stocks").entries() {
         let chars: Vec<char> = py_text(s).chars().collect();
         for (k, d) in days.iter().enumerate() {
             let Some(v) = log.get(&(d.clone(), sid.clone())) else { continue };
-            if recon.get(k).copied().unwrap_or(false) {
+            if recon.get(k).copied().unwrap_or(false) || (redone && d == last_day) {
                 continue;
             }
             let c = chars.get(k).copied();
@@ -1744,6 +1810,32 @@ mod tests {
         assert_eq!(check(&con, old, &rk).0, BAD, "權證用的是舊的排名");
         con.execute("UPDATE stock_rank_log SET rank = 61 WHERE id = '1105'", []).unwrap();
         assert_eq!(check(&con, w(&top), &rk).0, NOTE, "後來重算過");
+        // 名單加緩衝：1101、1102 上一次在名單上，今天第 1、2 名；1111 上一次第 5 名、今天第 11 名（續看）；1112 沒有進過名單
+        let before: Vec<&String> = ids[..4].iter().chain([&ids[10]]).chain(&ids[4..10]).chain(&ids[11..]).collect();
+        con.execute("DELETE FROM stock_rank_log", []).unwrap();
+        for (i, id) in before.iter().enumerate() {
+            con.execute("INSERT INTO stock_rank_log VALUES ('2026-12-21', ?1, ?2)", rusqlite::params![id, i as i64 + 1]).unwrap();
+        }
+        con.execute_batch("CREATE TABLE daily_bars (stock_id TEXT, date TEXT); INSERT INTO daily_bars VALUES ('TAIEX', '2026-12-21'), ('TAIEX', '2026-12-22')").unwrap();
+        let mut rk2 = rk.clone();
+        rk2["list_before"] = serde_json::json!("2026-12-21");
+        let mut dated = top.clone();
+        for c in &mut dated {
+            // 1110 上一次是第 11 名，今天新進；其他的都在
+            c["since"] = serde_json::json!(if c["stock_id"] == "1110" { "2026-12-22" } else { "2026-12-21" });
+        }
+        let kept = |id: &str, since: &str| {
+            let mut v = w(&dated);
+            v["directional"]["kept"] = serde_json::json!([{"stock_id": id, "side": "看多", "leg": null, "chance": null, "since": since}]);
+            v
+        };
+        let (s, d) = check(&con, kept("1111", "2026-12-21"), &rk2);
+        assert!(s == OK && d.contains("另外續看 1 檔"), "{s} {d}");
+        assert_eq!(check(&con, kept("1112", "2026-12-21"), &rk2).0, BAD, "沒有進過名單的不能續看");
+        assert_eq!(check(&con, kept("1111", "2026-12-22"), &rk2).0, BAD, "進名單的日子不對");
+        assert_eq!(check(&con, w(&dated), &rk2).0, BAD, "漏了續看的");
+        rk2["list_before"] = serde_json::json!(null);
+        assert_eq!(check(&con, kept("1111", "2026-12-21"), &rk2).0, BAD, "上一份名單的日子不對");
         // 名單不看燈號：紅燈的在不看好名單也不算錯
         let lit = parse(serde_json::json!({"stocks": [{"stock_id": "1160", "light": "紅"}], "watch": []}));
         let c = warrant_lights(&lit, &parse(w(&top)));

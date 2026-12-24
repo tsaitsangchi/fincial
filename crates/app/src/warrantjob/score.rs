@@ -16,6 +16,7 @@ use super::bs::{bs_vec, delta};
 use super::dist::{nearest_h, vol_to_expiry, Dist, Dists, LONG_H};
 use super::frac::limit_denominator;
 use super::{reasons_json, Warrant, FEE, H, OK, REASON_KEYS, TAX, TOP};
+use crate::stockrank::keep::KEEP;
 use crate::stockrank::live::{Ranking, Tested, RULE};
 use crate::stockturn::json::{jo, py_round, J};
 use crate::stockturn::nprng::Pcg64;
@@ -447,9 +448,11 @@ fn rank_line(p: &J) -> String {
             pc("feasibility")
         )
     };
+    let since = p.get("since").str().and_then(|d| d.get(5..)).unwrap_or("");
     format!(
-        "  核心 AI｜{}｜第 {} 名 {} {}｜一個月往這個方向的機會 {}（和平常比，另外算的）｜{warrant}",
+        "  核心 AI｜{}{}｜第 {} 名 {} {}｜一個月往這個方向的機會 {}｜{warrant}",
         if call { "看好" } else { "不看好" },
+        if p.get("kept").truthy() { format!("（續看，{since} 進名單）") } else if p.get("new").truthy() { "（今天新進）".into() } else { String::new() },
         p.get("rank").f64().unwrap_or(0.0),
         p.get("stock_id").str().unwrap_or(""),
         p.get("stock_name").str().unwrap_or(""),
@@ -459,7 +462,9 @@ fn rank_line(p: &J) -> String {
 
 /// 方向型名單、每檔股票的前 5 名、灰燈的參考（directional）。
 /// `ranking`：核心 AI 的排名（使用者 2026-12-22「換成核心 AI」）：看好 10 檔買認購、不看好 10 檔買認售，不看燈號；
-/// 沒有符合條件權證的股票也留在名單上（檢驗的就是這 10 檔），寫出為什麼沒有（從全部權證 `all` 查）。沒有排名時照以前的挑法（[`DIR_RULE`]）
+/// 沒有符合條件權證的股票也留在名單上（檢驗的就是這 10 檔），寫出為什麼沒有（從全部權證 `all` 查）。沒有排名時照以前的挑法（[`DIR_RULE`]）。
+/// 名單加緩衝（使用者 2026-12-23「名單加緩衝」）：進過名單、還在前 20 名的另外放在 `kept`（續看），今天離開的在 `gone`；
+/// `top` 還是各 10 檔，權證紙上交易、對答案都照舊只看 `top`
 pub fn directional(
     groups: &BTreeMap<String, Vec<&Warrant>>,
     c: &ScoreCtx,
@@ -565,13 +570,14 @@ pub fn directional(
     };
     // 核心 AI 的名單
     if let Some(r) = ranking {
-        let mut top: Vec<J> = Vec::new();
+        let (mut top, mut kept): (Vec<J>, Vec<J>) = (Vec::new(), Vec::new());
         let mut pools = [0usize; 2];
         for (i, (call, picks)) in [(true, r.top().iter().collect::<Vec<_>>()), (false, r.bottom())].into_iter().enumerate() {
-            for s in picks {
+            let first = picks.len();
+            for (k, s) in picks.into_iter().chain(r.kept(call)).enumerate() {
                 let sid = s.stock_id.as_str();
                 let mut item = if sides_of.get(sid).is_some_and(|x| x.contains_key(&call)) {
-                    pools[i] += 1;
+                    pools[i] += usize::from(k < first);
                     pick(sid, call)
                 } else {
                     jo! {
@@ -591,10 +597,26 @@ pub fn directional(
                 };
                 item.set("rank", s.rank);
                 item.set("score", s.score);
+                // 哪一天進名單的、是不是今天才進的（第一份名單不算新進）
+                item.set("since", s.since.map(|d| d.to_string()));
+                item.set("new", s.since == Some(r.as_of) && r.list_before.is_some());
+                if k >= first {
+                    item.set("kept", true);
+                }
                 lines.push(rank_line(&item));
-                top.push(item);
+                if k < first { &mut top } else { &mut kept }.push(item);
             }
         }
+        let gone: Vec<J> = r
+            .gone
+            .iter()
+            .map(|g| {
+                jo! {
+                    "stock_id" => &g.stock_id, "stock_name" => &g.stock_name, "side" => if g.good { "看多" } else { "看空" },
+                    "since" => g.since.to_string(), "rank" => g.rank,
+                }
+            })
+            .collect();
         let tested = |t: &Tested| {
             jo! {
                 "from" => i64::from(t.from), "to" => i64::from(t.to), "days" => t.days, "all_up" => t.all_up, "top_up" => t.top_up,
@@ -607,6 +629,17 @@ pub fn directional(
             "base" => lights.base.clone(),
             "stocks" => sides_of.len(),
             "top" => J::Arr(top),
+            "kept" => J::Arr(kept),
+            "gone" => J::Arr(gone),
+            "keep" => KEEP,
+            "list_before" => r.list_before.map(|d| d.to_string()),
+            "keep_tested" => r.keep_tested.as_ref().map_or(J::Null, |t| {
+                jo! {
+                    "from" => i64::from(t.from), "to" => i64::from(t.to), "all_up" => t.all_up, "good_up" => t.good_up, "bad_up" => t.bad_up,
+                    "recent" => i64::from(t.recent), "all_up_recent" => t.all_up_recent, "good_up_recent" => t.good_up_recent, "bad_up_recent" => t.bad_up_recent,
+                    "swaps" => t.swaps, "swaps_daily" => t.swaps_daily, "week_gain" => t.week_gain, "week_gain_recent" => t.week_gain_recent,
+                }
+            }),
             "each" => J::Obj(each),
             "reference" => J::obj(),
             "ties" => J::obj(),
@@ -625,8 +658,9 @@ pub fn directional(
             "tested" => tested(&r.tested),
             "tested_recent" => tested(&r.tested_recent),
             "note" => "做法（2026-12-22 起，你決定「換成核心 AI」）：核心 AI 每天把選股範圍的股票和同一天其他股票比，排出誰比較會漲、誰比較弱；\
-                       最看好的 10 檔買認購、最不看好的 10 檔買認售，不看燈號。看好、不看好是和其他股票比，不看好不等於會跌。\
-                       一個月的機會照舊是個股燈號頁的數字（和平常比）。權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）；\
+                       最看好的 10 檔買認購、最不看好的 10 檔買認售。一個月的機會和燈號也照這個排名換算：看好的是紅色系、不看好的是綠色系。\
+                       看好、不看好是和其他股票比，不看好不等於會跌。進過名單的，掉出前 20 名（從最後面數也是 20 名）才離開，叫「續看」（2026-12-23 起）。\
+                       權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）；\
                        沒有符合條件權證的股票照樣列出來。可行機率不押方向，只看權證本身貴不貴，只供參考；假設權證的貴度不變；機率沒算手續費。",
         };
     }
@@ -728,14 +762,29 @@ mod tests {
     /// 核心 AI 的名單：照排名列、沒有符合條件權證的股票也留著；沒有排名時才用以前的挑法
     #[test]
     fn the_ai_list_keeps_stocks_without_warrants() {
-        use crate::stockrank::live::{LeftOut, Ranked, TESTED, TESTED_RECENT};
+        use crate::stockrank::live::{Gone, LeftOut, Ranked, KEEP_TESTED, TESTED, TESTED_RECENT};
         let stocks = (0..60)
-            .map(|i| Ranked { stock_id: format!("{}", 1101 + i), stock_name: format!("股{i}"), rank: i + 1, score: 3.0 - i as f64 / 10.0 })
+            .map(|i| Ranked {
+                stock_id: format!("{}", 1101 + i),
+                stock_name: format!("股{i}"),
+                rank: i + 1,
+                score: 3.0 - i as f64 / 10.0,
+                up: None,
+                up30: None,
+                reasons: vec![],
+                // 前 10 名：前 3 名 12-18 進的、其他今天新進；第 15 名續看；最後 10 名今天新進；倒數第 12 名續看
+                since: match i {
+                    0..3 | 14 | 48 => "2026-12-18".parse().ok(),
+                    3..10 | 50.. => "2026-12-21".parse().ok(),
+                    _ => None,
+                },
+            })
             .collect();
         let r = Ranking {
             as_of: "2026-12-21".parse().unwrap(),
             made_at: String::new(),
             model_year: 2026,
+            model_from: None,
             model_made: String::new(),
             examples: 1,
             pool: 150,
@@ -743,8 +792,14 @@ mod tests {
             left_out: vec![LeftOut { stock_id: "7769".into(), stock_name: "新股".into(), why: "上市不到 750 個交易日".into() }],
             checked: 1,
             different: 0,
+            usual: None,
+            usual30: None,
             tested: TESTED,
             tested_recent: TESTED_RECENT,
+            light_tested: None,
+            list_before: "2026-12-18".parse().ok(),
+            gone: vec![Gone { stock_id: "1130".into(), stock_name: "股29".into(), good: true, since: "2026-12-18".parse().unwrap(), rank: Some(30) }],
+            keep_tested: Some(KEEP_TESTED),
         };
         // 1101 紅、1160（最後一名）也紅：名單不看燈號；1102 沒有驗證過的機會
         let ups = HashMap::from([("1101".to_string(), (0.6, 0.61)), ("1160".to_string(), (0.58, 0.58))]);
@@ -763,7 +818,21 @@ mod tests {
         let ids = |s: &str| top.iter().filter(|x| x.get("side").str() == Some(s)).filter_map(|x| x.get("stock_id").str()).collect::<Vec<_>>();
         assert_eq!(ids("看多"), (1101..1111).map(|i| i.to_string()).collect::<Vec<_>>());
         assert_eq!(ids("看空"), (1151..1161).rev().map(|i| i.to_string()).collect::<Vec<_>>(), "最不看好的在前");
-        assert!(top.iter().all(|x| x.get("leg").is_null()) && lines.iter().filter(|l| l.contains("沒有符合條件的認售權證")).count() == 10);
+        assert_eq!(top.len(), 20, "續看的不放進 top：紙上交易、對答案照舊只看各 10 檔");
+        assert!(top.iter().all(|x| x.get("leg").is_null() && !x.has("kept")) && lines.iter().filter(|l| l.contains("沒有符合條件的認售權證")).count() == 11);
+        assert_eq!(top.iter().map(|x| x.get("new").truthy()).collect::<Vec<_>>(), [vec![false; 3], vec![true; 17]].concat());
+        assert_eq!((top[0].get("since").str(), top[3].get("since").str()), (Some("2026-12-18"), Some("2026-12-21")));
+        // 續看的：也列權證（沒有的寫為什麼）、哪一天進名單
+        let kept = d.get("kept").arr();
+        assert_eq!(
+            kept.iter().map(|x| (x.get("stock_id").str().unwrap(), x.get("side").str().unwrap(), x.get("rank").f64().unwrap())).collect::<Vec<_>>(),
+            [("1115", "看多", 15.0), ("1149", "看空", 49.0)]
+        );
+        assert!(kept.iter().all(|x| x.get("since").str() == Some("2026-12-18") && !x.get("new").truthy() && x.get("why").str().is_some()));
+        assert!(lines.iter().any(|l| l.contains("看好（續看，12-18 進名單）｜第 15 名 1115")) && lines.iter().any(|l| l.contains("看好（今天新進）｜第 4 名 1104")), "{lines:?}");
+        let gone = &d.get("gone").arr()[0];
+        assert_eq!((gone.get("stock_id").str(), gone.get("side").str(), gone.get("rank").f64(), d.get("gone").arr().len()), (Some("1130"), Some("看多"), Some(30.0), 1));
+        assert_eq!((d.get("keep").f64(), d.get("list_before").str(), d.at(&["keep_tested", "good_up"]).f64()), (Some(20.0), Some("2026-12-18"), Some(KEEP_TESTED.good_up)));
         assert_eq!((top[0].get("chance").f64(), top[0].get("rank").f64(), top[0].get("spot").f64()), (Some(0.6), Some(1.0), Some(50.0)));
         assert!(top[1].get("chance").is_null() && top[1].get("spot").is_null());
         assert_eq!((top[10].get("chance").f64(), top[10].get("rank").f64()), (Some(1.0 - 0.58), Some(60.0)));

@@ -158,7 +158,7 @@ pub fn learn(data: &Dataset, fold: &Fold, recipe: &Recipe, hidden: &[usize], wd:
     let t = Table { x: &data.x, width: WIDTH, cols: &cols };
     let seed = (SEED * 100 + k) * 10_000 + fold.year as u64;
     let mut net = Net::new(cols.len(), hidden, if recipe.tanh { Act::Tanh } else { Act::Relu }, seed);
-    net.train(t, &rows, y, &w, Config { batch: BATCH, epochs: EPOCHS[recipe.epochs], lr: LR[recipe.lr], lr_end: LR_END, wd, seed: seed + 1 });
+    net.train(t, &rows, y, &w, Config { batch: BATCH, epochs: EPOCHS[recipe.epochs], lr: LR[recipe.lr], lr_end: LR_END, wd, seed: seed + 1, mask: 0.0 });
     net
 }
 
@@ -208,15 +208,19 @@ pub fn daily_corr(data: &Dataset, ask: &Ask, score: &[f64]) -> Vec<(u32, f64)> {
 pub fn neutralize(data: &Dataset, ask: &Ask, score: &mut [f64], lambda: f64) {
     for d in &ask.days {
         let m: Vec<f64> = ask.rows[d.clone()].iter().map(|&i| f64::from(data.rows[i as usize].m)).collect();
-        let t: Vec<f64> = rank_labels(&m).into_iter().map(f64::from).collect();
-        let s = &mut score[d.clone()];
-        let mean = s.iter().sum::<f64>() / s.len() as f64;
-        let var: f64 = t.iter().map(|x| x * x).sum();
-        if var > 0.0 {
-            let slope = t.iter().zip(s.iter()).map(|(x, y)| x * (y - mean)).sum::<f64>() / var;
-            for (x, y) in t.iter().zip(s) {
-                *y -= lambda * slope * x;
-            }
+        flatten(&mut score[d.clone()], &m, lambda);
+    }
+}
+
+/// 一天的：分數 `s` 減掉 `lambda` ×（和平常幅度 `m` 的名次有關的部分）
+pub fn flatten(s: &mut [f64], m: &[f64], lambda: f64) {
+    let t: Vec<f64> = rank_labels(m).into_iter().map(f64::from).collect();
+    let mean = s.iter().sum::<f64>() / s.len() as f64;
+    let var: f64 = t.iter().map(|x| x * x).sum();
+    if var > 0.0 {
+        let slope = t.iter().zip(s.iter()).map(|(x, y)| x * (y - mean)).sum::<f64>() / var;
+        for (x, y) in t.iter().zip(s) {
+            *y -= lambda * slope * x;
         }
     }
 }
