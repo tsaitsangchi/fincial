@@ -479,6 +479,16 @@ button.busy { opacity: 0.8; }
 .lib-modes button { padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--text); font-size: 13.5px; }
 .lib-modes button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
 .lib-weburl { overflow-wrap: anywhere; }
+/* 每晚自動讀的 RSS */
+.rss-item { border-top: 1px solid var(--border); padding: 8px 0; overflow-wrap: anywhere; }
+.rss-item:first-child { border-top: 0; }
+.rss-item > a { color: var(--text); font-weight: 600; text-decoration: none; }
+.rss-item > a:hover { color: var(--accent); text-decoration: underline; }
+.rss-item p { margin: 3px 0; }
+.rss-item .chip { font-size: 12px; padding: 1px 8px; }
+#rss-items { margin-top: 10px; }
+.rss-more { margin: 8px 0; }
+.rss-more td { white-space: normal; }
 .lib-loop .metrics { margin-bottom: 4px; }
 .lib-loop table, .lib-rules table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
 .lib-rule { border-top: 1px solid var(--border); padding: 8px 0; overflow-wrap: anywhere; }

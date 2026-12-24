@@ -24,6 +24,8 @@ pub mod dirtoday;
 pub mod paper;
 pub mod risk;
 pub mod library;
+pub mod feeds;
+pub mod wiki;
 pub mod coder;
 pub mod consistency;
 pub mod calendar;

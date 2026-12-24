@@ -312,7 +312,8 @@ fn seed_words() -> &'static HashSet<String> {
     &W
 }
 
-fn latin_term(s: &str) -> Option<String> {
+/// 外文名詞（比對用的寫法）：5 個詞、40 個字以內，不是縮寫註記
+pub(crate) fn latin_term(s: &str) -> Option<String> {
     let t = s.trim().trim_matches(|c: char| !c.is_alphanumeric());
     let words: Vec<&str> = t.split_whitespace().collect();
     let letters = t.chars().filter(|c| c.is_alphabetic()).count();

@@ -453,7 +453,7 @@ fn set_status(dir: &Path, id: &str, to: Status, step: &str) -> Result<()> {
     }
 }
 
-fn now_text() -> String {
+pub fn now_text() -> String {
     Local::now().format("%Y-%m-%d %H:%M").to_string()
 }
 
@@ -578,6 +578,151 @@ pub fn add_upload(dir: &Path, tmp: &Path, name: &str) -> Result<BookMeta> {
     let meta = meta?;
     wake();
     Ok(meta)
+}
+
+/// RSS 合成的書的代號開頭（[`crate::feeds`]）。這些書找得到、讀得到，但不出考題、也不算「有新書」：
+/// 每晚都可能多幾篇，算的話 AI 核心每晚都要重考一圈（約 40 分鐘），考題也會天天不一樣
+pub const FEED_PREFIX: &str = "rss";
+
+pub fn is_feed(id: &str) -> bool {
+    id.starts_with(FEED_PREFIX)
+}
+
+/// 出考題的書有幾本（讀完的，不含 RSS 合成的）
+fn exam_books(cat: &Catalog) -> usize {
+    cat.books.iter().filter(|m| m.status == Status::Read && !is_feed(&m.id)).count()
+}
+
+pub fn in_catalog(dir: &Path, id: &str) -> bool {
+    load_catalog(dir).books.iter().any(|m| m.id == id)
+}
+
+/// 程式自己合成的一本書（RSS 的教學文章、維基百科）
+#[derive(Debug, Clone, Default)]
+pub struct TextBook {
+    /// 書的代號：只能用英文字母和數字
+    pub id: String,
+    pub name: String,
+    pub method: String,
+    /// 「# 」開頭的一行是章名，段落之間空一行
+    pub text: String,
+    /// 不用猜就知道的名詞解釋和對照（維基百科的條目）
+    pub facts: Vec<Fact>,
+}
+
+/// 一章在解釋哪個名詞：`terms` 第一個是主要名稱，後面是別名；`text` 是解釋的那一句；`pair` 是（中文, 英文）
+#[derive(Debug, Clone, Default)]
+pub struct Fact {
+    pub chapter: String,
+    pub terms: Vec<String>,
+    pub text: String,
+    pub pair: Option<(String, String)>,
+}
+
+/// 把知道的名詞解釋、別名、中英對照放進書裡（排在自己抽出來的前面；主要名稱先，別名後）
+fn apply_facts(book: &mut Book, facts: &[Fact]) {
+    if facts.is_empty() {
+        return;
+    }
+    let first: HashMap<&str, usize> = book.chapters.iter().rev().map(|c| (c.title.as_str(), c.first)).collect();
+    let mut main: Vec<Definition> = Vec::new();
+    let mut also: Vec<Definition> = Vec::new();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for f in facts {
+        let Some(&at) = first.get(f.chapter.as_str()) else { continue };
+        if at >= book.passages.len() || f.text.is_empty() {
+            continue;
+        }
+        for (k, t) in f.terms.iter().enumerate() {
+            let d = Definition { term: text::fold_str(t.trim()), text: text::clip(&f.text, 200), passage: at };
+            if d.term.is_empty() {
+                continue;
+            }
+            if k == 0 { main.push(d) } else { also.push(d) }
+        }
+        if let Some((zh, en)) = &f.pair {
+            let zh = text::fold_str(zh.trim());
+            if let Some(en) = understand::latin_term(en)
+                && (2..=12).contains(&zh.chars().count())
+            {
+                pairs.push((zh, en));
+            }
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut defs: Vec<Definition> = main.into_iter().chain(also).filter(|d| seen.insert(d.term.clone())).collect();
+    defs.extend(std::mem::take(&mut book.definitions).into_iter().filter(|d| !seen.contains(&d.term)));
+    book.definitions = defs;
+    book.aliases.extend(pairs);
+    book.aliases.sort();
+    book.aliases.dedup();
+}
+
+/// 把合成的書放進書庫（已經有的換成新的內容）。直接在這裡讀完、理解完才一次改目錄檔，不走排隊：
+/// 排隊的話，讀到一半時書庫會先少這一本、再多這一本，索引要重建兩次。回傳放進去的書名
+pub fn put_texts<'a>(dir: &Path, books: impl Iterator<Item = &'a TextBook>) -> Result<Vec<String>> {
+    let mut metas: Vec<BookMeta> = Vec::new();
+    for b in books {
+        if b.id.is_empty() || !b.id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            bail!("書的代號不對：{}", b.id);
+        }
+        let t0 = Instant::now();
+        let chars = b.text.chars().filter(|c| !c.is_whitespace()).count();
+        if chars < MIN_CHARS {
+            continue;
+        }
+        let x = extract::Extracted { pages: vec![b.text.clone()], paged: false, method: b.method.clone(), title: Some(b.name.clone()), ..Default::default() };
+        let mut book = understand_book(&b.id, &b.name, &x, &[]);
+        apply_facts(&mut book, &b.facts);
+        let bdir = lib_dir(dir).join(&b.id);
+        fs::create_dir_all(&bdir)?;
+        fs::write(bdir.join("original.txt"), &b.text)?;
+        fs::write(bdir.join("text.txt"), &b.text)?;
+        write_json(&book_path(dir, &b.id), &book, false)?;
+        let now = now_text();
+        metas.push(BookMeta {
+            id: b.id.clone(),
+            name: format!("{}.txt", b.name),
+            ext: "txt".into(),
+            bytes: b.text.len() as u64,
+            hash: format!("{:016x}", index::fnv(&b.text)),
+            uploaded_at: now.clone(),
+            status: Status::Read,
+            step: "讀完了".into(),
+            progress: 1.0,
+            method: book.method.clone(),
+            title: book.title.clone(),
+            lang: book.lang.clone(),
+            chars,
+            chapters: book.chapters.len(),
+            passages: book.passages.len(),
+            definitions: book.definitions.len(),
+            aliases: book.aliases.len(),
+            rules: book.rules.iter().filter(|r| r.spec.is_some()).count(),
+            read_at: now.clone(),
+            finished_at: now,
+            seconds: t0.elapsed().as_secs_f64(),
+            ..Default::default()
+        });
+    }
+    if metas.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names = metas.iter().map(|m| m.title.clone()).collect();
+    with_lock(dir, || {
+        let mut c = load_catalog(dir);
+        for mut m in metas {
+            match c.books.iter_mut().find(|x| x.id == m.id) {
+                Some(old) => {
+                    m.uploaded_at = old.uploaded_at.clone();
+                    *old = m;
+                }
+                None => c.books.push(m),
+            }
+        }
+        write_json(&dir.join(CATALOG_FILE), &c, true)
+    })?;
+    Ok(names)
 }
 
 /// 從書庫拿掉（檔案移到 data/library/.trash/，不直接刪掉）；登記過的規則和成績照舊保留
@@ -979,7 +1124,9 @@ pub fn run_queue(dir: &Path) -> Vec<String> {
     while let Some(id) = next_job(dir) {
         if let Some(title) = read_one(dir, &id) {
             read.push(title.clone());
-            since_round.push(title);
+            if !is_feed(&id) {
+                since_round.push(title);
+            }
         }
         if !since_round.is_empty() && carried + since_round.len() >= ROUND_EVERY {
             run_round(dir, &since_round, carried);
@@ -995,8 +1142,7 @@ pub fn run_queue(dir: &Path) -> Vec<String> {
 
 /// 上一圈以後又讀完幾本：書庫裡讀完的書，減掉上一圈考試時的書數（還沒跑過就是 0）
 fn read_since_round(dir: &Path) -> usize {
-    let read = load_catalog(dir).books.iter().filter(|m| m.status == Status::Read).count();
-    load_state(dir).rounds.last().map_or(0, |r| read.saturating_sub(r.books))
+    load_state(dir).rounds.last().map_or(0, |r| exam_books(&load_catalog(dir)).saturating_sub(r.books))
 }
 
 fn run_round(dir: &Path, titles: &[String], earlier: usize) {
@@ -1054,7 +1200,7 @@ fn round_inputs_from(cat: &Catalog, dir: &Path, state: &LoopState) -> String {
     for c in CORE_CODE {
         s.push_str(&format!("{:x};", index::fnv(c)));
     }
-    let mut read: Vec<String> = cat.books.iter().filter(|m| m.status == Status::Read).map(|m| format!("{}@{}", m.id, m.read_at)).collect();
+    let mut read: Vec<String> = cat.books.iter().filter(|m| m.status == Status::Read && !is_feed(&m.id)).map(|m| format!("{}@{}", m.id, m.read_at)).collect();
     read.sort();
     s.push_str(&read.join(","));
     for h in feedback_helpful(dir) {
@@ -1675,7 +1821,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
     let mut r = Round {
         at: now_text(),
         trigger: trigger.to_string(),
-        books: lib.books.len(),
+        books: exam_books(&lib.catalog),
         passages: lib.index.docs.len(),
         questions: quiz.len(),
         // 第 17 節第 5 條：這一圈開始時的輸入（讀完的書照載入時的目錄檔）
@@ -1823,7 +1969,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         // 第 13 節：之前連續幾圈沒換代（3 圈以上就放大突變）
         let stuck = stuck_rounds(&state.rounds);
         // 第 18 節第 5 條：同一份題目、同一個現任已經試過的配方，不再試
-        let tried = tried_recipes(quiz.len(), lib.books.len(), champion.as_ref().map(|c| c.1), &state.rounds);
+        let tried = tried_recipes(quiz.len(), r.books, champion.as_ref().map(|c| c.1), &state.rounds);
         let ev = rerank::evolve(&base, &lib.books, &quiz, champion.as_ref().map(|c| &c.0), &helpful, &stats, &elite, &tried, seed, stuck);
         laps.lap("AI 核心演化");
         for (ops, won) in &ev.ops {
@@ -2636,7 +2782,7 @@ pub fn search_value(dir: &Path, q: &str) -> Value {
         "hits": hits.iter().map(|h| {
             let (text, marks) = snippet(&h.text, &needles, 220);
             json!({"book": h.book, "title": h.title, "chapter": h.chapter, "page": h.page, "passage": h.passage,
-                   "coverage": h.coverage, "text": text, "marks": marks})
+                   "coverage": h.coverage, "text": text, "marks": marks, "url": crate::feeds::article_link(dir, &h.book, &h.chapter).or_else(|| crate::wiki::page_link(dir, &h.book, &h.chapter))})
         }).collect::<Vec<_>>(),
     })
 }
@@ -2932,7 +3078,7 @@ mod tests {
             }
             let book = Book { id: id.clone(), title: id.clone(), chapters: vec![Chapter { title: "一".into(), first: 0 }], passages, definitions, ..Default::default() };
             write_json(&book_path(&dir, &id), &book, false).unwrap();
-            cat.books.push(BookMeta { id: id.clone(), name: format!("{id}.txt"), status: Status::Read, read_at: "2026-12-09 10:00".into(), ..Default::default() });
+            cat.books.push(BookMeta { id: id.clone(), name: format!("{id}.txt"), status: Status::Read, uploaded_at: "2026-12-09 10:00".into(), read_at: "2026-12-09 10:00".into(), ..Default::default() });
         }
         write_json(&dir.join(CATALOG_FILE), &cat, true).unwrap();
         let r1 = round(&dir, None, "第一輪").unwrap();

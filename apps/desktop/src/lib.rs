@@ -166,6 +166,32 @@ async fn library_book(id: String) -> Result<serde_json::Value, String> {
     blocking(move || fincial_app::library::book_value(&data_dir()?, id.trim()).map_err(|e| format!("{e:#}"))).await
 }
 
+/// 每晚自動讀的 RSS（讀取由 `fincial feeds read` 做，這裡只看）
+#[tauri::command]
+async fn feeds() -> Result<serde_json::Value, String> {
+    blocking(|| {
+        let names = fincial_app::feeds::Names::load(&find_db()?).map_err(|e| format!("{e:#}"))?;
+        fincial_app::feeds::page(&data_dir()?, &names, fincial_app::feeds::today()).map_err(|e| format!("{e:#}"))
+    })
+    .await
+}
+
+/// 讀過的維基百科條目
+#[tauri::command]
+async fn wiki() -> Result<serde_json::Value, String> {
+    blocking(|| fincial_app::wiki::page(&data_dir()?).map_err(|e| format!("{e:#}"))).await
+}
+
+/// 找公告、新聞、文章：股票代號、名稱或關鍵字
+#[tauri::command]
+async fn feeds_find(q: String, kind: String) -> Result<serde_json::Value, String> {
+    blocking(move || {
+        let names = fincial_app::feeds::Names::load(&find_db()?).map_err(|e| format!("{e:#}"))?;
+        fincial_app::feeds::find(&data_dir()?, &names, &q, kind.trim()).map_err(|e| format!("{e:#}"))
+    })
+    .await
+}
+
 /// 在書庫的書裡找
 #[tauri::command]
 async fn library_search(q: String, only: Option<String>) -> Result<serde_json::Value, String> {
@@ -364,7 +390,7 @@ pub fn run() {
             let _ = data_dir();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, next5, brain, ui_log, library, library_book, library_search, library_download, library_delete, library_requeue, library_upload, brain_feedback])
+        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, next5, brain, ui_log, library, library_book, library_search, library_download, library_delete, library_requeue, library_upload, brain_feedback, feeds, feeds_find, wiki])
         .run(tauri::generate_context!())
         .expect("無法啟動 fincial");
 }

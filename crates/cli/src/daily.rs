@@ -139,6 +139,10 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     if opts.skip_sync {
         log.line("--- 略過同步（--skip-sync）");
     } else {
+        // RSS：教學文章先放進書庫，書庫閉環的前段就讀得到（docs/LIBRARY.md「每晚自動讀的 RSS」）
+        fincial(&mut log, "讀 RSS", &["feeds", "read"], None);
+        // 維基百科由每小時的排程慢慢讀（scripts/daily.sh），這裡只把新讀到的放進書庫
+        fincial(&mut log, "維基百科放進書庫", &["wiki", "books"], None);
         learning = Early::start(&mut log, LEARN, command(&["library", "learn", "--hold"]), logs.join("library_learn.part"));
         fincial(&mut log, "同步大盤", &["sync", "market"], None);
         fincial(&mut log, "同步選股範圍個股", &["sync", "universe", "--current", "--wait"], None);

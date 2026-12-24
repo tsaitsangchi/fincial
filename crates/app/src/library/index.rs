@@ -721,7 +721,9 @@ fn ask_term(term: &str) -> String {
 /// 出題（第 18 節）：每本書各自出題（[`book_questions`]），再把同一句問題併成一題、補上其他也算對的段落（[`fair_quiz`]）。
 /// `defs` 是書裡下定義的段落、`groups` 是採用中的對照詞（一圈裡用同一份）
 pub fn make_quiz(index: &Index, books: &[Arc<Book>], defs: &Defs, groups: &[Vec<String>]) -> Vec<Question> {
-    let each = fincial_nn::evolve::par_map(books, |b| book_questions(index, books, b));
+    // RSS 合成的書不出題：每晚都可能多幾篇，考題會天天不一樣
+    let asked: Vec<Arc<Book>> = books.iter().filter(|b| !super::is_feed(&b.id)).cloned().collect();
+    let each = fincial_nn::evolve::par_map(&asked, |b| book_questions(index, books, b));
     fair_quiz(index, defs, groups, each.into_iter().flatten().collect())
 }
 

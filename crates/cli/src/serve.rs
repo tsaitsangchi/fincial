@@ -70,6 +70,15 @@ struct IdArgs {
     id: String,
 }
 
+/// 找 RSS：股票代號、名稱或關鍵字；哪一種（公告、新聞、政策、文章；空的＝全部）
+#[derive(Deserialize)]
+struct FeedArgs {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    kind: String,
+}
+
 /// 網路上的電子書：在哪個網站找什麼
 #[derive(Deserialize)]
 struct WebArgs {
@@ -183,9 +192,9 @@ fn authorized(header: Option<&str>, password: &str) -> bool {
 }
 
 /// 不用參數、只讀取的資料：也可以用 GET 取得，瀏覽器會記住內容和版本標記，下次資料沒變只回「沒變」（304），不重傳。
-const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants", "next5", "library"];
+const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants", "next5", "library", "feeds", "wiki"];
 /// 要帶參數（或會記錄）的功能只能用 POST。
-const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain", "library_book", "library_search", "library_delete", "library_requeue", "brain_feedback", "web_books", "library_fetch", "coder", "code_check"];
+const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain", "library_book", "library_search", "feeds_find", "library_delete", "library_requeue", "brain_feedback", "web_books", "library_fetch", "coder", "code_check"];
 /// 會改資料的功能：要帶這個標頭（值是 1）。跨網站的請求帶自訂標頭要先問伺服器，這裡不答應，所以別的網頁送不出來。
 const WRITE_HEADER: &str = "X-Fincial-Write";
 /// 寫程式（coder）也要：會開本機模型、用很多 CPU
@@ -263,6 +272,18 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
                 fincial_app::library::log_ask(dir, &args.q, &reply.kind, reply.kind != "unknown", &refs);
             }
             Ok(Reply::json(&reply))
+        }
+        // 每晚自動讀的 RSS（data/feeds.db）
+        "feeds" => {
+            let names = fincial_app::feeds::Names::load(&cfg.db).map_err(|e| format!("{e:#}"))?;
+            fincial_app::feeds::page(dir, &names, crate::taiwan_today()).map(|v| Reply::json(&v)).map_err(|e| format!("{e:#}"))
+        }
+        // 讀過的維基百科條目（data/wiki.db）
+        "wiki" => fincial_app::wiki::page(dir).map(|v| Reply::json(&v)).map_err(|e| format!("{e:#}")),
+        "feeds_find" => {
+            let args: FeedArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            let names = fincial_app::feeds::Names::load(&cfg.db).map_err(|e| format!("{e:#}"))?;
+            fincial_app::feeds::find(dir, &names, &args.q, args.kind.trim()).map(|v| Reply::json(&v)).map_err(|e| format!("{e:#}"))
         }
         // 書庫（上傳在 respond() 處理：檔案太大，不能先讀進記憶體）
         "library" => Ok(Reply::json(&fincial_app::library::catalog_value(dir))),
@@ -963,5 +984,28 @@ mod tests {
         let err = run(cfg(None), "0.0.0.0:0").unwrap_err().to_string();
         assert!(err.contains("FINCIAL_WEB_PASSWORD"), "{err}");
         assert!(run(cfg(Some("")), "0.0.0.0:0").is_err(), "空密碼也不行");
+    }
+
+    /// 每晚自動讀的 RSS：還沒讀過時也列得出 12 個來源；找東西要用 POST
+    #[test]
+    fn feeds_page_lists_the_sources_before_the_first_read() {
+        let dir = std::env::temp_dir().join(format!("fincial-serve-feeds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("fincial.db");
+        drop(SqliteStorage::open(&db).unwrap());
+        let open = Config { db, password: None };
+        let r = route(&open, "GET", "/api/feeds", None, b"");
+        assert_eq!((r.status, r.cache), (200, true));
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["sources"].as_array().unwrap().len(), fincial_app::feeds::SOURCES.len());
+        assert!(v["sources"][0]["last"].is_null() && v["items"].as_array().unwrap().is_empty());
+        assert_eq!(route(&open, "GET", "/api/feeds_find", None, b"").status, 405);
+        let r = route(&open, "GET", "/api/wiki", None, b"");
+        assert_eq!((r.status, String::from_utf8(r.body).unwrap()), (200, r#"{"books":0,"topics":[]}"#.to_string()));
+        let r = route(&open, "POST", "/api/feeds_find", None, r#"{"q":"2330","kind":"公告"}"#.as_bytes());
+        assert_eq!((r.status, String::from_utf8(r.body).unwrap()), (200, r#"{"items":[]}"#.to_string()));
+        assert!(!dir.join(fincial_app::feeds::DB_FILE).exists(), "只看不讀的時候不會建立檔案");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,6 +3,8 @@ use std::path::PathBuf;
 mod daily;
 mod decide;
 mod evaluate;
+mod feeds;
+mod wiki;
 mod risk;
 mod serve;
 mod stocks;
@@ -231,6 +233,12 @@ enum Command {
     /// 書庫：放書進來（add）、讀書和自我改進的閉環（learn）、列出（list）、在書裡找（search）
     #[command(subcommand)]
     Library(LibraryCommand),
+    /// RSS：讀公告、新聞、政策和教學文章（read）、列出每個來源讀的情形（list）
+    #[command(subcommand)]
+    Feeds(FeedsCommand),
+    /// 維基百科：把投資、股市預測、AI 的條目讀進書庫（read）、列出讀到哪裡（list）
+    #[command(subcommand)]
+    Wiki(WikiCommand),
     /// 寫 Rust 程式（本機模型＋沙盒裡編譯）：確認考題（check）、照事先登記考試（bench）、寫一次（write）
     #[command(subcommand)]
     Coder(CoderCommand),
@@ -355,6 +363,33 @@ enum CoderCommand {
         #[arg(required = true)]
         ask: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum FeedsCommand {
+    /// 讀一次（每日更新會執行）：新的存進資料庫旁的 feeds.db，教學文章放進書庫
+    Read {
+        /// 只讀「只留最近半天」的公告和新聞（每小時的排程用；不動書庫）
+        #[arg(long)]
+        hourly: bool,
+    },
+    /// 列出每個來源讀的情形
+    List,
+}
+
+#[derive(Subcommand)]
+enum WikiCommand {
+    /// 接著上次讀到的地方讀，存進資料庫旁的 wiki.db（每小時的排程會執行）；沒有該讀的就馬上結束。
+    /// 每 6.5 秒問一次（維基百科規定一分鐘最多 10 次）
+    Read {
+        /// 最多讀幾分鐘
+        #[arg(long, default_value_t = 8)]
+        minutes: u64,
+    },
+    /// 讀到的條目合成書放進書庫（每日更新會執行）；沒有新的就不動
+    Books,
+    /// 列出讀到哪裡
+    List,
 }
 
 #[derive(Subcommand)]
@@ -702,10 +737,25 @@ async fn main() -> Result<()> {
         }
         Command::Backup { dir, keep } => {
             let dir = dir.unwrap_or_else(|| daily::data_dir(&cli.db).join("backups"));
-            backup(&store, &dir, keep)?
+            backup(&store, &daily::data_dir(&cli.db), &dir, keep)?
         }
         Command::Brain(cmd) => brain(&store, &cli.db, cmd)?,
         Command::Library(cmd) => library(&store, &cli.db, cmd)?,
+        Command::Feeds(cmd) => {
+            let dir = daily::data_dir(&cli.db);
+            match cmd {
+                FeedsCommand::Read { hourly } => feeds::read(&dir, &cli.db, hourly).await?,
+                FeedsCommand::List => feeds::list(&dir, &cli.db)?,
+            }
+        }
+        Command::Wiki(cmd) => {
+            let dir = daily::data_dir(&cli.db);
+            match cmd {
+                WikiCommand::Read { minutes } => wiki::read(&dir, minutes).await?,
+                WikiCommand::Books => wiki::books(&dir)?,
+                WikiCommand::List => wiki::list(&dir)?,
+            }
+        }
         Command::Coder(cmd) => coder(&cli.db, cmd)?,
         Command::Watch(cmd) => match cmd {
             WatchCommand::Add { stock_ids } => {
@@ -1154,7 +1204,7 @@ fn library(store: &SqliteStorage, db: &std::path::Path, cmd: LibraryCommand) -> 
     Ok(())
 }
 
-fn backup(store: &SqliteStorage, dir: &std::path::Path, keep: usize) -> Result<()> {
+fn backup(store: &SqliteStorage, data: &std::path::Path, dir: &std::path::Path, keep: usize) -> Result<()> {
     anyhow::ensure!(keep >= 1, "--keep 至少為 1");
     std::fs::create_dir_all(dir).with_context(|| format!("無法建立備份目錄 {}", dir.display()))?;
     let tw = FixedOffset::east_opt(8 * 3600).expect("固定時區");
@@ -1173,17 +1223,23 @@ fn backup(store: &SqliteStorage, dir: &std::path::Path, keep: usize) -> Result<(
     let size = std::fs::metadata(&target)?.len() as f64 / 1e9;
     println!("已備份到 {}（{size:.2} GB，{:.0} 秒，完整性檢查 ok）", target.display(), started.elapsed().as_secs_f64());
 
-    let mut old: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("fincial_") && n.ends_with(".db"))
-        })
-        .collect();
-    old.sort(); // 檔名含時間，字典序即時間順序
-    let excess = old.len().saturating_sub(keep);
-    for p in &old[..excess] {
-        std::fs::remove_file(p)?;
-        println!("刪除舊備份 {}", p.display());
+    // 讀到的 RSS：來源只留最近的內容，丟了就抓不回來（不在主資料庫裡，另外一個小檔）
+    let feeds = dir.join(name.replacen("fincial_", "feeds_", 1));
+    if fincial_app::feeds::backup(data, &feeds).context("RSS 備份失敗")? {
+        println!("已備份到 {}（{:.1} MB）", feeds.display(), std::fs::metadata(&feeds)?.len() as f64 / 1e6);
+    }
+
+    for prefix in ["fincial_", "feeds_"] {
+        let mut old: Vec<PathBuf> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix) && n.ends_with(".db")))
+            .collect();
+        old.sort(); // 檔名含時間，字典序即時間順序
+        let excess = old.len().saturating_sub(keep);
+        for p in &old[..excess] {
+            std::fs::remove_file(p)?;
+            println!("刪除舊備份 {}", p.display());
+        }
     }
     Ok(())
 }

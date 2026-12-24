@@ -6,8 +6,9 @@
 # Windows 請用工作排程器直接執行：fincial.exe daily
 #
 # 用法：scripts/daily.sh              # 平日 22:30 的排程
-#       scripts/daily.sh --catch-up   # 漏跑補跑（排程在開機後與每小時執行，見 scripts/install_cron.sh）：
-#                                     # 最近一個平日 22:30 的更新沒有開始或中途中斷時才執行，同步只抓到那一天
+#       scripts/daily.sh --catch-up   # 每小時：讀一次公告和新聞的 RSS，再看有沒有漏跑要補（見 scripts/install_cron.sh）：
+#                                     # 最近一個平日 22:30 的更新沒有開始或中途中斷時才執行，同步只抓到那一天；
+#                                     # 不用補跑時，接著讀維基百科（最多 8 分鐘，沒有該讀的就馬上結束）
 #
 # - 有其他長時間同步（例如首次下載）在跑時先等待（最多 8 小時），避免搶用額度；補跑時不等，下一個小時再檢查
 # - FINCIAL_HOLDINGS（例如 2330,2454,2317）、FINCIAL_TARGET_VOL、FINCIAL_BACKUP_DIR 可在環境中設定
@@ -19,9 +20,14 @@ log="data/logs/daily_$(date +%F).log"
 
 args=()
 if [[ "${1:-}" == "--catch-up" ]]; then
-  # 先用現有的程式判斷是否漏跑；不需要就直接結束（不編譯、不重啟網頁）
   [[ -x target/release/fincial ]] || exit 0
-  target/release/fincial daily --catch-up --check > /dev/null 2>&1 || exit 0
+  # 公告和新聞的 RSS 只留最近半天，每小時讀一次（讀書頁「每晚自動讀的 RSS」）；連不上也不影響補跑
+  timeout 300 target/release/fincial feeds read --hourly > /dev/null 2>&1
+  # 先用現有的程式判斷是否漏跑；不需要就直接結束（不編譯、不重啟網頁）
+  if ! target/release/fincial daily --catch-up --check > /dev/null 2>&1; then
+    timeout 720 target/release/fincial wiki read --minutes 8 > /dev/null 2>&1
+    exit 0
+  fi
   pgrep -f "fincial sync universe --only" > /dev/null && exit 0
   echo "偵測到漏跑，開始補跑 $(date '+%F %T')" >> "$log"
   args=(--catch-up)

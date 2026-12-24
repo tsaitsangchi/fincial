@@ -3780,6 +3780,8 @@ function el(tag, props = {}, ...kids) {
   for (const k of kids.flat()) if (k != null && k !== false && k !== "") e.append(k);
   return e;
 }
+// 換掉裡面的內容；沒有的（null）不放（直接用 replaceChildren 會把 null 印成字）
+const fill = (box, ...kids) => box.replaceChildren(...kids.flat().filter((k) => k != null && k !== false && k !== ""));
 
 // rows：每本書畫好的那一列（id → { sig, node }）；waitShow／doneShow：排隊和讀完記錄先列幾本
 const lib = { timer: null, data: null, maxMb: 300, rows: new Map(), waitShow: 50, doneShow: 50 };
@@ -3810,6 +3812,101 @@ function renderLibrary(v) {
   renderLibRules(v.rules ?? [], v.rule_doc);
 }
 
+// ---- 每晚自動讀的 RSS（crates/app/src/feeds.rs）
+const RSS_KINDS = ["公告", "新聞", "政策", "文章", "AI 研究"];
+const rss = { data: null, kind: "", q: "", show: 12, items: [], stock: null };
+
+async function loadFeeds() {
+  rss.data = await invoke("feeds");
+  renderFeeds();
+  if (rss.q || rss.kind) await findFeeds();
+  else {
+    rss.items = rss.data.items;
+    renderFeedItems();
+  }
+}
+
+const rssStock = (s) => el("button", { type: "button", className: "chip", textContent: s.label ?? [s.id, s.name].filter(Boolean).join(" "),
+  onclick: () => {
+    $("rss-q").value = s.id;
+    findFeeds().catch(showError);
+  } });
+
+// ---- 讀維基百科（crates/app/src/wiki.rs）
+async function loadWiki() {
+  const { topics, books, at } = await invoke("wiki");
+  const sum = (k) => topics.reduce((a, t) => a + t[k], 0);
+  const [zh, en, full] = [sum("zh"), sum("en"), sum("zh_full") + sum("en_full")];
+  $("wiki-at").textContent = at ? `最近讀到 ${at}` : "";
+  $("wiki-take").textContent = !zh && !en
+    ? "還沒開始讀。每小時會讀一點：投資、股市預測、AI 的條目。"
+    : `讀了 ${(zh + en).toLocaleString()} 個條目（中文 ${zh.toLocaleString()}、英文 ${en.toLocaleString()}）` +
+      (full < zh + en ? `，其中 ${full.toLocaleString()} 個讀完全文，其他先讀開頭，每小時接著讀。` : "，全部讀完全文。") +
+      (books ? "用別的說法問也找得到，例如問「市盈率」會找到「本益比」。" : "今晚更新後放進書庫。");
+  $("wiki-topics").replaceChildren(...(zh || en ? [el("table", {},
+    el("thead", {}, el("tr", {}, ...["主題", "中文條目", "英文條目"].map((t, i) => el("th", { textContent: t, className: i ? "num" : "" })))),
+    el("tbody", {}, ...topics.map((t) => el("tr", {}, el("td", { textContent: t.name }),
+      ...[t.zh, t.en].map((n) => el("td", { className: "num", textContent: n.toLocaleString() }))))))] : []));
+}
+
+function renderFeeds() {
+  const { sources, stocks } = rss.data;
+  const read = sources.filter((s) => s.last);
+  const at = read.map((s) => s.last.at).sort().at(-1);
+  $("rss-at").textContent = at ? `最近一次 ${at}` : "";
+  const n = (k) => sources.filter((s) => s.kind === k).reduce((a, s) => a + s.today, 0);
+  const bad = read.filter((s) => s.last.error);
+  $("rss-take").textContent = !read.length
+    ? "還沒讀過。每晚 22:30 的更新會開始讀，公告和新聞每小時也會讀一次。"
+    : `今天有 ${sources.reduce((a, s) => a + s.today, 0)} 則：${RSS_KINDS.map((k) => `${k} ${n(k)}`).join("、")}。`
+      + (bad.length ? `這次沒讀到：${bad.map((s) => `${s.name}（${s.last.error}）`).join("、")}，下次會再試。` : "");
+  const many = stocks.filter((s) => s.notices + s.news > 1).slice(0, 10);
+  $("rss-stocks").replaceChildren(...(many.length ? [el("span", { className: "muted small", textContent: "今天最多則的股票：" })] : []),
+    ...many.map((s) => rssStock({ id: s.id, label: `${s.id} ${s.name ?? ""} ${[s.notices ? `公告 ${s.notices}` : "", s.news ? `新聞 ${s.news}` : ""].filter(Boolean).join("、")}` })));
+  $("rss-kinds").replaceChildren(...["", ...RSS_KINDS].map((k) => {
+    const b = el("button", { type: "button", textContent: k || "全部", onclick: () => {
+      rss.kind = k;
+      for (const x of $("rss-kinds").children) x.setAttribute("aria-pressed", String(x === b));
+      findFeeds().catch(showError);
+    } });
+    b.setAttribute("aria-pressed", String(k === rss.kind));
+    return b;
+  }));
+  const often = (s) => (s.hourly ? "每小時" : "每晚");
+  const state = (s) => (!s.last ? "還沒讀過" : s.last.error ? `${s.last.at} 沒讀到：${s.last.error}` : `${s.last.at}${s.last.gap ? "（中間可能漏了幾則）" : ""}`);
+  $("rss-sources").replaceChildren(el("table", {},
+    el("thead", {}, el("tr", {}, ...["來源", "讀什麼", "多久讀一次", "最近一次", "今天的", "一共存了"].map((t, i) => el("th", { textContent: t, className: i > 3 ? "num" : "" })))),
+    el("tbody", {}, ...sources.map((s) => el("tr", {},
+      el("td", { textContent: s.name }), el("td", { textContent: `${s.kind}：${s.about}` }), el("td", { textContent: often(s) }), el("td", { textContent: state(s) }),
+      el("td", { className: "num", textContent: s.today }), el("td", { className: "num", textContent: s.total }))))));
+}
+
+async function findFeeds() {
+  rss.q = $("rss-q").value.trim();
+  rss.show = 12;
+  const v = await invoke("feeds_find", { q: rss.q, kind: rss.kind });
+  rss.items = v.items;
+  rss.stock = v.stock ?? null;
+  renderFeedItems();
+}
+
+function renderFeedItems() {
+  const box = $("rss-items");
+  if (!rss.items.length) {
+    const what = rss.stock ? `${rss.stock.id} ${rss.stock.name ?? ""}` : rss.q ? `「${rss.q}」` : "";
+    box.replaceChildren(el("p", { className: "muted small", textContent: what ? `還沒讀到${what}的${rss.kind || "公告、新聞或文章"}。` : "還沒有。" }));
+    return;
+  }
+  const rows = rss.items.slice(0, rss.show).map((x) => el("div", { className: "rss-item" },
+    x.link ? el("a", { href: x.link, target: "_blank", rel: "noopener noreferrer", textContent: x.title }) : el("strong", { textContent: x.title }),
+    el("p", { className: "muted small" }, `${x.at}　${x.source}（${x.kind}）`),
+    x.summary ? el("p", { className: "small", textContent: x.summary }) : null,
+    x.stocks.length ? el("div", { className: "chips" }, ...x.stocks.slice(0, 8).map(rssStock)) : null));
+  const left = rss.items.length - rows.length;
+  box.replaceChildren(...rows, left > 0 ? el("button", { type: "button", className: "linkish small", textContent: `再列出 ${Math.min(left, 20)} 則`,
+    onclick: () => { rss.show += 20; renderFeedItems(); } }) : "");
+}
+
 // 讀取進度（0–100）：排隊中 0、讀完（含讀不到、失敗）100、讀取中照伺服器算的進度
 const LIB_DONE = ["已讀", "讀不到文字", "失敗"];
 const libProgress = (m) => (LIB_DONE.includes(m.status) ? 100 : m.status === "讀取中" ? Math.max(2, Math.min(99, Math.round((m.progress ?? 0) * 100))) : 0);
@@ -3836,7 +3933,7 @@ function libTotal(books) {
 function renderLibBooks(books) {
   const box = $("lib-books");
   if (!books.length) {
-    box.replaceChildren(el("p", { className: "muted", textContent: "還沒有書。上傳以後會在這裡看到讀取進度。" }));
+    fill(box, el("p", { className: "muted", textContent: "還沒有書。上傳以後會在這裡看到讀取進度。" }));
     renderLibDone(books);
     return;
   }
@@ -3853,10 +3950,10 @@ function renderLibBooks(books) {
     ? `排隊中，前面還有 ${ahead.get(m.id) + (reading.length ? 1 : 0)} 本${m.needs_ocr ? "（掃描檔，等其他書讀完再 OCR）" : ""}`
     : (m.step || "讀取中")));
   const left = queued.length - shown.length;
-  box.replaceChildren(libTotal(books),
+  fill(box, libTotal(books),
     ...(rows.length ? rows : [el("p", { className: "muted small", textContent: "沒有在讀或排隊的書，全部讀完了。讀完的書在下面的讀完記錄。" })]),
-    left > 0 ? el("button", { type: "button", className: "linkish small", textContent: `再列出 ${Math.min(left, 100)} 本（還有 ${left} 本排隊）`,
-      onclick: () => { lib.waitShow += 100; renderLibBooks(lib.data?.books ?? []); } }) : null);
+    ...(left > 0 ? [el("button", { type: "button", className: "linkish small", textContent: `再列出 ${Math.min(left, 100)} 本（還有 ${left} 本排隊）`,
+      onclick: () => { lib.waitShow += 100; renderLibBooks(lib.data?.books ?? []); } })] : []));
   renderLibDone(books);
 }
 
@@ -3874,7 +3971,7 @@ function renderLibDone(books) {
   const hit = q ? done.filter((m) => `${libTitle(m)} ${m.name}`.toLowerCase().includes(q)) : done;
   const shown = hit.slice(0, lib.doneShow);
   const left = hit.length - shown.length;
-  box.replaceChildren(
+  fill(box, 
     ...(shown.length ? shown.map((m) => libRow(m, m.status === "已讀" ? "讀完了" : m.status))
       : [el("p", { className: "muted small", textContent: q ? "讀完記錄裡沒有這個書名。" : "還沒有讀完的書。" })]),
     left > 0 ? el("button", { type: "button", className: "linkish small", textContent: `再列出 ${Math.min(left, 100)} 本（還有 ${left} 本）`,
@@ -3964,9 +4061,9 @@ async function toggleBook(id, box, btn) {
     if (b.chapters?.length) {
       kids.push(el("h3", { textContent: `章節（${b.chapters.length}）` }), el("p", { className: "small", textContent: b.chapters.slice(0, 80).join("　") }));
     }
-    box.replaceChildren(...(kids.length ? kids : [el("p", { className: "muted small", textContent: "這本書沒有整理出重點。" })]));
+    fill(box, ...(kids.length ? kids : [el("p", { className: "muted small", textContent: "這本書沒有整理出重點。" })]));
   } catch (e) {
-    box.replaceChildren(el("p", { className: "small lib-bad", textContent: `讀不到：${e?.message ?? e}` }));
+    fill(box, el("p", { className: "small lib-bad", textContent: `讀不到：${e?.message ?? e}` }));
   }
 }
 
@@ -4301,7 +4398,7 @@ function renderLibFind() {
   const v = libFind.v;
   const busy = libFind.busy?.node ?? null;
   if (!v) {
-    $("lib-hits").replaceChildren(...(busy ? [busy] : []));
+    fill($("lib-hits"), ...(busy ? [busy] : []));
     return;
   }
   const byId = new Map((lib.data?.books ?? []).map((m) => [m.id, m]));
@@ -4313,7 +4410,7 @@ function renderLibFind() {
   const head = pending ? "內容提到的書：搜尋中…" : c.n_books
     ? (c.partial ? `沒有一段同時有全部的詞；有部分詞的書：${c.n_books} 本` : `內容提到的書：${c.n_books} 本、共 ${c.n_passages} 段`)
     : "內容提到的書：沒有";
-  $("lib-hits").replaceChildren(
+  fill($("lib-hits"), 
     busy,
     el("h3", { textContent: t.n ? `書名符合：${t.n} 本` : "書名符合：沒有" }),
     ...titleRows,
@@ -4327,7 +4424,8 @@ function renderLibFind() {
     ...(v.hits?.length ? [el("h3", { textContent: "最相關的段落（AI 核心排的）" }),
       ...v.hits.slice(0, 5).map((h) => el("div", { className: "lib-hit" },
         el("p", {}, el("strong", { textContent: `《${h.title}》` }), libWhere(h)),
-        el("p", {}, ...marked(h.text, h.marks))))] : []));
+        el("p", {}, ...marked(h.text, h.marks)),
+        h.url ? el("div", { className: "lib-actions" }, el("a", { href: h.url, target: "_blank", rel: "noopener noreferrer", className: "small", textContent: "看原文" })) : null))] : []));
 }
 
 // 書名符合的一本：狀態、讀到哪裡；讀完的可以看內容
@@ -4529,6 +4627,13 @@ function setupLibrary() {
     if (files.length) uploadFiles(files);
   });
   $("lib-search").addEventListener("click", libSearch);
+  $("rss-find").addEventListener("click", () => findFeeds().catch(showError));
+  $("rss-q").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      findFeeds().catch(showError);
+    }
+  });
   $("lib-mode-web").addEventListener("click", () => setFindMode("web"));
   $("lib-mode-lib").addEventListener("click", () => setFindMode("lib"));
   let saved = "web";
@@ -4571,7 +4676,11 @@ function selectTab(name) {
   if (name === "summary") loadSummary().catch(showError);
   if (name === "stocklights") loadStockLights().catch(showError);
   if (name === "chat") startChat();
-  if (name === "library") loadLibrary().catch(showError);
+  if (name === "library") {
+    loadLibrary().catch(showError);
+    loadFeeds().catch(showError);
+    loadWiki().catch(showError);
+  }
 }
 
 window.addEventListener("DOMContentLoaded", () => {

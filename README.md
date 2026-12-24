@@ -65,6 +65,8 @@ fincial universe                    # 資料補齊後重建選股範圍
 fincial market-features             # 大盤特徵與標籤
 fincial market-next5                # 大盤之後 5 個交易日漲 ≥ 2%、盤整、跌 ≤ −2% 的機會
 fincial stock-features              # 個股面板
+fincial feeds read                  # 讀 RSS、AI 研究、GitHub、Hugging Face（docs/LIBRARY.md「每晚自動讀」）
+fincial wiki read --minutes 60      # 讀維基百科的投資、預測、AI 條目；wiki books 放進書庫
 fincial train                       # 訓練風險模型，寫入 risk_models
 fincial risk                        # 第一次風險報告
 ```
