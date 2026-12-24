@@ -241,6 +241,33 @@ impl Forest {
         Ok(Self { depth, trees: out })
     }
 
+    /// 攤平成三張表（模型檔用）：每個節點看哪一欄、分界（一棵樹 2^深度 − 1 個），每片葉子加多少（一棵樹 2^深度 個）
+    pub fn tables(&self) -> (Vec<i16>, Vec<f32>, Vec<f32>) {
+        let col = self.trees.iter().flat_map(|t| &t.col).map(|c| *c as i16).collect();
+        let cut = self.trees.iter().flat_map(|t| &t.cut).copied().collect();
+        (col, cut, self.trees.iter().flat_map(|t| &t.leaf).copied().collect())
+    }
+
+    /// [`Self::tables`] 的反向；大小不對、欄號超過 `width` 是 None。訓練時用的格號沒有留，所以只能拿來預測
+    pub fn from_tables(depth: usize, width: usize, col: &[i16], cut: &[f32], leaf: &[f32]) -> Option<Self> {
+        if !(1..=8).contains(&depth) {
+            return None;
+        }
+        let (inner, leaves) = ((1usize << depth) - 1, 1usize << depth);
+        let n = leaf.len() / leaves;
+        let col: Vec<u16> = col.iter().map(|c| u16::try_from(*c).ok().filter(|c| usize::from(*c) < width)).collect::<Option<_>>()?;
+        if (col.len(), cut.len(), leaf.len()) != (n * inner, n * inner, n * leaves) {
+            return None;
+        }
+        let trees = col
+            .chunks_exact(inner)
+            .zip(cut.chunks_exact(inner))
+            .zip(leaf.chunks_exact(leaves))
+            .map(|((col, cut), leaf)| Tree { col: col.to_vec(), cut: cut.to_vec(), bin: vec![0; inner], leaf: leaf.to_vec() })
+            .collect();
+        Some(Self { depth, trees })
+    }
+
     /// 每一列的分數（`x` 一列 `width` 個線索）
     pub fn predict(&self, x: &[f32], width: usize, rows: &[u32]) -> Vec<f32> {
         self.predict_at(x, width, rows, &[self.trees.len()]).pop().expect("有一份")

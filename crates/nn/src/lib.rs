@@ -13,6 +13,7 @@
 
 pub mod batch;
 pub mod evolve;
+pub mod gguf;
 pub mod trees;
 
 /// 固定種子的亂數（SplitMix64）

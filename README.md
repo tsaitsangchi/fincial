@@ -69,6 +69,7 @@ fincial stock-features              # 個股面板
 fincial feeds read                  # 讀 RSS、AI 研究、GitHub、Hugging Face（docs/LIBRARY.md「每晚自動讀」）
 fincial wiki read --minutes 60      # 讀維基百科的投資、預測、AI 條目；wiki books 放進書庫
 fincial extra read                  # 個股期貨、注意股、處置股、庫藏股、集保（docs/DATA_SOURCES.md）
+fincial model make                  # 把每晚的模型包成一個檔（docs/MODEL_FILE.md）
 fincial train                       # 訓練風險模型，寫入 risk_models
 fincial risk                        # 第一次風險報告
 ```

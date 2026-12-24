@@ -8,6 +8,7 @@ pub mod health;
 pub mod turning;
 pub mod next5;
 pub mod next5_ai;
+pub mod modelfile;
 pub mod shape;
 pub mod stockdir_ai;
 pub mod stockvol_ai;

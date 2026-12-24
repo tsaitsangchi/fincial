@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::next5::{self, Inputs, LIGHTS, WalkDay, light_level, market_edge};
+use crate::next5::{self, DayModel, Inputs, LIGHTS, WalkDay, light_level, market_edge};
 
 /// 第幾天到第幾天是這裡算的（更前面的是今天的燈號）
 pub const FIRST: usize = next5::HORIZON + 1;
@@ -81,13 +81,28 @@ pub fn today(inp: &Inputs, k: usize) -> Result<WalkDay, String> {
 
 /// 今天往後第 6–30 天每一格的燈號。有一天算不出來就整排不給。
 pub fn next30(inp: &Inputs) -> Result<Vec<AheadDay>, String> {
-    (FIRST..=LAST)
-        .map(|day| {
-            let w = today(inp, day)?;
-            let light = LIGHTS[light_level(market_edge(w.up, w.down, w.base_up, w.base_down))].to_string();
-            Ok(AheadDay { day, threshold: threshold(day), up: w.up, down: w.down, base_up: w.base_up, base_down: w.base_down, light })
-        })
-        .collect()
+    (FIRST..=LAST).map(|day| Ok(cell(day, today(inp, day)?))).collect()
+}
+
+/// 第 `day` 天的兩個機會換成一格
+pub fn cell(day: usize, w: WalkDay) -> AheadDay {
+    let light = LIGHTS[light_level(market_edge(w.up, w.down, w.base_up, w.base_down))].to_string();
+    AheadDay { day, threshold: threshold(day), up: w.up, down: w.down, base_up: w.base_up, base_down: w.base_down, light }
+}
+
+/// 用 `m` 算 `row`（[`next5::latest`]）那天的一格。第 5 天和今天的燈號一樣：兩個加起來超過 1 時等比例縮到 1
+pub fn cell_of(m: &DayModel, row: &[f64]) -> AheadDay {
+    let mut w = m.chances(row);
+    if m.day == next5::HORIZON {
+        (w.up, _, w.down) = next5::split(w.up, w.down);
+    }
+    AheadDay { threshold: m.threshold, ..cell(m.day, w) }
+}
+
+/// 今天（第 5 天）和第 6–30 天的模型：和 [`next5::next5`]、[`next30`] 用同樣的資料、同樣的算法訓練，只是把係數留下來。
+pub fn models(inp: &Inputs) -> Result<Vec<DayModel>, String> {
+    let rest = (FIRST..=LAST).map(|day| next5::model_with(inp, day, threshold(day), |rows| labels(inp, rows, day)));
+    std::iter::once(next5::five_model(inp)).chain(rest).collect()
 }
 
 /// 連續同一種燈號的合成一段：(從第幾天, 到第幾天, 燈號)。第 1–5 天是今天的燈號 `now`。

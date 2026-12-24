@@ -192,7 +192,7 @@ fn authorized(header: Option<&str>, password: &str) -> bool {
 }
 
 /// 不用參數、只讀取的資料：也可以用 GET 取得，瀏覽器會記住內容和版本標記，下次資料沒變只回「沒變」（304），不重傳。
-const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants", "next5", "library", "feeds", "wiki"];
+const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants", "next5", "library", "feeds", "wiki", "model"];
 /// 要帶參數（或會記錄）的功能只能用 POST。
 const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain", "library_book", "library_search", "feeds_find", "library_delete", "library_requeue", "brain_feedback", "web_books", "library_fetch", "coder", "code_check"];
 /// 會改資料的功能：要帶這個標頭（值是 1）。跨網站的請求帶自訂標頭要先問伺服器，這裡不答應，所以別的網頁送不出來。
@@ -280,6 +280,8 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
         }
         // 讀過的維基百科條目（data/wiki.db）
         "wiki" => fincial_app::wiki::page(dir).map(|v| Reply::json(&v)).map_err(|e| format!("{e:#}")),
+        // 股市預測模型檔的說明（下載在 respond() 處理：直接從硬碟送）
+        "model" => fincial_app::modelfile::card(&dir.join(fincial_app::modelfile::FILE)).map(|v| Reply::json(&v)).map_err(|e| format!("{e:#}")),
         "feeds_find" => {
             let args: FeedArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
             let names = fincial_app::feeds::Names::load(&cfg.db).map_err(|e| format!("{e:#}"))?;
@@ -534,9 +536,10 @@ fn respond(mut req: Request, cfg: &Config) {
         denied
     } else if method == "POST" && name == "library_upload" {
         upload(&mut req, cfg, &path)
-    } else if method == "GET" && name == "library_file" {
-        // 書的原檔：直接從硬碟送（檔可能很大，不整個讀進記憶體）
-        match library_file(cfg, &path, auth.as_deref()) {
+    } else if method == "GET" && ["library_file", "model_file"].contains(&name.as_str()) {
+        // 書的原檔、模型檔：直接從硬碟送（檔可能很大，不整個讀進記憶體）
+        let file = if name == "model_file" { model_file(cfg, auth.as_deref()) } else { library_file(cfg, &path, auth.as_deref()) };
+        match file {
             Ok((file, headers)) => {
                 let mut res = Response::from_file(file).with_status_code(200);
                 for (name, value) in &headers {
@@ -581,6 +584,25 @@ fn library_file(cfg: &Config, path: &str, auth: Option<&str>) -> Result<(std::fs
         ("Content-Disposition", content_disposition(&o.name, inline)),
         ("X-Content-Type-Options", "nosniff".to_string()),
         ("Cache-Control", "private, max-age=3600".to_string()),
+    ]))
+}
+
+/// 下載股市預測模型檔：檔名加上資料到哪一天，和別天下載的分得開
+fn model_file(cfg: &Config, auth: Option<&str>) -> Result<(std::fs::File, Vec<(&'static str, String)>), Reply> {
+    use fincial_app::modelfile;
+    if let Some(pw) = &cfg.password
+        && !authorized(auth, pw)
+    {
+        return Err(Reply::text(401, "需要密碼"));
+    }
+    let path = cfg.db.parent().unwrap_or(Path::new(".")).join(modelfile::FILE);
+    let card = modelfile::card(&path).map_err(|e| Reply::text(500, format!("{e:#}")))?.ok_or_else(|| Reply::text(404, "還沒有模型檔，今晚更新後才有"))?;
+    let file = std::fs::File::open(&path).map_err(|e| Reply::text(404, format!("打不開模型檔：{e}")))?;
+    Ok((file, vec![
+        ("Content-Type", "application/octet-stream".to_string()),
+        ("Content-Disposition", content_disposition(&modelfile::download_name(&card), false)),
+        ("X-Content-Type-Options", "nosniff".to_string()),
+        ("Cache-Control", "private, no-cache".to_string()),
     ]))
 }
 
@@ -918,6 +940,30 @@ mod tests {
         let r = route(&open, "POST", "/api/library_fetch", None, br#"{"url":"https://evil.example.com/a.pdf","title":"a"}"#);
         assert_eq!(r.status, 500);
         assert!(String::from_utf8_lossy(&r.body).contains("只能從"), "不在名單上的網站不下載");
+    }
+
+    #[test]
+    fn model_file_needs_the_password_and_carries_the_day() {
+        use fincial_app::modelfile::FILE;
+        use fincial_nn::gguf::{self, Data, Tensor, Value};
+        let dir = std::env::temp_dir().join(format!("fincial-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config { db: dir.join("fincial.db"), password: Some("pw".into()) };
+        let ok = Some("Basic ZmluY2lhbDpwdw==");
+        assert_eq!(model_file(&cfg, None).err().unwrap().status, 401);
+        assert_eq!(model_file(&cfg, ok).err().unwrap().status, 404);
+        assert_eq!(route(&cfg, "GET", "/api/model", ok, b"").body, b"null");
+        let meta = [("general.architecture", "fincialstock"), ("fincialstock.data_through", "2026-12-23")].map(|(k, v)| (k.to_string(), Value::Text(v.into())));
+        let one = [Tensor { name: "stock.library.answer".into(), dims: vec![1], data: Data::F32(vec![0.5].into()) }];
+        gguf::write(&mut std::fs::File::create(dir.join(FILE)).unwrap(), &meta, &one, "fincialstock.check").unwrap();
+        let (_, h) = model_file(&cfg, ok).unwrap();
+        assert!(h[1].1.starts_with("attachment; filename=\"fincial-stock-2026-12-23.gguf\""), "{}", h[1].1);
+        let card = route(&cfg, "GET", "/api/model", ok, b"");
+        assert!(card.cache && String::from_utf8_lossy(&card.body).contains("\"library\":1"));
+        // 不是我們的模型檔：說明是錯誤，下載不給
+        std::fs::write(dir.join(FILE), b"GGUF").unwrap();
+        assert_eq!(model_file(&cfg, ok).err().unwrap().status, 500);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

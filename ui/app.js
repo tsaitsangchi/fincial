@@ -769,6 +769,42 @@ async function loadEvaluation() {
   }));
 }
 
+// 股市預測模型檔（crates/app/src/modelfile.rs）：裡面有什麼、考試成績、下載
+async function loadModel() {
+  const m = await invoke("model");
+  if (!m) {
+    $("model-take").textContent = "還沒有模型檔，今晚更新後就能下載。";
+    return;
+  }
+  const n = (x) => (x == null ? "—" : Number(x).toLocaleString());
+  const [t, days] = [m.tested, m.market_days];
+  $("model-version").textContent = `${m.version}・資料到 ${m.as_of}`;
+  $("model-take").textContent = `個股和大盤的預測模型放在同一個檔裡（${Math.round(m.bytes / 1048576)} MB），每晚更新後重做一次。`;
+  const box = el("div", { className: "eval" }, dl([
+    ["能預測什麼", `約 270 檔個股由最看好排到最不看好、每檔一個月後上漲、下跌的機會；大盤之後 ${days[0]}～${days.at(-1)} 個交易日大漲、大跌的機會`],
+    ["個股的部分", `${m.nets} 個小神經網路加 ${n(m.trees)} 棵決策樹，看 ${m.clues} 個線索；學過 ${n(m.examples)} 個例子（到 ${m.learned_to}），再對照 ${n(m.library)} 個過去的例子`],
+    ["大盤的部分", `${days.length} 個天數各一組係數，看 ${m.market_clues} 個線索`],
+    ["考試成績", `${t.years[0]}–${t.years[1]} 年（考的時候沒學過）：最看好的 ${t.list} 檔，一個月後 ${pct(t.top_up)} 上漲、${pctRest(t.top_up)} 下跌；全部股票 ${pct(t.all_up)}、${pctRest(t.all_up)}；最不看好的 ${t.list} 檔 ${pct(t.bottom_up)}、${pctRest(t.bottom_up)}`],
+    ["怎麼用", "格式和 llama.cpp 的模型檔一樣（GGUF）。llama.cpp、Ollama 只會跑語言模型，所以要用這個系統的程式跑：fincial model run 檔名"],
+  ]));
+  const note = el("p", { className: "muted small", textContent: "和網站用的是同一個模型，每晚都核對過算出來的一樣；下載下來不會比網站準。預測的是機會，不是買賣建議。" });
+  const link = window.__TAURI__
+    ? el("button", { type: "button", className: "primary", textContent: "下載模型檔", onclick: async (e) => {
+      const btn = e.target;
+      btn.disabled = true;
+      try {
+        const to = await invoke("model_download");
+        btn.after(el("p", { className: "muted small", textContent: `已存到 ${to}` }));
+      } catch (err) {
+        showError(err);
+      } finally {
+        btn.disabled = false;
+      }
+    } })
+    : el("a", { href: "api/model_file", download: "", className: "primary", textContent: "下載模型檔" });
+  fill($("model-body"), box, note, link);
+}
+
 // ---------------------------------------------------------------- 操作建議
 
 const money = (x) => (x == null ? "—" : `${fmtNum(Math.round(x))}`);
@@ -4773,7 +4809,10 @@ function selectTab(name) {
   for (const s of document.querySelectorAll(".tab")) {
     s.hidden = s.id !== `tab-${name}`;
   }
-  if (name === "eval") loadEvaluation().catch(showError);
+  if (name === "eval") {
+    loadEvaluation().catch(showError);
+    loadModel().catch(showError);
+  }
   if (name === "advice") loadAdvice().catch(showError);
   if (name === "warrants") loadWarrants().catch(showError);
   if (name === "summary") loadSummary().catch(showError);

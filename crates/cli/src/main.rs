@@ -5,6 +5,7 @@ mod decide;
 mod evaluate;
 mod extra;
 mod feeds;
+mod model;
 mod wiki;
 mod risk;
 mod serve;
@@ -243,6 +244,9 @@ enum Command {
     /// 每晚自動讀可能讓個股預測更準的官方資料（個股期貨、大額交易人、注意股、處置股、庫藏股、集保）
     #[command(subcommand)]
     Extra(extra::ExtraCommand),
+    /// 股市預測模型檔：包成一個檔（make）、看裡面有什麼（show）、用它預測（run）
+    #[command(subcommand)]
+    Model(model::ModelCommand),
     /// 寫 Rust 程式（本機模型＋沙盒裡編譯）：確認考題（check）、照事先登記考試（bench）、寫一次（write）
     #[command(subcommand)]
     Coder(CoderCommand),
@@ -791,6 +795,7 @@ async fn main() -> Result<()> {
                 WikiCommand::List => wiki::list(&dir)?,
             }
         }
+        Command::Model(cmd) => model::run(&cli.db, &daily::data_dir(&cli.db), cmd)?,
         Command::Coder(cmd) => coder(&cli.db, cmd)?,
         Command::Watch(cmd) => match cmd {
             WatchCommand::Add { stock_ids } => {

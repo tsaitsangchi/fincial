@@ -271,6 +271,8 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     // （約 10 分鐘、2 GB，記憶體不夠時會等書庫閉環做完）。失敗時燈號和名單都先用最近 5 個交易日內的排名，再沒有就照以前的算法
     let out = dir.join(format!("stock_rank_{today}.txt"));
     fincial(&mut log, "核心 AI 的名單", &["stock-rank"], Some(&out));
+    // 把個股排名和大盤的模型包成一個可以下載的檔（docs/MODEL_FILE.md）。只是複本：做不出來時留著昨天的，不影響任何預測
+    fincial(&mut log, "股市預測模型檔", &["model", "make"], None);
 
     // 個股拐點燈號與名單（Rust，crates/app/src/stockturn；data/stock_turning.json、chart_compare.json、預測對帳）。
     // 放在紙上交易之後：它讀紙上交易剛寫好的當天個股方向機率（data/stock_direction_today.json），否則會用到前一天的。

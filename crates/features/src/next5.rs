@@ -285,12 +285,15 @@ pub fn base_rates(inp: &Inputs, spec: Spec) -> Option<Base> {
 }
 
 /// 一個事件（漲或跌）的模型。
-struct Fit {
-    mean: Vec<f64>,
-    sd: Vec<f64>,
-    intercept: f64,
-    coef: Vec<f64>,
-    base: f64,
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fit {
+    /// 訓練期間每個特徵的平均、標準差
+    pub mean: Vec<f64>,
+    pub sd: Vec<f64>,
+    pub intercept: f64,
+    pub coef: Vec<f64>,
+    /// 平常的比例
+    pub base: f64,
 }
 
 impl Fit {
@@ -311,10 +314,42 @@ impl Fit {
         Self { mean, sd, intercept, coef, base: y.iter().sum::<f64>() / n }
     }
 
-    fn predict(&self, row: &[f64]) -> f64 {
+    pub fn predict(&self, row: &[f64]) -> f64 {
         let z: f64 = row.iter().enumerate().map(|(j, v)| self.coef[j] * (v - self.mean[j]) / self.sd[j]).sum();
         sigmoid(self.intercept + z)
     }
+}
+
+/// 猜「接下來 `day` 個交易日」的兩個模型：每晚訓練的係數單獨拿出來，放進模型檔用（crates/app/src/modelfile.rs）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayModel {
+    pub day: usize,
+    /// 漲跌的門檻
+    pub threshold: f64,
+    pub up: Fit,
+    pub down: Fit,
+    /// 訓練用的日子：幾天、從哪天到哪天
+    pub rows: usize,
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+}
+
+impl DayModel {
+    /// `row`：照 [`FEATURES`] 的特徵（[`latest`]）
+    pub fn chances(&self, row: &[f64]) -> WalkDay {
+        WalkDay { up: self.up.predict(row), down: self.down.predict(row), base_up: self.up.base, base_down: self.down.base }
+    }
+}
+
+/// 第 5 天（今天的燈號）的模型
+pub fn five_model(inp: &Inputs) -> Result<DayModel, String> {
+    model_with(inp, HORIZON, THRESHOLD, |rows| labels(inp, rows, FIVE))
+}
+
+pub(crate) fn model_with(inp: &Inputs, day: usize, threshold: f64, labels: impl Fn(&[usize]) -> (Vec<f64>, Vec<f64>)) -> Result<DayModel, String> {
+    let t = today_with(inp, day, labels)?;
+    let (from, to) = (inp.dates[t.rows[0]], inp.dates[*t.rows.last().expect("至少 200 天")]);
+    Ok(DayModel { day, threshold, up: t.fit_up, down: t.fit_down, rows: t.rows.len(), from, to })
 }
 
 /// 今天的特徵；缺值的沿用最近一天的值，回傳的第二項是哪幾個。

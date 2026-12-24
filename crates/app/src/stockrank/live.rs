@@ -262,6 +262,8 @@ pub struct Model {
     /// 近鄰的圖庫：座標、答案
     pub points: Vec<[f32; DIM]>,
     pub z: Vec<f32>,
+    /// 名次換成一個月、30 個交易日後比現在高的機會（每晚的模型就是 [`UP20`]、[`UP30`]；模型檔裡也有一份）
+    pub chances: [Places; 2],
 }
 
 const MAGIC: &[u8; 8] = b"fcrkmd02";
@@ -446,6 +448,7 @@ impl Model {
             forests: grown,
             points: library.rows.iter().map(|&i| knn::point(&data.shape[i as usize * N_SHAPE..][..N_SHAPE])).collect(),
             z: library.rows.iter().map(|&i| library.z[i as usize]).collect(),
+            chances: [UP20, UP30],
         })
     }
 
@@ -519,7 +522,7 @@ impl Model {
         f.read_exact(&mut eight)?;
         ensure!(u64::from_le_bytes(eight) == sum && f.read(&mut [0u8; 1])? == 0, "模型檔壞了（檢查碼不對）");
         ensure!(head.width == WIDTH && !nets.is_empty() && !forests.is_empty(), "模型檔的線索欄數不對");
-        Ok(Self { head, nets, forests, points, z })
+        Ok(Self { head, nets, forests, points, z, chances: [UP20, UP30] })
     }
 
     /// 補上一天（[`data::one_day`]）每一檔的近鄰線索；[`Self::scores`]、[`Self::explain`] 之前先做
@@ -732,7 +735,7 @@ impl Ranking {
 
 /// 分數高的在前；一樣高照股票代號（檢驗時看好名單的規則）。不看好名單一樣高時也照代號，差在小數第十幾位，實際上不會發生。
 /// 機會照名次換算（小數四位，和頁面、預測對帳記的一樣）
-fn order(mut v: Vec<(String, String, f64, Vec<Reason>)>) -> Vec<Ranked> {
+fn order(mut v: Vec<(String, String, f64, Vec<Reason>)>, [up20, up30]: &[Places; 2]) -> Vec<Ranked> {
     v.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     let n = v.len();
     let chance = |t: &Places, rank: usize| Some((t.of_rank(rank, n) * 1e4).round() / 1e4);
@@ -740,7 +743,7 @@ fn order(mut v: Vec<(String, String, f64, Vec<Reason>)>) -> Vec<Ranked> {
         .enumerate()
         .map(|(i, (stock_id, stock_name, score, reasons))| {
             let rank = i + 1;
-            Ranked { stock_id, stock_name, rank, score, up: chance(&UP20, rank), up30: chance(&UP30, rank), reasons, since: None }
+            Ranked { stock_id, stock_name, rank, score, up: chance(up20, rank), up30: chance(up30, rank), reasons, since: None }
         })
         .collect()
 }
@@ -800,7 +803,7 @@ pub fn rank(db: &Path, model: &Model, day: NaiveDate, now: &str, threads: usize)
     let list = |rows: &[u32], why: Vec<Vec<Reason>>, keep: &dyn Fn(&data::Row) -> bool| {
         let v = rows.iter().zip(model.scores(&data, rows)).zip(why).map(|((&i, s), why)| (&data.rows[i as usize], s, why));
         let v = v.filter(|(r, _, _)| keep(r) && charted[&r.sid]);
-        order(v.map(|(r, s, why)| (data.sids[r.sid as usize].clone(), name(&data.sids[r.sid as usize]), s, why)).collect())
+        order(v.map(|(r, s, why)| (data.sids[r.sid as usize].clone(), name(&data.sids[r.sid as usize]), s, why)).collect(), &model.chances)
     };
     let listed: std::collections::HashSet<&str> = range.iter().filter(|m| m.complete).map(|m| m.stock_id.as_str()).collect();
     let rows = data.pick(|r| listed.contains(data.sids[r.sid as usize].as_str()));
@@ -841,8 +844,8 @@ pub fn rank(db: &Path, model: &Model, day: NaiveDate, now: &str, threads: usize)
         left_out,
         checked: check.cells,
         different: check.different.len(),
-        usual: Some(UP20.usual),
-        usual30: Some(UP30.usual),
+        usual: Some(model.chances[0].usual),
+        usual30: Some(model.chances[1].usual),
         tested: TESTED,
         tested_recent: TESTED_RECENT,
         light_tested: Some(LIGHT_TESTED),
@@ -1136,7 +1139,7 @@ pub(crate) mod tests {
             pool: 150,
             range: Some(LIST_SIZE),
             range_from: Some(RANGE_FROM),
-            stocks: order((0..n).map(|i| (format!("{}", 1101 + i), format!("股{i}"), i as f64 / 10.0, vec![])).collect()),
+            stocks: order((0..n).map(|i| (format!("{}", 1101 + i), format!("股{i}"), i as f64 / 10.0, vec![])).collect(), &[UP20, UP30]),
             left_out: vec![],
             checked: 1,
             different: 0,
@@ -1214,7 +1217,7 @@ pub(crate) mod tests {
     #[test]
     fn best_first_worst_last_ties_by_id() {
         let one = |id: &str, name: &str, s: f64| (id.to_string(), name.to_string(), s, vec![]);
-        let r = order(vec![one("3", "c", 1.0), one("2", "b", 1.0), one("1", "a", -2.0), one("4", "d", 5.0)]);
+        let r = order(vec![one("3", "c", 1.0), one("2", "b", 1.0), one("1", "a", -2.0), one("4", "d", 5.0)], &[UP20, UP30]);
         assert_eq!(r.iter().map(|x| (x.stock_id.as_str(), x.rank)).collect::<Vec<_>>(), [("4", 1), ("2", 2), ("3", 3), ("1", 4)]);
         let r = ranking(99);
         assert_eq!((r.top().len(), r.top()[0].stock_id.as_str(), r.top()[0].rank), (10, "1199", 1));

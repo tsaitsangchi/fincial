@@ -63,6 +63,17 @@ pub const NB: usize = SHAPE + N_SHAPE;
 pub const MARKET: usize = NB + NEAR.len();
 pub const WIDTH: usize = MARKET + 3;
 
+/// 每一欄的名稱（模型檔裡寫給別的程式看的）
+pub fn columns() -> Vec<String> {
+    let mut v: Vec<String> = FEATURE_NAMES.iter().map(|n| (*n).to_string()).collect();
+    v.push("industry_strength".into());
+    v.extend((1..=NX).map(|i| format!("shape_{i}")));
+    v.extend(["trend", "confirm_gap"].map(String::from));
+    v.extend(NEAR.map(|n| format!("alike_{n}")));
+    v.extend(["market_vol_20", "market_ret_60", "market_high_gap"].map(String::from));
+    v
+}
+
 /// 六組線索
 pub const GROUPS: [&str; 6] = ["價格技術", "籌碼", "營收財報", "形狀", "近鄰", "大盤狀態"];
 

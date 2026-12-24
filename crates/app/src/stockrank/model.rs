@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Datelike;
 use fincial_nn::batch::{Config, Net, Table};
 use fincial_nn::{Act, Rng};
@@ -54,6 +54,11 @@ impl Recipe {
     /// 給網路的欄
     pub fn cols(&self) -> Vec<usize> {
         (0..WIDTH).filter(|&c| self.groups[group_of(c)]).collect()
+    }
+
+    /// 隱藏層各有幾個神經元
+    pub fn layers(&self) -> Result<&'static [usize]> {
+        HIDDEN.get(self.hidden).copied().context("配方的隱藏層不對")
     }
 
     /// 前五組線索至少一組（大盤狀態同一天每檔都一樣，自己分不出好壞）

@@ -135,11 +135,12 @@ input[type="search"] { min-width: 260px; }
 .hold-form .grow { flex: 1; min-width: 240px; }
 .with-unit { display: flex; align-items: center; gap: 6px; color: var(--text); }
 .with-unit input { width: 80px; }
-button.primary {
+button.primary, a.primary {
   font: inherit; font-weight: 600; color: #fff; background: var(--accent);
   border: none; border-radius: 8px; padding: 8px 20px; cursor: pointer;
 }
-@media (prefers-color-scheme: dark) { button.primary { color: #0f1418; } }
+a.primary { display: inline-block; text-decoration: none; }
+@media (prefers-color-scheme: dark) { button.primary, a.primary { color: #0f1418; } }
 button.primary:disabled { opacity: .6; cursor: progress; }
 
 .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 12px; }

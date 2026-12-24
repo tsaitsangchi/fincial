@@ -206,23 +206,51 @@ async fn library_search(q: String, only: Option<String>) -> Result<serde_json::V
     .await
 }
 
-/// 下載書庫裡一本書的原檔：複製到這台電腦的「下載」資料夾（同名的檔已經在就加上 (2)、(3)…），回傳存到哪裡
+/// 複製到這台電腦的「下載」資料夾（同名的檔已經在就加上 (2)、(3)…），回傳存到哪裡
+fn copy_to_downloads(downloads: &Path, from: &Path, name: &str) -> Result<String, String> {
+    let (stem, ext) = name.rsplit_once('.').map_or((name.to_string(), String::new()), |(a, b)| (a.to_string(), format!(".{b}")));
+    let mut to = downloads.join(name);
+    for k in 2.. {
+        if !to.exists() {
+            break;
+        }
+        to = downloads.join(format!("{stem} ({k}){ext}"));
+    }
+    std::fs::copy(from, &to).map_err(|e| format!("無法存到 {}：{e}", to.display()))?;
+    Ok(to.display().to_string())
+}
+
+fn downloads(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    app.path().download_dir().map_err(|e| format!("找不到下載資料夾：{e}"))
+}
+
+/// 下載書庫裡一本書的原檔
 #[tauri::command]
 async fn library_download(app: tauri::AppHandle, id: String) -> Result<String, String> {
-    use tauri::Manager;
-    let downloads = app.path().download_dir().map_err(|e| format!("找不到下載資料夾：{e}"))?;
+    let to = downloads(&app)?;
     blocking(move || {
         let o = fincial_app::library::original_file(&data_dir()?, id.trim()).ok_or("書庫裡沒有這本書的原檔")?;
-        let (stem, ext) = o.name.rsplit_once('.').map_or((o.name.clone(), String::new()), |(a, b)| (a.to_string(), format!(".{b}")));
-        let mut to = downloads.join(&o.name);
-        for k in 2.. {
-            if !to.exists() {
-                break;
-            }
-            to = downloads.join(format!("{stem} ({k}){ext}"));
-        }
-        std::fs::copy(&o.path, &to).map_err(|e| format!("無法存到 {}：{e}", to.display()))?;
-        Ok(to.display().to_string())
+        copy_to_downloads(&to, &o.path, &o.name)
+    })
+    .await
+}
+
+/// 股市預測模型檔的說明；還沒有是 null
+#[tauri::command]
+async fn model() -> Result<Option<serde_json::Value>, String> {
+    blocking(|| fincial_app::modelfile::card(&data_dir()?.join(fincial_app::modelfile::FILE)).map_err(|e| format!("{e:#}"))).await
+}
+
+/// 下載股市預測模型檔
+#[tauri::command]
+async fn model_download(app: tauri::AppHandle) -> Result<String, String> {
+    use fincial_app::modelfile;
+    let to = downloads(&app)?;
+    blocking(move || {
+        let from = data_dir()?.join(modelfile::FILE);
+        let card = modelfile::card(&from).map_err(|e| format!("{e:#}"))?.ok_or("還沒有模型檔，今晚更新後才有")?;
+        copy_to_downloads(&to, &from, &modelfile::download_name(&card))
     })
     .await
 }
@@ -390,7 +418,7 @@ pub fn run() {
             let _ = data_dir();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, next5, brain, ui_log, library, library_book, library_search, library_download, library_delete, library_requeue, library_upload, brain_feedback, feeds, feeds_find, wiki])
+        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, next5, brain, ui_log, library, library_book, library_search, library_download, library_delete, library_requeue, library_upload, brain_feedback, feeds, feeds_find, wiki, model, model_download])
         .run(tauri::generate_context!())
         .expect("無法啟動 fincial");
 }
