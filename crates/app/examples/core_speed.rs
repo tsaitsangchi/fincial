@@ -23,7 +23,7 @@ fn main() {
     let lib = library::Library::load(Path::new("data"));
     println!("載入書庫 {:.1} 秒：{} 本、{} 段", t.elapsed().as_secs_f64(), lib.books.len(), lib.index.docs.len());
     let t = Instant::now();
-    let all = index::make_quiz(&lib.index, &lib.books);
+    let all = index::make_quiz(&lib.index, &lib.books, &lib.defs, &lib.groups);
     let quiz: Vec<index::Question> = all.iter().step_by(every).cloned().collect();
     println!("出題 {:.1} 秒：{} 題，每 {every} 題取 1 題 = {} 題", t.elapsed().as_secs_f64(), all.len(), quiz.len());
     let core = lib.core.as_ref().expect("有採用中的 AI 核心");
@@ -44,7 +44,7 @@ fn main() {
     let t = Instant::now();
     let none = |_: Op| OpStats::default();
     let base = lib.bm25();
-    let ev = rerank::evolve(&base, &lib.books, &quiz, Some(core), &[], &none, &[], 42, 0);
+    let ev = rerank::evolve(&base, &lib.books, &quiz, Some(core), &[], &none, &[], &[], 42, 0);
     let secs = t.elapsed().as_secs_f64();
     let r = &ev.report;
     let trials: Vec<String> = r

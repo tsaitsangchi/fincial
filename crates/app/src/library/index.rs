@@ -677,7 +677,26 @@ pub struct Question {
     pub passage: u32,
     /// 0 = A 半（挑設定），1 = B 半（決定採不採用）
     pub half: u8,
+    /// 其他也算對的段落（第 18 節；段落編號，排好、不重複、不含上面那一段）：同一句問題在別處的答案、
+    /// 書裡給這個詞下定義的段落、有同一句話的別的段落
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<u32>,
 }
+
+impl Question {
+    /// 答對的段落（段落編號，排好、不重複）；索引裡找不到這一題的段落時是空的，這一題不算
+    pub fn answers(&self, ix: &Index) -> Vec<u32> {
+        let Some(d) = ix.doc_of(&self.book, self.passage) else { return Vec::new() };
+        let mut v = self.also.clone();
+        if let Err(at) = v.binary_search(&d) {
+            v.insert(at, d);
+        }
+        v
+    }
+}
+
+/// 考題是第幾節的（第 18 節第 8 條）：每一圈記下來，不同考題的答對率不能直接比
+pub const EXAM: u32 = 18;
 
 /// 固定的雜湊（FNV-1a），抽題和分 A、B 用；同一題永遠在同一半
 pub fn fnv(s: &str) -> u64 {
@@ -699,93 +718,191 @@ fn ask_term(term: &str) -> String {
     if term.chars().any(is_dense) { format!("{term}是什麼") } else { format!("what is {term}") }
 }
 
-/// 出題（每本書最多 30 句子題、10 名詞題、10 跨語言題；抽題用固定的種子）
-pub fn make_quiz(index: &Index, books: &[Arc<Book>]) -> Vec<Question> {
-    let mut out = Vec::new();
-    for b in books {
-        // 句子題
-        let mut cands: Vec<(u64, u32, String)> = Vec::new();
-        for (pi, p) in b.passages.iter().enumerate() {
-            for (si, s) in sentences(&p.text.get()).into_iter().enumerate() {
-                let n = s.chars().count();
-                let ok = if s.chars().any(is_dense) { (15..=80).contains(&n) } else { (8..=40).contains(&s.split_whitespace().count()) };
-                if ok {
-                    cands.push((fnv(&format!("{SEED}#{}#{pi}#{si}", b.id)), pi as u32, s));
+/// 出題（第 18 節）：每本書各自出題（[`book_questions`]），再把同一句問題併成一題、補上其他也算對的段落（[`fair_quiz`]）。
+/// `defs` 是書裡下定義的段落、`groups` 是採用中的對照詞（一圈裡用同一份）
+pub fn make_quiz(index: &Index, books: &[Arc<Book>], defs: &Defs, groups: &[Vec<String>]) -> Vec<Question> {
+    let each = fincial_nn::evolve::par_map(books, |b| book_questions(index, books, b));
+    fair_quiz(index, defs, groups, each.into_iter().flatten().collect())
+}
+
+/// 同一句問題的代號（第 18 節第 1 條）：摺疊（大小寫、全半形、繁簡）、整理空白
+fn question_key(q: &str) -> String {
+    fold_str(q).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 第 18 節第 1、2 條：同一句問題只留一題（題型先看名詞題、跨語言題、標題題、句子題，一樣就看書的順序；
+/// 在 A 半還是 B 半照留下來的那一題），其他題的答案都算對；名詞題、跨語言題再加上書裡給這個詞下定義的段落
+fn fair_quiz(index: &Index, defs: &Defs, groups: &[Vec<String>], raw: Vec<Question>) -> Vec<Question> {
+    let order = |k: QKind| match k {
+        QKind::Term => 0,
+        QKind::Cross => 1,
+        QKind::Heading => 2,
+        QKind::Sentence => 3,
+    };
+    let mut at: HashMap<String, usize> = HashMap::with_capacity(raw.len());
+    let mut out: Vec<Question> = Vec::with_capacity(raw.len());
+    for mut q in raw {
+        match at.entry(question_key(&q.q)) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(out.len());
+                out.push(q);
+            }
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let kept = &mut out[*e.get()];
+                if order(q.kind) < order(kept.kind) {
+                    std::mem::swap(kept, &mut q);
                 }
+                // 沒留下的那一題的答案也算對
+                kept.also.append(&mut q.also);
+                kept.also.extend(index.doc_of(&q.book, q.passage));
             }
         }
-        cands.sort_by_key(|c| (c.0, c.1));
-        let mut n_sent = 0;
-        for (_, pi, s) in cands {
-            if n_sent == PER_BOOK {
-                break;
-            }
-            let mut toks: Vec<String> = tokens(&s);
-            toks.sort();
-            toks.dedup();
-            toks.retain(|t| index.df(t) > 0);
-            if toks.len() < 3 {
+    }
+    for q in &mut out {
+        if matches!(q.kind, QKind::Term | QKind::Cross) {
+            q.also.extend(defs.docs_for(&q.q, groups));
+        }
+        let own = index.doc_of(&q.book, q.passage);
+        q.also.sort_unstable();
+        q.also.dedup();
+        q.also.retain(|d| Some(*d) != own);
+        q.also.shrink_to_fit();
+    }
+    out
+}
+
+/// 第 18 節第 2 條 (c)：有同一句話的段落（先找 `words` 每一個都有的段落，再看文字裡有沒有整句；摺疊、不看空白）
+fn same_sentence(index: &Index, books: &[Arc<Book>], words: &[String], sentence: &str) -> Vec<u32> {
+    let squeeze = |s: &str| fold_str(s).split_whitespace().collect::<String>();
+    let want = squeeze(sentence);
+    index
+        .with_all(words, Params::default())
+        .into_iter()
+        .map(|(d, _)| d)
+        .filter(|&d| {
+            let (b, p) = index.docs[d as usize];
+            squeeze(&books[b as usize].passages[p as usize].text.get()).contains(&want)
+        })
+        .collect()
+}
+
+/// 第 18 節第 3 條：標題拿掉編號以後有幾個不同的詞（每個至少 2 個字、不全是數字）。「chapter_3」「第三節」是 0
+fn heading_words(title: &str) -> usize {
+    const UNITS: &str = "章節回卷部篇講課集頁";
+    const NUMBERS: &str = "〇零一二三四五六七八九十百兩";
+    const EN: [&str; 10] = ["chapter", "part", "section", "lesson", "appendix", "unit", "volume", "book", "step", "page"];
+    let number = |c: char| c.is_numeric() || NUMBERS.contains(c);
+    let f: Vec<char> = fold_str(title).chars().collect();
+    let mut rest = String::with_capacity(title.len());
+    let mut i = 0;
+    while i < f.len() {
+        if f[i] == '第' {
+            let end = (i + 1..f.len()).find(|&j| !number(f[j]) && !f[j].is_whitespace());
+            if let Some(j) = end.filter(|&j| UNITS.contains(f[j]) && f[i + 1..j].iter().any(|c| number(*c))) {
+                rest.push(' ');
+                i = j + 1;
                 continue;
             }
-            toks.sort_by(|a, b| index.idf(b).total_cmp(&index.idf(a)).then(a.cmp(b)));
-            toks.truncate(6);
-            out.push(Question { q: toks.join(" "), kind: QKind::Sentence, book: b.id.clone(), passage: pi, half: 0 });
-            n_sent += 1;
         }
-        // 名詞題
-        let mut seen: HashSet<&str> = HashSet::new();
-        for d in &b.definitions {
-            if seen.len() == TERMS_PER_BOOK {
-                break;
-            }
-            if seen.insert(d.term.as_str()) {
-                out.push(Question { q: ask_term(&d.term), kind: QKind::Term, book: b.id.clone(), passage: d.passage as u32, half: 0 });
-            }
-        }
-        // 跨語言題：書裡有「中文（English）」、而且其中一邊有名詞解釋
-        let mut n_cross = 0;
-        for (zh, lat) in &b.aliases {
-            if n_cross == TERMS_PER_BOOK {
-                break;
-            }
-            let (ask, def) = if let Some(d) = b.definitions.iter().find(|d| &d.term == zh) {
-                (lat, d)
-            } else if let Some(d) = b.definitions.iter().find(|d| &d.term == lat) {
-                (zh, d)
-            } else {
-                continue;
-            };
-            out.push(Question { q: ask_term(ask), kind: QKind::Cross, book: b.id.clone(), passage: def.passage as u32, half: 0 });
-            n_cross += 1;
-        }
-        // 標題題（第 12 節）：章節標題去掉編號當問題，答案是這一章的第一段。至少 2 個找得到的詞、
-        // 同一本書裡只出現一次（頁首、重複的標題不算）、不等於書名、這一章至少一段
-        let names: Vec<String> = b.chapters.iter().map(|c| fold_str(&strip_numbering(&c.title))).collect();
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for n in &names {
-            *counts.entry(n.as_str()).or_default() += 1;
-        }
-        let book_title = fold_str(b.title.trim());
-        let mut heads: Vec<(u64, usize, String)> = Vec::new();
-        for (ci, c) in b.chapters.iter().enumerate() {
-            let next = b.chapters.get(ci + 1).map_or(b.passages.len(), |n| n.first);
-            let name = names[ci].as_str();
-            if c.first >= next || c.first >= b.passages.len() || name.is_empty() || name == book_title || counts[name] != 1 {
-                continue;
-            }
-            let q = strip_numbering(&c.title);
-            let mut toks = tokens(&q);
-            toks.sort();
-            toks.dedup();
-            toks.retain(|t| index.df(t) > 0);
-            if toks.len() >= 2 {
-                heads.push((fnv(&format!("{SEED}^{}^{ci}", b.id)), c.first, q));
+        rest.push(f[i]);
+        i += 1;
+    }
+    let toks = tokens(&rest);
+    // 有數字的標題，chapter、part 這類字是編號的一部分（「The Cargo Book」沒有數字，照算）
+    let numbered = toks.iter().any(|t| t.chars().all(number));
+    let mut words: Vec<String> =
+        toks.into_iter().filter(|t| t.chars().count() >= 2 && !t.chars().all(number) && !(numbered && EN.contains(&t.as_str()))).collect();
+    words.sort_unstable();
+    words.dedup();
+    words.len()
+}
+
+/// 一本書的題目（最多 30 句子題、10 名詞題、10 跨語言題、10 標題題；抽題用固定的種子）
+fn book_questions(index: &Index, books: &[Arc<Book>], b: &Book) -> Vec<Question> {
+    let mut out = Vec::new();
+    // 句子題
+    let mut cands: Vec<(u64, u32, String)> = Vec::new();
+    for (pi, p) in b.passages.iter().enumerate() {
+        for (si, s) in sentences(&p.text.get()).into_iter().enumerate() {
+            let n = s.chars().count();
+            let ok = if s.chars().any(is_dense) { (15..=80).contains(&n) } else { (8..=40).contains(&s.split_whitespace().count()) };
+            if ok {
+                cands.push((fnv(&format!("{SEED}#{}#{pi}#{si}", b.id)), pi as u32, s));
             }
         }
-        heads.sort_by_key(|h| (h.0, h.1));
-        for (_, first, q) in heads.into_iter().take(HEADINGS_PER_BOOK) {
-            out.push(Question { q, kind: QKind::Heading, book: b.id.clone(), passage: first as u32, half: 0 });
+    }
+    cands.sort_by_key(|c| (c.0, c.1));
+    let mut n_sent = 0;
+    for (_, pi, s) in cands {
+        if n_sent == PER_BOOK {
+            break;
         }
+        let mut toks: Vec<String> = tokens(&s);
+        toks.sort();
+        toks.dedup();
+        toks.retain(|t| index.df(t) > 0);
+        if toks.len() < 3 {
+            continue;
+        }
+        toks.sort_by(|a, b| index.idf(b).total_cmp(&index.idf(a)).then(a.cmp(b)));
+        toks.truncate(6);
+        let also = same_sentence(index, books, &toks, &s);
+        out.push(Question { q: toks.join(" "), kind: QKind::Sentence, book: b.id.clone(), passage: pi, half: 0, also });
+        n_sent += 1;
+    }
+    // 名詞題
+    let mut seen: HashSet<&str> = HashSet::new();
+    for d in &b.definitions {
+        if seen.len() == TERMS_PER_BOOK {
+            break;
+        }
+        if seen.insert(d.term.as_str()) {
+            out.push(Question { q: ask_term(&d.term), kind: QKind::Term, book: b.id.clone(), passage: d.passage as u32, half: 0, also: Vec::new() });
+        }
+    }
+    // 跨語言題：書裡有「中文（English）」、而且其中一邊有名詞解釋
+    let mut n_cross = 0;
+    for (zh, lat) in &b.aliases {
+        if n_cross == TERMS_PER_BOOK {
+            break;
+        }
+        let (ask, def) = if let Some(d) = b.definitions.iter().find(|d| &d.term == zh) {
+            (lat, d)
+        } else if let Some(d) = b.definitions.iter().find(|d| &d.term == lat) {
+            (zh, d)
+        } else {
+            continue;
+        };
+        out.push(Question { q: ask_term(ask), kind: QKind::Cross, book: b.id.clone(), passage: def.passage as u32, half: 0, also: Vec::new() });
+        n_cross += 1;
+    }
+    // 標題題（第 12 節）：章節標題去掉編號當問題，答案是這一章的第一段。至少 2 個找得到的詞、
+    // 同一本書裡只出現一次（頁首、重複的標題不算）、不等於書名、這一章至少一段；第 18 節起沒有內容的標題不出
+    let names: Vec<String> = b.chapters.iter().map(|c| fold_str(&strip_numbering(&c.title))).collect();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for n in &names {
+        *counts.entry(n.as_str()).or_default() += 1;
+    }
+    let book_title = fold_str(b.title.trim());
+    let mut heads: Vec<(u64, usize, String)> = Vec::new();
+    for (ci, c) in b.chapters.iter().enumerate() {
+        let next = b.chapters.get(ci + 1).map_or(b.passages.len(), |n| n.first);
+        let name = names[ci].as_str();
+        if c.first >= next || c.first >= b.passages.len() || name.is_empty() || name == book_title || counts[name] != 1 || heading_words(&c.title) < 2 {
+            continue;
+        }
+        let q = strip_numbering(&c.title);
+        let mut toks = tokens(&q);
+        toks.sort();
+        toks.dedup();
+        toks.retain(|t| index.df(t) > 0);
+        if toks.len() >= 2 {
+            heads.push((fnv(&format!("{SEED}^{}^{ci}", b.id)), c.first, q));
+        }
+    }
+    heads.sort_by_key(|h| (h.0, h.1));
+    for (_, first, q) in heads.into_iter().take(HEADINGS_PER_BOOK) {
+        out.push(Question { q, kind: QKind::Heading, book: b.id.clone(), passage: first as u32, half: 0, also: Vec::new() });
     }
     for q in &mut out {
         q.half = (fnv(&format!("{SEED}|{}|{}|{}", q.book, q.q, q.passage)) % 2) as u8;
@@ -854,7 +971,7 @@ pub fn score(r: &dyn Retriever, index: &Index, quiz: &[Question], scratch: &mut 
     s
 }
 
-/// 一題答案的名次：題庫裡找不到答案的不算（None）；Some(None)＝不在前 k 段；Some(Some(0))＝第一名
+/// 一題答案的名次（有好幾段都算對時看最前面的那一段）：題庫裡找不到答案的不算（None）；Some(None)＝不在前 k 段；Some(Some(0))＝第一名
 pub type Rank = Option<Option<usize>>;
 
 /// 每一題答案的名次（前 `k` 段裡）。題目多的時候分給幾個執行緒一起考，結果和一題一題考一樣
@@ -862,8 +979,11 @@ pub fn ranks(r: &dyn Retriever, index: &Index, quiz: &[Question], k: usize) -> V
     let one = |qs: &[Question], sc: &mut Scratch| -> Vec<Rank> {
         qs.iter()
             .map(|q| {
-                let want = index.doc_of(&q.book, q.passage)?;
-                Some(r.search(&q.q, k, sc).iter().position(|h| h.0 == want))
+                let right = q.answers(index);
+                if right.is_empty() {
+                    return None;
+                }
+                Some(r.search(&q.q, k, sc).iter().position(|h| right.binary_search(&h.0).is_ok()))
             })
             .collect()
     };
@@ -962,8 +1082,11 @@ pub fn paired_by_kind(quiz: &[Question], a: &[Rank], b: &[Rank]) -> Vec<KindPair
 fn score_part(r: &dyn Retriever, index: &Index, quiz: &[Question], scratch: &mut Scratch) -> QuizScore {
     let mut s = QuizScore::default();
     for q in quiz {
-        let Some(want) = index.doc_of(&q.book, q.passage) else { continue };
-        let hit = r.search(&q.q, 3, scratch).iter().any(|h| h.0 == want);
+        let right = q.answers(index);
+        if right.is_empty() {
+            continue;
+        }
+        let hit = r.search(&q.q, 3, scratch).iter().any(|h| right.binary_search(&h.0).is_ok());
         let half = if q.half == 0 { &mut s.a } else { &mut s.b };
         half.n += 1;
         half.hit += hit as usize;
@@ -1030,12 +1153,112 @@ mod tests {
         let book = Arc::new(Book { id: "h".into(), title: "投資書".into(), chapters, passages, ..Default::default() });
         let books = vec![book];
         let ix = Index::build(&books);
-        let quiz = make_quiz(&ix, &books);
+        let quiz = make_quiz(&ix, &books, &Defs::build(&ix, &books), &[]);
         let mut heads: Vec<(String, u32)> = quiz.iter().filter(|q| q.kind == QKind::Heading).map(|q| (q.q.clone(), q.passage)).collect();
         heads.sort();
         // 書名、重複的頁首（「342 投資書」去掉編號是書名，也出現兩次）、只有一個詞的、沒有段落的都不算
         assert_eq!(heads, vec![("Data Types".to_string(), 12), ("Reading a File".to_string(), 4), ("安全邊際".to_string(), 2)], "{heads:?}");
-        assert_eq!(make_quiz(&ix, &books), quiz, "固定的雜湊順序：每次一樣");
+        assert_eq!(make_quiz(&ix, &books, &Defs::build(&ix, &books), &[]), quiz, "固定的雜湊順序：每次一樣");
+    }
+
+    /// 第 18 節：同一句問題只問一次、別處的正確段落也算對
+    #[test]
+    fn the_same_question_is_asked_once_and_every_right_passage_counts() {
+        use crate::library::Definition;
+        let def = |term: &str, passage: usize| Definition { term: fold_str(term), text: format!("{term}是指一種方法"), passage };
+        let make = |id: &str, texts: &[&str], defs: &[(&str, usize)], aliases: &[(&str, &str)], heads: &[(&str, usize)]| {
+            Arc::new(Book {
+                id: id.into(),
+                title: format!("書{id}"),
+                passages: texts.iter().map(|t| Passage { ch: 0, page: 0, text: t.to_string().into() }).collect(),
+                definitions: defs.iter().map(|d| def(d.0, d.1)).collect(),
+                aliases: aliases.iter().map(|a| (fold_str(a.0), fold_str(a.1))).collect(),
+                chapters: heads.iter().map(|h| Chapter { title: h.0.into(), first: h.1 }).collect(),
+                ..Default::default()
+            })
+        };
+        let copy = "這一句話在兩本書裡一模一樣，講的是分散風險的重要。";
+        let books = vec![
+            make(
+                "a",
+                &["安全边际是指價格比價值低多少的差距。", copy, "第二章的第一段，講怎麼挑股票。", "圖表的第一段。"],
+                &[("安全边际", 0)],
+                &[("安全边际", "margin of safety")],
+                &[("第一章 價格比價值低", 0), ("第二章 挑選股票", 2), ("第三節", 3)],
+            ),
+            make(
+                "b",
+                &["所謂安全邊際，是指買進時留的空間。", "Margin of safety is the room left when buying.", "這裡先說別的。這一句話在兩本書裡一模一樣， 講的是分散風險的重要。", "講怎麼挑選股票的另一段。"],
+                &[("安全邊際", 0), ("margin of safety", 1)],
+                &[],
+                &[("chapter_3", 0), ("2.1 挑選股票", 3)],
+            ),
+        ];
+        let ix = Index::build(&books);
+        let defs = Defs::build(&ix, &books);
+        let doc = |b: &str, p: u32| ix.doc_of(b, p).unwrap();
+        let quiz = make_quiz(&ix, &books, &defs, &[]);
+        let of = |kind: QKind| quiz.iter().filter(|q| q.kind == kind).collect::<Vec<_>>();
+        // 名詞題：簡體、繁體是同一句，只問一次；兩本書的定義都算對。英文的那一題，答案還有第一本書（寫了中英對照）的定義
+        let terms = of(QKind::Term);
+        assert_eq!(terms.iter().map(|q| (q.book.as_str(), q.answers(&ix))).collect::<Vec<_>>(), vec![("a", vec![doc("a", 0), doc("b", 0)]), ("b", vec![doc("a", 0), doc("b", 1)])], "{terms:?}");
+        // 跨語言題：第一本書的「margin of safety 是什麼」和第二本書的名詞題是同一句 → 併進名詞題，不另外問
+        assert!(of(QKind::Cross).is_empty());
+        // 標題題：兩本書都有「挑選股票」→ 一題、兩個答案；「第三節」「chapter_3」沒有內容，不問
+        let heads = of(QKind::Heading);
+        let mut seen: Vec<(&str, Vec<u32>)> = heads.iter().map(|q| (q.q.as_str(), q.answers(&ix))).collect();
+        seen.sort_by_key(|h| h.1[0]);
+        assert_eq!(seen, vec![("價格比價值低", vec![doc("a", 0)]), ("挑選股票", vec![doc("a", 2), doc("b", 3)])]);
+        // 句子題：同一句話在另一本書也有（逗號後面多一個空白）→ 兩段都算對；其他句子只有自己那一段
+        let copies: Vec<&Question> = quiz.iter().filter(|q| q.kind == QKind::Sentence && q.answers(&ix).contains(&doc("a", 1))).collect();
+        assert_eq!(copies.len(), 1, "同一句只問一次");
+        assert_eq!(copies[0].answers(&ix), vec![doc("a", 1), doc("b", 2)]);
+        // 每一句問題都不一樣；答案排好、不重複、不含出題的那一段；A 半還是 B 半照留下來的那一題原本的算法
+        let mut keys: Vec<String> = quiz.iter().map(|q| question_key(&q.q)).collect();
+        keys.sort();
+        let n = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
+        for q in &quiz {
+            assert!(q.also.windows(2).all(|w| w[0] < w[1]) && !q.also.contains(&doc(&q.book, q.passage)), "{q:?}");
+            assert_eq!(q.half, (fnv(&format!("{SEED}|{}|{}|{}", q.book, q.q, q.passage)) % 2) as u8);
+        }
+        // 採用中的對照詞：同一組的其他寫法的定義也算對
+        let groups = vec![vec![fold_str("安全邊際"), "safety cushion".to_string(), "margin of safety".to_string()]];
+        let with = make_quiz(&ix, &books, &defs, &groups);
+        assert!(with.iter().filter(|q| q.kind == QKind::Term).all(|q| q.answers(&ix) == vec![doc("a", 0), doc("b", 0), doc("b", 1)]), "{with:?}");
+        // 算分：另一本書的正確解釋排第一就算答對，名次看最前面的那一段
+        struct Fixed(Vec<u32>);
+        impl Retriever for Fixed {
+            fn name(&self) -> String {
+                "固定".into()
+            }
+            fn search(&self, _q: &str, k: usize, _s: &mut Scratch) -> Vec<(u32, f64)> {
+                self.0.iter().take(k).map(|&d| (d, 1.0)).collect()
+            }
+        }
+        let one = [terms[0].clone()];
+        assert_eq!(ranks(&Fixed(vec![doc("b", 3), doc("b", 0), doc("a", 0)]), &ix, &one, 20), vec![Some(Some(1))]);
+        assert_eq!(ranks(&Fixed(vec![doc("b", 3), doc("b", 2)]), &ix, &one, 20), vec![Some(None)]);
+        let s = score(&Fixed(vec![doc("b", 3), doc("b", 0)]), &ix, &one, &mut Scratch::default());
+        assert_eq!((s.a.n + s.b.n, s.a.hit + s.b.hit), (1, 1));
+        // 存檔讀得回來；以前存的（沒有 also）也讀得懂
+        let text = serde_json::to_string(&quiz).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<Question>>(&text).unwrap(), quiz);
+        let old: Question = serde_json::from_str(r#"{"q":"x","kind":"名詞題","book":"a","passage":0,"half":1}"#).unwrap();
+        assert_eq!(old.answers(&ix), vec![doc("a", 0)]);
+        assert!(Question { book: "沒有這本".into(), ..old }.answers(&ix).is_empty(), "找不到這一段：這一題不算");
+    }
+
+    /// 第 18 節第 3 條：標題拿掉編號以後還有幾個詞
+    #[test]
+    fn headings_without_content_are_not_asked() {
+        for t in ["chapter_3", "第三節", "第三节", "第 12 章", "Chapter 4", "Part II 2", "12.2", "第一百二十回", "Section 3.1", "Appendix 1", "12", "第3課 第4頁", "結論"] {
+            assert!(heading_words(t) < 2, "{t}：{}", heading_words(t));
+        }
+        for t in ["第三章 安全邊際", "Chapter 4: Data Types", "12.2 Reading a File", "The Cargo Book", "Book of Changes", "第一百二十回 甄士隱夢幻", "Error 404 Pages Found", "十字路口的選擇"] {
+            assert!(heading_words(t) >= 2, "{t}：{}", heading_words(t));
+        }
     }
 
     fn book(id: &str, texts: &[&str]) -> Arc<Book> {
@@ -1082,8 +1305,8 @@ mod tests {
     fn quiz_halves_are_stable() {
         let books = vec![book("a", &["價值投資是用低於價值的價格買進股票的方法，這是葛拉漢說的。", "動能投資是買進過去十二個月漲得多的股票的方法。"])];
         let ix = Index::build(&books);
-        let q1 = make_quiz(&ix, &books);
-        let q2 = make_quiz(&ix, &books);
+        let q1 = make_quiz(&ix, &books, &Defs::default(), &[]);
+        let q2 = make_quiz(&ix, &books, &Defs::default(), &[]);
         assert_eq!(q1, q2);
         assert!(!q1.is_empty());
         let r = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[], defs: None };
@@ -1099,7 +1322,7 @@ mod tests {
             book("b", &["The margin of safety is the gap between price and value.", "Momentum investing buys recent winners and sells losers."]),
         ];
         let ix = Index::build(&books);
-        let quiz = make_quiz(&ix, &books);
+        let quiz = make_quiz(&ix, &books, &Defs::default(), &[]);
         assert!(!quiz.is_empty());
         for p in [Params::default(), Params { k1: 0.6, b: 0.5 }] {
             let r = Bm25 { index: &ix, params: p, groups: &[], boosts: &[], defs: None };
@@ -1111,7 +1334,7 @@ mod tests {
 
     #[test]
     fn paired_compares_b_half_question_by_question() {
-        let q = |half: u8| Question { q: "x".into(), kind: QKind::Sentence, book: "a".into(), passage: 0, half };
+        let q = |half: u8| Question { q: "x".into(), kind: QKind::Sentence, book: "a".into(), passage: 0, half, also: Vec::new() };
         let quiz = vec![q(1), q(1), q(1), q(1), q(0), q(1)];
         // 倒數名次：現任 1/2、1/2、1/3、1/2，挑戰者 1、1、1/3、不在前 k 段→0…最後一題題庫找不到答案，不算；A 半那題也不算
         let a = vec![Some(Some(1)), Some(Some(1)), Some(Some(2)), Some(Some(1)), Some(None), None];
@@ -1133,7 +1356,7 @@ mod tests {
 
     #[test]
     fn paired_by_kind_splits_the_b_half() {
-        let q = |kind: QKind, half: u8| Question { q: "x".into(), kind, book: "a".into(), passage: 0, half };
+        let q = |kind: QKind, half: u8| Question { q: "x".into(), kind, book: "a".into(), passage: 0, half, also: Vec::new() };
         let quiz = vec![q(QKind::Sentence, 1), q(QKind::Heading, 1), q(QKind::Sentence, 1), q(QKind::Heading, 1), q(QKind::Heading, 0), q(QKind::Sentence, 1)];
         // 句子題：現任 1、1、1/2 → 挑戰者 1/2、1/2、1/4（變差）；標題題：現任 0、1/2 → 挑戰者 1、1（變好）；A 半那題不算
         let a = vec![Some(Some(0)), Some(None), Some(Some(0)), Some(Some(1)), Some(Some(5)), Some(Some(1))];

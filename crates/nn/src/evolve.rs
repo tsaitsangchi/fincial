@@ -711,6 +711,8 @@ pub struct Direction {
     pub force: Vec<Op>,
     /// 第 16 節「一定試一次」：工作自己組好的配方（和改了哪些），在固定的突變裡最先放（不抽亂數）
     pub extra: Vec<(Genome, Vec<Op>)>,
+    /// 第 18 節第 5 條：同一份題目、同一個現任已經試過的配方，不再試（重考的結果一定一樣）；空的時候和以前一樣
+    pub tried: Vec<Genome>,
 }
 
 /// 和 [`population_without`] 相同，再照 `dir` 決定方向：現任的配方、最多 2 個交配、
@@ -727,12 +729,14 @@ pub fn population_directed(
 ) -> Vec<Candidate> {
     let mut rng = Rng::new(seed);
     let mut out = vec![Candidate { genome: base.clone(), ops: Vec::new(), cross: false }];
+    // 這一輪還沒有、以前也沒試過的配方才收
+    let fresh = |out: &[Candidate], g: &Genome| out.iter().all(|c| c.genome != *g) && !dir.tried.contains(g);
     let mut mates: Vec<&Genome> = elite.iter().filter(|e| *e != base).collect();
     rng.shuffle(&mut mates);
     for mate in mates.into_iter().take(2.min(n)) {
         for _ in 0..10 {
             let child = crossover(base, mate, &mut rng);
-            if out.iter().all(|c| c.genome != child) {
+            if fresh(&out, &child) {
                 out.push(Candidate { genome: child, ops: Vec::new(), cross: true });
                 break;
             }
@@ -748,7 +752,7 @@ pub fn population_directed(
             if made >= dir.n_focus || out.len() >= n + 1 {
                 break;
             }
-            if g != base && out.iter().all(|c| c.genome != *g) {
+            if g != base && fresh(&out, g) {
                 out.push(Candidate { genome: g.clone(), ops: ops.clone(), cross: false });
                 made += 1;
             }
@@ -760,7 +764,7 @@ pub fn population_directed(
             }
             let mut g = base.clone();
             apply(&mut g, op, &mut rng);
-            if g != *base && out.iter().all(|c| c.genome != g) {
+            if g != *base && fresh(&out, &g) {
                 out.push(Candidate { genome: g, ops: vec![op], cross: false });
                 made += 1;
             }
@@ -770,7 +774,7 @@ pub fn population_directed(
             let op = pick_op(&mut rng, stats, &skip);
             let mut g = base.clone();
             apply(&mut g, op, &mut rng);
-            if g != *base && out.iter().all(|c| c.genome != g) {
+            if g != *base && fresh(&out, &g) {
                 out.push(Candidate { genome: g, ops: vec![op], cross: false });
                 made += 1;
             }
@@ -780,7 +784,7 @@ pub fn population_directed(
     while out.len() < n + 1 && tries < 50 * (n + 1) {
         tries += 1;
         let (g, ops) = mutate_with(base, &mut rng, stats, never, dir.big);
-        if out.iter().all(|c| c.genome != g) {
+        if fresh(&out, &g) {
             out.push(Candidate { genome: g, ops, cross: false });
         }
     }
@@ -1004,6 +1008,30 @@ mod tests {
             let never = population_directed(&base(), 5, seed, &none, &[], &[Op::Near, Op::Title], &first);
             assert!(never.iter().all(|c| c.genome.near == 0 && c.genome.title == 0.0), "{never:?}");
         }
+    }
+
+    /// 第 18 節第 5 條：試過的配方不再試；沒有試過的時候，和以前一模一樣
+    #[test]
+    fn recipes_already_tried_are_skipped() {
+        let b = base();
+        let none = |_: Op| OpStats::default();
+        let mut mate = b.clone();
+        mate.lr = LRS[0];
+        mate.hidden = vec![WIDTHS[1]];
+        let elite = [mate];
+        let dir = |tried: Vec<Genome>| Direction { focus: FIRST_STAGE.to_vec(), n_focus: 2, tried, ..Default::default() };
+        let first = population_directed(&b, 5, 7, &none, &elite, &[], &dir(Vec::new()));
+        assert_eq!(first.len(), 6);
+        // 同樣的亂數再來一次：試過的都不再出現（現任的配方每圈都在，拿來比）
+        let tried: Vec<Genome> = first.iter().map(|c| c.genome.clone()).collect();
+        let second = population_directed(&b, 5, 7, &none, &elite, &[], &dir(tried.clone()));
+        assert_eq!(second.len(), 6);
+        assert_eq!(second[0].genome, b, "現任的配方照舊排第一個");
+        assert!(second.iter().skip(1).all(|c| !tried.contains(&c.genome)), "試過的不再試");
+        // 用不到的「試過」不影響亂數的抽法
+        let mut far = b.clone();
+        far.seed += 1_000_003;
+        assert_eq!(population_directed(&b, 5, 7, &none, &elite, &[], &dir(vec![far])), first);
     }
 
     #[test]

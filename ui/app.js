@@ -3419,6 +3419,8 @@ function renderLibLoop(v) {
   const core = (s.core_last ?? [])[0];
   const metric = (label, value, hint) => el("div", {}, el("div", { className: "label", textContent: label }), el("div", { className: "value", textContent: value }), hint ? el("div", { className: "hint", textContent: hint }) : null);
   const last = s.last_round;
+  // 考題改過的話（第 18 節，2026-12-23），答對率只能和同一種考題的比
+  const exam = last?.exam ?? 0;
   const c0 = v.core ?? {};
   const kids = [el("div", { className: "metrics" },
     metric("讀完的書", `${s.read ?? 0}`, `共 ${s.total ?? 0} 份；排隊或讀取中 ${s.waiting ?? 0}`),
@@ -3428,22 +3430,23 @@ function renderLibLoop(v) {
   )];
   kids.push(el("p", { className: "muted small", textContent:
     "感知：讀出文字、切章節段落、找重點詞、名詞解釋、中外文對照、規則句。決策：自己出題（A 半挑設定、B 半決定採不採用）；AI 核心每一輪從上一代接著學、上一代答錯的題目加重，B 半贏了 BM25、而且一題一題比統計上站得住地比上一代好（t ≥ 2；題目和上一圈一樣時 t ≥ 3）才換上去；規則先登記再檢驗。行動：採用過關的，大腦用書庫回答；你的回饋和改問的說法變成下一輪的資料。" }));
-  kids.push(el("p", { className: "muted small", textContent:
-    "自我進化：每一輪除了現任的配方，還會變出 5 個新配方：突變（改網路大小、層數、學習率、訓練輪數、用哪些特徵…），或和名人堂（最近幾輪的第一名）交配。只加特徵、加寬的，從現任的網路長大再接著學（一開始答案和現任一模一樣），不用從頭追。先用 A 半的一部分（A2）照平均倒數名次挑出最好的一個，再去 B 半過關卡。哪種改法比較常贏會記下來，下次比較常試。第 12 節起，配方也決定每題看 BM25 的前 20、50 還是 100 段。第 13 節起是自動再進化：第一步（找候選）也會進化——鄰段（前幾個候選補上前一段、後一段）、標題加權（章節標題也算分）；每一輪先看答錯的題目卡在哪（答案沒找到，還是找到了沒排第一），多試那一邊；連續 ${c0.stuck_big ?? 3} 輪沒換代，突變一次改 2～3 個；每天 02:00–05:59 自己跑一圈（當天還沒跑過才跑），不用下指令。" }));
   const c = v.core ?? {};
+  kids.push(el("p", { className: "muted small", textContent:
+    `怎麼自我進化（自動的，不用下指令）：每一圈用現在的配方和 ${c.mutants ?? 5} 個改過的配方各學一次，先用 A 半的一部分題目（A2）挑出最好的，再用 B 半決定換不換。哪種改法比較常贏會記下來，下次多試；連續 ${c.stuck_big ?? 3} 圈沒換代，就一次多改 2～3 個地方。` }));
+  kids.push(el("p", { className: "muted small", textContent:
+    "什麼時候跑：平日和每晚更新一起跑，另外每天凌晨（02:00–05:59）看一次；沒有新書、新回饋，設定也沒換就不跑。到頂以後（連續 5 圈沒換代、B 半答對率 97% 以上）一週最多一次。新書照樣馬上讀、馬上找得到。" }));
   kids.push(el("h3", { textContent: "AI 核心" }), el("p", { className: "small", textContent: `${c.engine ?? ""}；${c.shape ?? ""}。` }));
   if (core?.population?.length) {
     const rows = core.population.map((t) => el("tr", {},
-      el("td", { textContent: t.mutation || "現任的配方" }),
+      el("td", {}, ...(t.won ? [el("strong", { textContent: "第一名：" })] : []), t.mutation || "現任的配方"),
       el("td", { textContent: t.grown ? "長大接著學" : t.warm ? "接著學" : "從頭學" }),
       el("td", { textContent: t.a2_mrr == null ? "—" : t.a2_mrr.toFixed(4) }),
       el("td", { textContent: libPct(t.a2) }),
-      el("td", { textContent: t.a2_reach == null ? "—" : libPct(t.a2_reach) }),
-      el("td", { textContent: t.won ? "第一名（挑戰者）" : "" })));
+      el("td", { textContent: t.a2_reach == null ? "—" : libPct(t.a2_reach) })));
     kids.push(el("h3", { textContent: `自我進化：這一輪試的 ${core.population.length} 個配方` }),
       el("p", { className: "muted small", textContent: `A2 ${core.a2_n ?? 0} 題挑選：平均倒數名次（答案排第 1 得 1 分、第 2 得 1/2…）高的贏；挑戰者的配方：${core.genome || "—"}` }),
       el("div", { className: "table-wrap" }, el("table", {},
-        el("thead", {}, el("tr", {}, ...["改了什麼", "怎麼學", "A2 平均倒數名次", "A2 答案在前 3 段", "看得到答案", ""].map((x) => el("th", { textContent: x })))),
+        el("thead", {}, el("tr", {}, ...["改了什麼", "怎麼學", "A2 平均倒數名次", "A2 答案在前 3 段", "看得到答案"].map((x) => el("th", { textContent: x })))),
         el("tbody", {}, ...rows))));
     // 第 13 節：這一輪的卡點和方向
     if (core.focus) {
@@ -3465,7 +3468,7 @@ function renderLibLoop(v) {
   }
   if ((c.lineage ?? []).length) {
     kids.push(el("h3", { textContent: "家譜（新的在上面）" }), ...c.lineage.map((g) => el("p", { className: "small", textContent:
-      `第 ${g.generation} 代${g.parent ? `（從第 ${g.parent} 代來）` : ""}，${g.adopted_at} 上線：${g.mutation || "配方不變，權重接著學"}；B 半答對率 BM25 ${libPct(g.b_base)}、上一代 ${g.b_champion == null ? "—" : libPct(g.b_champion)}、這一代 ${libPct(g.b_nn)}` })));
+      `第 ${g.generation} 代${g.parent ? `（從第 ${g.parent} 代來）` : ""}，${g.adopted_at} 上線：${g.mutation || "配方不變，權重接著學"}；B 半答對率${(g.exam ?? 0) === exam ? "" : "（舊考題）"} BM25 ${libPct(g.b_base)}、上一代 ${g.b_champion == null ? "—" : libPct(g.b_champion)}、這一代 ${libPct(g.b_nn)}` })));
   }
   if ((c.elite ?? []).length) {
     kids.push(el("p", { className: "muted small", textContent: `名人堂（最近幾輪 A2 的第一名，拿來和現任的配方交配）：${c.elite.join("；")}` }));
@@ -3487,12 +3490,16 @@ function renderLibLoop(v) {
     const rows = rounds.slice(0, 12).map((r) => {
       const co = (r.core ?? [])[0];
       const b = (x) => (x?.b?.n ? libPct(x.b.hit / x.b.n) : "—");
-      return el("tr", {}, el("td", { textContent: r.at }), el("td", { textContent: r.trigger }), el("td", { textContent: `${r.questions}` }),
+      return el("tr", {}, el("td", { textContent: r.at }), el("td", { textContent: r.trigger }), el("td", { textContent: `${r.questions}${(r.exam ?? 0) === exam ? "" : "（舊考題）"}` }),
         el("td", { textContent: `${b(r.before)} → ${b(r.after)}` }), el("td", { textContent: co ? (co.generation ? `第 ${co.generation} 代（${co.used}）` : "BM25") : "—" }));
     });
     kids.push(el("h3", { textContent: "每一輪" }), el("div", { className: "table-wrap" }, el("table", {},
       el("thead", {}, el("tr", {}, ...["時間", "原因", "題數", "B 半答對率", "AI 核心"].map((t) => el("th", { textContent: t })))),
       el("tbody", {}, ...rows))));
+    if (rounds.slice(0, 12).some((r) => (r.exam ?? 0) !== exam)) {
+      kids.push(el("p", { className: "muted small", textContent:
+        "2026-12-23 起考題改公平：同一句問題只問一次、別的段落也答得對的算對、沒有內容的標題不考。寫「舊考題」的答對率不能和新的直接比。" }));
+    }
     kids.push(el("h3", { textContent: "最近一輪做的決定" }), ...(rounds[0].decisions ?? []).map((d) => el("p", { className: "small", textContent: `・${d}` })));
   }
   const checks = [];

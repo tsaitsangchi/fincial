@@ -70,6 +70,9 @@ pub const GATE_KEEP: f64 = 0.005;
 pub const GATE_T: f64 = 2.0;
 /// 第 15 節：題目和上一圈一樣（書數、題數都沒變）時，同一份 B 半已經比過，換代要 t ≥ 3
 pub const GATE_T_SAME: f64 = 3.0;
+/// 第 18 節第 6 條「到頂」：用現在的考題連續幾圈沒換代、B 半答對率多少以上，自動的一圈就一週最多一次
+pub const TOP_ROUNDS: usize = 5;
+pub const TOP_B: f64 = 0.97;
 /// 第 14 節「不能顧此失彼」：B 半題數至少這麼多的題型，各自一題一題比；挑戰者比現任差、而且 t ≤ −[`GATE_T`] 就不換
 pub const GATE_KIND_MIN: usize = 300;
 
@@ -251,6 +254,9 @@ pub struct Round {
     /// 這一圈的輸入（第 17 節第 5 條）：程式、讀完的書、回饋、採用中的設定算出來的代號；一樣就是沒有新東西
     #[serde(default)]
     pub inputs: String,
+    /// 用的是第幾節的考題（第 18 節第 8 條；0＝第 18 節以前）。不同考題的答對率不能直接比
+    #[serde(default)]
+    pub exam: u32,
 }
 
 /// 大腦的固定考題成績（每晚）
@@ -316,6 +322,9 @@ pub struct Lineage {
     pub b_base: f64,
     pub b_nn: f64,
     pub b_champion: Option<f64>,
+    /// 換代那一圈用的是第幾節的考題（0＝第 18 節以前）
+    #[serde(default)]
+    pub exam: u32,
 }
 
 /// AI 核心採用中的一個模型（權重存成純文字，見 [`Mlp::to_text`]）
@@ -997,8 +1006,12 @@ fn run_round(dir: &Path, titles: &[String], earlier: usize) {
         eprintln!("書庫：新書 {n} 本，等今晚的一圈一起跑（第 17 節第 7 條）");
         return;
     }
-    let store = SqliteStorage::open(dir.join("fincial.db")).ok();
     let trigger = if earlier == 0 { batch_trigger(titles) } else { format!("{}（加上之前讀完的 {earlier} 本）", batch_trigger(titles)) };
+    if let Some(why) = idle_reason(dir, &trigger) {
+        eprintln!("書庫：{trigger}：{why}");
+        return;
+    }
+    let store = SqliteStorage::open(dir.join("fincial.db")).ok();
     if let Err(e) = round(dir, store.as_ref(), &trigger) {
         eprintln!("書庫：{trigger} 以後的自我測驗失敗：{e:#}");
     }
@@ -1057,19 +1070,27 @@ fn manual_trigger(trigger: &str) -> bool {
     trigger.starts_with("手動")
 }
 
-/// 第 17 節第 6 條：自動的一圈不該跑時回傳原因（人話）；該跑就是 None
+/// 第 17 節第 6 條、第 18 節第 6 條：自動的一圈不該跑時回傳原因（人話）；該跑就是 None
 fn idle_reason(dir: &Path, trigger: &str) -> Option<String> {
     if manual_trigger(trigger) {
         return None;
     }
     let state = load_state(dir);
     let last = state.rounds.last()?;
-    if last.inputs.is_empty() || last.inputs != round_inputs(dir, &state) {
+    let at = NaiveDateTime::parse_from_str(&last.at, "%Y-%m-%d %H:%M").ok()?;
+    if (Local::now().naive_local() - at).num_days() >= IDLE_DAYS {
         return None;
     }
-    let at = NaiveDateTime::parse_from_str(&last.at, "%Y-%m-%d %H:%M").ok()?;
-    let days = (Local::now().naive_local() - at).num_days();
-    (days < IDLE_DAYS).then(|| format!("上一圈（{}）以後沒有新書、新回饋，程式和設定也沒變，這一圈不跑（第 17 節；滿 {IDLE_DAYS} 天會再跑）", last.at))
+    if !last.inputs.is_empty() && last.inputs == round_inputs(dir, &state) {
+        return Some(format!("上一圈（{}）以後沒有新書、新回饋，程式和設定也沒變，這一圈不跑（第 17 節；滿 {IDLE_DAYS} 天會再跑）", last.at));
+    }
+    at_the_top(&state.rounds).map(|n| {
+        format!(
+            "已經到頂（連續 {n} 圈沒換代、B 半答對率 {}），自動的一圈改成一週最多一次，這一圈不跑（第 18 節；上一圈 {}，新書照樣找得到）",
+            pct(last.after.b.recall()),
+            last.at
+        )
+    })
 }
 
 /// 最近 [`NIGHTLY_RECENT_HOURS`] 小時內有沒有跑過「每晚」的一圈
@@ -1164,7 +1185,6 @@ fn mark_round(dir: &Path, wait: bool) -> Option<RoundMark> {
     }
 }
 
-/// 第 13 節「卡住就放大」：之前連續幾圈訓練了挑戰者卻沒換代（沒訓練的圈不算、也不打斷）
 /// 第 15 節：這一圈的亂數種子。第 9 節的「代、題數、書數」再加上前一圈的時間和記錄的圈數，
 /// 沒有新書時每一圈也試不同的配方（同樣的紀錄算出同樣的種子，可以重算）
 fn round_seed(core_gen: u32, n_quiz: usize, n_books: usize, rounds: &[Round]) -> u64 {
@@ -1172,12 +1192,45 @@ fn round_seed(core_gen: u32, n_quiz: usize, n_books: usize, rounds: &[Round]) ->
     index::fnv(&format!("{core_gen}|{n_quiz}|{n_books}|{prev}|{}", rounds.len()))
 }
 
+/// 那一圈考的是不是同一份題目（同一種考題，書數、題數都沒變）
+fn same_quiz(r: &Round, n_quiz: usize, n_books: usize) -> bool {
+    r.exam == index::EXAM && r.books == n_books && r.questions == n_quiz
+}
+
 /// 第 15 節：這一圈換代要 t ≥ 幾；題目和上一圈一樣（書數、題數都沒變）時要 [`GATE_T_SAME`]。回傳（門檻、是不是一樣）
 fn round_gate(n_quiz: usize, n_books: usize, rounds: &[Round]) -> (f64, bool) {
-    let same = rounds.last().is_some_and(|r| r.books == n_books && r.questions == n_quiz);
+    let same = rounds.last().is_some_and(|r| same_quiz(r, n_quiz, n_books));
     (if same { GATE_T_SAME } else { GATE_T }, same)
 }
 
+/// 第 18 節第 5 條：最近連續幾圈，題目一樣、開始時的現任也是第 `champion` 代的，試過的配方。
+/// 題目和現任都一樣，同一個配方再訓練一次、再考一次，結果一定一樣，不用再試
+fn tried_recipes(n_quiz: usize, n_books: usize, champion: Option<u32>, rounds: &[Round]) -> Vec<Genome> {
+    let mut out: Vec<Genome> = Vec::new();
+    for r in rounds.iter().rev().take_while(|r| same_quiz(r, n_quiz, n_books)) {
+        let Some(c) = r.core.iter().find(|c| c.job == rerank::JOB && c.trained) else { continue };
+        if c.parent != champion {
+            break;
+        }
+        for g in c.population.iter().filter_map(|t| Genome::from_text(&t.text, rerank::N_FEAT)) {
+            if !out.contains(&g) {
+                out.push(g);
+            }
+        }
+    }
+    out
+}
+
+/// 第 18 節第 6 條：是不是到頂了（只看用現在這種考題的圈）：連續 [`TOP_ROUNDS`] 圈以上沒換代、最近一圈 B 半答對率 [`TOP_B`] 以上。
+/// 到頂時回傳連續幾圈沒換代
+fn at_the_top(rounds: &[Round]) -> Option<usize> {
+    let n = rounds.iter().rev().take_while(|r| r.exam == index::EXAM).count();
+    let same_exam = &rounds[rounds.len() - n..];
+    let stuck = stuck_rounds(same_exam);
+    same_exam.last().filter(|r| stuck >= TOP_ROUNDS && r.after.b.recall() >= TOP_B).map(|_| stuck)
+}
+
+/// 第 13 節「卡住就放大」：之前連續幾圈訓練了挑戰者卻沒換代（沒訓練的圈不算、也不打斷）
 fn stuck_rounds(rounds: &[Round]) -> usize {
     let mut n = 0;
     for r in rounds.iter().rev() {
@@ -1615,7 +1668,8 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
     let lib = Library::load(dir);
     laps.lap("載入書庫");
     let mut state = lib.state.clone();
-    let quiz = index::make_quiz(&lib.index, &lib.books);
+    // 第 18 節：答案照這一圈開始時採用中的對照詞，一圈裡不換
+    let quiz = index::make_quiz(&lib.index, &lib.books, &lib.defs, &lib.groups);
     laps.lap("出題");
     let mut sc = Scratch::default();
     let mut r = Round {
@@ -1626,8 +1680,14 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         questions: quiz.len(),
         // 第 17 節第 5 條：這一圈開始時的輸入（讀完的書照載入時的目錄檔）
         inputs: round_inputs_from(&lib.catalog, dir, &lib.state),
+        exam: index::EXAM,
         ..Default::default()
     };
+    if state.rounds.last().is_some_and(|r| r.exam != index::EXAM) {
+        r.decisions.push(
+            "這一圈起考題改公平（第 18 節）：同一句問題只問一次、別本書的正確解釋也算對、沒有內容的標題不考；答對率和以前的不能直接比".into(),
+        );
+    }
     let measure_on = |qs: &[Question], p: Params, aliases: &[(String, String)], boosts: &[Boost], sc: &mut Scratch| {
         let groups = groups_with(aliases);
         let rt = Bm25 { index: &lib.index, params: p, groups: &groups, boosts, defs: Some(&lib.defs) };
@@ -1748,6 +1808,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
                         b_base: c.b_base,
                         b_nn: c.b_nn,
                         b_champion: c.b_champion,
+                        exam: r.exam,
                     });
                 }
             }
@@ -1757,11 +1818,13 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         let stats = |o: evolve::Op| ops_now.get(o.key()).map_or_else(evolve::OpStats::default, |v| evolve::OpStats { tried: v[0], wins: v[1] });
         // 第 15 節：種子再加上前一圈的時間和記錄的圈數；題目和上一圈一樣時，換代要 t ≥ 3
         let seed = round_seed(state.core_gen, quiz.len(), lib.books.len(), &state.rounds);
-        let (gate_t, same_quiz) = round_gate(quiz.len(), lib.books.len(), &state.rounds);
+        let (gate_t, same) = round_gate(quiz.len(), lib.books.len(), &state.rounds);
         let elite: Vec<Genome> = state.elite.iter().filter_map(|t| Genome::from_text(t, rerank::N_FEAT)).collect();
         // 第 13 節：之前連續幾圈沒換代（3 圈以上就放大突變）
         let stuck = stuck_rounds(&state.rounds);
-        let ev = rerank::evolve(&base, &lib.books, &quiz, champion.as_ref().map(|c| &c.0), &helpful, &stats, &elite, seed, stuck);
+        // 第 18 節第 5 條：同一份題目、同一個現任已經試過的配方，不再試
+        let tried = tried_recipes(quiz.len(), lib.books.len(), champion.as_ref().map(|c| c.1), &state.rounds);
+        let ev = rerank::evolve(&base, &lib.books, &quiz, champion.as_ref().map(|c| &c.0), &helpful, &stats, &elite, &tried, seed, stuck);
         laps.lap("AI 核心演化");
         for (ops, won) in &ev.ops {
             for o in ops {
@@ -1824,7 +1887,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         let b = |s: &Option<QuizScore>| s.as_ref().map_or("—".to_string(), |s| pct(s.b.recall()));
         let mut scores = format!("B 半答對率：BM25 {}、現任 {}、挑戰者 {}", pct(now.b.recall()), b(&champ_s), b(&chall_s));
         if let Some(p) = paired {
-            let same = if same_quiz { "；題目和上一圈一樣" } else { "" };
+            let same = if same { "；題目和上一圈一樣" } else { "" };
             scores.push_str(&format!("；B 半平均倒數名次：現任 {:.4}、挑戰者 {:.4}（t = {:.2}，要 ≥ {gate_t}{same}）", p.mrr_a, p.mrr_b, p.t));
         }
         if !rep.kinds.is_empty() {
@@ -1855,6 +1918,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
                 b_base: rep.b_base,
                 b_nn: rep.b_nn,
                 b_champion: rep.b_champion,
+                exam: index::EXAM,
             });
             let n = state.lineage.len();
             if n > 100 {
@@ -3256,7 +3320,7 @@ mod tests {
 
     #[test]
     fn each_round_gets_a_new_seed_and_a_repeat_quiz_needs_t3() {
-        let r = |at: &str, books: usize, questions: usize| Round { at: at.into(), books, questions, ..Default::default() };
+        let r = |at: &str, books: usize, questions: usize| Round { at: at.into(), books, questions, exam: index::EXAM, ..Default::default() };
         let one = vec![r("2026-12-14 20:12", 1158, 49451)];
         let two = vec![r("2026-12-14 20:12", 1158, 49451), r("2026-12-15 00:49", 1158, 49451)];
         // 第 15 節：代、題數、書數都一樣，前一圈不同 → 種子不同；同樣的紀錄 → 同樣的種子（可以重算）
@@ -3268,6 +3332,75 @@ mod tests {
         assert_eq!(round_gate(49500, 1160, &two), (GATE_T, false));
         assert_eq!(round_gate(49451, 1160, &two), (GATE_T, false));
         assert_eq!(round_gate(49451, 1158, &[]), (GATE_T, false));
+        // 第 18 節：上一圈用的是舊考題，就算書數、題數碰巧一樣也不是同一份
+        let old = vec![Round { exam: 0, ..one[0].clone() }];
+        assert_eq!(round_gate(49451, 1158, &old), (GATE_T, false));
+    }
+
+    /// 第 18 節第 5 條：同一份題目、同一個現任試過的配方才算試過
+    #[test]
+    fn tried_recipes_need_the_same_quiz_and_the_same_champion() {
+        let g = |lr: f64| Genome { lr, ..rerank::default_genome() };
+        let r = |questions: usize, exam: u32, parent: u32, lrs: &[f64]| Round {
+            books: 5,
+            questions,
+            exam,
+            core: vec![CoreReport {
+                job: rerank::JOB.into(),
+                trained: true,
+                parent: Some(parent),
+                population: lrs.iter().map(|&x| rerank::Trial { text: g(x).to_text(), ..Default::default() }).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let e = index::EXAM;
+        let rounds = vec![r(100, e, 9, &[0.001]), r(100, e, 8, &[0.002]), r(100, e, 9, &[0.003, 0.005]), r(100, e, 9, &[0.005, 0.01])];
+        assert_eq!(tried_recipes(100, 5, Some(9), &rounds), vec![g(0.005), g(0.01), g(0.003)], "碰到別代的現任就停，重複的只記一次");
+        assert!(tried_recipes(100, 5, Some(10), &rounds).is_empty(), "剛換代：全部重新試");
+        assert!(tried_recipes(101, 5, Some(9), &rounds).is_empty(), "題目變了：全部重新試");
+        assert!(tried_recipes(100, 5, Some(9), &[r(100, 0, 9, &[0.003])]).is_empty(), "舊考題試過的不算");
+        // 以前的紀錄沒有配方文字：讀得回來，就是沒有試過的
+        let old: rerank::Trial = serde_json::from_str(r#"{"genome":"x","mutation":"","ops":[],"warm":false,"weights":1,"loss_last":0.5,"a2":0.5,"a2_mrr":0.5,"won":false}"#).unwrap();
+        assert_eq!(old.text, "");
+    }
+
+    /// 第 18 節第 6 條：到頂（用現在的考題連續 5 圈以上沒換代、B 半 97% 以上）以後自動的一圈一週最多一次
+    #[test]
+    fn at_the_top_automatic_rounds_run_once_a_week() {
+        let r = |exam: u32, adopted: bool, hit: usize| Round {
+            exam,
+            at: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+            after: QuizScore { b: index::Score { n: 100, hit }, ..Default::default() },
+            core: vec![CoreReport { job: rerank::JOB.into(), trained: true, adopted, ..Default::default() }],
+            ..Default::default()
+        };
+        let e = index::EXAM;
+        let mut rounds: Vec<Round> = (0..9).map(|_| r(0, false, 99)).collect();
+        rounds.push(r(e, true, 98));
+        rounds.extend((0..4).map(|_| r(e, false, 98)));
+        assert_eq!(at_the_top(&rounds), None, "用新考題才 4 圈沒換代，舊考題的不算");
+        rounds.push(r(e, false, 98));
+        assert_eq!(at_the_top(&rounds), Some(5));
+        assert_eq!(at_the_top(&[rounds.clone(), vec![r(e, false, 96)]].concat()), None, "答對率不到 97%");
+        assert_eq!(at_the_top(&[rounds.clone(), vec![r(e, true, 98)]].concat()), None, "剛換代");
+        assert_eq!(at_the_top(&[]), None);
+        // 有新東西（輸入不一樣）也等滿一週；手動的一定跑
+        let dir = std::env::temp_dir().join(format!("fincial-top-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut st = LoopState { rounds, ..Default::default() };
+        let save = |st: &LoopState| write_json(&dir.join(LOOP_FILE), st, true).unwrap();
+        save(&st);
+        for t in [NIGHTLY_TRIGGER, DAILY_TRIGGER, "新書 30 本：甲 等"] {
+            assert!(idle_reason(&dir, t).is_some_and(|w| w.contains("已經到頂") && w.contains("一週最多一次")), "{t}");
+        }
+        assert!(idle_reason(&dir, "手動：第 18 節第一次").is_none());
+        let week = (Local::now() - chrono::Duration::days(IDLE_DAYS)).format("%Y-%m-%d %H:%M").to_string();
+        st.rounds.last_mut().unwrap().at = week;
+        save(&st);
+        assert!(idle_reason(&dir, NIGHTLY_TRIGGER).is_none(), "滿 7 天");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

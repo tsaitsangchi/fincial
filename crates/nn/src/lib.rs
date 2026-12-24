@@ -399,36 +399,59 @@ pub fn train_regression(net: &mut Mlp, xs: &[Vec<f64>], ys: &[f64], cfg: TrainCo
     hist
 }
 
-/// 一題：每個候選的特徵、正確的是第幾個、這題的權重（一般是 1；錯題加重用 2）
+/// 一題：每個候選的特徵、正確的是第幾個、其他也正確的（2026-12-23 起；不重複、不含 `pos`）、這題的權重（一般是 1；錯題加重用 2）
 #[derive(Debug, Clone, PartialEq)]
 pub struct Group {
     pub x: Vec<Vec<f64>>,
     pub pos: usize,
+    pub also: Vec<usize>,
     pub w: f64,
 }
 
 impl Group {
     pub fn new(x: Vec<Vec<f64>>, pos: usize) -> Self {
-        Self { x, pos, w: 1.0 }
+        Self { x, pos, also: Vec::new(), w: 1.0 }
     }
 }
 
-/// 一題的 softmax 交叉熵（−log 正確那個的機率）乘上權重；給 `g` 就把梯度加進去
+/// 答對的候選（`pos` 和 `also`）：每個占「答對的那幾個的機率加起來」的幾成寫進 `share`（答錯的是 0），
+/// 回傳 ln（答對的 e^(分數 − 最高分 `m`) 加起來）。
+/// 只有一個答對時，占 1、回傳「分數 − 最高分」，和 2026-12-23 以前只能有一個答案的寫法一個位元都不差
+fn right_share(s: &[f64], m: f64, pos: usize, also: &[usize], share: &mut Vec<f64>) -> f64 {
+    debug_assert!(also.iter().enumerate().all(|(k, i)| *i != pos && !also[..k].contains(i)), "答對的候選不能重複");
+    share.clear();
+    share.resize(s.len(), 0.0);
+    if also.is_empty() {
+        share[pos] = 1.0;
+        return s[pos] - m;
+    }
+    let right = || std::iter::once(pos).chain(also.iter().copied());
+    // 從答對的裡面最高的分數算起，分數差很多時也不會變成 0 除以 0
+    let top = right().map(|i| s[i]).fold(f64::NEG_INFINITY, f64::max);
+    let sum: f64 = right().map(|i| (s[i] - top).exp()).sum();
+    for i in right() {
+        share[i] = (s[i] - top).exp() / sum;
+    }
+    top - m + sum.ln()
+}
+
+/// 一題的 softmax 交叉熵（−log 正確那幾個的機率加起來）乘上權重；給 `g` 就把梯度加進去
 pub fn listwise_loss(net: &Mlp, group: &Group, g: Option<&mut Grads>) -> f64 {
-    listwise_rows(net, group.x.iter().map(Vec::as_slice), group.pos, group.w, g)
+    listwise_rows(net, group.x.iter().map(Vec::as_slice), group.pos, &group.also, group.w, g)
 }
 
 /// [`listwise_loss`] 的本體：一列一列的特徵（每列一個候選）
-fn listwise_rows<'a>(net: &Mlp, rows: impl Iterator<Item = &'a [f64]>, pos: usize, w: f64, g: Option<&mut Grads>) -> f64 {
+fn listwise_rows<'a>(net: &Mlp, rows: impl Iterator<Item = &'a [f64]>, pos: usize, also: &[usize], w: f64, g: Option<&mut Grads>) -> f64 {
     let traces: Vec<Trace> = rows.map(|x| net.trace(x)).collect();
     let s: Vec<f64> = traces.iter().map(|t| t.output()[0]).collect();
     let m = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let z: f64 = s.iter().map(|v| (v - m).exp()).sum();
-    let loss = -(s[pos] - m - z.ln());
+    let mut share = Vec::new();
+    let loss = -(right_share(&s, m, pos, also, &mut share) - z.ln());
     if let Some(g) = g {
         for (i, t) in traces.iter().enumerate() {
             let p = (s[i] - m).exp() / z;
-            let d = w * (p - if i == pos { 1.0 } else { 0.0 });
+            let d = w * (p - share[i]);
             net.backward(t, &[d], g);
         }
     }
@@ -444,6 +467,8 @@ struct Batch {
     zs: Vec<Vec<f64>>,
     /// e^(分數 − 最高分)
     e: Vec<f64>,
+    /// 答對的候選各占幾成（[`right_share`]）
+    share: Vec<f64>,
     delta: Vec<f64>,
     next: Vec<f64>,
     /// 一層的輸入一列一列排（加梯度用）
@@ -454,7 +479,7 @@ struct Batch {
 /// 每個候選的每個數字都用一樣的算式、一樣的加法順序（連 `.sum()` 從哪個數開始加都照抄，一項一項往後加），
 /// 只是把很多候選的同一步排在一起，CPU 一個指令能做好幾個候選；梯度也照候選的順序一個一個加。
 /// `x` 是一列一列的特徵（每列 `net.n_in()` 個）接在一起
-fn listwise_batch(net: &Mlp, x: &[f64], pos: usize, w: f64, g: Option<&mut Grads>, b: &mut Batch) -> f64 {
+fn listwise_batch(net: &Mlp, x: &[f64], pos: usize, also: &[usize], w: f64, g: Option<&mut Grads>, b: &mut Batch) -> f64 {
     let n_in = net.n_in();
     let rows = x.len() / n_in;
     let x = &x[..rows * n_in];
@@ -499,14 +524,14 @@ fn listwise_batch(net: &Mlp, x: &[f64], pos: usize, w: f64, g: Option<&mut Grads
     b.e.clear();
     b.e.extend(s.iter().map(|v| (v - m).exp()));
     let zsum: f64 = b.e.iter().copied().sum();
-    let loss = -(s[pos] - m - zsum.ln());
+    let loss = -(right_share(s, m, pos, also, &mut b.share) - zsum.ln());
     if let Some(g) = g {
         let last = nl - 1;
         let act = net.layers[last].act;
         b.delta.clear();
         b.delta.extend((0..rows).map(|r| {
             let p = b.e[r] / zsum;
-            let d = w * (p - if r == pos { 1.0 } else { 0.0 });
+            let d = w * (p - b.share[r]);
             d * act.deriv(b.zs[last][r], b.acts[nl][r])
         }));
         for l in (0..nl).rev() {
@@ -567,6 +592,10 @@ pub trait GroupSource: Sync {
     fn weight(&self, i: usize) -> f64;
     /// 第 `i` 題：每個候選的特徵（每列 `n_in` 個）接在一起寫進 `x`（先清空），回傳答案是第幾個候選
     fn fill(&self, i: usize, x: &mut Vec<f64>) -> usize;
+    /// 第 `i` 題其他也正確的候選（不重複、不含 [`GroupSource::fill`] 回傳的那一個）；預設只有一個答案
+    fn also(&self, _i: usize) -> &[usize] {
+        &[]
+    }
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -586,6 +615,9 @@ impl GroupSource for [Group] {
         }
         self[i].pos
     }
+    fn also(&self, i: usize) -> &[usize] {
+        &self[i].also
+    }
 }
 
 /// 和 [`train_listwise`] 一樣，但一題一題向 `data` 拿特徵（記憶體只放一題）
@@ -604,9 +636,9 @@ pub fn train_listwise_from(net: &mut Mlp, data: &(impl GroupSource + ?Sized), cf
             .map(|i| {
                 let pos = data.fill(i, &mut buf);
                 if together {
-                    listwise_batch(net, &buf, pos, data.weight(i), Some(&mut g), &mut batch)
+                    listwise_batch(net, &buf, pos, data.also(i), data.weight(i), Some(&mut g), &mut batch)
                 } else {
-                    listwise_rows(net, buf.chunks_exact(n_in), pos, data.weight(i), Some(&mut g))
+                    listwise_rows(net, buf.chunks_exact(n_in), pos, data.also(i), data.weight(i), Some(&mut g))
                 }
             })
             .sum();
@@ -727,7 +759,7 @@ mod tests {
                 .map(|j| {
                     let rows = if j % 13 == 0 { 100 } else { 1 + j % 9 };
                     let x: Vec<Vec<f64>> = (0..rows).map(|_| (0..6).map(|_| rng.normal() * 3.0).collect()).collect();
-                    Group { x, pos: (j * 7) % rows, w: if j % 4 == 0 { 2.0 } else { 1.0 } }
+                    Group { x, pos: (j * 7) % rows, also: Vec::new(), w: if j % 4 == 0 { 2.0 } else { 1.0 } }
                 })
                 .collect();
             let cfg = TrainConfig { epochs: 40, lr: 0.02, wd: 1e-4 };
@@ -752,7 +784,7 @@ mod tests {
             .map(|k| {
                 let rows = 3 + k % 5;
                 let x: Vec<Vec<f64>> = (0..rows).map(|_| (0..4).map(|_| rng.normal()).collect()).collect();
-                Group { x, pos: k % rows, w: if k % 3 == 0 { 2.0 } else { 1.0 } }
+                Group { x, pos: k % rows, also: if k % 4 == 0 { vec![(k + 1) % rows, (k + 2) % rows] } else { Vec::new() }, w: if k % 3 == 0 { 2.0 } else { 1.0 } }
             })
             .collect();
         let cfg = TrainConfig { epochs: 50, lr: 0.01, wd: 1e-4 };
@@ -784,9 +816,16 @@ mod tests {
         for l in &mut net.layers {
             l.b.iter_mut().for_each(|b| *b = rng.normal() * 0.3);
         }
-        let group = Group { x: (0..4).map(|_| (0..3).map(|_| rng.normal()).collect()).collect(), pos: 2, w: 1.5 };
+        let x: Vec<Vec<f64>> = (0..4).map(|_| (0..3).map(|_| rng.normal()).collect()).collect();
+        // 一個答案、三個候選都算對（2026-12-23）
+        for also in [Vec::new(), vec![0, 3]] {
+            check_gradients(&net, &Group { x: x.clone(), pos: 2, also, w: 1.5 });
+        }
+    }
+
+    fn check_gradients(net: &Mlp, group: &Group) {
         let mut g = net.zero_grads();
-        listwise_loss(&net, &group, Some(&mut g));
+        listwise_loss(net, group, Some(&mut g));
         let h = 1e-6;
         let mut worst: f64 = 0.0;
         for l in 0..net.layers.len() {
@@ -795,7 +834,7 @@ mod tests {
                 up.layers[l].w[k] += h;
                 let mut dn = net.clone();
                 dn.layers[l].w[k] -= h;
-                let num = (listwise_loss(&up, &group, None) - listwise_loss(&dn, &group, None)) / (2.0 * h);
+                let num = (listwise_loss(&up, group, None) - listwise_loss(&dn, group, None)) / (2.0 * h);
                 worst = worst.max((num - g.w[l][k]).abs());
             }
             for k in 0..net.layers[l].b.len() {
@@ -803,7 +842,7 @@ mod tests {
                 up.layers[l].b[k] += h;
                 let mut dn = net.clone();
                 dn.layers[l].b[k] -= h;
-                let num = (listwise_loss(&up, &group, None) - listwise_loss(&dn, &group, None)) / (2.0 * h);
+                let num = (listwise_loss(&up, group, None) - listwise_loss(&dn, group, None)) / (2.0 * h);
                 worst = worst.max((num - g.b[l][k]).abs());
             }
         }
@@ -835,13 +874,51 @@ mod tests {
         assert!(right >= 190, "200 題答對 {right} 題");
     }
 
+    /// 一題有好幾個正確答案（2026-12-23）：損失是 −ln（答對的機率加起來）；分數差很多也算得出來；
+    /// 訓練會把其中一個排到第一名，不會因為另一個也對就互相拉扯
+    #[test]
+    fn several_right_answers_share_the_credit() {
+        let mut share = Vec::new();
+        let s = [1.0, 3.0, 2.0, -1.0];
+        let z: f64 = s.iter().map(|v: &f64| (v - 3.0).exp()).sum();
+        let one = right_share(&s, 3.0, 2, &[], &mut share);
+        assert_eq!((one, share.clone()), (-1.0, vec![0.0, 0.0, 1.0, 0.0]), "一個答案和以前一樣");
+        let two = right_share(&s, 3.0, 2, &[0], &mut share);
+        let p = |i: usize| (s[i] - 3.0).exp() / z;
+        assert!((-(two - z.ln()) - -(p(0) + p(2)).ln()).abs() < 1e-12);
+        assert!((share[0] + share[2] - 1.0).abs() < 1e-12 && (share[2] / share[0] - (1.0f64).exp()).abs() < 1e-12 && share[1] == 0.0);
+        let far = right_share(&[0.0, -2000.0, -2001.0], 0.0, 1, &[2], &mut share);
+        assert!(far.is_finite() && share.iter().all(|v| v.is_finite()), "分數差很多：{far} {share:?}");
+        // 第 0 個特徵大的都是正確的（每題 2 個），第 1 個是雜訊
+        let mut rng = Rng::new(6);
+        let make = |rng: &mut Rng| {
+            let (a, b) = ((rng.next_u64() % 3) as usize, 3 + (rng.next_u64() % 3) as usize);
+            let x = (0..6).map(|i| vec![rng.uniform() * 0.5 + if i == a || i == b { 0.6 } else { 0.0 }, rng.uniform()]).collect();
+            Group { also: vec![b], ..Group::new(x, a) }
+        };
+        let train: Vec<Group> = (0..80).map(|_| make(&mut rng)).collect();
+        let test: Vec<Group> = (0..200).map(|_| make(&mut rng)).collect();
+        let mut net = Mlp::new(&[2, 6, 1], &[Act::Tanh, Act::Linear], 9);
+        let hist = train_listwise(&mut net, &train, TrainConfig { epochs: 300, lr: 0.01, wd: 1e-4 });
+        assert!(hist.last().unwrap() < &hist[0]);
+        let right = test
+            .iter()
+            .filter(|g| {
+                let s = scores(&net, &g.x);
+                let best = (0..s.len()).max_by(|a, b| s[*a].total_cmp(&s[*b])).unwrap();
+                best == g.pos || g.also.contains(&best)
+            })
+            .count();
+        assert!(right >= 190, "200 題答對 {right} 題");
+    }
+
     /// 權重 2 的一題＝同一題出現兩次
     #[test]
     fn weight_two_equals_two_copies() {
         let net = Mlp::new(&[2, 3, 1], &[Act::Tanh, Act::Linear], 4);
         let x = vec![vec![0.3, -0.2], vec![0.1, 0.9], vec![-0.5, 0.4]];
         let one = Group::new(x.clone(), 1);
-        let two = Group { x, pos: 1, w: 2.0 };
+        let two = Group { x, pos: 1, also: Vec::new(), w: 2.0 };
         let (mut g1, mut g2) = (net.zero_grads(), net.zero_grads());
         let l1 = listwise_loss(&net, &one, Some(&mut g1)) + listwise_loss(&net, &one, Some(&mut g1));
         let l2 = listwise_loss(&net, &two, Some(&mut g2));

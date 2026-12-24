@@ -429,8 +429,11 @@ fn reach(base: &Bm25, quiz: &[Question]) -> Vec<Reach> {
                     let mut sc = Scratch::default();
                     qs.iter()
                         .filter_map(|q| {
-                            let want = base.index.doc_of(&q.book, q.passage)?;
-                            Some((q.kind.name(), base.search(&q.q, MAX_CANDIDATES, &mut sc).iter().position(|c| c.0 == want)))
+                            let right = q.answers(base.index);
+                            if right.is_empty() {
+                                return None;
+                            }
+                            Some((q.kind.name(), base.search(&q.q, MAX_CANDIDATES, &mut sc).iter().position(|c| right.binary_search(&c.0).is_ok())))
                         })
                         .collect::<Vec<_>>()
                 })
@@ -454,6 +457,9 @@ fn reach(base: &Bm25, quiz: &[Question]) -> Vec<Reach> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Trial {
     pub genome: String,
+    /// 存檔用的配方文字（第 18 節起記；同一份題目不再試一樣的）
+    #[serde(default)]
+    pub text: String,
     /// 和現任的配方差在哪（空的＝現任的配方）
     pub mutation: String,
     /// 改了哪幾種基因（突變的代號）
@@ -496,9 +502,9 @@ struct Prepped {
     by_doc: Vec<(u32, u32)>,
     /// 每種標題加權、標題比對（[`list_index`] 的順序）的前 100 段：（列, 分數），分數含回饋的加減分
     lists: Vec<Vec<(u32, f64)>>,
-    /// 答案在哪一列（不在任何候選裡是 None）
-    answer: Option<u32>,
-    /// 現任（沒有就用 BM25）答錯：答案不在現任的候選裡，或沒排進前 3
+    /// 答對的段落在哪幾列（第 18 節起可以有好幾段；排好、不重複；都不在任何候選裡是空的）
+    answers: Vec<u32>,
+    /// 現任（沒有就用 BM25）答錯：答對的段落都不在現任的候選裡，或都沒排進前 3
     hard: bool,
     a2: bool,
     /// 這一題的問法（第 16 節）
@@ -514,8 +520,8 @@ struct Pick {
     rows: Vec<u32>,
     docs: Vec<u32>,
     scores: Vec<f64>,
-    /// 答案是第幾個候選（不在裡面是 None）
-    pos: Option<usize>,
+    /// 答對的是第幾個候選（由前到後；都不在裡面是空的）
+    right: Vec<usize>,
 }
 
 fn title_index(t: f64) -> usize {
@@ -542,7 +548,7 @@ impl Prepped {
             parts: Vec::new(),
             by_doc: Vec::new(),
             lists: Vec::new(),
-            answer: None,
+            answers: Vec::new(),
             hard: true,
             a2: false,
             form: QForm::Long,
@@ -555,11 +561,18 @@ impl Prepped {
         self.by_doc.binary_search_by_key(&d, |x| x.0).ok().map(|i| self.by_doc[i].1)
     }
 
+    /// 答對的段落（段落編號）裡有準備到的，記下是哪幾列
+    fn set_answers(&mut self, docs: &[u32]) {
+        self.answers = docs.iter().filter_map(|&d| self.row_of(d)).collect();
+        self.answers.sort_unstable();
+        self.answers.shrink_to_fit();
+    }
+
     /// 照配方組出候選（和 [`candidates`] 一樣的方法）
     fn cands_for(&self, ix: &Index, g: &Genome) -> Pick {
         let w = g.title_for(self.form);
         let Some(list) = self.lists.get(list_index(w, g.tmatch)) else {
-            return Pick { rows: Vec::new(), docs: Vec::new(), scores: Vec::new(), pos: None };
+            return Pick { rows: Vec::new(), docs: Vec::new(), scores: Vec::new(), right: Vec::new() };
         };
         let k = g.pool.clamp(1, MAX_CANDIDATES).min(list.len());
         let mut rows: Vec<u32> = list[..k].iter().map(|c| c.0).collect();
@@ -597,8 +610,8 @@ impl Prepped {
                 }
             }
         }
-        let pos = self.answer.and_then(|a| rows.iter().position(|r| *r == a));
-        Pick { rows, docs, scores, pos }
+        let right = rows.iter().enumerate().filter(|(_, r)| self.answers.binary_search(r).is_ok()).map(|(i, _)| i).collect();
+        Pick { rows, docs, scores, right }
     }
 
     /// 候選的 16 個特徵
@@ -633,6 +646,8 @@ struct TrainItem<'a> {
     /// 第 16 個特徵：前一段或後一段也在候選裡
     near: Vec<bool>,
     pos: usize,
+    /// 其他也答對的候選（第 18 節）
+    also: Vec<usize>,
     w: f64,
 }
 
@@ -643,11 +658,12 @@ impl<'a> TrainSet<'a> {
             .iter()
             .filter_map(|p| {
                 let pk = p.cands_for(ix, g);
-                let pos = pk.pos?;
+                let (&pos, also) = pk.right.split_first()?;
+                let also = also.to_vec();
                 let max = pk.scores.iter().copied().fold(0.0, f64::max);
                 let top = pk.scores.iter().map(|s| if max > 0.0 { s / max } else { 0.0 }).collect();
                 let near = neighbors(ix, &pk.docs).into_iter().map(|v| v == 1.0).collect();
-                Some(TrainItem { p, rows: pk.rows, top, near, pos, w: if p.hard { g.hard } else { 1.0 } })
+                Some(TrainItem { p, rows: pk.rows, top, near, pos, also, w: if p.hard { g.hard } else { 1.0 } })
             })
             .collect();
         TrainSet { on: g.mask.iter().take(N_FEAT).enumerate().filter(|(_, m)| **m).map(|(f, _)| f).collect(), items }
@@ -661,6 +677,10 @@ impl fincial_nn::GroupSource for TrainSet<'_> {
 
     fn weight(&self, i: usize) -> f64 {
         self.items[i].w
+    }
+
+    fn also(&self, i: usize) -> &[usize] {
+        &self.items[i].also
     }
 
     fn fill(&self, i: usize, x: &mut Vec<f64>) -> usize {
@@ -687,11 +707,13 @@ impl fincial_nn::GroupSource for TrainSet<'_> {
     }
 }
 
-/// 答案在這個 AI 核心看的候選裡的話，它排第幾（0 起）；不在裡面是 None
+/// 答案在這個 AI 核心看的候選裡的話，它排第幾（0 起；好幾段都算對時看最前面的）；不在裡面是 None
 fn rank_of(ix: &Index, core: &Core, p: &Prepped) -> Option<usize> {
     let pk = p.cands_for(ix, &core.genome);
-    let pos = pk.pos?;
-    order(&core.scores(&p.features(ix, &pk))).iter().position(|i| *i == pos)
+    if pk.right.is_empty() {
+        return None;
+    }
+    order(&core.scores(&p.features(ix, &pk))).iter().position(|i| pk.right.binary_search(i).is_ok())
 }
 
 /// 一題的候選資料（第 13 節）：每種標題加權、標題比對（[`list_combos`]，第 14 節起 7 種）各找前 100 段，再準備每種前 20 個的前一段、後一段；還沒找答案
@@ -748,18 +770,21 @@ fn gather(base: &Bm25, books: &[Arc<Book>], q: &str, scratch: &mut Scratch) -> P
 
 /// 一題 A 半題目的資料（答案不在題庫的段落裡是 None）。答案不在任何候選裡的也留著（空的），A2 的算 0 分
 fn prep(base: &Bm25, books: &[Arc<Book>], q: &Question, champion: Option<&Core>, scratch: &mut Scratch) -> Option<Prepped> {
-    let want = base.index.doc_of(&q.book, q.passage)?;
+    let right = q.answers(base.index);
+    if right.is_empty() {
+        return None;
+    }
     let a2 = index::fnv(&q.q) % 5 == 0;
     let mut p = gather(base, books, &q.q, scratch);
     p.a2 = a2;
-    p.answer = p.row_of(want);
-    if p.answer.is_none() {
+    p.set_answers(&right);
+    if p.answers.is_empty() {
         return Some(Prepped { a2, ..Prepped::empty() });
     }
     // 現任答錯：答案不在現任的候選裡，或沒排進前 3（沒有現任就看預設配方的 BM25 順序）
     p.hard = match champion {
         Some(c) => rank_of(base.index, c, &p).is_none_or(|r| r >= 3),
-        None => p.cands_for(base.index, &default_genome()).pos.is_none_or(|x| x >= 3),
+        None => p.cands_for(base.index, &default_genome()).right.first().is_none_or(|&x| x >= 3),
     };
     Some(p)
 }
@@ -772,9 +797,9 @@ fn bottleneck(ix: &Index, champion: Option<&Core>, a2: &[&Prepped]) -> (f64, f64
         let rank = match champion {
             Some(c) => {
                 let pk = p.cands_for(ix, &c.genome);
-                if pk.pos.is_none() { None } else { Some(rank_of(ix, c, p)) }
+                if pk.right.is_empty() { None } else { Some(rank_of(ix, c, p)) }
             }
-            None => p.cands_for(ix, &default_genome()).pos.map(Some),
+            None => p.cands_for(ix, &default_genome()).right.first().copied().map(Some),
         };
         match rank {
             None => miss += 1,
@@ -802,6 +827,7 @@ pub struct Evolved {
 /// - 現任的配方（沒有現任就是預設配方）＋ `MUTANTS` 個突變，都用 A1 訓練（形狀和現任一樣的從現任的權重接著訓練）
 /// - 用 A2 的 recall@3 挑出最好的一個當挑戰者（一樣看平均倒數名次、權重少、現任的配方優先）
 /// - 「有幫助」的回饋只放 A1；是 B 半答案的不用。A 半能訓練的題目不到 20 題就不訓練
+/// - `tried`（第 18 節第 5 條）：同一份題目、同一個現任已經試過的配方，不再試
 #[allow(clippy::too_many_arguments)]
 pub fn evolve(
     base: &Bm25,
@@ -811,6 +837,7 @@ pub fn evolve(
     helpful: &[Helpful],
     stats: &dyn Fn(Op) -> OpStats,
     elite: &[Genome],
+    tried: &[Genome],
     seed: u64,
     stuck: usize,
 ) -> Evolved {
@@ -838,24 +865,24 @@ pub fn evolve(
     });
     let mut data: Vec<Prepped> = Vec::new();
     for x in parts.into_iter().flatten().flatten() {
-        rep.skipped += usize::from(x.answer.is_none());
+        rep.skipped += usize::from(x.answers.is_empty());
         data.push(x);
     }
     laps.lap("A 半準備候選");
-    rep.groups = data.iter().filter(|p| p.answer.is_some()).count();
-    rep.hard = data.iter().filter(|p| p.answer.is_some() && p.hard).count();
+    rep.groups = data.iter().filter(|p| !p.answers.is_empty()).count();
+    rep.hard = data.iter().filter(|p| !p.answers.is_empty() && p.hard).count();
     rep.a2_n = data.iter().filter(|p| p.a2).count();
-    let b_answers: HashSet<(&str, u32)> = quiz.iter().filter(|q| q.half == 1).map(|q| (q.book.as_str(), q.passage)).collect();
+    let b_answers: HashSet<u32> = quiz.iter().filter(|q| q.half == 1).flat_map(|q| q.answers(base.index)).collect();
     let mut sc = Scratch::default();
     for h in helpful {
-        if b_answers.contains(&(h.book.as_str(), h.passage)) {
+        let Some(want) = base.index.doc_of(&h.book, h.passage) else { continue };
+        if b_answers.contains(&want) {
             rep.feedback_skipped += 1;
             continue;
         }
-        let Some(want) = base.index.doc_of(&h.book, h.passage) else { continue };
         let mut p = gather(base, books, &h.q, &mut sc);
-        p.answer = p.row_of(want);
-        if p.answer.is_none() {
+        p.set_answers(&[want]);
+        if p.answers.is_empty() {
             continue;
         }
         data.push(p);
@@ -895,6 +922,7 @@ pub fn evolve(
         big: rep.big,
         force: if try_cover { vec![Op::TMatch] } else { Vec::new() },
         extra,
+        tried: tried.to_vec(),
     };
     laps.lap("找卡點");
     let pop = evolve::population_directed(&start, MUTANTS, seed, stats, elite, &[], &dir);
@@ -919,7 +947,7 @@ pub fn evolve(
         let (mut hits, mut top1, mut rr, mut seen) = (0usize, 0usize, 0.0, 0usize);
         // A2 全部算：答案不在這個配方的候選裡算 0 分（第 12 節）
         for p in &a2 {
-            seen += usize::from(p.cands_for(ix, g).pos.is_some());
+            seen += usize::from(!p.cands_for(ix, g).right.is_empty());
             let rank = rank_of(ix, &core, p);
             hits += usize::from(rank.is_some_and(|r| r < 3));
             top1 += usize::from(rank == Some(0));
@@ -928,6 +956,7 @@ pub fn evolve(
         let n = a2.len().max(1) as f64;
         let trial = Trial {
             genome: g.describe(),
+            text: g.to_text(),
             mutation: if cand.cross { format!("交配：{}", g.diff(&start)) } else { g.diff(&start) },
             ops: if cand.cross { vec!["cross".to_string()] } else { ops.iter().map(|o| o.key().to_string()).collect() },
             cross: cand.cross,
@@ -1091,8 +1120,8 @@ mod tests {
         // 每個配方：準備好的資料組出來的候選、特徵，和大腦、關卡用的方法一模一樣
         let want = ix.doc_of("p", 33).expect("書 p 有第 33 段");
         let mut p = gather(&base, &books, "風險", &mut sc);
-        p.answer = p.row_of(want);
-        assert!(p.answer.is_some());
+        p.set_answers(&[want]);
+        assert_eq!(p.answers.len(), 1);
         let qc = QueryCtx::new("風險", &[]);
         for pool in evolve::POOLS {
             for near in evolve::NEARS {
@@ -1118,12 +1147,15 @@ mod tests {
                 .iter()
                 .map(|q| {
                     let mut pp = gather(&base, &books, q, &mut sc);
-                    pp.answer = pp.row_of(want);
+                    // 第 18 節：第二題有好幾段都算對
+                    let more: Vec<u32> = (want..want + if q.contains("是什麼") { 6 } else { 1 }).collect();
+                    pp.set_answers(&more);
                     pp.hard = q.len() % 2 == 0;
                     pp
                 })
                 .collect();
             let refs: Vec<&Prepped> = preps.iter().collect();
+            let mut several = false;
             let mut masked = default_genome();
             masked.mask[3] = false;
             masked.mask[NEIGHBOR] = false;
@@ -1133,9 +1165,11 @@ mod tests {
                 let mut k = 0;
                 for pp in &preps {
                     let pk = pp.cands_for(&ix, &g);
-                    let Some(pos) = pk.pos else { continue };
+                    let Some((&pos, also)) = pk.right.split_first() else { continue };
+                    assert!(pk.right.iter().all(|&i| (want..want + 6).contains(&pk.docs[i])));
+                    several |= !also.is_empty();
                     let want_x: Vec<f64> = pp.features(&ix, &pk).iter().flat_map(|v| g.pick(v)).collect();
-                    assert_eq!(set.fill(k, &mut buf), pos);
+                    assert_eq!((set.fill(k, &mut buf), set.also(k)), (pos, also));
                     assert_eq!(buf, want_x, "{}", g.describe());
                     assert_eq!(set.weight(k), if pp.hard { g.hard } else { 1.0 });
                     k += 1;
@@ -1143,6 +1177,7 @@ mod tests {
                 assert_eq!(k, set.len());
                 assert!(k > 0);
             }
+            assert!(several, "有一題好幾段都算對");
         }
         // 第 16 節：每種問法用自己的標題加權，準備好的資料和大腦用的方法一樣
         for q in ["風險", "風險是什麼"] {
@@ -1238,15 +1273,15 @@ mod tests {
             }
         }
         // 一定試一次：有定義段可以找、還沒試過 → 固定的兩個突變是「定義段 30」「定義段 30＋加分 1」
-        let quiz = make_quiz(&ix, &books);
+        let quiz = make_quiz(&ix, &books, &defs, &groups);
         let none = |_: Op| OpStats::default();
-        let ev = evolve(&base, &books, &quiz, None, &[], &none, &[], 7, 0);
+        let ev = evolve(&base, &books, &quiz, None, &[], &none, &[], &[], 7, 0);
         let muts: Vec<&str> = ev.report.population.iter().map(|t| t.mutation.as_str()).collect();
         assert!(muts.contains(&"定義段 0 → 30") && muts.contains(&"定義段 0 → 30；定義段加分 0 → 1"), "{muts:?}");
         let tried = |o: Op| OpStats { tried: u32::from(o == Op::Defs), wins: 0 };
-        let ev2 = evolve(&base, &books, &quiz, None, &[], &tried, &[], 7, 0);
+        let ev2 = evolve(&base, &books, &quiz, None, &[], &tried, &[], &[], 7, 0);
         assert!(ev2.report.population.iter().all(|t| t.mutation != "定義段 0 → 30；定義段加分 0 → 1"), "試過就不再固定試");
-        let plain = evolve(&no_defs, &books, &quiz, None, &[], &none, &[], 7, 0);
+        let plain = evolve(&no_defs, &books, &quiz, None, &[], &none, &[], &[], 7, 0);
         assert!(plain.report.population.iter().all(|t| !t.mutation.contains("定義段 0 → 30；")), "沒有定義段可以找時不固定試");
     }
 
@@ -1268,12 +1303,12 @@ mod tests {
             books.push(Arc::new(Book { id: format!("b{b}"), title: format!("b{b}"), chapters: vec![Chapter { title: "一".into(), first: 0 }], passages, definitions, ..Default::default() }));
         }
         let ix = Index::build(&books);
-        let quiz = make_quiz(&ix, &books);
+        let quiz = make_quiz(&ix, &books, &index::Defs::build(&ix, &books), &[]);
         let base = Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[], defs: None };
         let mut sc = Scratch::default();
         let none = |_: Op| OpStats::default();
-        let ev = evolve(&base, &books, &quiz, None, &[], &none, &[], 7, 0);
-        let again = evolve(&base, &books, &quiz, None, &[], &none, &[], 7, 0);
+        let ev = evolve(&base, &books, &quiz, None, &[], &none, &[], &[], 7, 0);
+        let again = evolve(&base, &books, &quiz, None, &[], &none, &[], &[], 7, 0);
         assert_eq!(ev.core, again.core, "同樣的題目、同樣的種子，結果一樣");
         // 花的秒數每次不同（只是量時間），比的時候不看
         let no_secs = |v: &[Trial]| v.iter().map(|t| Trial { secs: 0.0, ..t.clone() }).collect::<Vec<_>>();
@@ -1310,7 +1345,7 @@ mod tests {
         let b_q = quiz.iter().find(|q| q.half == 1).unwrap();
         let helpful = vec![Helpful { q: b_q.q.clone(), book: b_q.book.clone(), passage: b_q.passage }];
         let elite = vec![Genome { hidden: vec![24], lr: 0.03, ..default_genome() }];
-        let ev2 = evolve(&base, &books, &quiz, Some(&core), &helpful, &none, &elite, 8, 0);
+        let ev2 = evolve(&base, &books, &quiz, Some(&core), &helpful, &none, &elite, &[], 8, 0);
         let rep2 = ev2.report;
         assert!(ev2.core.is_some() && rep2.feedback == 0 && rep2.feedback_skipped == 1, "{rep2:?}");
         assert!(rep2.population[0].warm, "現任的配方從現任的權重接著訓練");
@@ -1339,8 +1374,32 @@ mod tests {
         assert!(rep2.population.iter().any(|t| t.cross) && !ev2.cross.is_empty(), "名人堂有配方就交配");
         assert!(rep2.hard < rep.hard, "第一代答錯的比 BM25 少：{} vs {}", rep2.hard, rep.hard);
         // 卡住就放大（第 13 節）：連續 3 圈沒換代，一般突變一次改 2～3 個基因
-        let ev3 = evolve(&base, &books, &quiz, Some(&core), &[], &none, &[], 9, STUCK_BIG);
+        let ev3 = evolve(&base, &books, &quiz, Some(&core), &[], &none, &[], &[], 9, STUCK_BIG);
         assert!(ev3.report.big && ev3.report.stuck == STUCK_BIG);
         assert!(ev3.ops.iter().any(|(o, _)| o.len() >= 2), "{:?}", ev3.ops);
+        // 第 18 節第 5 條：同一份題目、同一個現任，試過的配方不再試（現任的配方照舊在第一個，拿來比）
+        let tried: Vec<Genome> = rep2.population.iter().map(|t| Genome::from_text(&t.text, N_FEAT).expect("記得下來、讀得回來")).collect();
+        assert!(tried.iter().zip(&rep2.population).all(|(g, t)| g.describe() == t.genome));
+        let ev4 = evolve(&base, &books, &quiz, Some(&core), &helpful, &none, &elite, &tried, 8, 0);
+        assert_eq!(ev4.report.population[0].text, rep2.population[0].text);
+        assert_eq!(ev4.report.population.len(), 1 + MUTANTS);
+        assert!(ev4.report.population[1..].iter().all(|t| rep2.population.iter().all(|o| o.text != t.text)), "{:?}", ev4.report.population);
+        // 第 18 節第 2、4 條：好幾段都算對時，名次看最前面的那一段；別題的答案（在 B 半）也不拿來訓練
+        let mut q = quiz.iter().find(|q| q.half == 1 && q.kind == index::QKind::Term).unwrap().clone();
+        let own = ix.doc_of(&q.book, q.passage).unwrap();
+        let list: Vec<u32> = rr.search(&q.q, core.list_len(), &mut sc).iter().map(|h| h.0).collect();
+        let first = list[0];
+        assert_ne!(list.last(), Some(&own), "拿排最後的一段當出題的那一段，才看得出差別");
+        let far = *list.last().unwrap();
+        (q.passage, q.also) = (ix.docs[far as usize].1, Vec::new());
+        let last_only = index::ranks(&rr, &ix, std::slice::from_ref(&q), core.list_len());
+        assert_eq!(last_only, vec![Some(Some(list.len() - 1))]);
+        q.also = vec![first];
+        assert_eq!(index::ranks(&rr, &ix, std::slice::from_ref(&q), core.list_len()), vec![Some(Some(0))], "另一段也對、排第一 → 第 1 名");
+        let pp = prep(&base, &books, &q, Some(&core), &mut Scratch::default()).unwrap();
+        assert_eq!((rank_of(&ix, &core, &pp), pp.hard), (Some(0), false), "訓練時的名次和考試一樣，也不算答錯");
+        let helpful = vec![Helpful { q: q.q.clone(), book: books[ix.docs[first as usize].0 as usize].id.clone(), passage: ix.docs[first as usize].1 }];
+        let ev5 = evolve(&base, &books, &[quiz.clone(), vec![q]].concat(), Some(&core), &helpful, &none, &[], &[], 8, 0);
+        assert_eq!((ev5.report.feedback, ev5.report.feedback_skipped), (0, 1), "B 半題目的另一個答案也不拿來訓練");
     }
 }

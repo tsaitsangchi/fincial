@@ -95,7 +95,7 @@ fn main() {
         .map(|j| {
             let rows = if j % 7 == 0 { 50 } else { 100 };
             let x: Vec<Vec<f64>> = (0..rows).map(|_| (0..10).map(|_| rng.uniform()).collect()).collect();
-            Group { x, pos: (j * 31) % rows, w: if j % 5 == 0 { 2.0 } else { 1.0 } }
+            Group { x, pos: (j * 31) % rows, also: Vec::new(), w: if j % 5 == 0 { 2.0 } else { 1.0 } }
         })
         .collect();
     let rows: usize = groups.iter().map(|g| g.x.len()).sum();
