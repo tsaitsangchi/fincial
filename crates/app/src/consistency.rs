@@ -853,8 +853,85 @@ fn level(e: f64) -> usize {
     6
 }
 
+/// 大盤燈號的未來 30 天（docs/preregistration/market_light_30d.md）和 30 個交易日前說的那一次：每一格的燈號照那一格的機會換算；
+/// 第 20 天就是卡片上的一個月內漲、跌超過 8%，兩個數字要相同（那一格的燈號照校正前的數字，所以只比數字）。
+/// 過去 30 天的最後一格就是今天的燈號，和 0050 的燈號歷程是同一串；30 個交易日前說的那一次，實際要走到今天
+fn ahead_lights(st: &J, tpj: &J, n5: &J, bad: &mut Vec<String>) {
+    let want: Vec<i64> = (6..=30).collect();
+    for (name, days) in [("未來 30 天", n5.get("ahead").arr()), ("30 天前說的", n5.get("look").get("ahead").arr())] {
+        if days.is_empty() {
+            continue;
+        }
+        if days.iter().map(|d| num(d.get("day")).unwrap_or(0.0) as i64).collect::<Vec<_>>() != want {
+            bad.push(format!("大盤{name}的燈號不是第 6–30 天各一格"));
+            continue;
+        }
+        for (d, k) in days.iter().zip(&want).filter(|(_, k)| **k != 20) {
+            let g = |f: &str| num(d.get(f)).unwrap_or(f64::NAN);
+            let e = (g("up") - g("base_up")) - (g("down") - g("base_down"));
+            let light = py_text(d.get("light"));
+            if LIGHTS[level(e)] != light {
+                bad.push(format!("大盤{name}第 {k} 天：機會換算是{}（e = {}），檔案是{light}", LIGHTS[level(e)], py_fixed(e, 3, true)));
+            }
+        }
+    }
+    if tpj.get("as_of") == n5.get("as_of")
+        && let Some(d) = n5.get("ahead").arr().iter().find(|d| num(d.get("day")) == Some(20.0))
+    {
+        for (f, w) in [("up", "轉多預警"), ("down", "轉空預警")] {
+            let (row, card) = (num(d.get(f)), num(tpj.get("today").get(w)));
+            if let (Some(a), Some(b)) = (row, card)
+                && (a - b).abs() > SAME
+            {
+                bad.push(format!("大盤第 20 天的{w}：未來 30 天寫 {}，卡片的一個月是 {}", pc(row), pc(card)));
+            }
+        }
+    }
+    let past = n5.get("history").arr();
+    if past.last().is_some_and(|d| d.get("light") != n5.get("light")) {
+        bad.push("大盤過去 30 天的最後一格不是今天的燈號".into());
+    }
+    let lh = st.get("light_history");
+    let same_days = lh.get("days").arr().iter().eq(past.iter().map(|d| d.get("date")));
+    let codes: String = past.iter().map(|d| light_code(sval(d.get("light"))).unwrap_or_else(|| "-".into())).collect();
+    if !past.is_empty() && same_days && sval(lh.get("watch").get("0050")).is_some_and(|s| s != codes) {
+        bad.push(format!("大盤過去 30 天的燈號（{codes}）和 0050 的燈號歷程（{}）不同", py_text(lh.get("watch").get("0050"))));
+    }
+    if let Some(last) = n5.get("look").get("actual").arr().last()
+        && last.get("date") != n5.get("as_of")
+    {
+        bad.push(format!("大盤 30 天前說的那一次，實際只走到 {}", py_text(last.get("date"))));
+    }
+}
+
+/// 大盤過去 30 天的每一格：「大盤當天」就是資料庫裡那天和前一個交易日的收盤比（使用者 2026-12-22 看著格子問
+/// 「12/17與12/18實際不是漲的嗎?」，讀的就是那一天自己的漲跌），5 天後的答案也照資料庫核對。舊檔案沒有這些數字時不檢查
+fn past_days(con: &Connection, n5: &J, bad: &mut Vec<String>) -> Result<()> {
+    let past = n5.get("history").arr();
+    if past.iter().all(|d| d.get("moved").is_null()) {
+        return Ok(());
+    }
+    let mut q = con.prepare("SELECT date, close FROM daily_bars WHERE stock_id = 'TAIEX' AND close > 0 AND volume > 0 ORDER BY date DESC LIMIT 60")?;
+    let mut bars: Vec<(String, f64)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    bars.reverse();
+    let change = |a: Option<usize>, b: usize| Some(bars.get(b)?.1 / bars.get(a?)?.1 - 1.0);
+    for d in past {
+        let day = py_text(d.get("date"));
+        let Some(i) = bars.iter().position(|b| b.0 == day) else {
+            bad.push(format!("大盤過去 30 天有 {day}，但資料庫那天沒有收盤"));
+            continue;
+        };
+        for (what, said, real) in [("當天的漲跌", num(d.get("moved")), change(i.checked_sub(1), i)), ("5 個交易日後的漲跌", num(d.get("ret")), change(Some(i), i + 5))] {
+            if said.is_some() != real.is_some() || said.zip(real).is_some_and(|(a, b)| (a - b).abs() > 1e-9) {
+                bad.push(format!("大盤 {day} {what}：檔案是 {}，照資料庫的收盤是 {}", pc(said), pc(real)));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 燈號只說未來的機會（使用者 2026-12-08 要求）：大盤燈號照 5 天的兩個機會和平常比，個股燈號照一個月後比現在高的機會和平常比
-fn future_lights(st: &J, tpj: &J, n5: &J) -> J {
+fn future_lights(con: &Connection, st: &J, tpj: &J, n5: &J) -> Result<J> {
     let name = "燈號和機會一致";
     let mut bad = Vec::new();
     let keys = ["up", "down", "base_up", "base_down"];
@@ -869,6 +946,8 @@ fn future_lights(st: &J, tpj: &J, n5: &J) -> J {
         if tpj.get("light") != n5.get("light") && tpj.get("as_of") == n5.get("as_of") {
             bad.push(format!("大盤燈號卡是{}，5 天的機會是{n5_light}", lname(tp_light)));
         }
+        ahead_lights(st, tpj, n5, &mut bad);
+        past_days(con, n5, &mut bad)?;
     } else if tpj.get("as_of").truthy() {
         bad.push("大盤沒有燈號（5 天的機會沒有算出來）".into());
     }
@@ -893,18 +972,19 @@ fn future_lights(st: &J, tpj: &J, n5: &J) -> J {
         }
     }
     if !bad.is_empty() {
-        return result(name, BAD, "燈號和換算用的機會對不上。", bad);
+        return Ok(result(name, BAD, "燈號和換算用的機會（或過去每天的漲跌）對不上。", bad));
     }
-    result(
+    Ok(result(
         name,
         OK,
         format!(
-            "大盤燈號{}和 5 天的機會一致；個股和 ETF 共 {n} 檔的燈號都和一個月後上漲的機會（平常 {}）一致。燈號只說未來的機會，不說過去的走勢。",
+            "大盤燈號{}和 5 天的機會一致{}；個股和 ETF 共 {n} 檔的燈號都和一個月後上漲的機會（平常 {}）一致。燈號只說未來的機會，不說過去的走勢。",
             lname(sval(n5.get("light"))),
+            if n5.get("ahead").arr().is_empty() { "" } else { "，過去和未來 30 天的每一格也對得上" },
             pc(base)
         ),
         vec![],
-    )
+    ))
 }
 
 /// 燈號歷程（使用者 2026-12-04 要求）：最後一天就是今天的燈號；有每天記錄（light_log）的日子和記錄相同；
@@ -1497,7 +1577,7 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path) -> Result<J> {
         warrant_lights(&st, &w),
         if w.get("directional").get("rule").str() == Some(RULE) { rank_list(&con, &st, &w, &r(RANK_FILE)?)? } else { warrant_direction(&st, &w) },
         warrant_coverage(&st, &w),
-        future_lights(&st, &tpj, &n5),
+        future_lights(&con, &st, &tpj, &n5)?,
         light_history(&con, &st)?,
         turn_curve(&st),
         linked(&st, &cc, &pt, &tpj),
@@ -1549,6 +1629,63 @@ mod tests {
         assert_eq!(code_name('7'), Some("深綠"));
         assert_eq!(code_name('-'), None);
         assert_eq!(light_side(Some("淺紅")), Some(1));
+    }
+
+    #[test]
+    fn past_and_next_30_days_match_their_chances() {
+        let days = |up: f64| -> String {
+            let cell = |k: usize| format!(r#"{{"day": {k}, "up": {up}, "down": 0.5, "base_up": 0.1, "base_down": 0.1, "light": "深綠"}}"#);
+            (6..=30).map(cell).collect::<Vec<_>>().join(",")
+        };
+        let next5 = |ahead: &str, last: &str, walked: &str| -> J {
+            serde_json::from_str(&format!(
+                r#"{{"as_of": "2026-12-21", "light": "灰", "ahead": [{ahead}], "history": [{{"date": "2026-12-18", "light": "紅"}}, {{"date": "2026-12-21", "light": "{last}"}}],
+                     "look": {{"ahead": [{ahead}], "actual": [{{"date": "{walked}", "ret": 0.01}}]}}}}"#
+            ))
+            .unwrap()
+        };
+        let card: J = serde_json::from_str(r#"{"as_of": "2026-12-21", "today": {"轉多預警": 0.1, "轉空預警": 0.5}}"#).unwrap();
+        let st: J = serde_json::from_str(r#"{"light_history": {"days": ["2026-12-18", "2026-12-21"], "watch": {"0050": "24"}}}"#).unwrap();
+        let found = |st: &J, n5: &J| {
+            let mut bad = Vec::new();
+            ahead_lights(st, &card, n5, &mut bad);
+            bad
+        };
+        assert!(found(&st, &next5(&days(0.1), "灰", "2026-12-21")).is_empty(), "{:?}", found(&st, &next5(&days(0.1), "灰", "2026-12-21")));
+        // 機會換算出來的燈號不同（第 20 天另外看：和卡片的一個月比）：未來和 30 天前說的各 24 天，加上第 20 天的漲
+        let wrong = found(&st, &next5(&days(0.4), "灰", "2026-12-21"));
+        assert_eq!((wrong.len(), wrong.iter().filter(|w| w.contains("第 20 天")).count()), (49, 1), "{wrong:?}");
+        let other_day = found(&st, &next5(&days(0.1), "紅", "2026-12-18"));
+        assert!(other_day.iter().any(|w| w.contains("不是今天的燈號")) && other_day.iter().any(|w| w.contains("0050")) && other_day.iter().any(|w| w.contains("只走到 2026-12-18")));
+        assert_eq!(found(&st, &next5("", "灰", "2026-12-21")).len(), 0, "舊的檔案沒有這些欄位時不檢查");
+    }
+
+    /// 過去的每一格是那一天自己的漲跌：和資料庫的收盤差一點、少一天都要抓得到
+    #[test]
+    fn past_cells_are_that_days_own_move() {
+        let con = Connection::open_in_memory().unwrap();
+        con.execute_batch("CREATE TABLE daily_bars (stock_id TEXT, date TEXT, close REAL, volume INTEGER)").unwrap();
+        let close = [100.0, 102.0, 101.0, 103.0, 104.0, 100.0, 97.0];
+        for (i, c) in close.iter().enumerate() {
+            con.execute("INSERT INTO daily_bars VALUES ('TAIEX', ?1, ?2, 1)", (format!("2026-12-{:02}", i + 1), c)).unwrap();
+        }
+        let day = |i: usize, moved: f64, ret: Option<f64>| {
+            let ret = ret.map_or("null".into(), |r| r.to_string());
+            format!(r#"{{"date": "2026-12-{:02}", "moved": {moved}, "ret": {ret}}}"#, i + 1)
+        };
+        let found = |days: &[String]| {
+            let mut bad = Vec::new();
+            past_days(&con, &serde_json::from_str(&format!(r#"{{"history": [{}]}}"#, days.join(","))).unwrap(), &mut bad).unwrap();
+            bad
+        };
+        // 12-02 漲 2%，5 天後（12-07）跌到 97；12-07 還沒有 5 天後
+        let good = [day(1, 102.0 / 100.0 - 1.0, Some(97.0 / 102.0 - 1.0)), day(6, 97.0 / 100.0 - 1.0, None)];
+        assert!(found(&good).is_empty(), "{:?}", found(&good));
+        // 把 5 天後的漲跌寫成當天的（漲寫成跌），或還沒滿 5 天卻有答案
+        let wrong = found(&[day(1, 97.0 / 102.0 - 1.0, Some(97.0 / 102.0 - 1.0)), day(6, 97.0 / 100.0 - 1.0, Some(0.01))]);
+        assert!(wrong.len() == 2 && wrong[0].contains("2026-12-02 當天的漲跌") && wrong[1].contains("5 個交易日後"), "{wrong:?}");
+        assert!(found(&[day(20, 0.0, None)])[0].contains("沒有收盤"));
+        assert!(found(&[r#"{"date": "2026-12-02", "ret": 0.5}"#.into()]).is_empty(), "舊檔案沒有當天的漲跌");
     }
 
     #[test]

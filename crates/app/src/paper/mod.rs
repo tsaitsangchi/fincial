@@ -226,7 +226,7 @@ pub(crate) struct Cal {
 }
 
 impl Cal {
-    fn load(dir: &Path) -> Cal {
+    pub fn load(dir: &Path) -> Cal {
         let holidays = std::fs::read_to_string(dir.join(crate::calendar::FILE))
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())

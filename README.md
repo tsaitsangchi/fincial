@@ -161,6 +161,7 @@ scikit-learn 預設設定（lbfgs、tol 1e-4）其實沒有收斂（同一目標
 | `risk_models` | 訓練好的係數（JSON） |
 | `risk_predictions` | 每日風險預測（紙上交易紀錄；`risk-v1-walkforward` 為回測） |
 | `stock_rank_log` | 核心 AI 每晚的名次（開盤前記下，20 個交易日後對答案；`fincial stock-rank`） |
+| `market_light_log` | 大盤燈號每晚說的整排機會（第 5 天、第 6–30 天；開盤前記下，之後和實際比對；`fincial market-next5`） |
 | `sync_log` | 增量同步紀錄（資料集名稱加 `#checked` 的是「一週查一次的資料上次查是哪天」；`TaiwanStockPrice#event` 是日 K 看到除權息、減資的最後一天） |
 
 ## FinMind 免費版的限制

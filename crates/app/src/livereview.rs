@@ -47,7 +47,8 @@ pub const MILESTONES: [(&str, &str); 5] = [
     ("滿 12 個月", "2027-12-01"),
 ];
 /// prediction_ledger.SELF_RESOLVED：每天固定天數、自己對答案的機會
-const SELF_RESOLVED: [&str; 4] = ["確認轉向", "線圖比對", "5 日漲 ≥ 2%", "5 日跌 ≤ −2%"];
+const SELF_RESOLVED: [&str; 6] =
+    ["確認轉向", "線圖比對", "5 日漲 ≥ 2%", "5 日跌 ≤ −2%", "大盤 10 日內", "大盤 30 日內"];
 /// 和 Python 版建表的語法相同（ml/prediction_ledger.py 的 SCHEMA、LIGHT_SCHEMA，ml/live_review.py 的 SNAP_SCHEMA）
 const PL_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS prediction_log (

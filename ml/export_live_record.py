@@ -29,7 +29,7 @@ CONFIG = Path("data/live_backup.json")
 PREFIX = "fincial_live_record_"
 # (表格, 篩選條件)：只存無法重做的部分
 TABLES = [
-    ("prediction_log", ""), ("light_log", ""), ("turn_curve_log", ""), ("stock_rank_log", ""), ("live_review_snapshots", ""),
+    ("prediction_log", ""), ("light_log", ""), ("turn_curve_log", ""), ("stock_rank_log", ""), ("market_light_log", ""), ("live_review_snapshots", ""),
     ("paper_strategies", ""), ("paper_signals", ""), ("paper_lots", ""), ("paper_status", ""),
     ("warrant_quotes", ""), ("warrant_paper", ""), ("warrant_dir_paper", ""),
     ("risk_predictions", "WHERE model_version != 'risk-v1-walkforward'"), ("risk_models", ""),

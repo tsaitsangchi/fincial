@@ -332,7 +332,12 @@ pub struct Latest {
     pub own: Vec<OwnSeg>,
     pub chart_close: Option<Vec<f64>>,
     pub chart_start: Option<NaiveDate>,
+    /// 最近 [`MOVE_DAYS`] 個交易日，每一天自己的漲跌（還原除權息，和前一個交易日比）
+    pub moves: Vec<(NaiveDate, f64)>,
 }
+
+/// 「過去 30 個交易日」要用的，多留幾天
+const MOVE_DAYS: usize = 40;
 
 /// 型態模型的一列（2016 起每一天）
 #[derive(Clone, Debug)]
@@ -431,6 +436,7 @@ pub fn frame_stock(conn: &Connection, sid: &str) -> Result<Option<(Vec<Row>, Lat
         own,
         chart_close: chart.then(|| c[n - 61..].iter().map(|v| v * scale).collect()),
         chart_start: chart.then(|| dates[n - 61]),
+        moves: (n.saturating_sub(MOVE_DAYS).max(1)..n).map(|k| (dates[k], c[k] / c[k - 1] - 1.0)).collect(),
     };
     Ok(Some((rows, latest)))
 }

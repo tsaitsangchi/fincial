@@ -109,6 +109,17 @@ pub struct LightDay {
     pub base_up: f64,
     pub base_down: f64,
     pub light: String,
+    /// 5 個交易日後實際漲跌多少；還沒滿 5 天時沒有
+    #[serde(default)]
+    pub ret: Option<f64>,
+    /// 那天的收盤，和那天自己比前一個交易日漲跌多少（頁面上「大盤當天」那一排；舊檔案沒有）
+    #[serde(default)]
+    pub close: Option<f64>,
+    #[serde(default)]
+    pub moved: Option<f64>,
+    /// 用的是當天就記下來的機會（預測對帳）；不是的話是用那天以前的資料重算的
+    #[serde(default)]
+    pub logged: bool,
 }
 
 /// 依交易日排序的加權指數收盤與特徵；`features[j][i]` 是 [`FEATURES`] 第 j 個在第 i 天的值。
@@ -116,6 +127,13 @@ pub struct Inputs {
     pub dates: Vec<NaiveDate>,
     pub close: Vec<f64>,
     pub features: Vec<Vec<Option<f64>>>,
+}
+
+impl Inputs {
+    /// 站在第 `i` 天看得到的部分（那天和以前）。
+    pub fn until(&self, i: usize) -> Inputs {
+        Inputs { dates: self.dates[..=i].to_vec(), close: self.close[..=i].to_vec(), features: self.features.iter().map(|c| c[..=i].to_vec()).collect() }
+    }
 }
 
 /// 今天的三個機會。
@@ -154,6 +172,24 @@ pub struct Next5 {
     /// 過去 [`HISTORY_DAYS`] 個交易日的燈號，由舊到新，最後一天是今天（[`history`]；只有寫檔前才補上）
     #[serde(default)]
     pub history: Vec<LightDay>,
+    /// 未來第 6–30 個交易日每一格的燈號（第 1–5 天就是今天的燈號；[`crate::ahead::next30`]；只有寫檔前才補上）
+    #[serde(default)]
+    pub ahead: Vec<crate::ahead::AheadDay>,
+    /// 未來第 1–30 個交易日是哪一天（扣掉已公布的休市日；沒有休市日的資料時是空的）
+    #[serde(default)]
+    pub ahead_dates: Vec<NaiveDate>,
+    /// 檢驗時紅色系、綠色系的日子後來漲的比例（[`crate::ahead::LATER`]）
+    #[serde(default)]
+    pub ahead_later: Vec<crate::ahead::Later>,
+    /// 過去 30 個交易日的預測和實際比對（[`crate::lookback`]）：`history` 裡滿 5 天的日子加起來
+    #[serde(default)]
+    pub tally: Option<crate::lookback::Tally>,
+    /// 30 個交易日前說的接下來 30 天，和後來實際走的
+    #[serde(default)]
+    pub look: Option<crate::lookback::Look>,
+    /// 沒看過的年份裡，會不會大動、往哪邊各看得多準（[`crate::lookback::SIZE_SEEN`]）
+    #[serde(default)]
+    pub size_seen: Vec<crate::lookback::SizeSeen>,
     /// 兩週（10 個交易日）±3% 的平常比例（[`base_rates`]；只有寫檔前才補上）。
     /// 漲跌用同一個門檻（使用者 2026-12-08）；10 天 ±3% 的模型沒有通過驗證（docs/preregistration/market_3way_10d.md），
     /// 所以跌超過 3% 只給平常的比例
@@ -221,7 +257,7 @@ impl Fit {
     }
 }
 
-/// 今天要用的兩個模型與特徵（[`next5`]、[`drivers`] 共用）。
+/// 今天要用的兩個模型與特徵（[`next5`]、[`drivers`]、[`crate::ahead`] 共用）。
 struct Today {
     fit_up: Fit,
     fit_down: Fit,
@@ -231,21 +267,31 @@ struct Today {
 }
 
 fn today(inp: &Inputs, spec: Spec) -> Result<Today, String> {
+    today_with(inp, spec.horizon, |rows| labels(inp, rows, spec))
+}
+
+/// 用全部已經知道 `horizon` 天結果的日子訓練，算今天漲、跌兩件事的機會和平常的比例；`labels` 給訓練日子的答案。
+pub(crate) fn chances_today(inp: &Inputs, horizon: usize, labels: impl Fn(&[usize]) -> (Vec<f64>, Vec<f64>)) -> Result<WalkDay, String> {
+    let t = today_with(inp, horizon, labels)?;
+    Ok(WalkDay { up: t.fit_up.predict(&t.row), down: t.fit_down.predict(&t.row), base_up: t.fit_up.base, base_down: t.fit_down.base })
+}
+
+fn today_with(inp: &Inputs, horizon: usize, labels: impl Fn(&[usize]) -> (Vec<f64>, Vec<f64>)) -> Result<Today, String> {
     let n = inp.dates.len();
     if inp.close.len() != n || inp.features.len() != FEATURES.len() || inp.features.iter().any(|c| c.len() != n) {
         return Err("加權指數收盤和特徵的天數不一致".into());
     }
-    if n <= spec.horizon {
+    if n <= horizon {
         return Err("加權指數的資料太少".into());
     }
     let value = |j: usize, i: usize| inp.features[j][i].filter(|v| v.is_finite());
     // 訓練：15 個特徵都有值、而且知道 horizon 天後結果的日子
-    let rows: Vec<usize> = (0..n - spec.horizon).filter(|&i| (0..FEATURES.len()).all(|j| value(j, i).is_some())).collect();
+    let rows: Vec<usize> = (0..n - horizon).filter(|&i| (0..FEATURES.len()).all(|j| value(j, i).is_some())).collect();
     if rows.len() < 200 {
         return Err(format!("可以訓練的日子只有 {} 天（至少要 200 天）", rows.len()));
     }
     let x: Vec<Vec<f64>> = (0..FEATURES.len()).map(|j| rows.iter().map(|&i| value(j, i).expect("已篩選")).collect()).collect();
-    let (y_up, y_down) = labels(inp, &rows, spec);
+    let (y_up, y_down) = labels(&rows);
     let (fit_up, fit_down) = (Fit::new(&x, &y_up), Fit::new(&x, &y_down));
 
     // 今天：缺值的特徵沿用最近一天的值
@@ -296,6 +342,12 @@ pub fn next_n(inp: &Inputs, spec: Spec) -> Result<Next5, String> {
         carried,
         light: if five { market_light(up, down, fit_up.base, fit_down.base).to_string() } else { String::new() },
         history: Vec::new(),
+        ahead: Vec::new(),
+        ahead_dates: Vec::new(),
+        ahead_later: Vec::new(),
+        tally: None,
+        look: None,
+        size_seen: Vec::new(),
         two_week: None,
     })
 }
@@ -340,13 +392,20 @@ pub fn history(inp: &Inputs, days: usize) -> Vec<LightDay> {
     let n = inp.dates.len();
     (n.saturating_sub(days)..n)
         .filter_map(|i| {
-            let part = Inputs {
-                dates: inp.dates[..=i].to_vec(),
-                close: inp.close[..=i].to_vec(),
-                features: inp.features.iter().map(|c| c[..=i].to_vec()).collect(),
-            };
-            let r = next5(&part).ok()?;
-            Some(LightDay { date: r.as_of, up: r.up, down: r.down, base_up: r.base_up, base_down: r.base_down, light: r.light })
+            let r = next5(&inp.until(i)).ok()?;
+            let ret = inp.close.get(i + HORIZON).map(|c| c / inp.close[i] - 1.0);
+            Some(LightDay {
+                date: r.as_of,
+                up: r.up,
+                down: r.down,
+                base_up: r.base_up,
+                base_down: r.base_down,
+                light: r.light,
+                ret,
+                close: Some(inp.close[i]),
+                moved: i.checked_sub(1).map(|p| inp.close[i] / inp.close[p] - 1.0),
+                logged: false,
+            })
         })
         .collect()
 }
@@ -369,6 +428,11 @@ pub struct WalkDay {
 
 /// 和 [`walk_forward`] 相同，但猜 `spec` 的天數和門檻；每年只用年初時已經知道 `spec.horizon` 天後結果的日子訓練。
 pub fn walk_forward_spec(inp: &Inputs, first_year: i32, spec: Spec) -> Vec<Option<WalkDay>> {
+    walk_forward_with(inp, first_year, spec.horizon, |rows| labels(inp, rows, spec))
+}
+
+/// [`walk_forward_spec`] 的骨架；`labels` 給訓練日子的答案（漲、跌各一串 0／1），答案最多用到之後 `horizon` 天。
+pub(crate) fn walk_forward_with(inp: &Inputs, first_year: i32, horizon: usize, labels: impl Fn(&[usize]) -> (Vec<f64>, Vec<f64>)) -> Vec<Option<WalkDay>> {
     let n = inp.dates.len();
     let mut out = vec![None; n];
     let Some(last_year) = inp.dates.last().map(|d| d.year()) else { return out };
@@ -378,16 +442,16 @@ pub fn walk_forward_spec(inp: &Inputs, first_year: i32, spec: Spec) -> Vec<Optio
     for year in first_year..=last_year {
         let cut = NaiveDate::from_ymd_opt(year, 1, 1).expect("年初");
         let k = inp.dates.partition_point(|d| *d < cut);
-        if k <= spec.horizon {
+        if k <= horizon {
             continue;
         }
-        let rows: Vec<usize> = (0..k - spec.horizon).filter(|&i| full(i)).collect();
+        let rows: Vec<usize> = (0..k - horizon).filter(|&i| full(i)).collect();
         let test: Vec<usize> = (k..n).take_while(|&i| inp.dates[i].year() == year).filter(|&i| full(i)).collect();
         if rows.len() < 200 || test.is_empty() {
             continue;
         }
         let x: Vec<Vec<f64>> = (0..FEATURES.len()).map(|j| rows.iter().map(|&i| value(j, i).expect("已篩選")).collect()).collect();
-        let (y_up, y_down) = labels(inp, &rows, spec);
+        let (y_up, y_down) = labels(&rows);
         let (fit_up, fit_down) = (Fit::new(&x, &y_up), Fit::new(&x, &y_down));
         for i in test {
             let r = row(i);
@@ -581,8 +645,10 @@ mod tests {
         let today = next5(&inp).unwrap();
         let last = h.last().unwrap();
         assert_eq!((last.up, last.down, last.light.as_str()), (today.up, today.down, today.light.as_str()));
-        for d in &h {
+        for (k, d) in h.iter().enumerate() {
             assert_eq!(d.light, market_light(d.up, d.down, d.base_up, d.base_down));
+            // 那天自己的收盤和漲跌，不是 5 天後的
+            assert_eq!((d.close, d.moved), (Some(inp.close[395 + k]), Some(inp.close[395 + k] / inp.close[394 + k] - 1.0)));
         }
         // 前一天的數字和只給到前一天的資料算的一樣（沒有用到之後的資料）
         let mut part = sample(400);

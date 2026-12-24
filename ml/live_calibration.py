@@ -62,6 +62,9 @@ KINDS: dict[str, int | None] = {
     "大盤 20 日內漲 ≥ 8%": 20, "大盤 20 日內跌 ≥ 8%": 20,
 }
 
+# 這一天以前記的不拿來校正：訓練時把還沒滿 20 天的日子當成沒發生，記下的機會偏低，2026-12-22 修正（docs/preregistration/market_light_30d.md）
+SINCE = {"大盤 20 日內漲 ≥ 8%": "2026-12-22", "大盤 20 日內跌 ≥ 8%": "2026-12-22"}
+
 
 def logit(p) -> np.ndarray:
     p = np.clip(np.asarray(p, dtype=float), EPS, 1 - EPS)
@@ -217,7 +220,7 @@ def run(con) -> dict:
         t = pd.read_sql(f"SELECT date, kind, horizon, {raw} AS p_raw, outcome FROM prediction_log "
                         f"WHERE kind IN ({','.join('?' * len(KINDS))})", con, params=list(KINDS))
     cal = np.array([r[0] for r in con.execute("SELECT date FROM daily_bars WHERE stock_id = 'TAIEX' ORDER BY date")], dtype=str)
-    kinds = {k: judge(k, t[t["kind"] == k], cal, h) for k, h in KINDS.items()}
+    kinds = {k: judge(k, t[(t["kind"] == k) & (t["date"] >= SINCE.get(k, ""))], cal, h) for k, h in KINDS.items()}
     return {"as_of": str(cal[-1]) if len(cal) else None, "run_on": str(date.today()), "rule": RULE, "min_blocks": MIN_BLOCKS,
             "cap_points": round(float((sigmoid(CAP) - 0.5) * 100)), "applied": [k for k, v in kinds.items() if v["applied"]],
             "kinds": kinds}

@@ -8,7 +8,7 @@ use chrono::NaiveDate;
 use rusqlite::Connection;
 
 use super::analog::Library;
-use super::frames::{self, Row};
+use super::frames::{self, Latest, Row};
 use super::json::{jo, py_round, J};
 use super::pd;
 use super::probs::{flip, stock_light, Item, CURVE_DAYS, LIGHTS, UP20};
@@ -145,6 +145,16 @@ pub fn light_history(
     Ok(out)
 }
 
+/// 每檔在 `days` 每一天自己的漲跌（那天沒有交易是空的）：頁面畫成「實際：這檔每天」。寫著日期的格子，
+/// 實際的紅、綠只能是那一天自己的漲跌（使用者 2026-12-22 問「12/21 實際也是漲，為什麼也是綠燈?」）
+pub fn own_moves(days: &J, ids: &[&str], latest: &[&BTreeMap<String, Latest>]) -> J {
+    let one = |sid: &str| -> Option<J> {
+        let moves: BTreeMap<String, f64> = latest.iter().find_map(|l| l.get(sid))?.moves.iter().map(|(d, m)| (d.to_string(), *m)).collect();
+        Some(J::Arr(days.arr().iter().map(|d| J::from(d.str().and_then(|d| moves.get(d)).map(|m| py_round(*m, 5)))).collect()))
+    };
+    J::Obj(ids.iter().filter_map(|sid| Some(((*sid).to_string(), one(sid)?))).collect())
+}
+
 /// 30 個交易日前那天（origin）算的接下來 30 天每一天的機會：有記錄用記錄，沒有的用 forecast_at 重算（存在 CURVE_BACKFILL）
 fn origin_forecast(conn: &Connection, db: &Path, out_dir: &Path, lib: &Library, origin: NaiveDate, ids: &[&str]) -> Result<J> {
     let ostr = origin.to_string();
@@ -254,4 +264,37 @@ fn forecast_at(conn: &Connection, _db: &Path, lib: &Library, day: NaiveDate, ids
         out.set(sid, jo! {"trend" => st, "curve" => cur.iter().map(|x| py_round(*x, 4)).collect::<Vec<_>>()});
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dated_cell_shows_that_days_own_move() {
+        let day = |d: &str| d.parse::<NaiveDate>().unwrap();
+        let latest = |moves: Vec<(NaiveDate, f64)>| Latest {
+            short: Vec::new(),
+            state: 1,
+            threshold: 0.1,
+            z20: 0.0,
+            move20: 0.1,
+            flags: Vec::new(),
+            since: None,
+            position: None,
+            shape: None,
+            own: Vec::new(),
+            chart_close: None,
+            chart_start: None,
+            moves,
+        };
+        // 4979：12/21 漲 10%（燈號是淺綠也一樣是漲）；1234 在 12/18 停牌
+        let a = BTreeMap::from([("4979".to_string(), latest(vec![(day("2026-12-17"), 0.02), (day("2026-12-18"), 0.0208), (day("2026-12-21"), 0.1)]))]);
+        let b = BTreeMap::from([("1234".to_string(), latest(vec![(day("2026-12-17"), -0.01), (day("2026-12-21"), -0.03)]))]);
+        let days = J::from(vec!["2026-12-18".to_string(), "2026-12-21".to_string()]);
+        let got = own_moves(&days, &["4979", "1234", "沒有"], &[&a, &b]);
+        let row = |sid: &str| got.get(sid).arr().iter().map(J::f64).collect::<Vec<_>>();
+        assert_eq!((row("4979"), row("1234")), (vec![Some(0.0208), Some(0.1)], vec![None, Some(-0.03)]));
+        assert!(got.get("沒有").is_null());
+    }
 }

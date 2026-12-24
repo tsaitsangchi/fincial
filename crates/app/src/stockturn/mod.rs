@@ -223,7 +223,10 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
         }
     }
     let breadth = breadth(&conn, &stocks, last)?;
-    let hist = history::light_history(&conn, db, &out_dir, &data_dir, &lib, &allx, &stocks, &watch, last)?;
+    let mut hist = history::light_history(&conn, db, &out_dir, &data_dir, &lib, &allx, &stocks, &watch, last)?;
+    let shown: Vec<&str> = stocks.iter().chain(&watch).map(Item::sid).collect();
+    let moves = history::own_moves(hist.get("days"), &shown, &[&latest, &latest_watch]);
+    hist.set("moves", moves);
     let out = jo! {
         "as_of" => last.to_string(), "horizon" => probs::H, "universe" => pt.len(),
         "base" => jo! {"beat" => dm_check.at(&["相對（跑贏大盤）", "訓練期比例"]), "up" => dm_check.at(&["絕對（會漲）", "訓練期比例"])},

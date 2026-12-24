@@ -340,6 +340,47 @@ def warrant_coverage(st: dict, w: dict) -> dict:
                             f"{n - len(has)} 檔目前沒有。")
 
 
+def ahead_lights(st: dict, tpj: dict, n5: dict) -> list[str]:
+    """大盤燈號的過去和未來 30 天（docs/preregistration/market_light_30d.md）：每一格的燈號照那一格的機會換算（30 天前說的那一次也是）；
+    第 20 天就是卡片上的一個月內漲、跌超過 8%，兩個數字要相同（那一格的燈號照校正前的數字，所以只比數字）；過去 30 天的最後一格就是
+    今天的燈號，整排和 0050 的燈號歷程相同；30 天前說的那一次，實際要走到今天。"""
+    bad = []
+    look = n5.get("look") or {}
+    for name, days in (("未來 30 天", n5.get("ahead") or []), ("30 天前說的", look.get("ahead") or [])):
+        if not days:
+            continue
+        if [d.get("day") for d in days] != list(range(6, 31)):
+            bad.append(f"大盤{name}的燈號不是第 6–30 天各一格")
+            continue
+        for d in days:
+            if d["day"] == 20:
+                continue
+            e = (d["up"] - d["base_up"]) - (d["down"] - d["base_down"])
+            if stt.LIGHTS[level(e)] != d["light"]:
+                bad.append(f"大盤{name}第 {d['day']} 天：機會換算是{stt.LIGHTS[level(e)]}（e = {e:+.3f}），檔案是{d['light']}")
+    if tpj.get("as_of") == n5.get("as_of"):
+        for d in n5.get("ahead") or []:
+            if d.get("day") != 20:
+                continue
+            for f, w in (("up", "轉多預警"), ("down", "轉空預警")):
+                card = (tpj.get("today") or {}).get(w)
+                if card is not None and abs(card - d[f]) > SAME:
+                    bad.append(f"大盤第 20 天的{w}：未來 30 天寫 {pc(d[f])}，卡片的一個月是 {pc(card)}")
+    past = n5.get("history") or []
+    if past and past[-1].get("light") != n5.get("light"):
+        bad.append("大盤過去 30 天的最後一格不是今天的燈號")
+    lh = st.get("light_history") or {}
+    row = (lh.get("watch") or {}).get("0050")
+    if past and row and (lh.get("days") or []) == [d.get("date") for d in past]:
+        codes = "".join(stt.LIGHT_CODE.get(d.get("light"), "-") for d in past)
+        if row != codes:
+            bad.append(f"大盤過去 30 天的燈號（{codes}）和 0050 的燈號歷程（{row}）不同")
+    actual = look.get("actual") or []
+    if actual and actual[-1].get("date") != n5.get("as_of"):
+        bad.append(f"大盤 30 天前說的那一次，實際只走到 {actual[-1].get('date')}")
+    return bad
+
+
 def future_lights(st: dict, tpj: dict, n5: dict) -> dict:
     """燈號只說未來的機會（使用者 2026-12-08 要求；docs/preregistration/future_lights.md）：大盤燈號照 5 天的兩個機會和平常比，
     個股燈號照一個月後比現在高的機會和平常比（沒有歷史驗證的機會不給燈號）；跟著大盤的 ETF 照大盤（00632R 反過來）。"""
@@ -352,6 +393,7 @@ def future_lights(st: dict, tpj: dict, n5: dict) -> dict:
             bad.append(f"大盤：5 天的機會換算是{stt.LIGHTS[level(e)]}（e = {e:+.3f}），檔案是{n5['light']}")
         if tpj.get("light") != n5["light"] and tpj.get("as_of") == n5.get("as_of"):
             bad.append(f"大盤燈號卡是{lname(tpj.get('light'))}，5 天的機會是{n5['light']}")
+        bad += ahead_lights(st, tpj, n5)
     elif tpj.get("as_of"):
         bad.append("大盤沒有燈號（5 天的機會沒有算出來）")
     base = st.get("light_base")
@@ -369,7 +411,8 @@ def future_lights(st: dict, tpj: dict, n5: dict) -> dict:
             bad.append(f"{x['stock_id']} {x.get('name', '')}：燈號{lname(x.get('light'))}，照機會應該是{lname(want)}")
     if bad:
         return result(name, BAD, "燈號和換算用的機會對不上。", bad)
-    return result(name, OK, f"大盤燈號{lname(n5.get('light'))}和 5 天的機會一致；個股和 ETF 共 {n} 檔的燈號都和一個月後上漲的機會（平常 {pc(base)}）"
+    return result(name, OK, f"大盤燈號{lname(n5.get('light'))}和 5 天的機會一致{'，過去和未來 30 天的每一格也對得上' if n5.get('ahead') else ''}；"
+                            f"個股和 ETF 共 {n} 檔的燈號都和一個月後上漲的機會（平常 {pc(base)}）"
                             "一致。燈號只說未來的機會，不說過去的走勢。")
 
 

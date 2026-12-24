@@ -184,12 +184,13 @@ def apply_live(spec: dict, row: pd.Series) -> float:
     return float(1 / (1 + np.exp(-(z @ np.array(spec["coef"]) + spec["intercept"]))))
 
 
+# 還沒滿 h 天的是 NaN：還不知道結果，不能當成沒發生拿去訓練（2026-12-22 修正；和 crates/app/src/marketturn.rs 的 fwd_ext 相同）
 def fwd_min(c: pd.Series, h: int) -> pd.Series:
-    return pd.concat([c.shift(-k) for k in range(1, h + 1)], axis=1).min(axis=1) / c - 1
+    return pd.concat([c.shift(-k) for k in range(1, h + 1)], axis=1).min(axis=1, skipna=False) / c - 1
 
 
 def fwd_max(c: pd.Series, h: int) -> pd.Series:
-    return pd.concat([c.shift(-k) for k in range(1, h + 1)], axis=1).max(axis=1) / c - 1
+    return pd.concat([c.shift(-k) for k in range(1, h + 1)], axis=1).max(axis=1, skipna=False) / c - 1
 
 
 # ---------------------------------------------------------------- 規則

@@ -14,7 +14,8 @@ use crate::stockturn::pattern::Returns;
 use crate::stockturn::pd::{np_mean, np_quantile};
 
 /// 拐點燈號、線圖比對、5 日漲跌由個股轉折那一步自己對帳
-const SELF_RESOLVED: [&str; 4] = ["確認轉向", "線圖比對", "5 日漲 ≥ 2%", "5 日跌 ≤ −2%"];
+const SELF_RESOLVED: [&str; 6] =
+    ["確認轉向", "線圖比對", "5 日漲 ≥ 2%", "5 日跌 ≤ −2%", "大盤 10 日內", "大盤 30 日內"];
 
 fn row(ds: &str, kind: String, id: &str, horizon: i64, p: f64, base: &J, p_raw: &J) -> LedgerRow {
     LedgerRow { date: ds.into(), kind, id: id.into(), horizon, p, base: base.f64(), p_raw: p_raw.f64() }

@@ -1538,9 +1538,10 @@ function next5Line(t, n) {
     if (n.down_top != null && n.down > n.down_top) notes.push("跌的機會比 2023 年起 95% 的日子都高，這麼高的數字很少見，驗證的依據比較少。");
     if (n.carried?.length) notes.push(`今天有 ${n.carried.length} 項資料還沒更新，用最近一天的值算。`);
     const when = n.as_of && n.as_of !== t.as_of ? `${n.as_of} 收盤後：` : "";
-    return `${when}漲超過 2% 的機會 ${up}%${base(n.base_up)}、在 ±2% 以內（盤整）${flat}%${base(n.base_flat)}、`
-      + `跌超過 2% ${down}%${base(n.base_down)}（有歷史驗證）。做多看漲的機會，做空看跌的機會，空手看盤整的機會。`
-      + notes.join("") + "這兩個模型最會看的是「會不會大動」；只問 5 天後比今天高還是低，過去只比丟銅板好一點。";
+    const big = n.base_up == null || n.base_down == null ? null : n.base_up + n.base_down;
+    return `${when}大動（漲或跌超過 2%）的機會 ${up + down}%${base(big)}：漲超過 2% ${up}%${base(n.base_up)}、跌超過 2% ${down}%${base(n.base_down)}；`
+      + `在 ±2% 以內（盤整）${flat}%${base(n.base_flat)}（有歷史驗證）。做多看漲的機會，做空看跌的機會，空手看盤整的機會。`
+      + notes.join("") + "看得準的是「會不會大動」；往哪邊看不太準，只問 5 天後比今天高還是低，過去只比丟銅板好一點。";
   }
   const o = t.next5;
   if (o?.up_rate == null) return "—";
@@ -1639,7 +1640,9 @@ function turningCard(t, risk, dir, n5) {
     ["短線（10 天內）", shortTerm],
     ["在這一波的位置", `接近高點的機會 ${chance("會議高檔")}；接近低點的機會 ${chance("會議低檔")}（僅供參考：用來抓轉折時機，過去沒有及格）。`],
   ];
-  card.append(h, dl(pairs));
+  // 先說結論（一句話、之後 5 個交易日），再放過去和未來 30 天的圖
+  const months = marketMonths(n5);
+  card.append(h, ...(months ? [dl(pairs.slice(0, 2)), months, dl(pairs.slice(2))] : [dl(pairs)]));
   return card;
 }
 
@@ -1986,11 +1989,14 @@ const LH_H = 20;
 // 重算的日子：用當天記錄的機會（預測對帳）換算，和每晚的算法相同
 const LH_CHECK = "用當天記錄的機會換算（個股從 2026-12-02 起有記錄，更早的是空白；跟著大盤的 ETF 用大盤每一天重新訓練的機會）";
 
-// 一格：紅色系畫在上半、綠色系畫在下半、灰畫在中間，不靠顏色也看得出偏哪一邊；重算的淡色
-const lhCell = (c, i, recon) => svgEl("rect", {
-  class: `lh-c lv-${c}${recon ? " recon" : ""}`, x: i * LH_W + 1, y: codeSide(c) > 0 ? 1 : codeSide(c) < 0 ? LH_H / 2 + 1 : LH_H / 4 + 1,
-  width: LH_W - 2, height: LH_H / 2 - 2, rx: 1.5,
-});
+// 一格：紅色系畫在上半、綠色系畫在下半、灰畫在中間，不靠顏色也看得出偏哪一邊；重算的空心（畫淡會和淺紅、淺綠分不出來）
+const lhCell = (c, i, recon) => {
+  const edge = recon ? 1.8 : 1;
+  return svgEl("rect", {
+    class: `lh-c lv-${c}${recon ? " recon" : ""}`, x: i * LH_W + edge, y: (codeSide(c) > 0 ? 0 : codeSide(c) < 0 ? LH_H / 2 : LH_H / 4) + edge,
+    width: LH_W - 2 * edge, height: LH_H / 2 - 2 * edge, rx: 1.5,
+  });
+};
 
 // 換燈：哪一天、從什麼燈換成什麼燈、那天是不是重算的（沒有資料的日子跳過）
 function lightChanges(seq, lh) {
@@ -2035,7 +2041,335 @@ function lightLegend(lh, showRecon = true) {
     return s;
   };
   for (const [c, t] of LIGHT_LEGEND) box.append(item(c, false, t));
-  if (showRecon && lh.recon.some(Boolean)) box.append(item("2", true, `淡色：重算的日子（${mdDate(lh.logged_from)} 以前）`));
+  if (showRecon && lh.recon.some(Boolean)) box.append(item("2", true, `空心：重算的日子（${mdDate(lh.logged_from)} 以前）`));
+  return box;
+}
+
+// ---------------------------------------------------------------- 大盤燈號：過去 30 天和未來 30 天（使用者 2026-12-22 要求）
+// 過去 30 天是「系統預測和實際比對」（使用者 2026-12-22），資料是 market_next5.json：
+// - history：每一天大盤自己的漲跌 moved、當晚說的燈號（logged：當天的記錄，其他是重算）和之後 5 個交易日實際漲跌多少 ret；tally 是加總
+// - look：30 個交易日前說的接下來 30 天（from 是那天、ahead 是第 6–30 天），和後來每一天收盤比那天漲跌多少（actual）
+// 未來 30 天（docs/preregistration/market_light_30d.md）：ahead 是第 6–30 天，每一格是「到那天為止」的機會；第 1–5 天就是今天的燈號。
+// 同一欄只講同一段日子（使用者 2026-12-23：「11/20日實際下跌但系統說深紅燈號，但5天後的答案卻是和燈號同一邊」）：燈號講的是
+// 之後 5 天，就畫在那 5 天上，下面是同樣 5 天的實際；不畫在說的那一天，不然上面是當天的漲跌、下面是收盤以後才說的燈號，看起來像同一天。
+// 寫著日期的一格，實際的紅、綠只能是那一天自己的漲跌（使用者 2026-12-22：「12/17與12/18實際不是漲的嗎?為什麼是綠燈?」）；
+// 「從某天起算曾經跌超過」畫成走勢圖上的一塊區域，不塗在某一天的格子上。和大腦的 month_lights 相同
+const AHEAD_CHECKS = [10, 20, 30];
+const SIDES = [[1, "紅色系"], [0, "灰"], [-1, "綠色系"]];
+const bigMoves = (up, bu, down, bd, th) => `漲超過 ${th} 的機會 ${pct(up)}（平常 ${pct(bu)}）、跌超過 ${th} ${pct(down)}（平常 ${pct(bd)}）`;
+const signed = (x) => `${x < 0 ? "−" : "+"}${pct(Math.abs(x), 1)}`;
+const upDown = (x) => (Math.abs(x) < 0.0005 ? "平盤" : `${x > 0 ? "漲" : "跌"} ${pct(Math.abs(x), 1)}`);
+
+// 一排 n 格的底：draw(i, g) 在第 i 格裡畫東西
+function dayRow(n, draw, tip, label, { h = LH_H, mid = true, divide = 0, cuts = [] } = {}) {
+  const w = n * LH_W;
+  const svg = svgEl("svg", { class: "lh-strip big", viewBox: `0 0 ${w} ${h}`, role: "img", "aria-label": label });
+  if (mid) svg.append(svgEl("line", { class: "lh-mid", x1: 0, x2: w, y1: h / 2, y2: h / 2 }));
+  if (divide > 0) svg.append(svgEl("line", { class: "lh-div", x1: divide * LH_W, x2: divide * LH_W, y1: 0, y2: h }));
+  for (const c of cuts) svg.append(svgEl("line", { class: "lh-cut", x1: c * LH_W, x2: c * LH_W, y1: 0, y2: h }));
+  for (let i = 0; i < n; i++) {
+    const g = svgEl("g");
+    if (tip) g.append(svgEl("title", {}, tip(i)));
+    g.append(svgEl("rect", { class: "lh-hit", x: i * LH_W, y: 0, width: LH_W, height: h }));
+    draw(i, g);
+    svg.append(g);
+  }
+  return svg;
+}
+// 燈號：每格一種燈，checks 是檢驗過的那幾天（加框）
+const lightRow = (lights, tip, label, { checks = [], divide = 0 } = {}) => dayRow(lights.length, (i, g) => {
+  g.append(lhCell(LIGHT_CODE[lights[i]], i, false));
+  if (checks.includes(i + 1)) g.append(svgEl("rect", { class: "lh-chk", x: i * LH_W + 0.5, y: 0.5, width: LH_W - 1, height: LH_H - 1, rx: 1.5 }));
+}, tip, label, { divide });
+// 當天自己的漲跌：漲往上紅、跌往下綠，越長漲跌越多（full 以上畫到頂：大盤 5%、個股 10%）；平盤是中間一小條灰
+const MOVE_H = 32;
+const moveRow = (moves, tip, label, full = 0.05, cuts = []) => dayRow(moves.length, (i, g) => {
+  const x = moves[i];
+  if (x == null) return;
+  if (Math.abs(x) < 0.0005) {
+    g.append(svgEl("rect", { class: "mv-flat", x: i * LH_W + 1.5, y: MOVE_H / 2 - 1, width: LH_W - 3, height: 2, rx: 1 }));
+    return;
+  }
+  const len = Math.max(1.6, (Math.min(Math.abs(x), full) / full) * (MOVE_H / 2 - 1));
+  g.append(svgEl("rect", { class: x >= 0 ? "mv-up" : "mv-down", x: i * LH_W + 1.5, y: x >= 0 ? MOVE_H / 2 - len : MOVE_H / 2, width: LH_W - 3, height: len, rx: 1 }));
+}, tip, label, { h: MOVE_H, cuts });
+
+// 燈號講的那幾天，實際走到哪一邊：same 同一邊、against 相反、flat 漲跌不到門檻、none 灰燈沒有說哪一邊、wait 還沒到
+function answerOf(d, th = 0.02) {
+  if (d.ret == null) return "wait";
+  const s = (LIGHT_SIDE[d.light] ?? 0) * d.ret;
+  return !LIGHT_SIDE[d.light] ? "none" : s >= th ? "same" : s <= -th ? "against" : "flat";
+}
+const ANSWER_SIGN = { same: "✓ ", against: "✕ ", flat: "− ", none: "− ", wait: "" };
+const ANSWER_SHORT = { same: "✓ 同一邊", against: "✕ 相反", flat: "− 持平", none: "− 灰燈" };
+
+// 會不會大動（這幾天合起來漲或跌超過門檻）：漲、跌的機會加起來，比平常多 5 點以上＝比平常容易大動（1）、少 5 點以上＝比平常平靜（−1）、
+// 其他＝和平常差不多（0，沒有說）。和燈號的淺紅、淺綠同一條線；和 lookback.rs 的 size_says 相同。
+// 使用者 2026-12-23 貼這張卡片說「結果預測差太多」：六段都說會大動、對五段，卡片卻只比往哪邊，所以分成兩件事各自比
+const sizeSays = (d) => { const e = d.up + d.down - d.base_up - d.base_down; return e >= 0.05 ? 1 : e <= -0.05 ? -1 : 0; };
+function sizeAnswer(says, ret, th) {
+  const moved = Math.abs(ret) >= th;
+  return `${!says ? "−" : (says > 0) === moved ? "✓" : "✕"} ${moved ? "有大動" : "沒大動"}`;
+}
+// 沒看過的年份裡，會不會大動、往哪邊各看得多準（size_seen）。和大腦的 size_seen_line 相同
+function sizeSeenText(n) {
+  const rows = n.size_seen ?? [];
+  if (!rows.length) return "";
+  const all = (k) => rows.map((r) => pct(r[k])).join("、");
+  return `看得準的是會不會大動（有歷史驗證，${rows.map((r) => (r.to ? `${r.from}–${r.to} 年` : `${r.from} 年起`)).join("、")}）：`
+    + `說比平常容易大動的日子，後來有 ${all("big")} 真的大動，說比平常平靜的只有 ${all("calm")}。`
+    + `往哪邊看不太準：真的大動的時候，紅色系的日子有 ${all("red_up")} 是往上，不看燈號本來就有 ${all("up")}。`;
+}
+
+// 系統事先說的和實際比對：一塊 span 個交易日，從最後一天往前一塊接一塊。燈號講的就是這幾天（前一晚說的），ret 是這幾天合起來實際漲跌多少。
+// days、moves：由舊到新的每一天和它自己的漲跌；said(i)：第 i 天晚上說的 { date, light, recon, say, ret, size }（−1 是第一天的前一晚），沒有說就是 null；
+// size（只有大盤有）：會大動的機會 p、平常的機會 base、算哪一種 says（sizeSays）；
+// th：漲、跌多少才算走到那一邊
+function saidBlocks(days, moves, span, said, th) {
+  const out = [];
+  for (let at = days.length - span; at >= 0; at -= span) {
+    const s = said(at - 1);
+    if (!s) continue;
+    const ret = s.ret ?? moves.slice(at, at + span).reduce((m, x) => m * (1 + (x ?? 0)), 1) - 1;
+    out.unshift({ ...s, at, span, from: days[at], to: days[at + span - 1], ret, answer: answerOf({ light: s.light, ret }, th),
+      moved: s.size && sizeAnswer(s.size.says, ret, th) });
+  }
+  return out;
+}
+// 一欄一塊：哪幾天、系統前一晚說的、每天實際的漲跌（bars 畫的那一排）、合起來實際的漲跌、同一邊還是相反。和上面每天的格子對齊
+function saidRows(grid, n, blocks, who, bars) {
+  const row = (draw) => {
+    const box = document.createElement("div");
+    box.className = "sb-row";
+    box.style.gridTemplateColumns = `repeat(${n}, minmax(0, 1fr))`;
+    for (const b of blocks) {
+      const c = document.createElement("span");
+      c.className = "sb";
+      c.style.gridColumn = `${b.at + 1} / span ${b.span}`;
+      c.title = `${mdDate(b.date)} 晚上說${b.light}${b.recon ? "（重算）" : ""}${b.say ? `：${b.say}` : ""}。${mdDate(b.from)}–${mdDate(b.to)} 實際${upDown(b.ret)}`;
+      c.append(...draw(b));
+      box.append(c);
+    }
+    return box;
+  };
+  const band = (cls) => Object.assign(document.createElement("i"), { className: cls });
+  const small = (text) => Object.assign(document.createElement("small"), { textContent: text });
+  const span = blocks[0]?.span;
+  const two = blocks.length > 0 && blocks.every((b) => b.size);  // 會不會大動、往哪邊，兩件事分開說、分開比
+  if (blocks.length) {
+    lhRow(grid, `哪 ${span} 天`, row((b) => [`${mdDate(b.from)}–`, document.createElement("wbr"), mdDate(b.to)]));
+    if (two) {
+      lhRow(grid, "前一晚說：會大動的機會", row((b) => {
+        const bar = band("sz");
+        bar.style.setProperty("--p", pct(Math.min(1, b.size.p)));
+        return [bar, pct(b.size.p), small(`平常 ${pct(b.size.base)}`)];
+      }));
+    }
+    lhRow(grid, two ? "前一晚說：往哪邊" : "系統前一晚說", row((b) => [band(`lv-${LIGHT_CODE[b.light]}`), b.light, ...(b.recon ? [small("重算")] : [])]));
+  }
+  lhRow(grid, `實際：${who}每天`, bars(blocks.map((b) => b.at).filter(Boolean)));
+  if (blocks.length) {
+    lhRow(grid, `實際：${span} 天合計`, row((b) => [band(Math.abs(b.ret) < 0.0005 ? "mv-flat" : b.ret > 0 ? "mv-up" : "mv-down"), upDown(b.ret)]));
+    if (two) lhRow(grid, "大動說對了嗎", row((b) => [b.moved]));
+    lhRow(grid, two ? "哪邊說對了嗎" : "和系統說的比", row((b) => [ANSWER_SHORT[b.answer]]));
+  }
+}
+// 日期寫在格子下面：第 1 格、之後每 5 格，和最後一格
+function dayAxis(dates) {
+  const n = dates.length;
+  const svg = svgEl("svg", { class: "lh-strip big day-axis", viewBox: `0 0 ${n * LH_W} 10`, "aria-hidden": "true" });
+  dates.forEach((d, i) => {
+    const last = i === n - 1;
+    if (!last && (i % 5 || n - 1 - i < 4)) return;
+    svg.append(svgEl("text", { x: i === 0 ? 0 : last ? n * LH_W : i * LH_W + LH_W / 2, y: 8, "text-anchor": i === 0 ? "start" : last ? "end" : "middle" }, mdDate(d)));
+  });
+  return svg;
+}
+
+// 說的那一天（from）之後 30 天的燈號：第 1–5 天是那天的燈號，第 6–30 天是 ahead
+const monthLights = (light, ahead) => Array.from({ length: 30 }, (_, i) => ahead.find((x) => x.day === i + 1)?.light ?? light);
+
+function sayTable(head, rows) {
+  const t = simpleTable(head, rows);
+  t.classList.add("lh-say");
+  return t;
+}
+
+// 說的和實際差多少（tally）：每天晚上說一次，和大腦的 tally_line 相同
+function tallyText(n) {
+  const t = n.tally;
+  if (!t?.days) return "都還沒滿 5 天，還沒有答案。";
+  const gap = (t.up - t.down) - (t.said_up - t.said_down);
+  const usual = t.rare == null || t.rare >= 0.5;
+  const side = (x, name, same, against) => (x?.days ? `${name} ${x.days} 次：之後 5 天真的${same}超過 2% 的 ${x.same} 次、反而${against}超過 2% 的 ${x.against} 次。` : "");
+  const size = (x, name) => (x?.days ? `說${name}的 ${x.days} 次，真的大動（漲跌超過 2%）${x.moved} 次。` : "");
+  return `已經有答案的 ${t.days} 次裡，${size(t.big, "比平常容易大動")}${size(t.calm, "比平常平靜")}${side(t.red, "紅色系", "漲", "跌")}${side(t.green, "綠色系", "跌", "漲")}`
+    + `照系統說的機會加起來，漲超過 2% 應該約 ${Math.round(t.said_up)} 次、跌超過 2% 約 ${Math.round(t.said_down)} 次；`
+    + `實際是 ${t.up} 次和 ${t.down} 次，${usual ? "和說的差不多" : gap < 0 ? "系統說得太樂觀" : "系統說得太悲觀"}。`
+    + (t.rare == null ? "" : `${t.since} 年起每 ${t.days} 次都這樣比，差這麼多的占 ${pct(t.rare)}${t.rare < 0.05 ? "，很少見" : ""}。`)
+    + (!usual && gap < 0 && t.rare < 0.2 && n.bear_2008?.days ? "大跌的時候，這個模型本來就會高估漲的機會（2008 年那樣的長空頭檢查過，僅供參考）。" : "");
+}
+
+// 大漲區、大跌區：從 close 出發，第 k 天漲超過門檻（上面紅的一塊）、跌超過門檻（下面綠的一塊）；門檻越後面越寬。
+// 機會寫在區域裡，是到第 30 天為止曾經走進去的機會。walk 是後來實際走的（每天收盤比出發那天漲跌多少），當天漲畫紅、跌畫綠；未來那張圖沒有 walk
+function zoneChart({ close, date, ahead, walk = [], dates = [], label }) {
+  const W = 360, H = 216, L = 42, R = 8, T = 16, B = 20;
+  const last = ahead[ahead.length - 1];
+  const th = ahead.map((a) => a.threshold);
+  const span = Math.max(...th) + 0.045;
+  const top = Math.max(span, ...walk.map((r) => r + 0.035)), bottom = Math.min(-span, ...walk.map((r) => r - 0.035));
+  const X = (d) => L + (d / 30) * (W - L - R);
+  const Y = (r) => T + ((top - r) / (top - bottom)) * (H - T - B);
+  const svg = svgEl("svg", { class: "zone", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": label });
+  const at = (d) => fmtNum(Math.round(close * (1 + d)));
+  const zone = (s, cls) => {
+    const edge = ahead.map((a) => `${X(a.day - (a.day === ahead[0].day ? 1 : 0)).toFixed(1)},${Y(s * a.threshold).toFixed(1)}`);
+    const wall = Y(s > 0 ? top : bottom).toFixed(1);
+    svg.append(svgEl("polygon", { class: cls, points: [`${X(5)},${wall}`, ...edge, `${X(30)},${wall}`].join(" ") }));
+  };
+  zone(1, "zn-up");
+  zone(-1, "zn-down");
+  for (const v of niceTicks(close * (1 + bottom), close * (1 + top), 4)) {
+    const y = Y(v / close - 1);
+    svg.append(svgEl("line", { class: "zn-grid", x1: L, x2: W - R, y1: y, y2: y }), svgEl("text", { class: "zn-ax", x: L - 4, y: y + 3.5, "text-anchor": "end" }, fmtNum(v)));
+  }
+  svg.append(svgEl("line", { class: "zn-now", x1: L, x2: W - R, y1: Y(0), y2: Y(0) }));
+  // 日期：出發那天和第 10、20、30 天
+  for (const d of [0, 10, 20, 30]) {
+    const day = d === 0 ? date : dates[d - 1];
+    svg.append(svgEl("text", { class: "zn-ax", x: X(d), y: H - 6, "text-anchor": d === 0 ? "start" : d === 30 ? "end" : "middle" }, day ? mdDate(day) : `第 ${d} 天`));
+  }
+  const say = (s, p, base) => `${s > 0 ? "大漲區" : "大跌區"}（${at(s * last.threshold)} ${s > 0 ? "以上" : "以下"}）：機會 ${pct(p)}，平常 ${pct(base)}`;
+  svg.append(svgEl("text", { class: "zn-lab", x: W - R - 4, y: T + 11, "text-anchor": "end" }, say(1, last.up, last.base_up)),
+    svgEl("text", { class: "zn-lab", x: W - R - 4, y: H - B - 6, "text-anchor": "end" }, say(-1, last.down, last.base_down)));
+  // 實際走的：每一段是那一天自己的漲跌
+  let prev = 0;
+  walk.forEach((r, i) => {
+    const g = svgEl("g");
+    g.append(svgEl("title", {}, `${mdDate(dates[i])}：當天${upDown((1 + r) / (1 + prev) - 1)}，比 ${mdDate(date)} ${r < 0 ? "低" : "高"} ${pct(Math.abs(r), 1)}`),
+      svgEl("line", { class: r >= prev ? "wk-up" : "wk-down", x1: X(i), y1: Y(prev), x2: X(i + 1), y2: Y(r) }));
+    svg.append(g);
+    prev = r;
+  });
+  svg.append(svgEl("circle", { class: "zn-dot", cx: X(0), cy: Y(0), r: 3 }),
+    svgEl("text", { class: "zn-lab", x: W - R - 4, y: Y(0) - 5, "text-anchor": "end" }, `${mdDate(date)} 收盤 ${at(0)}`));
+  return svg;
+}
+
+function marketMonths(n) {
+  const past = n?.history ?? [];
+  if (!past.length || !n.ahead?.length) return null;
+  const p = (cls, text) => Object.assign(document.createElement("p"), { className: cls, textContent: text });
+  const rows = () => Object.assign(document.createElement("div"), { className: "lh-rows" });
+  const box = document.createElement("div");
+  box.className = "lh-block";
+  const now = past[past.length - 1];
+
+  // 過去：每 5 個交易日一塊，系統前一晚說的和這 5 天實際的
+  const days = past.map((d) => d.date);
+  const before = n.look?.from && n.look.actual?.[0]?.date === days[0] ? n.look.from : null;
+  const say = (d) => bigMoves(d.up, d.base_up, d.down, d.base_down, "2%");
+  const blocks = saidBlocks(days, past.map((d) => d.moved), 5, (i) => {
+    const d = i < 0 ? before : past[i];
+    return d && { date: d.date, light: d.light, recon: !d.logged, say: say(d), ret: d.ret,
+      size: { p: d.up + d.down, base: d.base_up + d.base_down, says: sizeSays(d) } };
+  }, 0.02);
+  const daily = rows();
+  saidRows(daily, days.length, blocks, "大盤", (cuts) => moveRow(past.map((d) => d.moved), (i) => `${mdDate(days[i])} 大盤當天${past[i].moved == null ? "沒有資料" : upDown(past[i].moved)}`,
+    `過去 ${days.length} 個交易日，大盤當天漲的 ${past.filter((d) => d.moved > 0).length} 天、跌的 ${past.filter((d) => d.moved < 0).length} 天`, 0.05, cuts));
+  if (!blocks.length) lhRow(daily, "", dayAxis(days));
+  const logged = past.find((d) => d.logged)?.date;
+  // 先說結論：兩件事各說對幾段
+  const told = blocks.filter((b) => b.size.says), sided = blocks.filter((b) => LIGHT_SIDE[b.light]);
+  const ans = (a) => sided.filter((b) => b.answer === a).length;
+  const sum = !blocks.length ? "" : [
+    told.length ? `會不會大動，有說的 ${told.length} 段對 ${told.filter((b) => b.moved.startsWith("✓")).length} 段` : "",
+    sided.length ? `往哪邊，有說的 ${sided.length} 段，同一邊 ${ans("same")} 段、相反 ${ans("against")} 段、持平 ${ans("flat")} 段` : "",
+  ].filter(Boolean).join("；");
+  const seen = sizeSeenText(n);
+  box.append(p("small lh-title", `過去 ${past.length} 個交易日：系統事先說的，和實際比對`), ...(sum ? [p("small", `${sum}。`)] : []), daily,
+    ...(seen ? [p("small", seen)] : []),
+    p("small", "同一欄講的都是同一段日子：系統在前一晚先說之後 5 天會怎樣，下面是這 5 天實際的漲跌（紅＝漲、綠＝跌，越長越多）。大動是 5 天合起來漲或跌超過 2%。"
+      + (blocks.some((b) => b.recon) ? `寫著「重算」的：${logged ? `${mdDate(logged)} 以前` : "那時"}沒有每天的記錄，只用那天以前的資料照同樣的算法算。` : "")));
+  // 每天晚上都說一次：說的那天、講的是哪 5 天、那 5 天實際怎樣。當天的漲跌不放在旁邊（那是說之前就發生的）
+  const cal = [...days, ...(n.ahead_dates ?? [])];
+  const dayTable = (list) => {
+    const t = simpleTable([["哪天晚上說"], ["講的是哪 5 天"], ["說什麼（漲／跌超過 2% 的機會）"], ["那 5 天實際"]], list.map((i) => {
+      const d = past[i], to = cal[i + 5], told = document.createElement("span");
+      told.append(lightDot({ light: d.light }), `${d.light} ${pct(d.up)}／${pct(d.down)}`);
+      return [[mdDate(d.date)], [to ? `${mdDate(cal[i + 1])}–${mdDate(to)}` : "之後 5 天"], [told],
+        [d.ret == null ? "還沒到" : `${ANSWER_SIGN[answerOf(d)]}${upDown(d.ret)}`]];
+    }));
+    t.classList.add("lh-days");
+    return t;
+  };
+  const newest = past.map((_, i) => i).reverse();
+  const older = document.createElement("details");
+  older.append(Object.assign(document.createElement("summary"), { className: "small", textContent: `更早的 ${past.length - 10} 次` }), dayTable(newest.slice(10)));
+  box.append(p("small", `其實每天晚上都會說一次，講的都是之後 5 個交易日。${tallyText(n)}次數不多、時間又重疊，不能單靠這段判斷準不準。`),
+    dayTable(newest.slice(0, 10)), p("small muted", "✓ 和燈號同一邊，✕ 和燈號相反，− 漲跌不到 2% 或灰燈沒有說哪一邊。"), older);
+
+  // 過去：30 個交易日前說的接下來 30 天，和後來實際走的（和下面的未來 30 天是同一種圖）
+  const k = n.look;
+  if (k?.actual?.length === 30 && k.ahead?.length) {
+    const walk = k.actual.map((w) => w.ret);
+    const from = mdDate(k.from.date);
+    const upTo = (d, f) => walk.slice(0, d).reduce((m, r, i) => (f(r, walk[m]) ? i : m), 0);
+    const lowAt = upTo(30, (a, b) => a < b), highAt = upTo(30, (a, b) => a > b);
+    const say = (r, i) => `${mdDate(k.actual[i].date)} 比 ${from} ${r < 0 ? "低" : "高"} ${pct(Math.abs(r), 1)}`;
+    const end = walk[29];
+    const last = k.ahead[k.ahead.length - 1];
+    const moved = (hi, lo, th) => (hi >= th && lo <= -th ? "大漲區、大跌區都進去過" : hi >= th ? "進了大漲區" : lo <= -th ? "進了大跌區" : "兩邊都沒有進去");
+    box.append(p("small lh-title mm-next", `30 個交易日前（${from}）說的，和後來實際走的`));
+    if (k.from.close != null) {
+      box.append(zoneChart({ close: k.from.close, date: k.from.date, ahead: k.ahead, walk, dates: k.actual.map((w) => w.date),
+        label: `${from} 之後 30 個交易日大盤實際走的線：最低 ${say(walk[lowAt], lowAt)}，最高 ${say(walk[highAt], highAt)}，最後${say(end, 29)}` }));
+    }
+    box.append(p("small", `那天說：30 個交易日裡，曾經${bigMoves(last.up, last.base_up, last.down, last.base_down, pct(last.threshold, 1))}。`
+      + `實際：最低是 ${say(walk[lowAt], lowAt)}，最高是 ${say(walk[highAt], highAt)}，最後 ${say(end, 29)}。`),
+    p("small muted", "線的顏色是當天的漲跌（紅漲、綠跌）。進過大跌區以後就算漲回來，「曾經跌超過」還是算有發生，所以要看線有沒有進去，不是看最後幾天漲或跌。"));
+    const hit = (d, s) => Math.max(...walk.slice(0, d).map((r) => s * r));
+    box.append(sayTable([["到哪一天"], ["系統預測"], ["實際"]], [5, ...AHEAD_CHECKS].map((d) => {
+      const a = k.ahead.find((x) => x.day === d);
+      const day = mdDate(k.actual[d - 1].date);
+      return a ? [[`${day}（第 ${d} 天為止）`], [`${a.light}：曾經${bigMoves(a.up, a.base_up, a.down, a.base_down, pct(a.threshold, 1))}`],
+        [`最高 ${signed(hit(d, 1))}、最低 ${signed(-hit(d, -1))}（${moved(hit(d, 1), -hit(d, -1), a.threshold)}）`]]
+        : [[`${day}（第 ${d} 天收盤）`], [`${k.from.light}：${bigMoves(k.from.up, k.from.base_up, k.from.down, k.from.base_down, "2%")}`],
+          [`${upDown(walk[d - 1])}${Math.abs(walk[d - 1]) < 0.02 ? "（沒有超過 2%）" : ""}`]];
+    })), p("small muted", (k.logged ? `這是 ${from} 晚上真的說過的。` : `這些機會是只用 ${from} 以前的資料重算的（那時還沒有這個功能；12/22 起每晚存下來，之後就直接拿當天說的來比）。`)
+      + "一次的結果只是一個例子。"));
+  }
+
+  // 未來：到那一天為止的機會
+  const on = (d) => (n.ahead_dates?.[d - 1] ? mdDate(n.ahead_dates[d - 1]) : null);
+  const day = (d) => (on(d) ? `${on(d)}（第 ${d} 天）` : `第 ${d} 天`);
+  const next = (i) => n.ahead.find((x) => x.day === i + 1);
+  box.append(p("small lh-title mm-next", "接下來 30 個交易日（還沒發生）"));
+  if (now.close != null) {
+    box.append(zoneChart({ close: now.close, date: now.date, ahead: n.ahead, dates: n.ahead_dates ?? [],
+      label: `接下來 30 個交易日的大漲區、大跌區：曾經${bigMoves(n.ahead[n.ahead.length - 1].up, n.ahead[n.ahead.length - 1].base_up, n.ahead[n.ahead.length - 1].down, n.ahead[n.ahead.length - 1].base_down, pct(n.ahead[n.ahead.length - 1].threshold, 1))}` }));
+  }
+  const fut = rows();
+  lhRow(fut, "系統預測", lightRow(monthLights(n.light, n.ahead), (i) => {
+    const a = next(i);
+    return a ? `${day(i + 1)} ${a.light}：從今天到這天為止，曾經${bigMoves(a.up, a.base_up, a.down, a.base_down, pct(a.threshold, 1))}`
+      : `${day(i + 1)} ${n.light}：今天的燈號，第 5 天收盤${bigMoves(n.up, n.base_up, n.down, n.base_down, "2%")}`;
+  }, "接下來 30 個交易日的燈號", { checks: AHEAD_CHECKS, divide: 5 }));
+  if (n.ahead_dates?.length === 30) lhRow(fut, "", dayAxis(n.ahead_dates));
+  else lhAxis(fut, day(1), day(30));
+  const lights = n.ahead.map((a) => a.light);
+  const count = SIDES.map(([s, name]) => [name, lights.filter((l) => LIGHT_SIDE[l] === s).length]).filter(([, v]) => v).map(([name, v]) => `${name} ${v} 天`).join("、");
+  const until = (d, a) => [[a ? `${on(d) ?? ""}（第 ${d} 天為止）` : `${on(d) ?? ""}（第 ${d} 天收盤）`],
+    [a ? `${a.light}：曾經${bigMoves(a.up, a.base_up, a.down, a.base_down, pct(a.threshold, 1))}` : `${n.light}：${bigMoves(n.up, n.base_up, n.down, n.base_down, "2%")}`]];
+  box.append(fut, p("small", `每一格說的是「從今天到那天為止」大漲、大跌的機會，不是那一天會漲還是跌。第 1–5 天是今天的燈號（${n.light}）；第 6–30 天裡，${count}。`),
+    sayTable([["到哪一天"], ["系統預測"]], [until(5), ...AHEAD_CHECKS.map((d) => until(d, n.ahead.find((a) => a.day === d))).filter((_, i) => n.ahead.some((a) => a.day === AHEAD_CHECKS[i]))]));
+  // 檢驗時算出綠色系、紅色系的日子，20 個交易日後真的漲了嗎（僅供參考）
+  const later = (key, name) => `算出${name}的日子，20 個交易日後收盤比那天高的比例，`
+    + n.ahead_later.map((x) => `${x.from}${x.to ? `–${x.to} 年` : " 年起"} ${pct(x[key])}（全部的日子 ${pct(x.all)}）`).join("、");
+  const colored = n.ahead_later?.length ? [[-1, "green", "綠色系"], [1, "red", "紅色系"]].filter(([s]) => lights.some((l) => LIGHT_SIDE[l] === s)) : [];
+  box.append(p("small muted", "有歷史驗證：第 10、20、30 天（框起來的）用 2012–2022 年和 2023 年起的資料各檢驗過，中間的日子沒有單獨檢驗，差一級是正常的誤差。"
+    + "燈號說的是大漲、大跌的機會比平常高多少，不是一定會漲或跌"
+    + (colored.length ? `：${colored.map(([, key, name]) => later(key, name)).join("；")}。` : "。") + "每晚重算。"));
   return box;
 }
 
@@ -2099,8 +2433,8 @@ function trendTurns(trend) {
   return n;
 }
 
-// 每檔線圖下方：過去 30 個交易日的實際燈號與當時的預測（使用者 2026-12-04 要求保留）、接下來 30 個交易日換邊的機會
-function lightHistoryBlock(lh, id, x) {
+// 每檔線圖下方：過去 30 個交易日的燈號與當時的預測（使用者 2026-12-04 要求保留）、接下來 30 個交易日換邊的機會
+function lightHistoryBlock(lh, id, x, ai = null) {
   const seq = lh?.stocks?.[id] ?? lh?.watch?.[id];
   if (!seq) return null;
   const codes = [...seq];
@@ -2117,11 +2451,20 @@ function lightHistoryBlock(lh, id, x) {
   const legend = lightLegend(lh, !follow);
   if (!follow) legend.append(probLegendItem());
   box.append(legend);
-  // 過去：實際燈號，下面一列是 30 個交易日前那天算的換邊機會
+  // 過去：同一欄只講同一段日子（和大盤的 marketMonths 一樣）。燈號講的那幾天過完了，就和那幾天實際的漲跌上下比：
+  // 跟著大盤的 ETF 一塊 5 天；個股一塊 20 天（還沒有滿 20 天的記錄時，先只放每天的漲跌）。換邊機會是 30 個交易日前那天算的，講的就是這 30 天
   box.append(Object.assign(document.createElement("p"), { className: "small lh-sub", textContent: `過去 ${codes.length} 個交易日（已經發生的事）` }));
   const past = document.createElement("div");
   past.className = "lh-rows";
-  lhRow(past, "當天的燈號", lightStrip(seq, lh, true, recons));
+  const moves = lh.moves?.[id];
+  const span = follow ? 5 : 20;
+  const said = (i) => (i >= 0 && codes[i] !== "-" ? { date: lh.days[i], light: LIGHT_NAME[codes[i]], recon: recons[i] } : null);
+  // 大盤燈號講的是漲跌超過 2%，正 2 的 ETF 就是 4%；個股講的是一個月後比現在高還是低
+  const blocks = moves ? saidBlocks(lh.days, moves, span, said, follow ? 0.02 * Math.abs(x.light_k ?? 1) : 0.0005) : [];
+  if (moves) {
+    saidRows(past, codes.length, blocks, "這檔", (cuts) => moveRow(moves, (i) => `${mdDate(lh.days[i])} 這檔當天${moves[i] == null ? "沒有交易" : upDown(moves[i])}`,
+      `過去 ${codes.length} 個交易日，這檔每一天的漲跌`, 0.1, cuts));
+  }
   const origin = lh.forecast?.origin;
   if (fc?.curve) {
     const up0 = fc.trend > 0;
@@ -2129,8 +2472,24 @@ function lightHistoryBlock(lh, id, x) {
       (i, p) => `${mdDate(lh.days[i])}（第 ${i + 1} 天）：${mdDate(origin)} 算的「到這天為止換成${otherWay(up0)}趨勢」的機會 ${pct(p)}`,
       `${mdDate(origin)} 算的換邊機會，30 天 ${pct(pAt(fc.curve, 30))}`));
   }
-  lhAxis(past, mdDate(lh.days[0]), mdDate(lh.days[lh.days.length - 1]));
-  box.append(past);
+  if (!blocks.length || fc?.curve) lhAxis(past, mdDate(lh.days[0]), mdDate(lh.days[lh.days.length - 1]));
+  // 個股第一次能比，是第一個有記錄的晚上再過 20 個交易日
+  const start = codes.findIndex((v) => v !== "-");
+  const wait = start < 0 ? 0 : start + span - (codes.length - 1);
+  box.append(past, Object.assign(document.createElement("p"), { className: "small muted", textContent: [
+    moves ? "每天的漲跌：紅＝當天漲、綠＝當天跌，越長越多。" : "",
+    blocks.length ? `燈號講的是之後 ${span} 個交易日，所以畫在它講的那幾天上，和同樣那幾天實際的漲跌比。` : "",
+    !blocks.length && wait > 0 ? `這檔的燈號從 ${mdDate(lh.days[start])} 起有每天的記錄，講的是一個月（20 個交易日）後，再過 ${wait} 個交易日才有第一個能和實際比的。` : "",
+  ].join("") }));
+
+  // 每天晚上說的：講的是那天以後的事，不和當天的漲跌放在一起
+  box.append(Object.assign(document.createElement("p"), { className: "small lh-sub",
+    textContent: `每天晚上說的燈號：講的是那天以後的${follow ? " 5 個交易日" : "一個月"}，不是那一天` }));
+  const nightly = document.createElement("div");
+  nightly.className = "lh-rows";
+  lhRow(nightly, "哪天晚上說", lightStrip(seq, lh, true, recons));
+  lhAxis(nightly, mdDate(lh.days[0]), mdDate(lh.days[lh.days.length - 1]));
+  box.append(nightly);
   const ch = lightChanges(seq, { ...lh, recon: recons });
   const turns = trendTurns(trend);
   let text = ch.length
@@ -2140,11 +2499,11 @@ function lightHistoryBlock(lh, id, x) {
   if (!follow && trend) text += turns ? `上漲／下跌趨勢（已經發生的，不是燈號）換了 ${turns} 次。` : "上漲／下跌趨勢（已經發生的，不是燈號）沒有換。";
   if (follow) {
     text += `${id} 跟著大盤燈號${x.light_k < 0 ? "反過來" : ""}，這裡畫的是大盤每一天之後 5 天的機會換成的燈號：`
-      + `淡色是用那天以前的資料重新算的（${mdDate(lh.logged_from)} 起有每天的記錄）。ETF 沒有檢驗過換邊的機會，所以不畫預測。`;
+      + `空心的是用那天以前的資料重新算的（${mdDate(lh.logged_from)} 起有每天的記錄）。ETF 沒有檢驗過換邊的機會，所以不畫預測。`;
   } else {
     if (known.length < codes.length) text += `其中 ${codes.length - known.length} 天沒有資料（空白）。`;
     if (recons.some(Boolean)) {
-      text += `淡色是 ${mdDate(lh.logged_from)} 以前的日子：那時還沒有新燈號的每天記錄，${LH_CHECK}。`;
+      text += `空心的是 ${mdDate(lh.logged_from)} 以前的日子：那時還沒有新燈號的每天記錄，${LH_CHECK}。`;
     }
   }
   box.append(Object.assign(document.createElement("p"), { className: "small muted", textContent: text }));
@@ -2360,7 +2719,7 @@ function chartBody(cc, id, stl) {
   }
   out.push(legend);
   // 這一檔過去 30 個交易日的燈號（使用者要求放在線圖下方；已經發生的事）
-  const lhb = lightHistoryBlock(stl?.light_history, id, x);
+  const lhb = lightHistoryBlock(stl?.light_history, id, x, stl?.light_ai);
   if (lhb) out.push(lhb);
   out.push(simpleTable([["走勢"], ["怎麼走"], ["接下來 30 個交易日的機率", "num"], ["平常一檔股票", "num"]],
     sc.map((s) => [[s.name], [SCEN_PLAIN[s.name]], [`${pct(s.p)}${verified ? "" : "（僅供參考）"}`, "num"], [pct(base[s.name]), "num"]])));

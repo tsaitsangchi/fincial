@@ -816,7 +816,8 @@ async fn sync_market(
 
 fn market_next5(store: &mut SqliteStorage, db: &std::path::Path, dry_run: bool, json: bool) -> Result<()> {
     use fincial_app::next5;
-    let r = next5::compute(store)?;
+    let mut r = next5::compute(store)?;
+    next5::finish(&daily::data_dir(db), &mut r);
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {
@@ -835,7 +836,56 @@ fn market_next5(store: &mut SqliteStorage, db: &std::path::Path, dry_run: bool, 
         let e = fincial_features::next5::market_edge(r.up, r.down, r.base_up, r.base_down);
         println!("  燈號：{}（和平常比 e = {e:+.3}；docs/preregistration/future_lights.md）", r.light);
         let days: Vec<String> = r.history.iter().map(|d| format!("{} {}", d.date.format("%m/%d"), d.light)).collect();
-        println!("  過去 {} 個交易日（重算）：{}", days.len(), days.join("、"));
+        println!("  過去 {} 個交易日：{}（其中 {} 天是當天的記錄，其他重算）", days.len(), days.join("、"), r.history.iter().filter(|d| d.logged).count());
+        if let Some(t) = &r.tally {
+            println!(
+                "    滿 5 天的 {} 天：漲超過 2% 照說的應該有 {:.1} 天、實際 {} 天；跌超過 2% 應該有 {:.1} 天、實際 {} 天（{} 年起同樣長的 {} 段，差這麼多的占 {}）",
+                t.days,
+                t.said_up,
+                t.up,
+                t.said_down,
+                t.down,
+                t.since,
+                t.windows,
+                t.rare.map_or("—".into(), pct)
+            );
+            println!(
+                "    會不會大動（漲跌超過 2%）：說比平常容易大動的 {} 天，真的大動 {} 天；說比平常平靜的 {} 天，真的大動 {} 天",
+                t.big.days, t.big.moved, t.calm.days, t.calm.moved
+            );
+        }
+        if let Some(k) = &r.look {
+            println!("  30 個交易日前（{}）說的接下來 30 天{}：燈號 {}", k.from.date, if k.logged { "" } else { "（重算）" }, k.from.light);
+            for a in k.ahead.iter().filter(|a| fincial_features::ahead::CHECKS.contains(&a.day)) {
+                let past = k.actual[..a.day].iter().map(|w| w.ret);
+                println!(
+                    "    到第 {} 天（{}）{}：說漲超過 {} {}、跌 {}；實際最高 {:+.1}%、最低 {:+.1}%",
+                    a.day,
+                    k.actual[a.day - 1].date,
+                    a.light,
+                    pct(a.threshold),
+                    pct(a.up),
+                    pct(a.down),
+                    past.clone().fold(f64::NEG_INFINITY, f64::max) * 100.0,
+                    past.fold(f64::INFINITY, f64::min) * 100.0
+                );
+            }
+        }
+        let runs: Vec<String> = fincial_features::ahead::runs(&r.light, &r.ahead).iter().map(|(a, b, l)| if a == b { format!("第 {a} 天 {l}") } else { format!("第 {a}–{b} 天 {l}") }).collect();
+        println!("  未來 30 個交易日（docs/preregistration/market_light_30d.md）：{}", runs.join("、"));
+        for a in r.ahead.iter().filter(|a| fincial_features::ahead::CHECKS.contains(&a.day)) {
+            println!(
+                "    到第 {} 天{}為止：曾經漲超過 {} {}（平常 {}）、跌超過 {} {}（平常 {}）",
+                a.day,
+                r.ahead_dates.get(a.day - 1).map_or(String::new(), |d| format!("（{d}）")),
+                pct(a.threshold),
+                pct(a.up),
+                pct(a.base_up),
+                pct(a.threshold),
+                pct(a.down),
+                pct(a.base_down)
+            );
+        }
         // 每個特徵換成平常的水準時，兩個機會各差多少（影響最大的在前）
         let inp = next5::inputs(store)?;
         let mut ds = fincial_features::next5::drivers(&inp).map_err(anyhow::Error::msg)?;
@@ -852,7 +902,8 @@ fn market_next5(store: &mut SqliteStorage, db: &std::path::Path, dry_run: bool, 
     next5::write(&dir, &r)?;
     let resolved = next5::resolve(store)?;
     let added = next5::record(store, &r)?;
-    eprintln!("已寫入 {}；預測對帳新記 {added} 筆、補上結果 {resolved} 筆", dir.join(next5::NEXT5_FILE).display());
+    let kept = next5::keep(store, &r, chrono::Local::now().naive_local())?;
+    eprintln!("已寫入 {}；預測對帳新記 {added} 筆、補上結果 {resolved} 筆；存下整排燈號 {kept} 格", dir.join(next5::NEXT5_FILE).display());
     Ok(())
 }
 

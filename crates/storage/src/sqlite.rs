@@ -287,6 +287,18 @@ pub struct PredictionRow {
     pub p_raw: Option<f64>,
 }
 
+/// 大盤燈號的一格：某一天收盤後說的第 `day` 個交易日（`market_light_log`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightCell {
+    /// 5 是那天的燈號（第 5 天收盤漲、跌超過 2%），6–30 是到那天為止曾經漲、跌超過門檻
+    pub day: i64,
+    pub up: f64,
+    pub down: f64,
+    pub base_up: f64,
+    pub base_down: f64,
+    pub light: String,
+}
+
 /// 個股面板的幾個欄位（[`SqliteStorage::panel_frame`]）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PanelFrame {
@@ -315,6 +327,18 @@ const PREDICTION_LOG: &str = "CREATE TABLE IF NOT EXISTS prediction_log (
     resolved TEXT,
     p_raw    REAL,
     PRIMARY KEY (date, kind, id)
+) WITHOUT ROWID;";
+
+const MARKET_LIGHT_LOG: &str = "CREATE TABLE IF NOT EXISTS market_light_log (
+    date      TEXT    NOT NULL,   -- 照哪一天收盤的資料算的
+    day       INTEGER NOT NULL,   -- 第幾個交易日：5 是那天的燈號，6–30 是到那天為止
+    up        REAL    NOT NULL,
+    down      REAL    NOT NULL,
+    base_up   REAL    NOT NULL,
+    base_down REAL    NOT NULL,
+    light     TEXT    NOT NULL,
+    made      TEXT    NOT NULL,   -- 什麼時候記的（下一個交易日開盤前才記）
+    PRIMARY KEY (date, day)
 ) WITHOUT ROWID;";
 
 impl SqliteStorage {
@@ -539,6 +563,57 @@ impl SqliteStorage {
         }
         tx.commit().map_err(backend)?;
         Ok(added)
+    }
+
+    /// 某一種、某一檔記過的預測：(預測日, 機率, 平常的比例)，依日期排序。表格不存在時回傳空的。
+    pub fn recorded_predictions(&self, kind: &str, id: &str) -> Result<Vec<(NaiveDate, f64, Option<f64>)>> {
+        if self.columns("prediction_log")?.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare("SELECT date, p, base FROM prediction_log WHERE kind = ?1 AND id = ?2 ORDER BY date").map_err(backend)?;
+        let rows = stmt
+            .query_map([kind, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, Option<f64>>(2)?)))
+            .map_err(backend)?;
+        rows.map(|row| {
+            let (d, p, base) = row.map_err(backend)?;
+            Ok((parse_date(&d)?, p, base))
+        })
+        .collect()
+    }
+
+    /// 存下某一天收盤後說的整排大盤燈號；那天已經存過就不動（只留第一次說的）。回傳新存的格數。
+    pub fn record_light_cells(&mut self, date: NaiveDate, made: &str, cells: &[LightCell]) -> Result<usize> {
+        self.conn.execute_batch(MARKET_LIGHT_LOG).map_err(backend)?;
+        if !self.recorded_light_cells(date)?.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction().map_err(backend)?;
+        for c in cells {
+            tx.execute(
+                "INSERT INTO market_light_log (date, day, up, down, base_up, base_down, light, made) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![date_str(date), c.day, c.up, c.down, c.base_up, c.base_down, c.light, made],
+            )
+            .map_err(backend)?;
+        }
+        tx.commit().map_err(backend)?;
+        Ok(cells.len())
+    }
+
+    /// 某一天收盤後說的整排大盤燈號，依第幾天排序；那天沒有存時回傳空的。
+    pub fn recorded_light_cells(&self, date: NaiveDate) -> Result<Vec<LightCell>> {
+        if self.columns("market_light_log")?.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT day, up, down, base_up, base_down, light FROM market_light_log WHERE date = ?1 ORDER BY day")
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([date_str(date)], |r| {
+                Ok(LightCell { day: r.get(0)?, up: r.get(1)?, down: r.get(2)?, base_up: r.get(3)?, base_down: r.get(4)?, light: r.get(5)? })
+            })
+            .map_err(backend)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(backend)
     }
 
     /// 還沒有結果的預測：(預測日, 代號)，依日期排序。表格不存在時回傳空的。

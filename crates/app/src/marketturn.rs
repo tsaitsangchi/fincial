@@ -77,8 +77,8 @@ const FLAG_NAMES: [(&str, &str); 6] = [
 const R3: &str = "R3 漲跌 10% 轉折";
 const WARN_DN: &str = "轉空預警（20 日內跌 ≥ 8%）";
 const WARN_UP: &str = "轉多預警（20 日內漲 ≥ 8%）";
-const KIND_DN: &str = "大盤 20 日內跌 ≥ 8%";
-const KIND_UP: &str = "大盤 20 日內漲 ≥ 8%";
+pub const KIND_DN: &str = "大盤 20 日內跌 ≥ 8%";
+pub const KIND_UP: &str = "大盤 20 日內漲 ≥ 8%";
 
 fn ymd(t: (i32, u32, u32)) -> NaiveDate {
     NaiveDate::from_ymd_opt(t.0, t.1, t.2).expect("日期")
@@ -216,16 +216,17 @@ fn swing_labels(c: &[f64], pts: &[Pivot]) -> (Vec<f64>, Vec<Option<usize>>) {
     (pos, conf)
 }
 
-/// 之後 h 天內（第 1–h 天）的最低或最高收盤，相對今天的漲跌；最後幾天只看還有的日子
+/// 之後 h 天內（第 1–h 天）的最低或最高收盤，相對今天的漲跌；還沒滿 h 天的是 NaN。
+/// 2026-12-22 以前最後幾天只看已經有的日子，還沒碰到門檻就算「沒發生」拿去訓練，今天的機會因此偏低
+/// （12-21 漲超過 8% 算成 23%，應該是 31%；docs/preregistration/market_light_30d.md）。檢驗本來就只用滿天數的日子
 fn fwd_ext(c: &[f64], h: usize, max: bool) -> Vec<f64> {
     let n = c.len();
     (0..n)
         .map(|i| {
-            let end = (i + h).min(n - 1);
-            if i + 1 > end {
+            if i + h >= n {
                 return f64::NAN;
             }
-            let w = &c[i + 1..=end];
+            let w = &c[i + 1..=i + h];
             let e = if max { w.iter().copied().fold(f64::NEG_INFINITY, f64::max) } else { w.iter().copied().fold(f64::INFINITY, f64::min) };
             e / c[i] - 1.0
         })
@@ -1054,12 +1055,11 @@ mod tests {
     }
 
     #[test]
-    fn forward_extremes_use_what_is_left() {
+    fn forward_extremes_wait_for_the_last_day() {
         let c = [10.0, 9.0, 12.0, 11.0];
         let lo = fwd_ext(&c, 2, false);
-        assert_eq!(lo[0], 9.0 / 10.0 - 1.0);
-        assert_eq!(lo[2], 11.0 / 12.0 - 1.0, "最後幾天只看還有的日子");
-        assert!(lo[3].is_nan());
+        assert_eq!(lo[..2], [9.0 / 10.0 - 1.0, 11.0 / 9.0 - 1.0]);
+        assert!(lo[2].is_nan() && lo[3].is_nan(), "還沒滿 2 天的不知道結果，不能當成沒發生");
         assert_eq!(fwd_ext(&c, 2, true)[1], 12.0 / 9.0 - 1.0);
     }
 

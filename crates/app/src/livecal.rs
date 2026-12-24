@@ -56,6 +56,10 @@ pub const KINDS: [(&str, Option<i64>); 19] = [
     ("大盤 20 日內跌 ≥ 8%", Some(20)),
 ];
 
+/// 這一天以前記的不拿來校正：訓練時把還沒滿 20 天的日子當成沒發生，記下的機會偏低，2026-12-22 修正
+/// （docs/preregistration/market_light_30d.md）
+const SINCE: [(&str, &str); 2] = [("大盤 20 日內漲 ≥ 8%", "2026-12-22"), ("大盤 20 日內跌 ≥ 8%", "2026-12-22")];
+
 /// 預測對帳的一筆（outcome 是 None：還沒到期）
 #[derive(Debug, Clone)]
 pub struct Row {
@@ -271,7 +275,8 @@ pub fn run(rows: &[Row], cal: &[String], today: NaiveDate) -> J {
     let mut kinds = J::obj();
     let mut applied = Vec::new();
     for (k, h) in KINDS {
-        let g: Vec<&Row> = rows.iter().filter(|r| r.kind == k).collect();
+        let since = SINCE.iter().find(|s| s.0 == k).map_or("", |s| s.1);
+        let g: Vec<&Row> = rows.iter().filter(|r| r.kind == k && r.date.as_str() >= since).collect();
         let v = judge(k, &g, cal, h, BOOT, today);
         if v.get("applied").truthy() {
             applied.push(k.to_string());
