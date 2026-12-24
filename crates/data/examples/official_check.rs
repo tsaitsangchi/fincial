@@ -21,6 +21,7 @@ fn file(k: Kind, m: Market) -> String {
         Kind::Valuation => "per",
         Kind::Shareholding => "qfii",
         Kind::SblBalance => "sbl",
+        Kind::DayTrading => "dt",
     };
     format!("{}_{name}.json", if m == Market::Twse { "tw" } else { "tp" })
 }
@@ -248,6 +249,26 @@ fn main() {
                 .map(|(n, k)| (*n, web.get(*k).copied().unwrap_or(f64::NAN), db.get(*k).copied().unwrap_or(f64::NAN)))
                 .collect();
             t.row(&who, &f);
+        }
+        let dt = series("dt");
+        for (d, db) in dt.iter().filter(|(d, _)| has(Kind::DayTrading, d)) {
+            let t = tally.entry("當沖").or_default();
+            let who = format!("{id} {d}");
+            let Some(Row::Series(v)) = at(Kind::DayTrading, d) else {
+                t.only_db.push(who);
+                continue;
+            };
+            let web = points(v);
+            let f: Vec<(&'static str, f64, f64)> = [("股數", "dt:Volume"), ("買進金額", "dt:BuyAmount"), ("賣出金額", "dt:SellAmount")]
+                .iter()
+                .map(|(n, k)| (*n, web.get(*k).copied().unwrap_or(f64::NAN), db.get(*k).copied().unwrap_or(f64::NAN)))
+                .collect();
+            t.row(&who, &f);
+        }
+        // 官方有、FinMind 沒有的（只看前後都有當沖資料的日子）
+        if let (Some(first), Some(last)) = (dt.keys().next(), dt.keys().last()) {
+            let n = web.get(&Kind::DayTrading).into_iter().flatten().filter(|(d, t)| *d > first && *d < last && !dt.contains_key(d) && t.contains_key(id.as_str())).count();
+            tally.entry("當沖").or_default().only_official += n;
         }
         let lend = series("lend");
         for (d, all) in &lending {

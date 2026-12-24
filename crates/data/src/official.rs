@@ -1,6 +1,6 @@
 //! 證交所、櫃買中心每天公布的全市場個股資料（免費、不用帳號）：一個請求就有當天全部上市（或上櫃）股票。
 //!
-//! 2026-12-22 使用者同意換來源：每晚的 7 種每日資料（日 K、法人、融資融券、本益比、外資持股、借券賣出餘額、借券成交）
+//! 2026-12-22 使用者同意換來源：每晚的 8 種每日資料（日 K、法人、融資融券、本益比、外資持股、借券賣出餘額、當沖、借券成交）
 //! 改從這裡拿。原本向 FinMind 逐檔抓要 1,000 多次請求，免費版每小時 600 次，每晚要等約 60 分鐘的額度。
 //! FinMind 的這些資料就是從這兩個網站來的；換之前逐筆比對過（crates/data/examples/official_check.rs、docs/DATA_SOURCES.md）。
 //!
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::finmind::{FinMindClient, FinMindError, price_event};
 use crate::stock_series;
-use crate::sync::{PRICE_EVENT, StockDataset};
+use crate::sync::{CHECKED_SUFFIX, PRICE_EVENT, StockDataset};
 use crate::twse::Twse;
 
 const TWSE: &str = "https://www.twse.com.tw/rwd/zh";
@@ -38,6 +38,10 @@ const LOOK_BACK: u64 = 14;
 const PRICE_LOOK_BACK: u64 = 45;
 /// 借券成交一次可以拿一段日子：最多往回這麼多天
 const LENDING_DAYS: u64 = 31;
+/// 當沖公布後，券商到第 2 個交易日都還能更正（官方的說明）：這麼多個交易日前的才是定稿
+const SETTLED: usize = 3;
+/// 當沖改成定稿到哪一天（`sync_log` 的資料集名稱後面加這個，代號記 `ALL`）
+pub const FINAL_SUFFIX: &str = "#final";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Market {
@@ -64,10 +68,12 @@ pub enum Kind {
     Valuation,
     Shareholding,
     SblBalance,
+    /// 當天公布的是初步的數字，大多只差一點，偶爾整天少一兩成；之後改成定稿（[`settle_day_trading`]）
+    DayTrading,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [Kind::Price, Kind::Institutional, Kind::Margin, Kind::Valuation, Kind::Shareholding, Kind::SblBalance];
+    pub const ALL: [Kind; 7] = [Kind::Price, Kind::Institutional, Kind::Margin, Kind::Valuation, Kind::Shareholding, Kind::SblBalance, Kind::DayTrading];
 
     pub fn dataset(self) -> StockDataset {
         match self {
@@ -77,6 +83,7 @@ impl Kind {
             Kind::Valuation => StockDataset::Valuation,
             Kind::Shareholding => StockDataset::Shareholding,
             Kind::SblBalance => StockDataset::Series(&stock_series::SBL_BALANCE),
+            Kind::DayTrading => StockDataset::Series(&stock_series::DAY_TRADING),
         }
     }
 
@@ -101,12 +108,14 @@ pub fn url(k: Kind, m: Market, date: NaiveDate) -> String {
         (Kind::Valuation, Market::Twse) => format!("{TWSE}/afterTrading/BWIBBU_d?date={d}&selectType=ALL&response=json"),
         (Kind::Shareholding, Market::Twse) => format!("{TWSE}/fund/MI_QFIIS?date={d}&selectType=ALLBUT0999&response=json"),
         (Kind::SblBalance, Market::Twse) => format!("{TWSE}/marginTrading/TWT93U?date={d}&response=json"),
+        (Kind::DayTrading, Market::Twse) => format!("{TWSE}/dayTrading/TWTB4U?date={d}&selectType=All&response=json"),
         (Kind::Price, Market::Tpex) => format!("{TPEX}/afterTrading/dailyQuotes?date={s}&type=EW&response=json"),
         (Kind::Institutional, Market::Tpex) => format!("{TPEX}/insti/dailyTrade?type=Daily&sect=EW&date={s}&response=json"),
         (Kind::Margin, Market::Tpex) => format!("{TPEX}/margin/balance?date={s}&response=json"),
         (Kind::Valuation, Market::Tpex) => format!("{TPEX}/afterTrading/peQryDate?date={s}&cate=&response=json"),
         (Kind::Shareholding, Market::Tpex) => format!("{TPEX}/insti/qfii?date={s}&response=json"),
         (Kind::SblBalance, Market::Tpex) => format!("{TPEX}/margin/sbl?date={s}&response=json"),
+        (Kind::DayTrading, Market::Tpex) => format!("{TPEX}/intraday/stat?date={s}&type=Daily&response=json"),
     }
 }
 
@@ -232,6 +241,8 @@ pub fn parse(k: Kind, m: Market, date: NaiveDate, v: &Value, keep: &dyn Fn(&str)
             let all = v["tables"].as_array().ok_or("沒有表格")?;
             all.iter().find(|t| text(&t["title"]).contains(name)).ok_or_else(|| format!("找不到「{name}」"))?
         }
+        // 兩個市場都是第一張全市場合計、第二張一檔一列
+        (Kind::DayTrading, _) => &v["tables"][1],
         (_, Market::Twse) => v,
         (_, Market::Tpex) => &v["tables"][0],
     };
@@ -448,6 +459,24 @@ pub fn parse(k: Kind, m: Market, date: NaiveDate, v: &Value, keep: &dyn Fn(&str)
             }
             mostly("借券賣出的餘額", &checks)?;
         }
+        Kind::DayTrading => {
+            let mut sum = [0i64; 3]; // 股數、買進金額、賣出金額
+            for r in rows(table, &[(0, "證券代號"), (3, "當日沖銷交易成交股數"), (4, "當日沖銷交易買進成交金額"), (5, "當日沖銷交易賣出成交金額")])? {
+                let x = [integer(&r[3])?, integer(&r[4])?, integer(&r[5])?];
+                sum.iter_mut().zip(x).for_each(|(s, x)| *s += x);
+                add(&r[0], &mut |id| {
+                    let one = json!({"date": date.to_string(), "Volume": x[0], "BuyAmount": x[1], "SellAmount": x[2]});
+                    let one = one.as_object().cloned().expect("剛做的物件");
+                    Ok(Row::Series(stock_series::DAY_TRADING.to_points(id, &[one]).map_err(|e| e.to_string())?))
+                })?;
+            }
+            // 每一檔加起來要等於同一份回應裡的全市場合計，才是完整的表
+            let total = rows(&v["tables"][0], &[(0, "當日沖銷交易總成交股數"), (2, "當日沖銷交易總買進成交金額"), (4, "當日沖銷交易總賣出成交金額")])?;
+            let total = total.first().ok_or("沒有全市場合計")?;
+            if sum != [integer(&total[0])?, integer(&total[2])?, integer(&total[4])?] {
+                return Err("每一檔加起來和全市場合計對不上，可能還沒公布完".to_string());
+            }
+        }
     }
     let need = k.min_stocks(m);
     if common < need {
@@ -564,6 +593,10 @@ pub struct Report {
     pub closed_since: Option<NaiveDate>,
     /// 範圍以外的股票補了幾筆日 K（檔 × 天）
     pub others: usize,
+    /// 哪幾天的當沖改成定稿、幾檔的數字和當天公布的不同
+    pub settled: Vec<(NaiveDate, usize)>,
+    /// 當沖這次沒有改成定稿的原因（下次再試）
+    pub unsettled: Option<String>,
 }
 
 /// 用官方全市場資料把 `stocks` 的每日資料補到 `through`（這一天的資料要已經公布完）。先同步過大盤（用加權指數的日子認交易日）。
@@ -675,8 +708,21 @@ async fn sync_from(web: &impl Source, store: &mut impl StockStorage, stocks: &[S
                     }
                 }
                 store.set_last_synced(k.dataset().dataset(), id, d)?;
+                if k.dataset().weekly() {
+                    // 今天已經有了：哪天官方抓不到，向 FinMind 補的仍然一天七分之一，不會全部一起問
+                    store.set_last_synced(&format!("{}{CHECKED_SUFFIX}", k.dataset().dataset()), id, d)?;
+                }
                 last.insert((k, id), d);
                 n += 1;
+            }
+            // 兩個市場的當沖表都拿到了，表裡沒有的是那天不能當沖的股票：進度照樣推過去，恢復以後才接得上
+            if k == Kind::DayTrading && empty.is_empty() && !failed {
+                for &s in &wanted {
+                    if !table.contains_key(s) && fits(last.get(&(k, s)), &open) {
+                        store.set_last_synced(k.dataset().dataset(), s, d)?;
+                        last.insert((k, s), d);
+                    }
+                }
             }
             if n > 0 {
                 rep.days.insert(d);
@@ -684,8 +730,36 @@ async fn sync_from(web: &impl Source, store: &mut impl StockStorage, stocks: &[S
             }
         }
     }
+    settle_day_trading(web, store, &wanted, &open, &mut rep).await?;
     lending(web, store, &wanted, through, &mut rep).await?;
     Ok(rep)
+}
+
+/// 當沖當天公布的是初步的數字（2026-11-05、11-23 差到一成五）：[`SETTLED`] 個交易日前的已經定稿，把那天存過的再比一次、改成定稿
+async fn settle_day_trading(web: &impl Source, store: &mut impl StockStorage, wanted: &BTreeSet<&str>, open: &BTreeSet<NaiveDate>, rep: &mut Report) -> Result<(), StorageError> {
+    let mark = format!("{}{FINAL_SUFFIX}", Kind::DayTrading.dataset().dataset());
+    let Some(&newest) = open.iter().rev().nth(SETTLED) else { return Ok(()) };
+    let due: Vec<NaiveDate> = match store.last_synced(&mark, "ALL")? {
+        Some(done) => open.iter().copied().filter(|d| *d > done && *d <= newest).take(MAX_DAYS).collect(),
+        None => vec![newest],
+    };
+    let ids: Vec<String> = wanted.iter().map(ToString::to_string).collect();
+    for d in due {
+        rep.requests += Market::ALL.len();
+        match final_numbers_from(web, store, &ids, d, &[Kind::DayTrading]).await {
+            Ok(r) => {
+                store.upsert_stock_series(&r.points)?;
+                store.set_last_synced(&mark, "ALL", d)?;
+                rep.settled.push((d, r.points.iter().map(|p| &p.stock_id).collect::<BTreeSet<_>>().len()));
+            }
+            Err(e) => {
+                // 下次再試，當天公布的先留著用
+                rep.unsettled = Some(e);
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 範圍以外的股票：寫 `d` 這天的日 K，進度推到 `d`。兩個市場的表都拿到了、卻沒有這一檔，就是當天沒有它（停牌、剛下市），
@@ -767,7 +841,7 @@ async fn lending(web: &impl Source, store: &mut impl StockStorage, wanted: &BTre
 
 // ---------------------------------------------------------------- 每晚抽查
 
-/// 抽幾檔向 FinMind 抓同一天、同樣 7 種資料，和剛寫進資料庫的官方資料逐欄比對的結果
+/// 抽幾檔向 FinMind 抓同一天、同樣 8 種資料，和剛寫進資料庫的官方資料逐欄比對的結果
 #[derive(Debug, Default)]
 pub struct Sample {
     pub same: usize,
@@ -784,6 +858,13 @@ pub async fn compare_with_finmind(client: &FinMindClient, store: &impl StockStor
     let mut out = Sample::default();
     for id in stocks {
         for ds in Kind::ALL.map(Kind::dataset).into_iter().chain([StockDataset::Series(&stock_series::LENDING)]) {
+            // 當沖當天的數字還會更正，兩邊抓的時間不同就不一樣：比已經定稿的那天
+            let day = if ds == Kind::DayTrading.dataset() {
+                let Some(d) = store.last_synced(&format!("{}{FINAL_SUFFIX}", ds.dataset()), "ALL")? else { continue };
+                d
+            } else {
+                day
+            };
             // Some(一樣嗎)；None = FinMind 那天沒有
             let same = match one(client, store, ds, id, day).await? {
                 Ok(x) => x,
@@ -835,7 +916,9 @@ async fn one(client: &FinMindClient, store: &impl StockStorage, ds: StockDataset
                     // 借券費率是加權平均，兩邊的列順序不同，最後一個位元可能差一點
                     let close = |a: &f64, b: &f64| (a - b).abs() <= 1e-9 * a.abs().max(1.0);
                     let same = web.len() == db.len() && web.iter().all(|(k, v)| db.get(k).is_some_and(|x| close(v, x)));
-                    Ok(if web.is_empty() && db.is_empty() { None } else { Some(same) })
+                    // 只有借券成交是「沒有就是當天沒有成交」；其他的每天都有一筆，FinMind 沒有是它還沒更新
+                    let absent = web.is_empty() && (db.is_empty() || spec.key != stock_series::LENDING.key);
+                    Ok(if absent { None } else { Some(same) })
                 }
                 Err(e) => Err(e),
             }
@@ -858,27 +941,32 @@ pub struct Change {
 /// [`final_numbers`] 找到的
 #[derive(Debug, Default)]
 pub struct FinalNumbers {
-    /// 比了幾檔日 K、幾檔法人
-    pub compared: (usize, usize),
+    /// 比了幾檔日 K、幾檔法人、幾檔當沖
+    pub compared: (usize, usize, usize),
     /// 要寫回資料庫的日 K：只換了成交股數、金額、筆數
     pub bars: Vec<DailyBar>,
     pub flows: Vec<StockInstitutional>,
+    /// 當沖要改的
+    pub points: Vec<StockSeriesPoint>,
     pub changes: Vec<Change>,
     /// 開高低收也對不上的：不改，要人看
     pub refused: Vec<String>,
 }
 
-/// 某一天存過的成交股數、金額、筆數和法人買賣，和官方定稿的逐檔比，列出要改的；這裡不寫資料庫。
+/// 可以改成定稿的資料
+pub const FINAL_KINDS: [Kind; 3] = [Kind::Price, Kind::Institutional, Kind::DayTrading];
+
+/// 某一天存過的成交股數、金額、筆數、法人買賣和當沖（`kinds`），和官方定稿的逐檔比，列出要改的；這裡不寫資料庫。
 /// 同步過的日子不會重抓，太早抓存到的沒定稿數字要用這個改（2026-11-26、11-30，docs/DATA_SOURCES.md）。
-/// 只看資料庫本來就有的列，不新增；4 張表有任何一張不能用，整天都不改
-pub async fn final_numbers(web: &Official, store: &impl StockStorage, ids: &[String], day: NaiveDate) -> Parsed<FinalNumbers> {
-    final_numbers_from(web, store, ids, day).await
+/// 只看資料庫本來就有的列，不新增；要看的表有任何一張不能用，整天都不改
+pub async fn final_numbers(web: &Official, store: &impl StockStorage, ids: &[String], day: NaiveDate, kinds: &[Kind]) -> Parsed<FinalNumbers> {
+    final_numbers_from(web, store, ids, day, kinds).await
 }
 
-async fn final_numbers_from(web: &impl Source, store: &impl StockStorage, ids: &[String], day: NaiveDate) -> Parsed<FinalNumbers> {
+async fn final_numbers_from(web: &impl Source, store: &impl StockStorage, ids: &[String], day: NaiveDate, kinds: &[Kind]) -> Parsed<FinalNumbers> {
     let keep: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
     let mut rows: Vec<(String, Row)> = Vec::new();
-    for k in [Kind::Price, Kind::Institutional] {
+    for &k in kinds {
         for m in Market::ALL {
             let what = format!("{day} {}（{}）", k.dataset().label(), m.label());
             let table = web.get(m, &url(k, m, day)).await.and_then(|v| parse(k, m, day, &v, &|id| keep.contains(id)));
@@ -925,6 +1013,17 @@ async fn final_numbers_from(web: &impl Source, store: &impl StockStorage, ids: &
                     }
                 }
             }
+            Row::Series(new) => {
+                let prefix = new.first().and_then(|p| p.series.split(':').next()).unwrap_or_default().to_string();
+                let old: BTreeMap<String, f64> = store.stock_series(&id, &prefix).map_err(db)?.into_iter().filter(|p| p.date == day).map(|p| (p.series, p.value)).collect();
+                out.compared.2 += usize::from(!old.is_empty());
+                for n in new {
+                    let Some(o) = old.get(&n.series) else { continue };
+                    if differ(&id, &n.series, *o as i64, n.value as i64) {
+                        out.points.push(n);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -957,12 +1056,14 @@ mod tests {
             (Kind::Valuation, Market::Twse) => "tw_per",
             (Kind::Shareholding, Market::Twse) => "tw_qfii",
             (Kind::SblBalance, Market::Twse) => "tw_sbl",
+            (Kind::DayTrading, Market::Twse) => "tw_dt",
             (Kind::Price, Market::Tpex) => "tp_price",
             (Kind::Institutional, Market::Tpex) => "tp_inst",
             (Kind::Margin, Market::Tpex) => "tp_margin",
             (Kind::Valuation, Market::Tpex) => "tp_per",
             (Kind::Shareholding, Market::Tpex) => "tp_qfii",
             (Kind::SblBalance, Market::Tpex) => "tp_sbl",
+            (Kind::DayTrading, Market::Tpex) => "tp_dt",
         }
     }
 
@@ -989,7 +1090,18 @@ mod tests {
             r
         });
         t["data"] = rows.collect();
+        if k == Kind::DayTrading {
+            total(&mut v);
+        }
         v
+    }
+
+    /// 當沖：第一張表的全市場合計改成第二張表每一檔加起來
+    fn total(v: &mut Value) {
+        for (i, at) in [(3, 0), (4, 2), (5, 4)] {
+            let sum: i64 = v["tables"][1]["data"].as_array().unwrap().iter().map(|r| integer(&r[i]).unwrap()).sum();
+            v["tables"][0]["data"][0][at] = json!(sum.to_string());
+        }
     }
 
     fn nothing(m: Market) -> Value {
@@ -1008,6 +1120,9 @@ mod tests {
             let mut real = sample(name(k, m));
             let real = main_table(&mut real)["data"].as_array().unwrap().clone();
             main_table(&mut v)["data"].as_array_mut().unwrap().extend(real);
+            if k == Kind::DayTrading {
+                total(&mut v);
+            }
             parse(k, m, day, &v, &|id| ["2330", "8299", "1538", "1418", "2073"].contains(&id)).unwrap().unwrap()
         };
         let dec = |x: f64| decimal::from_f64(x).unwrap();
@@ -1062,6 +1177,14 @@ mod tests {
         };
         assert_eq!(sbl(Market::Twse, "2330"), [62_000.0, 47_000.0, 12_678_514.0, 429_415.0]);
         assert_eq!(sbl(Market::Tpex, "8299"), [69_000.0, 0.0, 20_808_216.0, 44_242.0]);
+        let day_trade = |m, id: &str| {
+            let Row::Series(v) = get(Kind::DayTrading, m)[id].clone() else { panic!() };
+            assert!(v.iter().all(|p| p.date == day && p.available == day));
+            let by: BTreeMap<String, f64> = v.into_iter().map(|p| (p.series, p.value)).collect();
+            ["Volume", "BuyAmount", "SellAmount"].map(|x| by[&format!("dt:{x}")])
+        };
+        assert_eq!(day_trade(Market::Twse, "2330"), [4_440_000.0, 9_625_530_000.0, 9_668_110_000.0]);
+        assert_eq!(day_trade(Market::Tpex, "8299"), [1_247_000.0, 1_877_535_000.0, 1_884_575_000.0]);
     }
 
     #[test]
@@ -1101,6 +1224,10 @@ mod tests {
             r.as_array_mut().unwrap().swap(2, 3);
         }
         assert!(read(Kind::Margin, Market::Twse, &v).unwrap_err().contains("餘額"));
+        // 當沖少一檔：檔數夠，但加起來和全市場合計對不上
+        let mut v = page(Kind::DayTrading, Market::Twse, day);
+        main_table(&mut v)["data"].as_array_mut().unwrap().pop();
+        assert!(read(Kind::DayTrading, Market::Twse, &v).unwrap_err().contains("全市場合計對不上"));
     }
 
     #[test]
@@ -1188,7 +1315,7 @@ mod tests {
         let day = d("2026-12-21");
         let web = Fake::default().day("2026-12-21");
         let ids: Vec<String> = ["1001", "1002", "1003", "5001", "9999"].map(String::from).to_vec();
-        let look = |web: &Fake, s: &SqliteStorage| final_numbers_from(web, s, &ids, day).now_or_never().expect("假網站不用等");
+        let look = |web: &Fake, s: &SqliteStorage| final_numbers_from(web, s, &ids, day, &FINAL_KINDS).now_or_never().expect("假網站不用等");
         // 官方的那天：1001、1002、1003 和 2330 一樣，5001 和 8299 一樣
         let official = |k: Kind, m: Market, id: &str| parse(k, m, day, &page(k, m, day), &|x| x == id).unwrap().unwrap()[id].clone();
         let Row::Price { bar: real, .. } = official(Kind::Price, Market::Twse, "1001") else { panic!() };
@@ -1202,9 +1329,14 @@ mod tests {
         let mut early_flows = flows.clone();
         early_flows[0].buy -= 1000;
         s.upsert_stock_institutional(&early_flows).unwrap();
+        // 當沖：1001 存到的股數少了，買賣金額一樣
+        let Row::Series(day_trade) = official(Kind::DayTrading, Market::Twse, "1001") else { panic!() };
+        let mut early_trade = day_trade.clone();
+        early_trade.iter_mut().filter(|p| p.series == "dt:Volume").for_each(|p| p.value -= 440_000.0);
+        s.upsert_stock_series(&early_trade).unwrap();
 
         let r = look(&web, &s).unwrap();
-        assert_eq!(r.compared, (3, 1));
+        assert_eq!(r.compared, (3, 1, 1));
         assert_eq!(r.bars, [as_id("1001", &real)]);
         assert_eq!(r.flows, [flows[0].clone()]);
         let c = |what: &str, old, new| Change { stock_id: "1001".into(), what: what.into(), old, new };
@@ -1215,13 +1347,16 @@ mod tests {
                 c("成交金額", 61_000_000_000, 62_875_317_915),
                 c("成交筆數", 70_000, 84_807),
                 c("Foreign_Investor 買", 20_842_500, 20_843_500),
+                c("dt:Volume", 4_000_000, 4_440_000),
             ]
         );
+        assert_eq!(r.points, day_trade.iter().filter(|p| p.series == "dt:Volume").cloned().collect::<Vec<_>>());
         assert!(r.refused.len() == 1 && r.refused[0].starts_with("1003 收盤"), "{:?}", r.refused);
         assert_eq!(s.daily_bars("1001", None, None).unwrap()[0].volume, 28_000_000, "只看，不寫");
 
         s.upsert_daily_bars(&r.bars).unwrap();
         s.upsert_stock_institutional(&r.flows).unwrap();
+        s.upsert_stock_series(&r.points).unwrap();
         assert_eq!(s.stock_institutional("1001", None, None).unwrap().len(), flows.len(), "沒有多出列");
         let again = look(&web, &s).unwrap();
         assert!(again.changes.is_empty() && again.bars.is_empty() && again.flows.is_empty());
@@ -1235,7 +1370,7 @@ mod tests {
     }
 
     #[test]
-    fn a_normal_night_is_thirteen_requests() {
+    fn a_normal_night_is_fifteen_requests() {
         let (mut s, stocks) = store(&["2026-12-18", "2026-12-21", "2026-12-22"], "2026-12-21");
         // 1002 停牌很久、1003 除息、9999 官方沒有
         s.set_last_synced(Kind::Price.dataset().dataset(), "1002", d("2026-12-18")).unwrap();
@@ -1250,7 +1385,7 @@ mod tests {
             .lending("2026-12-22", "2026-12-22", &[("115年12月22日", "1001", "300", "1.00"), ("115年12月22日", "1001", "100", "3.00"), ("115年12月22日", "2888", "7", "0.50")]);
         let rep = web.run(&mut s, &stocks, &[], "2026-12-22");
         assert_eq!(rep.notes, Vec::<String>::new());
-        assert_eq!((rep.requests, web.asked.borrow().len()), (13, 13));
+        assert_eq!((rep.requests, web.asked.borrow().len()), (15, 15));
         assert_eq!(rep.days.iter().copied().collect::<Vec<_>>(), [d("2026-12-22")]);
         assert_eq!(rep.closed_since, None);
         assert_eq!(rep.written["日 K"], 49, "接不上的 1002、官方沒有的 9999 不寫");
@@ -1307,7 +1442,7 @@ mod tests {
         let web = Fake::default().day("2026-12-21").day("2026-12-22").lending("2026-12-19", "2026-12-22", &[("115年12月21日", "1001", "300", "1.00"), ("115年12月22日", "5001", "100", "3.00")]);
         let rep = web.run(&mut s, &stocks, &[], "2026-12-22");
         assert!(rep.notes.is_empty(), "{:?}", rep.notes);
-        assert_eq!((rep.requests, rep.written["日 K"], rep.closed_since), (25, 100, None));
+        assert_eq!((rep.requests, rep.written["日 K"], rep.closed_since), (29, 100, None));
         assert_eq!(s.daily_bars("1001", Some(d("2026-12-19")), None).unwrap().len(), 2);
         assert_eq!(last(&s, LENDING, "1001"), d("2026-12-22"));
 
@@ -1337,7 +1472,8 @@ mod tests {
         let rep = web.run(&mut s, &stocks, &others, "2026-12-22");
         assert!(rep.notes.is_empty(), "{:?}", rep.notes);
         assert_eq!(rep.others, 30 * 6);
-        assert_eq!(rep.requests, 5 * 2 + 13, "前 5 天只問日 K");
+        assert_eq!(rep.requests, 5 * 2 + 15 + 2, "前 5 天只問日 K；最後 2 個是把 12-17 的當沖改成定稿");
+        assert_eq!(rep.settled, [(d("2026-12-17"), 0)]);
         assert_eq!(rep.written["日 K"], 50, "範圍內的只補 12-22");
         assert_eq!(s.daily_bars("1100", None, None).unwrap().len(), 6);
         assert_eq!(last(&s, StockDataset::Price, "9998"), d("2026-12-22"), "停牌的也推過去，復牌後才接得上");
@@ -1356,6 +1492,60 @@ mod tests {
         assert!(rep.notes.iter().any(|n| n.contains("日 K（證交所）：還沒有資料")), "{:?}", rep.notes);
         assert_eq!(last(&s, StockDataset::Price, "1100"), d("2026-12-22"));
         assert_eq!(last(&s, StockDataset::Price, "5001"), d("2026-12-23"), "範圍內的櫃買股票照寫");
+    }
+
+    /// 當沖：表裡沒有的股票（那天不能當沖）進度也推過去，恢復以後接得上；有一個市場沒拿到就都不動
+    #[test]
+    fn stocks_that_cannot_be_day_traded_keep_up() {
+        const DT: StockDataset = StockDataset::Series(&stock_series::DAY_TRADING);
+        let checked = format!("{}{CHECKED_SUFFIX}", DT.dataset());
+        let (mut s, stocks) = store(&["2026-12-21", "2026-12-22", "2026-12-23"], "2026-12-21");
+        let mut table = page(Kind::DayTrading, Market::Twse, d("2026-12-22"));
+        main_table(&mut table)["data"].as_array_mut().unwrap().retain(|r| r[0] != "1003");
+        total(&mut table);
+        let web = Fake::default().day("2026-12-22").put(Kind::DayTrading, Market::Twse, "2026-12-22", table).lending("2026-12-22", "2026-12-22", &[("115年12月22日", "1001", "300", "1.00")]);
+        let rep = web.run(&mut s, &stocks, &[], "2026-12-22");
+        assert!(rep.notes.is_empty(), "{:?}", rep.notes);
+        assert_eq!(rep.written["當沖"], 49);
+        assert_eq!((last(&s, DT, "1001"), last(&s, DT, "1003")), (d("2026-12-22"), d("2026-12-22")));
+        assert!(s.stock_series("1003", "dt").unwrap().is_empty() && s.stock_series("1001", "dt").unwrap().len() == 3);
+        assert_eq!(s.last_synced(&checked, "1001").unwrap(), Some(d("2026-12-22")), "向 FinMind 補的時候仍然一週分散");
+        // 隔天上市的表掛了：上市的、沒有列在表裡的都留在原地
+        let mut web = Fake::default().day("2026-12-23").lending("2026-12-23", "2026-12-23", &[("115年12月23日", "1001", "300", "1.00")]);
+        web.pages.remove(&url(Kind::DayTrading, Market::Twse, d("2026-12-23")));
+        let rep = web.run(&mut s, &stocks, &[], "2026-12-23");
+        assert!(rep.notes.len() == 1 && rep.notes[0].contains("當沖（證交所）：回應 503"), "{:?}", rep.notes);
+        assert_eq!((last(&s, DT, "1003"), last(&s, DT, "5001")), (d("2026-12-22"), d("2026-12-23")));
+    }
+
+    /// 當沖：三個交易日前的改成定稿；那天的表拿不到就下次再試，做過的不再問
+    #[test]
+    fn day_trading_becomes_final_three_days_later() {
+        const DT: StockDataset = StockDataset::Series(&stock_series::DAY_TRADING);
+        let mark = format!("{}{FINAL_SUFFIX}", DT.dataset());
+        let days = ["2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21"];
+        let (mut s, stocks) = store(&days, "2026-12-18");
+        let volume = |s: &SqliteStorage, id: &str, day: &str| s.stock_series(id, "dt:Volume").unwrap().into_iter().find(|p| p.date == d(day)).map(|p| p.value);
+        let early = |id: &str, day: &str, value: f64| StockSeriesPoint { stock_id: id.into(), series: "dt:Volume".into(), date: d(day), available: d(day), value };
+        // 12-16：1001 存到的是初步的、1002 已經是定稿、其他沒有那天的
+        s.upsert_stock_series(&[early("1001", "2026-12-16", 4_000_000.0), early("1002", "2026-12-16", 4_440_000.0)]).unwrap();
+        // 12-16 只有上市的拿得到：不改，也不記成做過；當天的照樣補
+        let web = Fake::default()
+            .day("2026-12-21")
+            .put(Kind::DayTrading, Market::Twse, "2026-12-16", page(Kind::DayTrading, Market::Twse, d("2026-12-16")))
+            .lending("2026-12-19", "2026-12-21", &[("115年12月21日", "1001", "300", "1.00")]);
+        let rep = web.run(&mut s, &stocks, &[], "2026-12-21");
+        assert!(rep.settled.is_empty() && rep.unsettled.as_deref().is_some_and(|e| e.contains("2026-12-16 當沖（櫃買中心）")), "{:?}", rep.unsettled);
+        assert_eq!((volume(&s, "1001", "2026-12-16"), s.last_synced(&mark, "ALL").unwrap()), (Some(4_000_000.0), None));
+        assert_eq!(volume(&s, "1001", "2026-12-21"), Some(4_440_000.0));
+        // 下次只要再問那天的兩張表
+        let web = Market::ALL.into_iter().fold(Fake::default(), |w, m| w.put(Kind::DayTrading, m, "2026-12-16", page(Kind::DayTrading, m, d("2026-12-16"))));
+        let rep = web.run(&mut s, &stocks, &[], "2026-12-21");
+        assert_eq!((rep.requests, rep.settled, rep.unsettled), (2, vec![(d("2026-12-16"), 1)], None));
+        assert_eq!((volume(&s, "1001", "2026-12-16"), volume(&s, "1003", "2026-12-16")), (Some(4_440_000.0), None), "只改本來就有的");
+        let again = Fake::default();
+        again.run(&mut s, &stocks, &[], "2026-12-21");
+        assert!(again.asked.borrow().is_empty(), "{:?}", again.asked.borrow());
     }
 
     #[test]

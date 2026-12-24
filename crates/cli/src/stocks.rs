@@ -1,6 +1,6 @@
 //! 個股資料同步與選股範圍。
 //!
-//! 每晚的每日資料先用證交所、櫃買中心的全市場資料補（一天 13 個請求，`official_first`，2026-12-22 起），
+//! 每晚的每日資料先用證交所、櫃買中心的全市場資料補（一天 15 個請求，`official_first`，2026-12-22 起），
 //! 其他的和沒補到的才向 FinMind 逐檔抓。FinMind 免費版每小時 600 次請求、每次只能抓一檔，所以同步設計成：
 //! - 每個（資料集, 股票）各自記錄進度，中斷後重跑會接續；
 //! - 額度用完時，`--wait` 會每 10 分鐘重試，否則停止並提示稍後再執行；
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::{Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use fincial_data::official;
+use fincial_data::official::{self, Kind};
 use fincial_data::stock::is_common_stock_id;
 use fincial_data::sync::{self, StockDataset};
 use fincial_data::{FinMindClient, FinMindError, SyncError, SyncReport};
@@ -157,6 +157,12 @@ async fn official_first(client: &FinMindClient, store: &mut SqliteStorage, stock
     for n in &rep.notes {
         println!("  沒有用官方資料，改由 FinMind 逐檔抓：{n}");
     }
+    for (d, n) in &rep.settled {
+        println!("  當沖 {d} 已經定稿：{}", if *n > 0 { format!("{n} 檔和當天公布的不同，改好了") } else { "和存的一樣".into() });
+    }
+    if let Some(e) = &rep.unsettled {
+        println!("  當沖還沒改成定稿，下次再試：{e}");
+    }
     // 每晚抽 3 檔和 FinMind 比對，照日期輪流
     let mut sample = None;
     if let (Some(&day), false) = (rep.days.last(), stocks.is_empty()) {
@@ -178,6 +184,7 @@ async fn official_first(client: &FinMindClient, store: &mut SqliteStorage, stock
         "requests": rep.requests,
         "written": rep.written,
         "others": rep.others,
+        "settled": rep.settled.iter().map(|(d, n)| serde_json::json!({"day": d.to_string(), "changed": n})).collect::<Vec<_>>(),
         "notes": rep.notes,
         "sample": sample,
     });
@@ -185,10 +192,14 @@ async fn official_first(client: &FinMindClient, store: &mut SqliteStorage, stock
     Ok(rep.closed_since)
 }
 
-/// 把存過的成交量、法人買賣改成官方定稿的數字（[`official::final_numbers`]）。不加 `write` 只列出要改幾筆。
+/// 把存過的成交量、法人買賣、當沖改成官方定稿的數字（[`official::final_numbers`]；`only` 只看其中一種）。不加 `write` 只列出要改幾筆。
 /// 每一天都看過、都拿得到官方資料才開始寫；寫之前先把舊數字存到 `dir`/repairs/，要改回來時用
-pub async fn final_numbers(store: &mut SqliteStorage, days: &[NaiveDate], today: NaiveDate, write: bool, dir: &Path) -> Result<()> {
+pub async fn final_numbers(store: &mut SqliteStorage, days: &[NaiveDate], only: Option<&str>, today: NaiveDate, write: bool, dir: &Path) -> Result<()> {
     let through = daily_through(today);
+    let kinds: Vec<Kind> = official::FINAL_KINDS.into_iter().filter(|k| only.is_none_or(|o| o == k.dataset().key())).collect();
+    if kinds.is_empty() {
+        bail!("只能是 {}", official::FINAL_KINDS.map(|k| k.dataset().key()).join("、"));
+    }
     if let Some(d) = days.iter().find(|d| **d > through) {
         bail!("{d} 的資料還沒公布完，現在最多到 {through}");
     }
@@ -198,8 +209,17 @@ pub async fn final_numbers(store: &mut SqliteStorage, days: &[NaiveDate], today:
     let ids: Vec<String> = ids.into_iter().collect();
     let mut found = Vec::new();
     for &day in days {
-        let r = official::final_numbers(&web, store, &ids, day).await.map_err(anyhow::Error::msg)?;
-        println!("{day}：比了日 K {} 檔、法人 {} 檔；和官方不同的日 K {} 檔、法人 {} 筆", r.compared.0, r.compared.1, r.bars.len(), r.flows.len());
+        let r = official::final_numbers(&web, store, &ids, day, &kinds).await.map_err(anyhow::Error::msg)?;
+        let day_trades: BTreeSet<&String> = r.points.iter().map(|p| &p.stock_id).collect();
+        println!(
+            "{day}：比了日 K {} 檔、法人 {} 檔、當沖 {} 檔；和官方不同的日 K {} 檔、法人 {} 筆、當沖 {} 檔",
+            r.compared.0,
+            r.compared.1,
+            r.compared.2,
+            r.bars.len(),
+            r.flows.len(),
+            day_trades.len()
+        );
         let less = r.changes.iter().filter(|c| c.new < c.old).count();
         if less > 0 {
             println!("  其中 {less} 個數字，官方比資料庫少");
@@ -223,6 +243,7 @@ pub async fn final_numbers(store: &mut SqliteStorage, days: &[NaiveDate], today:
         std::fs::write(&file, serde_json::to_vec_pretty(&v)?).with_context(|| format!("舊數字存不了，沒有改資料庫：{}", file.display()))?;
         store.upsert_daily_bars(&r.bars)?;
         store.upsert_stock_institutional(&r.flows)?;
+        store.upsert_stock_series(&r.points)?;
         println!("{day}：改好了，舊數字存在 {}", file.display());
     }
     Ok(())

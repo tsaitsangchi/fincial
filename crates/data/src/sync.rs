@@ -50,7 +50,8 @@ pub async fn sync_securities(
 
 /// 決定增量請求的起始日：已同步過就從下一天開始，否則從 `default_start`。
 /// 回傳 `None` 表示已同步到 `today`，不需要請求。
-/// 一週查一次的資料集裡的小資料集（季報三種、股利政策、暫停融券、當沖）
+/// 一週查一次的資料集裡的小資料集（季報三種、股利政策、暫停融券、當沖）。
+/// 當沖 2026-12-22 起每晚先用官方的全市場表格補（[`crate::official`]），只有官方抓不到的時候才照這個向 FinMind 補
 const WEEKLY_SERIES: [&str; 6] = [
     stock_series::FINANCIALS.key,
     stock_series::BALANCE_SHEET.key,
@@ -276,9 +277,9 @@ impl StockDataset {
         }
     }
 
-    /// 每個交易日都有一筆的（不是一週查一次的那些）：每晚先用證交所、櫃買中心的全市場資料補（[`crate::official`]）
+    /// 每個交易日都有一筆的：每晚先用證交所、櫃買中心的全市場資料補（[`crate::official`]），當天的要等公布完
     pub fn daily(self) -> bool {
-        !self.weekly()
+        !self.weekly() || self == StockDataset::Series(&stock_series::DAY_TRADING)
     }
 
     /// 日 K 看到參考價對不上（除權息、減資那天）時馬上補查的：價格還原不會晚

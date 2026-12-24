@@ -140,7 +140,7 @@ pub fn zero_fill_after_start(v: &[Option<f64>]) -> Col {
     }).collect()
 }
 
-/// 和 [`zero_fill_after_start`] 一樣，但最後一筆資料以後不補 0（還沒抓的日子不知道；2026-12-17 當沖改成一週抓一次）
+/// 和 [`zero_fill_after_start`] 一樣，但最後一筆資料以後不補 0（還沒抓到的日子不知道；當沖用）
 pub fn zero_fill_between(v: &[Option<f64>]) -> Col {
     let last = v.iter().rposition(Option::is_some);
     let mut out = zero_fill_after_start(v);

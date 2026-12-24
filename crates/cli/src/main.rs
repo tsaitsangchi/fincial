@@ -456,11 +456,14 @@ enum SyncCommand {
         #[arg(long)]
         finmind_only: bool,
     },
-    /// 把某幾天存過的成交量、法人買賣改成官方定稿的數字（當天太早同步，會存到還沒定稿的）。不加 --write 只試算
+    /// 把某幾天存過的成交量、法人買賣、當沖改成官方定稿的數字（當天太早同步，會存到還沒定稿的）。不加 --write 只試算
     FinalNumbers {
         /// 哪一天，可多個，例如 2026-11-26 2026-11-30
         #[arg(required = true)]
         days: Vec<NaiveDate>,
+        /// 只看一種：price（日 K）、institutional（法人）、day-trading（當沖）
+        #[arg(long)]
+        only: Option<String>,
         /// 真的改資料庫；舊數字先存到資料庫旁的 repairs/
         #[arg(long)]
         write: bool,
@@ -617,9 +620,9 @@ async fn main() -> Result<()> {
                 SyncCommand::AllPrices { start, wait } => {
                     stocks::sync_all_prices(&client, &mut store, start, taiwan_today(), wait).await?
                 }
-                SyncCommand::FinalNumbers { days, write } => {
+                SyncCommand::FinalNumbers { days, only, write } => {
                     let dir = daily::data_dir(&cli.db);
-                    stocks::final_numbers(&mut store, &days, taiwan_today(), write, &dir).await?
+                    stocks::final_numbers(&mut store, &days, only.as_deref(), taiwan_today(), write, &dir).await?
                 }
                 SyncCommand::Universe { current, only, start, wait, finmind_only } => {
                     let dir = daily::data_dir(&cli.db);

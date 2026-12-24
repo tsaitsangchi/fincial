@@ -157,7 +157,7 @@ pub fn features(
     let lend_vol = zero_filled("lend:volume");
     let fee: Col = ops::align_exact(calendar, &book.daily("lend:fee_rate"));
     let fee_vol: Col = lend_vol.iter().zip(&fee).map(|(v, f)| v.map(|v| v * f.unwrap_or(0.0))).collect();
-    // 當沖一週抓一次（2026-12-17）：最後一筆以後還沒抓，不當成 0
+    // 當沖有時比別的資料晚到（官方當晚沒公布、改向 FinMind 一週抓一次時）：最後一筆以後不知道，不當成 0
     let dt_vol = ops::zero_fill_between(&ops::align_exact(calendar, &book.daily("dt:Volume")));
     // 過去 365 天公告的現金股利合計 ÷ 收盤價
     let divs = book.daily("div:CashEarningsDistribution");

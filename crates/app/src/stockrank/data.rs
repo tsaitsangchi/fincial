@@ -38,8 +38,11 @@ const MIN_PEERS: usize = 3;
 const DAY_TRADE: &str = "day_trade_ratio_20";
 /// 當沖比例用幾天前的（從最近的找起，找到就用）：檢驗用當天的
 pub const SAME_DAY: RangeInclusive<usize> = 0..=0;
-/// 每晚上線時：當沖資料 2026-12-17 起一檔一週才查一次，所以沿用最近一次有的，最多 7 個交易日前
+/// 每晚上線時：這一檔的當沖已經同步到那天（2026-12-22 起每晚用官方的全市場表格補），就和 [`SAME_DAY`] 一樣；
+/// 那晚沒補到的才沿用最近一次有的，最多 7 個交易日前
 pub const LAST_KNOWN: RangeInclusive<usize> = 0..=7;
+/// 當沖的同步進度（`sync_log` 的資料集名稱）
+const DAY_TRADE_DATA: &str = "TaiwanStockDayTrading";
 
 /// 線索的欄：個股面板的特徵、產業相對強弱、形狀、近鄰、大盤狀態
 pub const N_STOCK: usize = FEATURE_NAMES.len();
@@ -310,6 +313,8 @@ pub struct PanelCheck {
     pub skipped: usize,
     /// 當沖比例：面板用後來的資料補 0、這裡當缺值的，或面板是缺值、這裡沿用前幾天的
     pub filled_later: usize,
+    /// 只建一天時：幾檔的當沖已經同步到那天
+    pub day_trade_ready: usize,
     pub different: Vec<(NaiveDate, String, &'static str, f64, f64)>,
 }
 
@@ -379,6 +384,16 @@ fn gather(
             ids.push(id.clone());
         }
     }
+    // 只建一天：當沖已經同步到那天的股票
+    let mut ready: HashSet<&str> = HashSet::new();
+    if only.is_some() {
+        for id in &ids {
+            if store.last_synced(DAY_TRADE_DATA, id)?.is_some_and(|d| d >= calendar[grid_list[0]]) {
+                ready.insert(id);
+            }
+        }
+        check.day_trade_ready = ready.len();
+    }
     log(&format!("{} 檔股票、{} 個日子（{}～{}）", ids.len(), grid_list.len(), calendar[grid_list[0]], calendar[grid_list[grid_list.len() - 1]]));
 
     // 一檔一檔算自己的線索和結果
@@ -388,6 +403,8 @@ fn gather(
         || Ok((SqliteStorage::open(db)?, shape::open(db)?)),
         |(store, conn), id| {
             let Some(frame) = shape::frame_from(conn, id, START, None, LOOK + 1)? else { return Ok((Vec::new(), 0)) };
+            // 已經同步到那天的，和檢驗時一樣只看當天（那天沒有這一檔就是缺值）
+            let day_trade = if *day_trade == LAST_KNOWN && ready.contains(id.as_str()) { &SAME_DAY } else { day_trade };
             Ok(examples_of(&calendar, &market, &StockInputs::load(store, id)?, &frame, &grid, day_trade))
         },
     )?
