@@ -1,6 +1,7 @@
 //! 資料來源：FinMind API 客戶端，以及寫入 `Storage` 的增量同步。
 
 pub mod ebooks;
+pub mod extra;
 pub mod feeds;
 pub mod finmind;
 pub mod market;

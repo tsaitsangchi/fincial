@@ -24,6 +24,9 @@
 //! target/release/examples/stock_range_300 renew-train --work <暫存資料夾> --db <資料庫>  # 遞迴再進化（stock_rank_evolve.md）：2009 下半年起的五批票，只存分數
 //! target/release/examples/stock_range_300 renew --work <暫存資料夾>              # 216 種組合交互、藏年份、精簡、換模型和股票（只用 2010–2015 年），存成 renew.json
 //! target/release/examples/stock_range_300 live --work <暫存資料夾> --db <資料庫>   # 每晚的程式和考試的分數逐檔核對（不看漲跌）
+//! target/release/examples/stock_range_300 newdata-clues --work <暫存資料夾> --db <補齊歷史的資料庫>  # 沒用過的官方資料（stock_new_data.md）：22 個線索
+//! target/release/examples/stock_range_300 newdata-check --work <暫存資料夾>      # 答案換成別檔的，檢查程式（不算成績）
+//! target/release/examples/stock_range_300 newdata --work <暫存資料夾>            # 小修正的正式考試（2012–2026），只算一次
 //! ```
 //! 暫存資料夾裡要有 `stock_rank_ai_core data` 建好的 rank_data.bin，和它的正式檢驗留下的 items.csv（線圖比對的原始比例）。
 //! 訓練到一半斷掉可以接著跑：算好的票都在 `<暫存資料夾>/votes_<哪一段>/`。
@@ -31,6 +34,7 @@
 mod again;
 mod evolve;
 mod fresh;
+mod newdata;
 mod recurse;
 mod renew;
 mod repair;
@@ -1348,6 +1352,10 @@ fn main() -> Result<()> {
         "renew-train" => renew::train(&db, &work, threads)?,
         "renew-same" => renew::same(&work)?,
         "renew" => renew::design(&work, threads)?,
+        "newdata-clues" => newdata::clues(&db, &work, threads)?,
+        "newdata-sizes" => newdata::sizes(&work)?,
+        "newdata-check" => newdata::placebo(&work, threads)?,
+        "newdata" => newdata::exam(&work, threads)?,
         "repair" if part == "early" => repair::design(&work, threads)?,
         "repair" if part == "final" => repair::exam(&work)?,
         _ => bail!("看不懂 {step}"),

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 mod daily;
 mod decide;
 mod evaluate;
+mod extra;
 mod feeds;
 mod wiki;
 mod risk;
@@ -239,6 +240,9 @@ enum Command {
     /// 維基百科：把投資、股市預測、AI 的條目讀進書庫（read）、列出讀到哪裡（list）
     #[command(subcommand)]
     Wiki(WikiCommand),
+    /// 每晚自動讀可能讓個股預測更準的官方資料（個股期貨、大額交易人、注意股、處置股、庫藏股、集保）
+    #[command(subcommand)]
+    Extra(extra::ExtraCommand),
     /// 寫 Rust 程式（本機模型＋沙盒裡編譯）：確認考題（check）、照事先登記考試（bench）、寫一次（write）
     #[command(subcommand)]
     Coder(CoderCommand),
@@ -748,6 +752,7 @@ async fn main() -> Result<()> {
                 FeedsCommand::List => feeds::list(&dir, &cli.db)?,
             }
         }
+        Command::Extra(cmd) => extra::run(cmd, &daily::data_dir(&cli.db), &cli.db).await?,
         Command::Wiki(cmd) => {
             let dir = daily::data_dir(&cli.db);
             match cmd {
