@@ -27,6 +27,7 @@ pub mod library;
 pub mod extra;
 pub mod feeds;
 pub mod wiki;
+pub mod trials;
 pub mod coder;
 pub mod consistency;
 pub mod calendar;

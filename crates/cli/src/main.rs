@@ -412,6 +412,15 @@ enum LibraryCommand {
         #[arg(long, hide = true)]
         hold: bool,
     },
+    /// 懂意思：老師（本機的小模型）接著讀還沒讀過的段落，再出幾題白話題，做完就關掉（每晚更新以後執行）
+    Mind {
+        /// 最多讀幾分鐘
+        #[arg(long, default_value_t = 60)]
+        minutes: u64,
+        /// 最多花幾分鐘出題
+        #[arg(long, default_value_t = 10)]
+        questions: u64,
+    },
     /// 列出書庫
     List,
     /// 在書庫的書裡找，例如：fincial library search 安全邊際
@@ -1185,6 +1194,14 @@ fn library(store: &SqliteStorage, db: &std::path::Path, cmd: LibraryCommand) -> 
             for l in lines {
                 println!("  {l}");
             }
+        }
+        LibraryCommand::Mind { minutes, questions } => {
+            lib::lower_priority();
+            let t = std::time::Instant::now();
+            let books = lib::Library::load(&dir).books;
+            let min = |m: u64| std::time::Duration::from_secs(60 * m);
+            let text = lib::mind::night(&dir, &books, min(minutes), min(questions), &lib::now_text(), |s| println!("  {s}"))?;
+            println!("懂意思：{text}（{:.0} 分鐘）", t.elapsed().as_secs_f64() / 60.0);
         }
         LibraryCommand::List => {
             let c = lib::load_catalog(&dir);

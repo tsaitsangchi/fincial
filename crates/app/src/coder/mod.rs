@@ -506,6 +506,14 @@ pub fn chat(model: &str, messages: &[Value], timeout: Duration) -> Result<Reply>
     })
 }
 
+/// 語意模型把每段文字換成一串數字（意思像的，數字也像）；`keep`：用完以後模型留在記憶體多久
+pub fn embed(model: &str, texts: &[String], keep: &str, timeout: Duration) -> Result<Vec<Vec<f32>>> {
+    let body = json!({ "model": model, "input": texts, "keep_alive": keep });
+    let v: Value = serde_json::from_str(&http("POST", "/api/embed", Some(&body.to_string()), timeout)?)?;
+    let rows = v["embeddings"].as_array().ok_or_else(|| anyhow!("語意模型沒有回答：{}", v["error"].as_str().unwrap_or("")))?;
+    Ok(rows.iter().map(|r| r.as_array().map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect()).unwrap_or_default()).collect())
+}
+
 // ───────────── 參考資料 ─────────────
 
 /// 文件裡的一段

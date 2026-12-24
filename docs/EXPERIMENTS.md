@@ -128,6 +128,7 @@
 | 大腦寫 Rust（本機 qwen2.5:3b） | 48 題、藏起來的測試；6 個配方（參考文件 0／2／4 段、照編譯錯誤自己改 0–3 次、附錯誤說明）A 半挑、B 半逐題比 t ≥ 2 才用；B 半 ≥ 50% 才算會寫（[事先設定](preregistration/rust_writer.md)） | ❌ B 半通過 17%（4／24），不算會寫；配方 6（A 半 10／24）在 B 半 5／24，t = 0.57 沒過，大腦用只用模型的基準配方，每次說「常寫錯」（2026-12-10） | `crates/app/src/coder/` |
 | 大腦檢查 Rust 程式（不用模型） | 沙盒裡用 Clippy（2024、pedantic）編譯、執行、跑測試；突變測試（回傳 bool 的函式、filter、retain）看測試資料測不測得出，再找測得出的資料；套用 MachineApplicable 建議給改好的程式；24 段考題、6 項過關條件全部要過（[事先設定](preregistration/rust_check.md)） | ✅ 6 項全過（2026-12-15）：24／24 判斷對、C 類 6／6、D 類沒有誤報、改好的程式 8／8、中文說明 15／15、最久 1.1 秒；找得到測得出的資料 4／6（字串資料找不到）。考題是自己寫的短程式 | `crates/app/src/coder/check.rs` |
 | 測試書裡的 11 條規則 | 2026-12-04 書本規則的檢驗方法 | ❌ 全部沒有通過 | `library/rules.rs` |
+| 照「AI 造 AI」改進化的方法（第 20 節） | 使用者「依AI造AI詳讀後重新修改核心AI」。試驗帳本、越試門檻越高、假考生、複查上一代、照平均進步挑改法（[依據](AI_BUILDS_AI.md)，2026-12-24） | 一小份書庫從頭到尾跑過一圈：假考生考壞（t −294）、挑戰者沒過第 3 個的門檻，照規則留下第 10 代。方法本身不會讓答對率馬上變高 | `crates/app/src/trials.rs`、`library/mod.rs` |
 
 - 規則：[preregistration/reading_loop.md](preregistration/reading_loop.md) 第 3、7、8 節。
 - 真正的考驗是上線後回答的「有幫助」比例，每季檢討。

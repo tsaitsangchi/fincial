@@ -432,16 +432,23 @@ impl Op {
 }
 
 /// 一種突變的經驗：試過幾次、贏過現任配方幾次
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct OpStats {
     pub tried: u32,
     pub wins: u32,
+    /// 另外加的分數（讀書第 20 節：平均進步、新鮮度）；0 就和以前一樣
+    pub bonus: f64,
 }
 
 impl OpStats {
-    /// 被挑中的權重：（贏的次數＋1）÷（試過的次數＋2）。沒試過是 0.5，越常贏越常被挑
+    /// 被挑中的權重：（贏的次數＋1）÷（試過的次數＋2）＋加分。沒試過是 0.5，越常贏越常被挑
     pub fn weight(self) -> f64 {
-        (f64::from(self.wins) + 1.0) / (f64::from(self.tried) + 2.0)
+        (f64::from(self.wins) + 1.0) / (f64::from(self.tried) + 2.0) + self.bonus
+    }
+
+    /// 讀書第 20 節第 5 條：再看平均進步多少（和進步最多的那一種比，`rel` 0–1）和新鮮度（試得少的多試）
+    pub fn with_gain(self, rel: f64) -> Self {
+        OpStats { bonus: 0.6 * rel.clamp(0.0, 1.0) + 0.3 / (1.0 + f64::from(self.tried)).sqrt(), ..self }
     }
 }
 
@@ -969,7 +976,7 @@ mod tests {
 
     #[test]
     fn ops_that_win_get_picked_more() {
-        let lucky = |o: Op| if o == Op::Lr { OpStats { tried: 20, wins: 18 } } else { OpStats { tried: 20, wins: 0 } };
+        let lucky = |o: Op| OpStats { tried: 20, wins: if o == Op::Lr { 18 } else { 0 }, bonus: 0.0 };
         let mut rng = Rng::new(3);
         let n = (0..1000).filter(|_| pick_op(&mut rng, &lucky, &[]) == Op::Lr).count();
         assert!(n > 500, "常贏的突變比較常被挑：{n}/1000");
@@ -979,6 +986,10 @@ mod tests {
         assert_eq!(Op::from_key("title"), Some(Op::Title));
         assert_eq!(Op::from_key("tmatch"), Some(Op::TMatch));
         assert_eq!(OpStats::default().weight(), 0.5);
+        // 讀書第 20 節第 5 條：平均進步最多的加 0.6，沒試過的加 0.3，試 8 次剩 0.1
+        assert!((OpStats::default().with_gain(1.0).weight() - 1.4).abs() < 1e-12);
+        let old = OpStats { tried: 8, wins: 4, bonus: 0.0 };
+        assert!((old.with_gain(0.0).weight() - (0.5 + 0.1)).abs() < 1e-12);
     }
 
     #[test]

@@ -52,4 +52,8 @@ fi
 if [[ "$(stat -c %Y target/release/fincial 2>/dev/null || echo 0)" != "$before" ]]; then
   systemctl --user try-restart fincial-web.service 2>/dev/null || true
 fi
-exec target/release/fincial daily "${args[@]}" > /dev/null
+target/release/fincial daily "${args[@]}" > /dev/null
+code=$?
+# 更新做完以後，老師接著讀書（懂意思；最多讀 60 分鐘、出題 10 分鐘，做完就關；沒裝老師或沒有該讀的馬上結束）
+timeout 5400 nice -n 15 target/release/fincial library mind >> "$log" 2>&1
+exit "$code"

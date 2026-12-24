@@ -4138,6 +4138,23 @@ function renderLibLoop(v) {
         `這一輪的挑戰者：${core.warm ? `從第 ${core.parent ?? "?"} 代接著學` : "從頭學"}；A 半 ${core.groups} 題（上一代答錯、加重的 ${core.hard} 題）、回饋 ${core.feedback} 則；損失 ${core.loss_first.toFixed(3)} → ${core.loss_last.toFixed(3)}。B 半答對率：BM25 ${libPct(core.b_base)}、上一代 ${seen}、挑戰者 ${libPct(core.b_nn)}（${core.b_n} 題）。` }));
     }
   }
+  const mind = c.mind;
+  if (mind?.read) {
+    kids.push(el("h3", { textContent: "懂意思" }), el("p", { className: "small", textContent:
+      `老師（本機的小模型，只在讀書和有人問問題時開）讀過 ${mind.read.toLocaleString()} 段，` +
+      (mind.on ? `第 ${mind.generation} 代上線中：用字不一樣、意思一樣的段落也找得到。` : "還在考試，沒有上線；現在的找法不變。") + (mind.exam ? `成績：${mind.exam}。` : "") }));
+  }
+  const led = c.trials;
+  if (led?.total) {
+    kids.push(el("h3", { textContent: "試驗帳本" }), el("p", { className: "small", textContent:
+      `每一次考試都記，沒過的也記：到現在 ${led.total} 次，過了 ${led.passed} 次（${led.cores.map(([n, a, b]) => `${n} ${a} 次過 ${b} 次`).join("、")}）。` +
+      `試越多次，越容易碰巧考好，所以門檻越試越高：找書的核心 AI，下一個挑戰者要贏到 t ≥ ${c.next_t.toFixed(2)} 才換。` }));
+    const num = (x) => (x == null ? "—" : x.toFixed(2));
+    kids.push(el("details", {}, el("summary", { textContent: `最近 ${led.recent.length} 次` }), el("div", { className: "table-wrap" }, el("table", {},
+      el("thead", {}, el("tr", {}, ...["時間", "核心", "試什麼", "結果", "t", "門檻"].map((t, i) => el("th", { textContent: t, className: i > 3 ? "num" : "" })))),
+      el("tbody", {}, ...led.recent.map((x) => el("tr", {}, el("td", { textContent: x.at }), el("td", { textContent: x.core }), el("td", { textContent: `${x.what}${x.note ? `：${x.note}` : ""}` }),
+        el("td", { textContent: x.passed ? "過" : "沒過" }), el("td", { className: "num", textContent: num(x.t) }), el("td", { className: "num", textContent: num(x.bar) }))))))));
+  }
   const rounds = v.rounds ?? [];
   if (rounds.length) {
     const rows = rounds.slice(0, 12).map((r) => {

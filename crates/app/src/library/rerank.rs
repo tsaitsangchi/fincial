@@ -406,6 +406,14 @@ pub struct CoreReport {
     /// 演化各階段花的秒數（2026-12-21 起記；只是量時間，不影響任何決定）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phases: Vec<(String, f64)>,
+    /// 第 20 節：這種考題考到第幾個挑戰者、換代要 t ≥ 多少
+    #[serde(default)]
+    pub nth: usize,
+    #[serde(default)]
+    pub gate_t: f64,
+    /// 第 20 節第 3 條：假考生（答案被調包的）和現任一題一題比的 t；要 ≤ −2 才代表考題抓得出壞的
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fake_t: Option<f64>,
 }
 
 /// 一種題目的答案在 BM25 前幾段裡（第 12 節，只記錄，不拿來決定任何事）
@@ -816,10 +824,37 @@ pub struct Evolved {
     /// 挑戰者（A 半能訓練的題目不夠就是 None）
     pub core: Option<Core>,
     pub report: CoreReport,
-    /// 每個突變改了哪些基因、在 A2 有沒有贏過現任的配方（拿來更新突變的經驗）
-    pub ops: Vec<(Vec<Op>, bool)>,
-    /// 每個交配在 A2 有沒有贏過現任的配方
-    pub cross: Vec<bool>,
+    /// 每個突變改了哪些基因、在 A2 的平均倒數名次比現任的配方多多少（大於 0 是贏；拿來更新突變的經驗）
+    pub ops: Vec<(Vec<Op>, f64)>,
+    /// 每個交配在 A2 比現任的配方多多少
+    pub cross: Vec<f64>,
+    /// 假考生（第 20 節第 3 條）：和現任一樣的配方，但學的時候每題的正確答案被調包成別的段落。沒有現任就沒有
+    pub fake: Option<Core>,
+}
+
+/// 假考生學的題目：正確答案換成同一題候選裡固定（照題號）的另一段
+struct Swapped<'a>(&'a TrainSet<'a>);
+
+impl fincial_nn::GroupSource for Swapped<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn weight(&self, i: usize) -> f64 {
+        self.0.weight(i)
+    }
+
+    fn fill(&self, i: usize, x: &mut Vec<f64>) -> usize {
+        self.0.fill(i, x);
+        let it = &self.0.items[i];
+        wrong_answer(i, it.rows.len(), &|j| j == it.pos || it.also.contains(&j)).unwrap_or(it.pos)
+    }
+}
+
+/// 第 `i` 題 `n` 個候選裡，從固定的位置往後找第一個不對的（`right` 說哪些是對的）；全部都對就沒有
+pub(super) fn wrong_answer(i: usize, n: usize, right: &dyn Fn(usize) -> bool) -> Option<usize> {
+    let start = index::fnv(&format!("假考生|{i}")) as usize % n.max(1);
+    (0..n).map(|k| (start + k) % n).find(|&j| !right(j))
 }
 
 /// 這一輪的自我進化（第 9 節；`base` 是這一輪採用的 BM25 設定、對照詞、回饋）：
@@ -892,7 +927,7 @@ pub fn evolve(
     if rep.groups < MIN_TRAIN {
         rep.phases = laps.v;
         rep.note = format!("A 半能訓練的題目只有 {} 題（要 {MIN_TRAIN} 題），這一輪不訓練", rep.groups);
-        return Evolved { core: None, report: rep, ops: Vec::new(), cross: Vec::new() };
+        return Evolved { core: None, report: rep, ops: Vec::new(), cross: Vec::new(), fake: None };
     }
     let start = champion.map_or_else(default_genome, |c| c.genome.clone());
     let (a1, a2): (Vec<&Prepped>, Vec<&Prepped>) = data.iter().partition(|p| !p.a2);
@@ -982,9 +1017,18 @@ pub fn evolve(
         .unwrap_or(0);
     laps.lap(&format!("訓練、比較 {} 個配方", pop.len()));
     let champ_mrr = trained[0].1.a2_mrr;
-    let ops: Vec<(Vec<Op>, bool)> =
-        pop.iter().zip(&trained).skip(1).filter(|(c, _)| !c.cross).map(|(c, t)| (c.ops.clone(), t.1.a2_mrr > champ_mrr)).collect();
-    let cross: Vec<bool> = pop.iter().zip(&trained).skip(1).filter(|(c, _)| c.cross).map(|(_, t)| t.1.a2_mrr > champ_mrr).collect();
+    let ops: Vec<(Vec<Op>, f64)> =
+        pop.iter().zip(&trained).skip(1).filter(|(c, _)| !c.cross).map(|(c, t)| (c.ops.clone(), t.1.a2_mrr - champ_mrr)).collect();
+    let cross: Vec<f64> = pop.iter().zip(&trained).skip(1).filter(|(c, _)| c.cross).map(|(_, t)| t.1.a2_mrr - champ_mrr).collect();
+    // 第 20 節第 3 條：假考生從頭學，次數最多 200 輪（只要學得會「錯的答案」就好，不用學到最好）
+    let fake = champion.map(|c| {
+        let g = &c.genome;
+        let groups = TrainSet::new(ix, g, &a1);
+        let mut net = g.new_net();
+        fincial_nn::train_listwise_from(&mut net, &Swapped(&groups), TrainConfig { epochs: g.epochs.min(200), lr: g.lr, wd: g.wd });
+        Core { net, genome: g.clone() }
+    });
+    laps.lap("假考生");
     let mut population: Vec<Trial> = trained.iter().map(|t| t.1.clone()).collect();
     population[best].won = true;
     let (net, trial, _, loss_first) = trained.into_iter().nth(best).expect("有第一名");
@@ -999,7 +1043,7 @@ pub fn evolve(
     rep.mutation = trial.mutation.clone();
     rep.population = population;
     rep.phases = laps.v;
-    Evolved { core: Some(Core { net, genome }), report: rep, ops, cross }
+    Evolved { core: Some(Core { net, genome }), report: rep, ops, cross, fake }
 }
 
 #[cfg(test)]
@@ -1061,6 +1105,19 @@ mod tests {
         for q in ["how to read a file line by line in Rust", "葛拉漢的安全邊際和巴菲特的護城河有什麼不同", "what happens to bond prices when interest rates rise"] {
             assert_eq!(q_form(q), QForm::Long, "{q}");
         }
+    }
+
+    #[test]
+    fn the_swapped_answer_is_never_a_right_one() {
+        for i in 0..200 {
+            let j = wrong_answer(i, 7, &|j| j == 2 || j == 5).unwrap();
+            assert!(j < 7 && j != 2 && j != 5);
+            assert_eq!(wrong_answer(i, 7, &|j| j == 2 || j == 5), Some(j), "每次都一樣");
+        }
+        let all: HashSet<usize> = (0..200).filter_map(|i| wrong_answer(i, 7, &|j| j == 2)).collect();
+        assert_eq!(all.len(), 6, "每一個錯的都有機會");
+        assert_eq!(wrong_answer(3, 2, &|_| true), None);
+        assert_eq!(wrong_answer(3, 0, &|_| false), None);
     }
 
     /// 一本 60 段的書：每段都提到「風險」，第 2 章的標題也有「風險」
@@ -1278,7 +1335,7 @@ mod tests {
         let ev = evolve(&base, &books, &quiz, None, &[], &none, &[], &[], 7, 0);
         let muts: Vec<&str> = ev.report.population.iter().map(|t| t.mutation.as_str()).collect();
         assert!(muts.contains(&"定義段 0 → 30") && muts.contains(&"定義段 0 → 30；定義段加分 0 → 1"), "{muts:?}");
-        let tried = |o: Op| OpStats { tried: u32::from(o == Op::Defs), wins: 0 };
+        let tried = |o: Op| OpStats { tried: u32::from(o == Op::Defs), ..Default::default() };
         let ev2 = evolve(&base, &books, &quiz, None, &[], &tried, &[], &[], 7, 0);
         assert!(ev2.report.population.iter().all(|t| t.mutation != "定義段 0 → 30；定義段加分 0 → 1"), "試過就不再固定試");
         let plain = evolve(&no_defs, &books, &quiz, None, &[], &none, &[], &[], 7, 0);
@@ -1349,6 +1406,14 @@ mod tests {
         let rep2 = ev2.report;
         assert!(ev2.core.is_some() && rep2.feedback == 0 && rep2.feedback_skipped == 1, "{rep2:?}");
         assert!(rep2.population[0].warm, "現任的配方從現任的權重接著訓練");
+        // 第 20 節第 3 條：第一代沒有現任，不用假考生；第二代起假考生要比現任差很多
+        assert!(ev.fake.is_none());
+        let fake = ev2.fake.expect("有現任就有假考生");
+        assert_eq!(fake.genome, core.genome);
+        let on = |c: &Core| index::ranks(&Reranker { base: Bm25 { index: &ix, params: Params::default(), groups: &[], boosts: &[], defs: None }, core: c, books: &books }, &ix, &quiz, c.list_len());
+        let p = index::paired_rr(&quiz, &on(&core), &on(&fake));
+        assert!(p.t <= -2.0, "假考生要考壞：{p:?}");
+        assert!(ev2.ops.iter().all(|(_, gain)| gain.abs() <= 1.0));
         // 突變：形狀或亂數變了就從頭訓練，只加特徵、加寬的長大接著學（交配要看交配出來的形狀，不在這裡檢查）
         assert!(
             rep2.population.iter().filter(|t| !t.cross).all(|t| t.warm == (t.grown || t.ops.iter().all(|o| !["width", "depth", "act", "feature", "seed"].contains(&o.as_str())))),

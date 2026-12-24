@@ -15,6 +15,9 @@
 
 pub mod extract;
 pub mod index;
+pub mod mind;
+pub mod mindfit;
+pub mod people;
 pub mod postings;
 pub mod ptext;
 pub mod rules;
@@ -36,6 +39,8 @@ use chrono::{Local, NaiveDate, NaiveDateTime, Timelike};
 use fincial_nn::Mlp;
 use fincial_nn::evolve::{self, Genome};
 use fincial_storage::SqliteStorage;
+
+use crate::trials;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -70,6 +75,11 @@ pub const GATE_KEEP: f64 = 0.005;
 pub const GATE_T: f64 = 2.0;
 /// 第 15 節：題目和上一圈一樣（書數、題數都沒變）時，同一份 B 半已經比過，換代要 t ≥ 3
 pub const GATE_T_SAME: f64 = 3.0;
+/// 第 20 節：假考生最多考幾題 B 半（夠看出它很差就好）；上一代複查至少要幾題新題目；
+/// 挑 BM25 設定最多用幾題 A 半（只是挑出來去考 B 半，不用全部）
+pub const FAKE_MAX: usize = 4000;
+pub const RECHECK_MIN: usize = 300;
+pub const GRID_MAX: usize = 5000;
 /// 第 18 節第 6 條「到頂」：用現在的考題連續幾圈沒換代、B 半答對率多少以上，自動的一圈就一週最多一次
 pub const TOP_ROUNDS: usize = 5;
 pub const TOP_B: f64 = 0.97;
@@ -309,6 +319,14 @@ pub struct LoopState {
     /// 名人堂（第 10 節）：最近 6 圈 A2 第一名的配方（存檔用的文字），拿來和現任的配方交配
     #[serde(default)]
     pub elite: Vec<String>,
+    /// 第 20 節第 5 條：每種突變從這一節開始試過幾次、一共進步多少（A2 平均倒數名次；沒進步的算 0）
+    #[serde(default)]
+    pub evo_gain: BTreeMap<String, (u32, f64)>,
+    /// 第 20 節第 4 條：上一代（換代時留著，複查比較好就換回去）、複查過的是第幾代
+    #[serde(default)]
+    pub core_prev: BTreeMap<String, CoreModel>,
+    #[serde(default)]
+    pub rechecked: u32,
 }
 
 /// 家譜的一筆：第幾代、上一代、配方、改了什麼、B 半成績
@@ -1349,6 +1367,46 @@ fn round_gate(n_quiz: usize, n_books: usize, rounds: &[Round]) -> (f64, bool) {
     (if same { GATE_T_SAME } else { GATE_T }, same)
 }
 
+/// 試驗帳本裡這種考題的名字（第 20 節）
+fn exam_name() -> String {
+    format!("第 {} 節", index::EXAM)
+}
+
+/// 第 20 節第 5 條：一種突變的經驗加上平均進步（和進步最多的那一種比）和新鮮度
+fn op_stats(state: &LoopState, key: &str) -> evolve::OpStats {
+    let avg = |k: &str| state.evo_gain.get(k).map_or(0.0, |(n, sum)| sum / f64::from((*n).max(1)));
+    let top = state.evo_gain.keys().map(|k| avg(k)).fold(0.0, f64::max);
+    let rel = if top > 0.0 { avg(key) / top } else { 0.0 };
+    let v = state.evo_ops.get(key).copied().unwrap_or([0, 0]);
+    evolve::OpStats { tried: v[0], wins: v[1], bonus: 0.0 }.with_gain(rel)
+}
+
+/// 第 20 節第 5 條：記下一種突變這次進步多少
+fn learn_op(state: &mut LoopState, key: &str, gain: f64) {
+    let e = state.evo_ops.entry(key.to_string()).or_insert([0, 0]);
+    e[0] += 1;
+    e[1] += u32::from(gain > 0.0);
+    let g = state.evo_gain.entry(key.to_string()).or_insert((0, 0.0));
+    g.0 += 1;
+    g.1 += gain.max(0.0);
+}
+
+/// 第 20 節第 4 條：`since` 以後才放進來的書，在 B 半出的題目（換代時的兩代都沒看過）
+fn fresh_questions(quiz: &[Question], catalog: &Catalog, since: &str) -> Vec<Question> {
+    let new: HashSet<&str> = catalog.books.iter().filter(|b| b.uploaded_at.as_str() > since).map(|b| b.id.as_str()).collect();
+    quiz.iter().filter(|q| q.half == 1 && new.contains(q.book.as_str())).cloned().collect()
+}
+
+/// 最多抽 `n` 題，照題目的雜湊抽，每次都一樣
+fn sample(quiz: impl Iterator<Item = Question>, n: usize, salt: &str) -> Vec<Question> {
+    let mut v: Vec<(u64, Question)> = quiz.map(|q| (index::fnv(&format!("{salt}|{}|{}|{}", q.q, q.book, q.passage)), q)).collect();
+    if v.len() > n {
+        v.sort_by_key(|x| x.0);
+        v.truncate(n);
+    }
+    v.into_iter().map(|x| x.1).collect()
+}
+
 /// 第 18 節第 5 條：最近連續幾圈，題目一樣、開始時的現任也是第 `champion` 代的，試過的配方。
 /// 題目和現任都一樣，同一個配方再訓練一次、再考一次，結果一定一樣，不用再試
 fn tried_recipes(n_quiz: usize, n_books: usize, champion: Option<u32>, rounds: &[Round]) -> Vec<Genome> {
@@ -1441,15 +1499,22 @@ pub struct Library {
     pub core: Option<rerank::Core>,
     /// 書裡下定義的段落（第 17 節；AI 核心的配方有「定義段」時找候選用）
     pub defs: index::Defs,
+    /// 老師讀過的每一段的意思（第 19 節；沒讀過是 None）
+    pub mind: Option<mind::Mind>,
 }
 
 /// 採用中的 AI 核心重新排序模型（形狀不對就不用）
 /// 採用中的 AI 核心（權重＋配方）和它是第幾代
 fn core_model(state: &LoopState) -> Option<(rerank::Core, u32)> {
     let m = state.core.get(rerank::JOB)?;
+    Some((to_core(m)?, m.generation))
+}
+
+/// 存起來的模型變回可以用的 AI 核心
+fn to_core(m: &CoreModel) -> Option<rerank::Core> {
     let genome = if m.genome.is_empty() { rerank::legacy_genome() } else { Genome::from_text(&m.genome, rerank::N_FEAT)? };
     let net = Mlp::from_text(&m.model).filter(|n| n.n_in() == genome.n_used() && n.n_out() == 1)?;
-    Some((rerank::Core { net, genome }, m.generation))
+    Some(rerank::Core { net, genome })
 }
 
 impl Library {
@@ -1519,18 +1584,21 @@ impl Library {
         let groups = groups_with(&state.aliases);
         let core = core_model(&state).map(|(c, _)| c);
         let defs = index::Defs::build(&index, &books);
-        Self { catalog, books, index, state, groups, core, defs }
+        let mind = mind::Mind::open(dir, &index, &books);
+        Self { catalog, books, index, state, groups, core, defs, mind }
     }
 
     pub fn bm25(&self) -> Bm25<'_> {
         Bm25 { index: &self.index, params: self.state.params, groups: &self.groups, boosts: &self.state.boosts, defs: Some(&self.defs) }
     }
 
-    /// 現在採用的找段落方法：BM25；AI 核心過了關卡的話，再重新排序
+    /// 現在採用的找段落方法：BM25；AI 核心過了關卡的話，再重新排序；「懂意思」也過了的話，連意思一起看（第 19 節）
     pub fn retriever(&self) -> Box<dyn Retriever + '_> {
-        match &self.core {
-            Some(core) => Box::new(rerank::Reranker { base: self.bm25(), core, books: &self.books }),
-            None => Box::new(self.bm25()),
+        let Some(core) = &self.core else { return Box::new(self.bm25()) };
+        let base = rerank::Reranker { base: self.bm25(), core, books: &self.books };
+        match self.mind.as_ref().and_then(|m| Some((m, m.net.as_ref()?))) {
+            Some((mind, net)) => Box::new(mind::Deep { base, mind, net, mask: &mind.mask }),
+            None => Box::new(base),
         }
     }
 
@@ -1583,7 +1651,9 @@ type Stamp = (Option<SystemTime>, u64, u64);
 fn stamp(dir: &Path) -> Stamp {
     let lp = fs::metadata(dir.join(LOOP_FILE)).ok();
     let read: String = load_catalog(dir).books.iter().filter(|m| m.status == Status::Read).map(|m| format!("{}@{};", m.id, m.read_at)).collect();
-    (lp.as_ref().and_then(|x| x.modified().ok()), lp.map_or(0, |x| x.len()), index::fnv(&read))
+    // 老師讀完新的一批（第 19 節）也要換
+    let mind = fs::metadata(dir.join(mind::DIR).join(mind::STATE)).and_then(|m| m.modified()).ok();
+    (lp.as_ref().and_then(|x| x.modified().ok()), lp.map_or(0, |x| x.len()), index::fnv(&format!("{read}|{mind:?}")))
 }
 
 static CACHE: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Arc<Library>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -1840,8 +1910,8 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         index::score(&rt as &dyn Retriever, &lib.index, qs, sc)
     };
     let measure = |p: Params, aliases: &[(String, String)], boosts: &[Boost], sc: &mut Scratch| measure_on(&quiz, p, aliases, boosts, sc);
-    // BM25 設定的 20 組只看 A 半的成績來挑，只考 A 半就好（第 10 節：只是比較快，挑出來的一樣）
-    let quiz_a: Vec<Question> = quiz.iter().filter(|q| q.half == 0).cloned().collect();
+    // BM25 設定的 20 組只看 A 半的成績來挑（第 10 節）；第 20 節起固定抽 5,000 題，省 6 分鐘，換不換一樣看全部 B 半
+    let quiz_a: Vec<Question> = sample(quiz.iter().filter(|q| q.half == 0).cloned(), GRID_MAX, "挑設定");
     // 這一輪開始時在用的方法（AI 核心有採用的話也算進去）；決策 1–3 從只用 BM25 開始比
     // 2026-12-21：有現任時記下每題的名次，成績從名次算（和直接考一樣，index 的測試 ranks_give_the_same_score_as_scoring）；
     // 決策 1–3 都沒有改設定時，後面「現任考一次」直接用這份名次（一模一樣，省一次全部題目的重新排序）
@@ -1856,7 +1926,7 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
     laps.lap("只用 BM25 考一次");
     if !quiz.is_empty() {
         // 決策 1：BM25 設定（A 半挑最好的，B 半要進步 1 個百分點以上、B 半至少 30 題才換）
-        let mut best = (state.params, now.a.recall());
+        let mut best = (state.params, measure_on(&quiz_a, state.params, &state.aliases, &state.boosts, &mut sc).a.recall());
         for k1 in index::K1_GRID {
             for b in index::B_GRID {
                 let p = Params { k1, b };
@@ -1938,7 +2008,13 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         // 挑戰者從現任接著訓練；挑戰者、現任都要比只用 BM25 高 1 個百分點以上（B 半至少 30 題）才能用；
         // 兩個都過，挑戰者要在 B 半比現任多答對至少 1 題才換
         let groups = groups_with(&state.aliases);
-        let base = Bm25 { index: &lib.index, params: state.params, groups: &groups, boosts: &state.boosts, defs: Some(&lib.defs) };
+        let boosts = state.boosts.clone();
+        let base = Bm25 { index: &lib.index, params: state.params, groups: &groups, boosts: &boosts, defs: Some(&lib.defs) };
+        // 第 20 節第 4 條：現任上線以後才讀進來的書，出的題目夠多了，就和上一代再比一次；上一代比較好就換回去
+        if let Some(text) = recheck_core(dir, &mut state, &quiz, &lib, base, RECHECK_MIN)? {
+            r.decisions.push(text);
+            laps.lap("複查上一代");
+        }
         let champion = core_model(&state);
         let helpful = feedback_helpful(dir);
         // 第 9 節以前上線的世代：從每一輪的紀錄補進家譜（那時的配方都是第 7 節的配方，一次就好）
@@ -1960,11 +2036,15 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
             }
         }
         // 自我進化（第 9 節）：現任的配方＋5 個突變，A1 訓練、A2 挑出挑戰者；突變的經驗越常贏越常被挑
-        let ops_now = state.evo_ops.clone();
-        let stats = |o: evolve::Op| ops_now.get(o.key()).map_or_else(evolve::OpStats::default, |v| evolve::OpStats { tried: v[0], wins: v[1] });
+        // 第 20 節第 5 條：再看平均進步多少和新鮮度
+        let state_now = state.clone();
+        let stats = |o: evolve::Op| op_stats(&state_now, o.key());
         // 第 15 節：種子再加上前一圈的時間和記錄的圈數；題目和上一圈一樣時，換代要 t ≥ 3
-        let seed = round_seed(state.core_gen, quiz.len(), lib.books.len(), &state.rounds);
-        let (gate_t, same) = round_gate(quiz.len(), lib.books.len(), &state.rounds);
+        let seed = round_seed(state.core_gen, quiz.len(), r.books, &state.rounds);
+        let (gate_t, same) = round_gate(quiz.len(), r.books, &state.rounds);
+        // 第 20 節第 2 條：同一種考題考到第幾個挑戰者，門檻跟著變高
+        let nth = trials::count(&trials::load(dir), trials::READING, &exam_name()) + 1;
+        let gate_t = gate_t.max(trials::bar(nth));
         let elite: Vec<Genome> = state.elite.iter().filter_map(|t| Genome::from_text(t, rerank::N_FEAT)).collect();
         // 第 13 節：之前連續幾圈沒換代（3 圈以上就放大突變）
         let stuck = stuck_rounds(&state.rounds);
@@ -1972,19 +2052,16 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         let tried = tried_recipes(quiz.len(), r.books, champion.as_ref().map(|c| c.1), &state.rounds);
         let ev = rerank::evolve(&base, &lib.books, &quiz, champion.as_ref().map(|c| &c.0), &helpful, &stats, &elite, &tried, seed, stuck);
         laps.lap("AI 核心演化");
-        for (ops, won) in &ev.ops {
+        for (ops, gain) in &ev.ops {
             for o in ops {
-                let e = state.evo_ops.entry(o.key().to_string()).or_insert([0, 0]);
-                e[0] += 1;
-                e[1] += u32::from(*won);
+                learn_op(&mut state, o.key(), *gain);
             }
         }
-        for won in &ev.cross {
-            let e = state.evo_ops.entry("cross".to_string()).or_insert([0, 0]);
-            e[0] += 1;
-            e[1] += u32::from(*won);
+        for gain in &ev.cross {
+            learn_op(&mut state, "cross", *gain);
         }
         let (net, mut rep) = (ev.core, ev.report);
+        (rep.nth, rep.gate_t) = (nth, gate_t);
         // 名人堂：記下這一圈 A2 的第一名（最多 6 個，舊的先拿掉）
         if !rep.genome_text.is_empty() && !state.elite.contains(&rep.genome_text) {
             state.elite.push(rep.genome_text.clone());
@@ -2010,6 +2087,14 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         };
         rep.paired = paired;
         laps.lap("現任和挑戰者各考一次");
+        // 第 20 節第 3 條：假考生也考 B 半（固定抽一些題目）；它沒有明顯比現任差，就是考題或程式有漏洞，這一圈誰都不換
+        rep.fake_t = ev.fake.as_ref().zip(champion.as_ref()).map(|(fake, (champ, _))| {
+            let some = sample(quiz.iter().filter(|q| q.half == 1).cloned(), FAKE_MAX, "假考生");
+            let on = |c: &rerank::Core| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &some, c.list_len());
+            index::paired_rr(&some, &on(champ), &on(fake)).t
+        });
+        let fooled = rep.fake_t.is_some_and(|t| t > -GATE_T);
+        laps.lap("假考生考一次");
         // 第 14 節：B 半每種題型各自一題一題比
         rep.kinds = match (&champ_r, &chall_r) {
             (Some(a), Some(b)) => index::paired_by_kind(&quiz, a, b),
@@ -2034,14 +2119,20 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         let mut scores = format!("B 半答對率：BM25 {}、現任 {}、挑戰者 {}", pct(now.b.recall()), b(&champ_s), b(&chall_s));
         if let Some(p) = paired {
             let same = if same { "；題目和上一圈一樣" } else { "" };
-            scores.push_str(&format!("；B 半平均倒數名次：現任 {:.4}、挑戰者 {:.4}（t = {:.2}，要 ≥ {gate_t}{same}）", p.mrr_a, p.mrr_b, p.t));
+            scores.push_str(&format!(
+                "；B 半平均倒數名次：現任 {:.4}、挑戰者 {:.4}（t = {:.2}，第 {nth} 個挑戰者要 ≥ {gate_t:.2}{same}）",
+                p.mrr_a, p.mrr_b, p.t
+            ));
+        }
+        if let Some(t) = rep.fake_t {
+            scores.push_str(&format!("；答案被調包的假考生 t = {t:.1}（{}）", if fooled { "沒有考壞，考題有漏洞" } else { "考壞了，考題沒問題" }));
         }
         if !rep.kinds.is_empty() {
             let rate = |hit: usize, n: usize| if n == 0 { "—".to_string() } else { pct(hit as f64 / n as f64) };
             let each: Vec<String> = rep.kinds.iter().map(|k| format!("{} {} → {}（t = {:.2}）", k.kind, rate(k.hit_a, k.n), rate(k.hit_b, k.n), k.t)).collect();
             scores.push_str(&format!("；各題型（B 半答對率，現任 → 挑戰者）：{}", each.join("、")));
         }
-        if chall_ok && (!champ_ok || better) {
+        if chall_ok && (!champ_ok || better) && !fooled {
             state.core_gen += 1;
             rep.generation = state.core_gen;
             rep.used = "挑戰者".into();
@@ -2070,13 +2161,20 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
             if n > 100 {
                 state.lineage.drain(..n - 100);
             }
-            state.core.insert(rerank::JOB.into(), CoreModel { model, generation: state.core_gen, adopted_at: at, report: rep.clone(), genome });
+            // 第 20 節第 4 條：留著上一代，之後用新讀的書複查
+            let old = state.core.insert(rerank::JOB.into(), CoreModel { model, generation: state.core_gen, adopted_at: at, report: rep.clone(), genome });
+            match old {
+                Some(old) if champ_ok => state.core_prev.insert(rerank::JOB.into(), old),
+                _ => state.core_prev.remove(rerank::JOB),
+            };
             now = s;
         } else if champ_ok {
             let g = champion.as_ref().map_or(0, |c| c.1);
             rep.generation = g;
             rep.used = "現任".into();
-            rep.note = if rep.trained && !worse.is_empty() && paired.is_some_and(|p| p.diff > 0.0 && p.t >= gate_t) {
+            rep.note = if fooled {
+                format!("留下第 {g} 代（答案被調包的假考生沒有考壞，考題或程式有漏洞，這一圈誰都不換）；{scores}")
+            } else if rep.trained && !worse.is_empty() && paired.is_some_and(|p| p.diff > 0.0 && p.t >= gate_t) {
                 format!("留下第 {g} 代（挑戰者整體比較好，但 {worse_text} 明顯變差，不能顧此失彼）；{scores}")
             } else if rep.trained {
                 format!("留下第 {g} 代（挑戰者在 B 半沒有統計上站得住的進步）；{scores}")
@@ -2095,6 +2193,28 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
             state.core.remove(rerank::JOB);
         }
         r.decisions.push(format!("AI 核心（{}）：{}", rerank::JOB_NAME, rep.note));
+        // 第 20 節第 1 條：每一個上考場的挑戰者都記一筆，沒過的也記
+        if rep.trained {
+            let what = if rep.mutation.is_empty() { "現任的配方接著學" } else { &rep.mutation };
+            trials::append(
+                dir,
+                &trials::Trial {
+                    at: now_text(),
+                    core: trials::READING.into(),
+                    exam: exam_name(),
+                    kind: "換代".into(),
+                    what: what.into(),
+                    tried: rep.population.len(),
+                    diff: paired.map(|p| p.diff),
+                    t: paired.map(|p| p.t),
+                    bar: Some(gate_t),
+                    fake_t: rep.fake_t,
+                    passed: rep.adopted,
+                    note: format!("{}第 {} 代", if rep.adopted { "換成" } else { "留下" }, rep.generation),
+                    late: false,
+                },
+            )?;
+        }
         r.core.push(rep);
     } else {
         r.decisions.push("書庫還沒有讀好的書，沒有題目可以考".into());
@@ -2111,6 +2231,19 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
         r.rules_tested = tested;
     }
     laps.lap("規則");
+    // 第 20 節第 6 條：懂意思的第二層也進化一圈（過了第 19 節的考試才有）。做不成只記下來，不影響這一圈的其他結果
+    if let Some(core) = &lib.core
+        && lib.mind.as_ref().is_some_and(|m| m.net.is_some())
+    {
+        let base = rerank::Reranker { base: lib.bm25(), core, books: &lib.books };
+        match mindfit::round(dir, &lib, &base, round_seed(state.core_gen, quiz.len(), r.books, &state.rounds)) {
+            Ok(Some(text)) => r.decisions.push(text),
+            Ok(None) => {}
+            Err(e) => r.decisions.push(format!("懂意思（第二層）：這一圈沒做成（{e:#}），照舊")),
+        }
+        mind::dismiss();
+        laps.lap("懂意思");
+    }
     r.phases = laps.v;
     // 行動：存下採用的設定和這一輪的紀錄（最多留 200 輪）
     let mut fresh = load_state(dir);
@@ -2122,6 +2255,9 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
     fresh.evo_ops = state.evo_ops;
     fresh.lineage = state.lineage;
     fresh.elite = state.elite;
+    fresh.evo_gain = state.evo_gain;
+    fresh.core_prev = state.core_prev;
+    fresh.rechecked = state.rechecked;
     fresh.rounds.push(r.clone());
     let n = fresh.rounds.len();
     if n > 200 {
@@ -2129,6 +2265,66 @@ fn round_inner(dir: &Path, store: Option<&SqliteStorage>, trigger: &str) -> Resu
     }
     with_lock(dir, || write_json(&dir.join(LOOP_FILE), &fresh, true))?;
     Ok(r)
+}
+
+/// 第 20 節第 4 條「複查」：留著的上一代和現任，用現任上線以後才讀進來的書出的 B 半題目再比一次。
+/// 題目不到 `min` 題先不查；每一代只查一次。上一代明顯比較好（t ≥ 2）就換回去。有查才回傳說明
+fn recheck_core(dir: &Path, state: &mut LoopState, quiz: &[Question], lib: &Library, base: Bm25, min: usize) -> Result<Option<String>> {
+    let (Some(now), Some(prev)) = (state.core.get(rerank::JOB).cloned(), state.core_prev.get(rerank::JOB).cloned()) else { return Ok(None) };
+    if state.rechecked == now.generation {
+        return Ok(None);
+    }
+    let some = fresh_questions(quiz, &lib.catalog, &now.adopted_at);
+    if some.len() < min {
+        return Ok(None);
+    }
+    let (Some(a), Some(b)) = (to_core(&now), to_core(&prev)) else { return Ok(None) };
+    let on = |c: &rerank::Core| index::ranks(&rerank::Reranker { base, core: c, books: &lib.books }, &lib.index, &some, c.list_len());
+    let p = index::paired_rr(&some, &on(&a), &on(&b));
+    let back = p.diff > 0.0 && p.t >= GATE_T;
+    state.rechecked = now.generation;
+    state.core_prev.remove(rerank::JOB);
+    trials::append(
+        dir,
+        &trials::Trial {
+            at: now_text(),
+            core: trials::READING.into(),
+            exam: exam_name(),
+            kind: "複查".into(),
+            what: format!("第 {} 代和第 {} 代，用之後才讀進來的書的 {} 題", now.generation, prev.generation, p.n),
+            diff: Some(-p.diff),
+            t: Some(-p.t),
+            bar: Some(-GATE_T),
+            passed: !back,
+            note: if back { format!("換回第 {} 代", prev.generation) } else { format!("留下第 {} 代", now.generation) },
+            ..Default::default()
+        },
+    )?;
+    let text = format!(
+        "複查：用第 {} 代上線以後才讀進來的書出的 {} 題，和第 {} 代再比一次（平均倒數名次 {:.4} 對 {:.4}，t = {:.2}）：{}",
+        now.generation,
+        p.n,
+        prev.generation,
+        p.mrr_a,
+        p.mrr_b,
+        -p.t,
+        if back { format!("上一代比較好，換回第 {} 代", prev.generation) } else { "沒有變差，照舊".to_string() }
+    );
+    if back {
+        state.lineage.push(Lineage {
+            generation: prev.generation,
+            parent: Some(now.generation),
+            genome: prev.report.genome.clone(),
+            mutation: "複查後換回".into(),
+            adopted_at: now_text(),
+            b_base: prev.report.b_base,
+            b_nn: prev.report.b_nn,
+            b_champion: None,
+            exam: index::EXAM,
+        });
+        state.core.insert(rerank::JOB.into(), prev);
+    }
+    Ok(Some(text))
 }
 
 /// 分兩段跑時（[`learn_held`]）後段補做的規則檢驗，條數和時間補進這一圈的紀錄。
@@ -2677,6 +2873,7 @@ pub fn catalog_value(dir: &Path) -> Value {
     let reg = load_registry(dir);
     let s = summary(dir);
     let rounds: Vec<&Round> = st.rounds.iter().rev().take(30).collect();
+    let ledger = trials::load(dir);
     let mut tests: Vec<&rules::Registered> = reg.tests.iter().collect();
     tests.sort_by(|a, b| b.registered_on.cmp(&a.registered_on).then(a.key.cmp(&b.key)));
     json!({
@@ -2715,9 +2912,13 @@ pub fn catalog_value(dir: &Path) -> Value {
             "mutants": rerank::MUTANTS,
             "lineage": st.lineage.iter().rev().take(12).collect::<Vec<_>>(),
             "ops": evolve::OPS.iter().map(|o| (o.key(), o.name())).chain([("cross", "交配")]).map(|(key, name)| {
-                let v = st.evo_ops.get(key).copied().unwrap_or([0, 0]);
-                json!({"key": key, "name": name, "tried": v[0], "wins": v[1], "weight": evolve::OpStats { tried: v[0], wins: v[1] }.weight()})
+                let v = op_stats(&st, key);
+                json!({"key": key, "name": name, "tried": v.tried, "wins": v.wins, "weight": v.weight()})
             }).collect::<Vec<_>>(),
+            // 第 20 節：試驗帳本（每個核心考過幾次、最近幾次）、下一個挑戰者的門檻
+            "trials": trials::summary(&ledger, 12),
+            "mind": mind::page(dir),
+            "next_t": GATE_T.max(trials::bar(trials::count(&ledger, trials::READING, &exam_name()) + 1)),
             "elite": st.elite.iter().filter_map(|t| Genome::from_text(t, rerank::N_FEAT)).map(|g| g.describe()).collect::<Vec<_>>(),
         },
     })
@@ -3098,7 +3299,65 @@ mod tests {
         assert!(c2.generation >= 1 && (c2.used == "現任" || (c2.used == "挑戰者" && c2.generation == 2)), "{c2:?}");
         assert_eq!(load_state(&dir).core_gen, c2.generation.max(1));
         assert!(r2.before.b.recall() >= r1.before.b.recall(), "第二輪開始時已經在用 AI 核心");
+
+        // 第 20 節：每一個上考場的都記帳；有現任以後放假考生，它要考壞；第二個挑戰者的門檻比第一個高
+        let all = trials::load(&dir);
+        assert_eq!(trials::count(&all, trials::READING, &exam_name()), 2, "{all:?}");
+        assert!(all[0].passed && all[0].fake_t.is_none() && all[0].tried == rerank::MUTANTS + 1);
+        assert!(all[1].fake_t.is_some_and(|t| t <= -GATE_T) && all[1].passed == c2.adopted, "{:?}", all[1]);
+        assert_eq!((c1.nth, c2.nth), (1, 2));
+        assert!(c2.gate_t >= trials::bar(2) && c1.gate_t < trials::bar(2));
+
+        // 第 20 節第 4 條：複查。上一代比較好 → 換回去；沒有比較好 → 照舊；新題目不夠 → 先不查
+        let lib = library(&dir);
+        let quiz = index::make_quiz(&lib.index, &lib.books, &lib.defs, &lib.groups);
+        let base = lib.bm25();
+        let mut st = load_state(&dir);
+        let good = CoreModel { generation: 1, adopted_at: "2026-12-09 09:00".into(), ..st.core[rerank::JOB].clone() };
+        let blank = to_core(&good).unwrap().genome.new_net().to_text();
+        let bad = CoreModel { generation: 2, model: blank, ..good.clone() };
+        let both = |st: &mut LoopState, now: &CoreModel, prev: &CoreModel| {
+            st.core.insert(rerank::JOB.into(), now.clone());
+            st.core_prev.insert(rerank::JOB.into(), prev.clone());
+        };
+        both(&mut st, &bad, &good);
+        assert_eq!(recheck_core(&dir, &mut st, &quiz, &lib, base, quiz.len()).unwrap(), None, "新題目不夠");
+        assert_eq!((st.rechecked, st.core_prev.len()), (0, 1));
+        let text = recheck_core(&dir, &mut st, &quiz, &lib, base, 10).unwrap().expect("要複查");
+        assert!(text.contains("換回第 1 代"), "{text}");
+        assert_eq!((&st.core[rerank::JOB], st.rechecked, st.core_prev.len()), (&good, 2, 0));
+        assert_eq!(st.lineage.last().map(|l| (l.generation, l.parent)), Some((1, Some(2))));
+        both(&mut st, &CoreModel { generation: 3, ..good.clone() }, &bad);
+        let text = recheck_core(&dir, &mut st, &quiz, &lib, base, 10).unwrap().expect("要複查");
+        assert!(text.contains("照舊") && st.core[rerank::JOB].generation == 3 && st.rechecked == 3, "{text}");
+        st.core_prev.insert(rerank::JOB.into(), bad.clone());
+        assert_eq!(recheck_core(&dir, &mut st, &quiz, &lib, base, 10).unwrap(), None, "每一代只查一次");
+        both(&mut st, &CoreModel { generation: 4, adopted_at: "2026-12-09 11:00".into(), ..good }, &bad);
+        assert_eq!(recheck_core(&dir, &mut st, &quiz, &lib, base, 1).unwrap(), None, "上線以後沒有新的書");
+        let all = trials::load(&dir);
+        assert_eq!(all.iter().filter(|t| t.kind == "複查").map(|t| t.passed).collect::<Vec<_>>(), vec![false, true]);
+        assert_eq!(trials::count(&all, trials::READING, &exam_name()), 2, "複查不讓門檻變高");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 第 20 節第 5 條：平均進步多的、試得少的，比較常被挑
+    #[test]
+    fn operators_with_bigger_gains_get_picked_more() {
+        let mut st = LoopState::default();
+        for _ in 0..8 {
+            learn_op(&mut st, "title", 0.02);
+            learn_op(&mut st, "lr", 0.0001);
+            learn_op(&mut st, "seed", -0.01);
+        }
+        let w = |k: &str| op_stats(&st, k).weight();
+        assert_eq!(st.evo_ops["seed"], [8, 0]);
+        assert_eq!(st.evo_gain["seed"], (8, 0.0), "退步不扣分");
+        assert!(w("title") > w("lr") + 0.5, "一樣常贏，進步多的比較常挑：{} {}", w("title"), w("lr"));
+        assert!(w("lr") > w("seed"));
+        assert!((w("width") - 0.8).abs() < 1e-12, "沒試過的：0.5＋新鮮 0.3");
+        // 以前的紀錄（只有次數、沒有進步多少）也讀得進來
+        let old: LoopState = serde_json::from_str(r#"{"evo_ops":{"title":[15,6]}}"#).unwrap();
+        assert!((op_stats(&old, "title").weight() - (7.0 / 17.0 + 0.3 / 4.0)).abs() < 1e-12);
     }
 
     /// 快的先讀：讀到一半中斷的、EPUB 和純文字、Office 和圖片、PDF（小的先）

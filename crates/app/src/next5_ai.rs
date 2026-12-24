@@ -280,7 +280,7 @@ pub fn search_from(inp: &Inputs, folds: &[Fold], spec: Spec, start: Genome, roun
         let seed = START_SEED.wrapping_add(round as u64 * 1_000_003);
         let stats = |o: Op| {
             let v = ops.get(o.key()).copied().unwrap_or([0, 0]);
-            OpStats { tried: v[0], wins: v[1] }
+            OpStats { tried: v[0], wins: v[1], bonus: 0.0 }
         };
         let pop = evolve::population_without(&champ, mutants, seed, &stats, &elite, &NEVER);
         let cands: Vec<&evolve::Candidate> = pop.iter().skip(1).collect();
