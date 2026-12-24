@@ -20,6 +20,7 @@ pub mod data;
 pub mod decision;
 pub mod evaluate;
 pub mod gbdt;
+pub mod bigmove;
 pub mod dirtoday;
 pub mod paper;
 pub mod risk;

@@ -202,16 +202,17 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         }
     }
 
-    // 需要 Python 的模型訓練：個股方向、大盤大跌每月重訓，梯度提升樹存成 JSON（「樹存成檔、Rust 算」）。
+    // 大漲、大跌預警（兩週後漲、跌超過 5%）：每 30 天重新訓練，沒過期就立刻結束。2026-12-24 起用 Rust
+    // （crates/app/src/bigmove.rs；大跌和 ml/big_down.py 的數字比對過，docs/RUST_MIGRATION.md）
+    fincial(&mut log, "大漲、大跌預警（每月重訓）", &["big-move", "--if-stale"], None);
+
+    // 需要 Python 的模型訓練：個股方向每月重訓，梯度提升樹存成 JSON（「樹存成檔、Rust 算」）。
     // 產生頁面機率的步驟（大盤方向機率、紙上交易）都是 Rust，讀這裡存的模型檔
     if let Some(py) = &opts.python {
-        // 個股方向與大盤大跌模型：每 30 天重新訓練（--if-stale：未過期時立即結束），結果記在 data/model_history.json
+        // 個股方向模型：每 30 天重新訓練（--if-stale：未過期時立即結束），結果記在 data/model_history.json
         let mut cmd = python(py, "ml/stock_direction.py", &opts.db);
         cmd.arg("--if-stale");
         step(&mut log, "個股方向模型（每月重訓）", cmd, None);
-        let mut cmd = python(py, "ml/big_down.py", &opts.db);
-        cmd.arg("--if-stale");
-        step(&mut log, "大盤大跌模型（每月重訓）", cmd, None);
         // 梯度提升樹的訓練照舊用 Python（2026-12-21 使用者決定「樹存成檔、Rust 算」）：大盤方向的 GBDT 每晚重新訓練、
         // 紙上交易的 GBDT 每月一次（這個月的已經有了就立刻結束），存成 JSON 給 Rust 算機率（crates/app/src/gbdt.rs）
         step(&mut log, "樹模型訓練（Python）", python(py, "ml/gbdt_train.py", &opts.db), None);

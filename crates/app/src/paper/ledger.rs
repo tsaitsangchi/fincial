@@ -8,14 +8,15 @@ use chrono::{Duration, NaiveDate};
 use rusqlite::Connection;
 
 use super::Ctx;
+use crate::bigmove::Side;
 use crate::stockturn::json::{J, jo};
 use crate::stockturn::ledger::{LedgerRow, record_rows};
 use crate::stockturn::pattern::Returns;
 use crate::stockturn::pd::{np_mean, np_quantile};
 
-/// 拐點燈號、線圖比對、5 日漲跌由個股轉折那一步自己對帳
-const SELF_RESOLVED: [&str; 7] =
-    ["確認轉向", "線圖比對", "5 日漲 ≥ 2%", "5 日跌 ≤ −2%", "大盤 10 日內", "大盤 30 日內", "核心 AI 的排名"];
+/// 每天固定天數、由產生它的那一步自己對答案的機會：拐點燈號、線圖比對、5 日漲跌和大動、大盤 10／30 日內、核心 AI 的排名
+pub(crate) const SELF_RESOLVED: [&str; 8] =
+    ["確認轉向", "線圖比對", "5 日漲 ≥ 2%", "5 日跌 ≤ −2%", "5 日大動", "大盤 10 日內", "大盤 30 日內", "核心 AI 的排名"];
 
 fn row(ds: &str, kind: String, id: &str, horizon: i64, p: f64, base: &J, p_raw: &J) -> LedgerRow {
     LedgerRow { date: ds.into(), kind, id: id.into(), horizon, p, base: base.f64(), p_raw: p_raw.f64() }
@@ -36,9 +37,11 @@ pub(crate) fn rows_for(d: &J) -> Vec<LedgerRow> {
     if bu.truthy() {
         rows.push(row(ds, "大盤 10 日大漲 > 3%".into(), "TAIEX", 10, num(bu.get("p")), bu.get("base"), bu.get("p_raw")));
     }
-    let bd = d.get("big_down");
-    if bd.truthy() {
-        rows.push(row(ds, "大盤 10 日大跌 < −5%".into(), "TAIEX", 10, num(bd.get("p")), bd.get("base"), bd.get("p_raw")));
+    for (key, side) in [("big_up5", Side::Up), ("big_down", Side::Down)] {
+        let b = d.get(key);
+        if b.truthy() {
+            rows.push(row(ds, side.kind().into(), "TAIEX", 10, num(b.get("p")), b.get("base"), b.get("p_raw")));
+        }
     }
     let st = d.get("stocks");
     let h = st.get("horizon").f64().unwrap_or(0.0) as i64;
@@ -182,8 +185,8 @@ pub(crate) fn resolve(cx: &Ctx) -> Result<usize> {
                 if kind.contains('跌') { py_min(&path) <= -0.08 } else { py_max(&path) >= 0.08 }
             } else if id == "TAIEX" {
                 let ret = tclose[end] / tclose[d] - 1.0;
-                if kind.contains("大跌") {
-                    ret < -0.05
+                if let Some(side) = [Side::Up, Side::Down].into_iter().find(|s| s.kind() == kind) {
+                    side.hit(ret)
                 } else {
                     ret > (if kind.contains("大漲") { 0.03 } else { 0.0 })
                 }

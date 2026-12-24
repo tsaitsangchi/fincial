@@ -59,6 +59,7 @@
           <div><span class="label">未來一個月，大盤大約上下（模型預估）</span><span id="m-vol" class="value">—</span><span id="m-past" class="hint"></span></div>
           <div><span class="label">兩週後漲超過 3% 的機會</span><span id="m-up" class="value">—</span><span class="hint">平常約 22%；有歷史驗證</span></div>
           <div><span class="label">兩週後跌超過 3% 的機會</span><span class="value">算不準</span><span id="m-down3-hint" class="hint"></span></div>
+          <div><span class="label">大漲預警：兩週後漲超過 5% 的機會</span><span id="m-up5" class="value">—</span><span id="m-up5-hint" class="hint"></span></div>
           <div><span class="label">大跌預警：兩週後跌超過 5% 的機會</span><span id="m-down" class="value">—</span><span id="m-down-hint" class="hint"></span></div>
           <div><span class="label">想讓風險和平常差不多，股票可放</span><span id="m-exp" class="value">—</span><span class="hint">其餘放現金；只控制風險，不會提高報酬</span></div>
         </div>
@@ -133,7 +134,7 @@
       <div class="card">
         <h2>個股燈號</h2>
         <p class="muted small" id="stocklights-asof"></p>
-        <p class="muted small">燈號只說接下來的機會，不說過去的走勢：每檔一個月（20 個交易日）後比現在高的機會，和平常比（有歷史驗證）。
+        <p class="muted small">燈號只說接下來的機會，不說過去的走勢：每檔一個月（20 個交易日）後比現在高、比現在低的機會，和平常比（有歷史驗證）。
           紅色系（深紅、紅、淺紅）是上漲的機會比平常高，綠色系（淺綠、綠、深綠）是下跌的機會比平常高，灰是差不多；顏色越深差越多。
           半紅半綠加箭頭是轉折燈：一週內確認轉向的機會 50% 以上（有歷史驗證），↓是可能轉跌、↑是可能轉漲。這是機會，不是投資建議。</p>
       </div>
@@ -169,7 +170,7 @@
       <div class="chat-bar">
         <div id="chat-chips" class="chips"></div>
         <div class="chat-form">
-          <textarea id="chat-input" rows="1" placeholder="例如：台積電怎麼樣、大盤現在怎樣、做多名單；也可以貼 Rust 程式請大腦檢查（換行按 Shift+Enter）" autocomplete="off" enterkeyhint="send" aria-label="問大腦"></textarea>
+          <textarea id="chat-input" rows="1" placeholder="例如：台積電怎麼樣、大盤現在怎樣、做多名單、做空名單；也可以貼 Rust 程式請大腦檢查（換行按 Shift+Enter）" autocomplete="off" enterkeyhint="send" aria-label="問大腦"></textarea>
           <button id="chat-send" type="button" class="primary">送出</button>
         </div>
         <button id="chat-clear" type="button" class="linkish small">清除對話</button>

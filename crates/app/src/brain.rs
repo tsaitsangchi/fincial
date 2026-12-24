@@ -946,7 +946,7 @@ impl Brain {
         self.unknown(q)
     }
 
-    /// 問題裡有日期，而且都在大盤過去 30 個交易日裡：那幾天大盤自己的漲跌、收盤以後說的燈號、它講的是哪 5 天、那 5 天實際怎樣，
+    /// 問題裡有日期，而且都在大盤過去 60 個交易日裡：那幾天大盤自己的漲跌、收盤以後說的燈號、它講的是哪 5 天、那 5 天實際怎樣，
     /// 還有那一天有沒有事先說中（看前 5 個晚上說的）。使用者 2026-12-23：「11/20日實際下跌但系統說深紅燈號，但5天後的答案卻是和燈號同一邊」
     fn market_days(&self, q: &str) -> Option<BrainReply> {
         let n = &self.n5;
@@ -1017,17 +1017,20 @@ impl Brain {
         let has: Vec<String> = LIGHTS.iter().filter(|l| count(l) > 0).map(|l| format!("{l} {} 檔", count(l))).collect();
         let none: Vec<&str> = LIGHTS.iter().copied().filter(|l| count(l) == 0).collect();
         let none = if none.is_empty() { String::new() } else { format!("；{}今天沒有", none.join("、")) };
-        let mut s = Section::new(format!("個股燈號（{day}，一個月後上漲的機會和平常比）"))
-            .fact("紅色系（比平常高）", format!("{} 檔", side(&LIGHTS[..3])), VERIFIED)
+        let mut s = Section::new(format!("個股燈號（{day}，一個月後上漲、下跌的機會和平常比）"))
+            .fact("紅色系（上漲的機會比平常高）", format!("{} 檔", side(&LIGHTS[..3])), VERIFIED)
             .fact("灰（差不多）", format!("{} 檔", count(LIGHTS[3])), VERIFIED)
-            .fact("綠色系（比平常低）", format!("{} 檔", side(&LIGHTS[4..])), VERIFIED);
+            .fact("綠色系（下跌的機會比平常高）", format!("{} 檔", side(&LIGHTS[4..])), VERIFIED);
         let ups: Vec<f64> = st["stocks"].as_array().into_iter().flatten().filter_map(|x| num(&x["prob"]["up"])).collect();
         if let (Some(base), Some(hi), Some(lo)) = (num(&st["light_base"]), ups.iter().copied().reduce(f64::max), ups.iter().copied().reduce(f64::min)) {
             s = s.line(format!(
-                "今天機會最高的 {}、最低的 {}，平常 {}。差 2.5 個百分點以上才是淺紅、淺綠，7.5 以上才是紅、綠，12.5 以上才是深紅、深綠。",
-                pct(hi),
+                "今天上漲的機會在 {}～{} 之間（平常 {}），也就是下跌的機會在 {}～{} 之間（平常 {}）。差 2.5 個百分點以上才是淺紅、淺綠，7.5 以上才是紅、綠，12.5 以上才是深紅、深綠。",
                 pct(lo),
-                pct(base)
+                pct(hi),
+                pct(base),
+                pct_rest(hi),
+                pct_rest(lo),
+                pct_rest(base)
             ));
         }
         s = s.line(if st["light_rule"].as_str() == Some(airank::LIGHT_RULE) {
@@ -1167,7 +1170,7 @@ impl Brain {
         let mut next = Section::new(format!("接下來（{as_of} 收盤後的資料）")).line(format!("燈號：{}。", light_line(x)));
         if let Some(up) = num(&p["up"]) {
             let c = label(&p["up_label"], VERIFIED);
-            next = next.fact("一個月（20 個交易日）後上漲的機會", pct(up), c).fact("一個月後下跌的機會", pct(1.0 - up), c);
+            next = next.fact("一個月（20 個交易日）後上漲的機會", pct(up), c).fact("一個月後下跌的機會", pct_rest(up), c);
         }
         if let Some(place) = rank_place(x) {
             next = next.line(format!("{place}；上漲、下跌的機會和燈號都照這個名次換算。"));
@@ -1192,10 +1195,11 @@ impl Brain {
                 ));
         }
         if let Some(v) = num(&p["up30"]) {
-            next = next.fact("30 個交易日後比現在高的機會", pct(v), label(&p["up30_label"], VERIFIED));
+            let c = label(&p["up30_label"], VERIFIED);
+            next = next.fact("30 個交易日後比現在高的機會", pct(v), c).fact("30 個交易日後比現在低的機會", pct_rest(v), c);
         }
         if let Some(v) = num(&p["beat"]) {
-            next = next.fact("一個月跑贏加權指數的機會", pct(v), VERIFIED);
+            next = next.fact("一個月跑贏加權指數的機會", pct(v), VERIFIED).fact("一個月跑輸加權指數的機會", pct_rest(v), VERIFIED);
         }
         if let Some(v) = num(&p["turn5"]) {
             next = next.fact(format!("一週內（5 個交易日）確認{dir}的機會"), pct(v), label(&p["turn5_label"], REFERENCE));
@@ -1348,12 +1352,12 @@ impl Brain {
         if focused {
             r = r.suggest(&[format!("{name}的全部數字")]);
         }
-        let mut r = r.suggest(&["四種走勢是什麼意思", "大盤現在怎樣", "做多名單", "系統準不準"]);
+        let mut r = r.suggest(&["四種走勢是什麼意思", "大盤現在怎樣", "做多名單", "做空名單", "系統準不準"]);
         r.ctx.stock = Some(id.to_string());
         r
     }
 
-    /// 問題裡有日期，而且都在過去 30 個交易日裡：這檔那幾天自己的漲跌、系統當晚說的燈號（和頁面「過去 30 個交易日」相同）
+    /// 問題裡有日期，而且都在這檔有燈號記錄的日子（過去 30 個交易日）裡：這檔那幾天自己的漲跌、系統當晚說的燈號（和頁面「過去 30 個交易日」相同）
     fn stock_days(&self, x: &Value, id: &str, q: &str) -> Option<(String, Section)> {
         let lh = &self.st["light_history"];
         let as_of = self.st["as_of"].as_str()?;
@@ -1421,7 +1425,7 @@ impl Brain {
         }
         let Some(side) = light_side(&[light]) else {
             return if light == "灰" {
-                "不在今天的操作建議（權證）名單：燈號是灰（上漲的機會和平常差不多），做多、做空都不挑。".into()
+                "不在今天的操作建議（權證）名單：燈號是灰（上漲、下跌的機會都和平常差不多），做多、做空都不挑。".into()
             } else {
                 "不在今天的操作建議（權證）名單。".into()
             };
@@ -1604,10 +1608,11 @@ impl Brain {
             let p = &x["prob"];
             let mut s = Section::new(format!("{id} {name}：{}", light_of(x)));
             if let Some(up) = num(&p["up"]) {
-                s = s.fact("一個月後上漲的機會", pct(up), label(&p["up_label"], VERIFIED));
+                let c = label(&p["up_label"], VERIFIED);
+                s = s.fact("一個月後上漲的機會", pct(up), c).fact("一個月後下跌的機會", pct_rest(up), c);
             }
             if let Some(v) = num(&p["beat"]) {
-                s = s.fact("一個月跑贏加權指數的機會", pct(v), VERIFIED);
+                s = s.fact("一個月跑贏加權指數的機會", pct(v), VERIFIED).fact("一個月跑輸加權指數的機會", pct_rest(v), VERIFIED);
             }
             if let Some(v) = num(&p["turn5"]) {
                 let dir = if x["position"]["from_high"].as_bool() == Some(true) { "由跌轉漲" } else { "由漲轉跌" };
@@ -1647,12 +1652,14 @@ impl Brain {
         // 5 個交易日後 ±2%：漲、盤整、跌（有歷史驗證；docs/preregistration/market_3way_5d.md），燈號用這個
         if let Some((facts, lines)) = next5_parts(&self.n5) {
             for (label, value) in facts {
-                dir = dir.fact(format!("5 個交易日後{}", label.trim_end_matches("的機會").trim_end()), value, VERIFIED);
+                // 大動看的是中間每一天，其他的只看第 5 天收盤
+                let when = if label.starts_with("大動") { "5 個交易日內" } else { "5 個交易日後" };
+                dir = dir.fact(format!("{when}{}", label.trim_end_matches("的機會").trim_end()), value, VERIFIED);
             }
             notes.extend(lines);
         } else if let Some(line) = next5_line(t) {
             // 還沒有 market_next5.json（例如舊的資料夾）：只講平常的上漲比例
-            dir = dir.fact("5 個交易日後會漲", line, VERIFIED);
+            dir = dir.fact("5 個交易日後會漲、會跌", line, VERIFIED);
             notes.push("系統檢驗過：大盤漲或跌，沒有方法比「歷史上漲的比例」準；比較有把握的是大漲、大跌的機會。".into());
         }
         // 兩週後 ±3%：漲用風險模型（有歷史驗證）；跌的模型沒有通過驗證（docs/preregistration/market_3way_10d.md），只寫平常的比例
@@ -1678,20 +1685,27 @@ impl Brain {
             .line("兩週跌超過 3% 的模型 2026-12-08 檢驗沒有通過（2023 年起沒有比只看平常的比例準），所以只寫平常的比例，現在的機會算不準。")
             .line("5 個交易日、兩週看的是那一天的收盤和今天比；一個月看的是這段期間內有沒有漲、跌超過 8%。");
 
-        // 大跌預警：兩週後跌超過 5%（大跌模型，有歷史驗證）。門檻和上面不同，所以不放在方向機率裡（使用者 2026-12-08）
-        let mut alarm = Section::new("大跌預警（兩週後跌超過 5%）");
-        if let Some(p) = num(&d["big_down"]["p"]) {
-            let out = num(&d["big_down"]["calib_max"]).is_some_and(|m| p > m);
-            alarm = alarm
-                .fact(
-                    "兩週（10 個交易日）後跌超過 5% 的機會",
-                    format!("{}（平常 {}）{}", pct(p), num(&d["big_down"]["base"]).map_or("—".into(), pct), if out { "，比驗證過的都高" } else { "" }),
-                    VERIFIED,
-                )
-                .line("這是比「跌超過 3%」更少見的大跌，用另一個有歷史驗證的模型算。")
-                // 美股 1900 年以來的檢查（docs/preregistration/dow_crash_check.md，2026-12-15）
-                .line("美股 1900 年以來用只看價格的同一種算法檢查過：整體比平常準；慢慢跌的空頭（1937、1974、2008）跌最兇之前，機會已經是平常的 2～3 倍；但像 1987、2020 那樣從平靜突然崩的，事前不會升高。");
+        // 大漲、大跌預警：兩週後漲、跌超過 5%（同一種算法的兩個模型，都有歷史驗證；使用者 2026-12-24
+        // 「有大跌預警，就要有大漲預警」）。門檻和上面不同，所以不放在方向機率裡（使用者 2026-12-08）
+        let mut alarm = Section::new("大漲、大跌預警（兩週後漲、跌超過 5%）");
+        for (key, word) in [("big_up5", "漲"), ("big_down", "跌")] {
+            let b = &d[key];
+            alarm = match num(&b["p"]) {
+                Some(p) => {
+                    let out = num(&b["calib_max"]).is_some_and(|m| p > m);
+                    alarm.fact(
+                        format!("大{word}預警：兩週（10 個交易日）後{word}超過 5% 的機會"),
+                        format!("{}（平常 {}）{}", pct(p), num(&b["base"]).map_or("—".into(), pct), if out { "，比驗證過的都高" } else { "" }),
+                        VERIFIED,
+                    )
+                }
+                None => alarm.fact(format!("大{word}預警：兩週（10 個交易日）後{word}超過 5% 的機會"), "今天沒有算出來", REFERENCE),
+            };
         }
+        alarm = alarm
+            .line("這是比「漲、跌超過 3%」更少見的大漲、大跌，兩邊用同一種算法、同樣的線索，各訓練一個模型。兩邊一起變高的時候，說的是「會大動」，不是哪一邊。")
+            // 美股 1900 年以來的檢查（docs/preregistration/dow_crash_check.md，2026-12-15）
+            .line("大跌這一邊用美股 1900 年以來的資料、只看價格的同一種算法檢查過：整體比平常準；慢慢跌的空頭（1937、1974、2008）跌最兇之前，機會已經是平常的 2～3 倍；但像 1987、2020 那樣從平靜突然崩的，事前不會升高。大漲這一邊還沒有用美股檢查過。");
 
         // 接下來一個月正常的漲跌幅度：風險模型（和頁面相同；2026-12-09 起不照最近三個月算）
         let mut normal = Section::new("接下來一個月正常的漲跌幅度");
@@ -1708,7 +1722,7 @@ impl Brain {
         let light = Section::new("燈號")
             .line(format!("{}。", market_light_line(t, &self.n5)))
             .line("紅色系是漲的機會比平常多出的比跌的多，綠色系相反，灰是差不多；深淺是差多少。")
-            .line("燈號說的是第 5 個交易日收盤和今天比的機會，不是說這 5 天每天都漲，也不是說燈號會一直是這個顏色（每晚重算）。")
+            .line("燈號說的是第 5 個交易日收盤和今天比的機會，不是說這 5 天每天都漲或每天都跌，也不是說燈號會一直是這個顏色（每晚重算）。")
             .line(format!("{CHANCE_NOTE}：照燈號加減碼的做法檢驗過，沒有比一直持有 0050 好。"))
             .line("0050、00631L 的燈號跟著它，00632R 反過來。");
         // 現在的位置（和頁面相同，20% 的大波段）：已經發生的，不是預測；燈號不看它
@@ -1716,10 +1730,10 @@ impl Brain {
         if let Some(line) = swing_line(t) {
             pos = pos.line(line).line("燈號不看現在的走勢（2026-12-08 起）。");
         }
-        // 燈號的過去 30 天（系統預測和實際比對）、未來 30 天（使用者 2026-12-22 要求；和頁面的 marketMonths 相同）。
+        // 燈號的過去 60 天（系統預測和實際比對；使用者 2026-12-24 從 30 天改成 60 天）、未來 30 天（和頁面的 marketMonths 相同）。
         // 問題裡提到燈號、過去、未來、預測、實際、幾天時放在最前面
         let months = month_lights(&self.n5);
-        let first = has_any(q, &["燈號", "過去", "未來", "接下來", "預測", "實際", "比對", "30"]);
+        let first = has_any(q, &["燈號", "過去", "未來", "接下來", "預測", "實際", "比對", "30", "60"]);
         let reply = BrainReply::new("market", headline);
         let (before, after) = if first { (months, Vec::new()) } else { (Vec::new(), months) };
         before
@@ -1729,7 +1743,7 @@ impl Brain {
             .fold(reply, BrainReply::section)
             .section(pos)
             .section(normal)
-            .suggest(&["大盤燈號過去 30 天預測和實際比對", "大跌是什麼意思", "做多名單", "系統準不準"])
+            .suggest(&["大盤燈號過去 60 天預測和實際比對", "大漲、大跌是什麼意思", "做多名單", "做空名單"])
     }
 
     // ---------------------------------------------------------------- 名單
@@ -1814,7 +1828,7 @@ impl Brain {
                     .collect()
             };
             let (stocks_lit, watch_lit) = (lit("stocks"), lit("watch"));
-            let (color, than) = if s == "看多" { ("紅色系燈號", "高") } else { ("綠色系燈號", "低") };
+            let color = if s == "看多" { "紅色系燈號" } else { "綠色系燈號" };
             // 參考（2026-12-15，使用者問「為什麼没有對應的認售權証?請修正」）：這一邊的色系一檔都沒有時，權證步驟另外列灰燈的股票裡
             // 往這個方向的機會最高的 10 檔和它們的權證（directional.reference；不是名單、不做紙上交易，和頁面相同）
             let refs: Vec<&Value> = if all.is_empty() { d["reference"][s].as_array().map(|a| a.iter().collect()).unwrap_or_default() } else { Vec::new() };
@@ -1825,16 +1839,16 @@ impl Brain {
             };
             if all.is_empty() && rule && stocks_lit.is_empty() {
                 sec = sec.line(if watch_lit.is_empty() {
-                    format!("今天沒有：沒有一檔股票是{color}（一個月後上漲的機會都沒有比平常{than}）。{more}")
+                    format!("今天沒有：沒有一檔股票是{color}（一個月後{word}的機會都沒有比平常高）。{more}")
                 } else if refs.is_empty() {
                     format!(
-                        "今天沒有：個股沒有一檔是{color}（一個月後上漲的機會都沒有比平常{than}）；{color}只有自選清單的 {}（跟著大盤燈號），沒有符合條件的{}權證。",
+                        "今天沒有：個股沒有一檔是{color}（一個月後{word}的機會都沒有比平常高）；{color}只有自選清單的 {}（跟著大盤燈號），沒有符合條件的{}權證。",
                         watch_lit.join("、"),
                         kind(s)
                     )
                 } else {
                     format!(
-                        "今天沒有：個股沒有一檔是{color}（一個月後上漲的機會都沒有比平常{than}）；{color}只有自選清單的 {}（跟著大盤燈號），ETF 不放進名單。{more}",
+                        "今天沒有：個股沒有一檔是{color}（一個月後{word}的機會都沒有比平常高）；{color}只有自選清單的 {}（跟著大盤燈號），ETF 不放進名單。{more}",
                         watch_lit.join("、")
                     )
                 });
@@ -1968,6 +1982,7 @@ impl Brain {
         // 檢驗的數字（權證步驟從核心 AI 的排名檔抄過來的）
         let (all_years, recent) = (&d["tested"], &d["tested_recent"]);
         let share = |t: &Value, k: &str| num(&t[k]).map_or("—".into(), pct);
+        let fell = |t: &Value, k: &str| num(&t[k]).map_or("—".into(), |v| pct_rest(v));
         let gain = |t: &Value, k: &str| num(&t[k]).map_or("—".into(), |v| format!("{:+.1}%", v * 100.0));
         let year = |t: &Value, k: &str| t[k].as_i64().map_or("—".into(), |y| y.to_string());
         let section = |s: &str| {
@@ -2030,16 +2045,27 @@ impl Brain {
                 sec = sec.line(format!("{none} 檔沒有符合條件的{}權證，照樣留在名單上（名單是挑股票，權證另外看）。", kind(s)));
             }
             sec = sec.line(format!(
-                "檢驗（{}–{} 年，有歷史驗證）：{} 10 檔一個月後有 {} 上漲，同一天全部股票是 {}；{} 年以後是 {} 比 {}，差距比較小。",
+                "檢驗（{}–{} 年，有歷史驗證）：{} 10 檔一個月後有 {} 上漲、{} 下跌，同一天全部股票是 {}、{}；{} 年以後是 {} 上漲、{} 下跌，全部股票是 {}、{}，差距比較小。",
                 year(all_years, "from"),
                 year(all_years, "to"),
                 if up { "看好的" } else { "不看好的" },
                 share(all_years, key),
+                fell(all_years, key),
                 share(all_years, "all_up"),
+                fell(all_years, "all_up"),
                 year(recent, "from"),
                 share(recent, key),
+                fell(recent, key),
                 share(recent, "all_up"),
+                fell(recent, "all_up"),
             ));
+            if up {
+                sec = sec.line(format!(
+                    "看好是比其他股票強，不是一定會漲：檢驗裡這 10 檔一個月後平均 {}（全部股票平均 {}）。單買認購要股價真的漲才會賺。",
+                    gain(all_years, "top_ret"),
+                    gain(all_years, "all_ret")
+                ));
+            }
             if !up {
                 sec = sec.line(format!(
                     "不看好是比其他股票弱，不是一定會跌：檢驗裡這 10 檔一個月後平均 {}（全部股票平均 {}）。單買認售要股價真的跌才會賺。",
@@ -2159,7 +2185,7 @@ impl Brain {
     /// 權證組合：同一檔股票的認購和認售一起買、張數配好（不押方向），可行機率高的在前。
     fn warrant_pairs(&self, q: &str) -> BrainReply {
         let Some(top) = self.wt["top"].as_array().filter(|a| !a.is_empty()) else {
-            return BrainReply::new("list", "還沒有今天的權證組合（每晚的每日更新會產生）。").suggest(&["做多名單"]);
+            return BrainReply::new("list", "還沒有今天的權證組合（每晚的每日更新會產生）。").suggest(&["做多名單", "做空名單"]);
         };
         let hold = self.wt["horizon"].as_i64().unwrap_or(15);
         let lights = lights_of(q);
@@ -2773,10 +2799,10 @@ impl Brain {
             .section(
                 Section::new("可以這樣問")
                     .line("個股：「2330」「台積電怎麼樣」「台積電和聯發科比較」；接著問「它的燈號呢」「它在名單嗎」只回那一部分")
-                    .line("大盤：「大盤現在怎樣」「大盤方向機率」「會大跌嗎」（第一句就是方向機率：漲、跌用同一個門檻和平常比）")
+                    .line("大盤：「大盤現在怎樣」「大盤方向機率」「會大漲嗎」「會大跌嗎」（第一句就是方向機率：漲、跌用同一個門檻和平常比）")
                     .line("名單：「做多名單」「做空名單」「一週內可能轉向的股票」")
                     .line("權證：「認售權證前 10 名」「認購權證」「權證組合」")
-                    .line("排行：「15 天下跌前 10 名」「30 天上漲前 5 名」「下跌機會最高的股票」；可以加燈號、權證，例如「紅色系 15 天上漲前 10 名的權證」")
+                    .line("排行：「15 天上漲前 10 名」「15 天下跌前 10 名」「上漲機會最高的股票」「下跌機會最高的股票」；可以加燈號、權證，例如「紅色系 15 天上漲前 10 名的權證」")
                     .line("系統：「系統準不準」「系統健康嗎」「你學了什麼」")
                     .line("方法：「技術指標有用嗎」「Graham 有用嗎」（查實驗紀錄）")
                     .line("讀書：「你讀過哪些書」「讀了多少書」（開發時讀的書和檢驗結果、書庫裡系統自己讀的）")
@@ -2788,7 +2814,7 @@ impl Brain {
                     .line("不會預測沒有驗證過的事，也不會給個人化的買賣建議。")
                     .line("不會像 Claude 那樣自由聊天：我只懂上面這幾類問題。"),
             )
-            .suggest(&["2330", "大盤現在怎樣", "做多名單", "你學了什麼"])
+            .suggest(&["2330", "大盤現在怎樣", "做多名單", "做空名單", "你學了什麼"])
     }
 
     fn unknown(&self, q: &str) -> BrainReply {
@@ -2801,7 +2827,7 @@ impl Brain {
                     .line("問不懂的問題會記下來，之後拿來加新的問法。"),
             )
             .suggest(&closest(q))
-            .suggest(&["你會回答什麼", "2330", "大盤現在怎樣", "做多名單"])
+            .suggest(&["你會回答什麼", "2330", "大盤現在怎樣", "做多名單", "做空名單"])
     }
 }
 
@@ -2812,17 +2838,17 @@ const GLOSSARY: &[(&[&str], &str, &str)] = &[
     (
         &["深紅燈", "深紅"],
         "深紅",
-        "上漲的機會比平常高很多（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。",
+        "上漲的機會比平常高很多，也就是下跌的機會比平常低很多（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。",
     ),
     (
         &["紅燈"],
         "紅",
-        "上漲的機會比平常高不少（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。2026-12-07 以前的「紅燈」說的是下跌趨勢，已經不用了。",
+        "上漲的機會比平常高不少，也就是下跌的機會比平常低不少（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。2026-12-07 以前的「紅燈」說的是下跌趨勢，已經不用了。",
     ),
     (
         &["淺紅燈", "淺紅", "淡紅"],
         "淺紅",
-        "上漲的機會比平常高一些（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。",
+        "上漲的機會比平常高一些，也就是下跌的機會比平常低一些（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。",
     ),
     (
         &["灰燈", "灰"],
@@ -2832,17 +2858,17 @@ const GLOSSARY: &[(&[&str], &str, &str)] = &[
     (
         &["淺綠燈", "淺綠", "淡綠"],
         "淺綠",
-        "下跌的機會比平常高一些（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。",
+        "下跌的機會比平常高一些，也就是上漲的機會比平常低一些（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。",
     ),
     (
         &["綠燈"],
         "綠",
-        "下跌的機會比平常高不少（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。2026-12-07 以前的「綠燈」說的是上漲趨勢，已經不用了。",
+        "下跌的機會比平常高不少，也就是上漲的機會比平常低不少（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。2026-12-07 以前的「綠燈」說的是上漲趨勢，已經不用了。",
     ),
     (
         &["深綠燈", "深綠"],
         "深綠",
-        "下跌的機會比平常高很多（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。",
+        "下跌的機會比平常高很多，也就是上漲的機會比平常低很多（大盤看之後 5 個交易日，個股看一個月後）。有歷史驗證；這是機會，不是買賣建議。",
     ),
     (
         &["黃燈", "藍燈", "舊燈號", "舊的燈號", "以前的燈號"],
@@ -2857,21 +2883,21 @@ const GLOSSARY: &[(&[&str], &str, &str)] = &[
     (
         &["燈號", "紅色系", "綠色系"],
         "燈號",
-        "燈號只說接下來的機會和平常比，不說過去的走勢（2026-12-08 起）：紅色系（深紅、紅、淺紅）是上漲的機會比平常高，綠色系（淺綠、綠、深綠）是下跌的機會比平常高，灰是差不多；深淺是差多少。大盤看之後 5 個交易日漲、跌超過 2% 的機會：漲的機會比平常多出的、減掉跌的機會比平常多出的，25 個百分點以上深紅、15 以上紅、5 以上淺紅，正負 5 以內灰，綠色系反過來。個股看一個月（20 個交易日）後比現在高的機會：比平常（約 52%）高 12.5 個百分點以上深紅、7.5 以上紅、2.5 以上淺紅，正負 2.5 以內灰，低 2.5 以上淺綠、7.5 以上綠、12.5 以上深綠；2026-12-22 起這個機會照核心 AI 的排名換算，和看好、不看好的名單同一把尺：排前面的是紅色系、中間的是灰、後面的是綠色系，每天各色的檔數差不多。個股的綠色系是比其他股票弱，不是一定會跌；大盤會漲還是會跌看大盤燈號。都有歷史驗證；這是機會，不是買賣建議。個股半紅半綠加箭頭的是轉折燈。2026-12-07 以前的燈號（綠燈、黃燈、紅燈、藍燈）說的是過去的趨勢，已經不用了。",
+        "燈號只說接下來的機會和平常比，不說過去的走勢（2026-12-08 起）：紅色系（深紅、紅、淺紅）是上漲的機會比平常高，綠色系（淺綠、綠、深綠）是下跌的機會比平常高，灰是差不多；深淺是差多少。大盤看之後 5 個交易日漲、跌超過 2% 的機會：漲的機會比平常多出的、減掉跌的機會比平常多出的，25 個百分點以上深紅、15 以上紅、5 以上淺紅，正負 5 以內灰，綠色系反過來。個股看一個月（20 個交易日）後比現在高的機會：比平常（約 52%）高 12.5 個百分點以上深紅、7.5 以上紅、2.5 以上淺紅，正負 2.5 以內灰，低 2.5 以上淺綠、7.5 以上綠、12.5 以上深綠；2026-12-22 起這個機會照核心 AI 的排名換算，和看好、不看好的名單同一把尺：排前面的是紅色系、中間的是灰、後面的是綠色系，每天各色的檔數差不多。個股的紅色系是比其他股票強，不是一定會漲；綠色系是比其他股票弱，不是一定會跌；大盤會漲還是會跌看大盤燈號。都有歷史驗證；這是機會，不是買賣建議。個股半紅半綠加箭頭的是轉折燈。2026-12-07 以前的燈號（綠燈、黃燈、紅燈、藍燈）說的是過去的趨勢，已經不用了。",
     ),
     (
         &["看好名單", "不看好名單", "核心 AI 的名單", "核心 AI 名單", "核心AI的名單", "核心AI名單", "核心 AI 的排名", "核心 AI 排名"],
         "看好、不看好名單（核心 AI 挑的）",
         "核心 AI 每天把成交金額前 300 名裡、資料齊全的約 270 檔互相比（2026-12-23 起；以前從約 100 檔裡挑），由最看好排到最不看好：前 10 名看好、最後 10 名不看好（2026-12-22 起）。\
-         檢驗 2016–2026 年：看好的 10 檔一個月後 62% 上漲、全部股票 52%、不看好的 43%；2021 年以後是 60%、50%、42%。\
+         檢驗 2016–2026 年：看好的 10 檔一個月後 62% 上漲、38% 下跌，全部股票 52%、48%，不看好的 43%、57%；2021 年以後上漲的是 60%、50%、42%，下跌的是 40%、50%、58%。\
          進過名單的，掉出前 20 名（不看好是最後 20 名）才離開，叫「續看」（2026-12-23 起）。\
-         不看好是比其他股票弱，不是一定會跌（檢驗裡平均跌 0.7%，全部股票平均漲 1.4%）。旁邊的機會和燈號也照這個排名換算：看好的是紅色系、不看好的是綠色系。",
+         看好是比其他股票強，不是一定會漲（檢驗裡平均漲 2.4%，全部股票平均漲 1.4%）；不看好是比其他股票弱，不是一定會跌（檢驗裡平均跌 0.7%）。旁邊的機會和燈號也照這個排名換算：看好的是紅色系、不看好的是綠色系。",
     ),
     (
         &["續看", "名單緩衝", "名單的緩衝", "緩衝"],
         "續看（名單的緩衝）",
         "看好名單每天是核心 AI 的前 10 名。進過名單、今天掉到第 11～20 名的不馬上拿掉，叫「續看」；掉出前 20 名才離開。不看好那邊從最後面數，規則一樣（2026-12-23 起，你要求的）。\
-         這樣比較不會天天換股：檢驗裡換股次數剩六成左右。續看的還是有優勢（有歷史驗證，2016–2026 年）：看好的續看一個月後 61% 上漲、同一天全部股票 52%、不看好的續看 45%。\
+         這樣比較不會天天換股：檢驗裡換股次數剩六成左右。續看的還是有優勢（有歷史驗證，2016–2026 年）：看好的續看一個月後 61% 上漲、39% 下跌，同一天全部股票 52%、48%，不看好的續看 45%、55%。\
          扣掉換股的手續費和稅，一週平均比一直換成前 10 名多 0.08%。這是機會，不是買賣建議。",
     ),
     (
@@ -2883,10 +2909,10 @@ const GLOSSARY: &[(&[&str], &str, &str)] = &[
          這些數字最會看的是會不會大動；只問會漲還是會跌，過去只比丟銅板好一點。",
     ),
     (
-        &["轉空預警", "轉多預警", "大跌", "大漲", "大跌預警"],
-        "大跌、大漲",
-        "大盤：兩週（10 個交易日）後漲超過 3% 的機會有歷史驗證；跌超過 3% 的模型沒有通過驗證，只寫平常的比例。\
-         兩週後跌超過 5% 是大跌預警（另一個有歷史驗證的模型）。一個月（20 個交易日）內跌或漲超過 8% 是轉空、轉多預警，也有歷史驗證。",
+        &["轉空預警", "轉多預警", "大跌", "大漲", "大跌預警", "大漲預警"],
+        "大漲、大跌",
+        "大盤：兩週（10 個交易日）後漲超過 5% 是大漲預警、跌超過 5% 是大跌預警，兩邊用同一種算法、同樣的線索各訓練一個模型，都有歷史驗證。\
+         兩週後漲超過 3% 的機會有歷史驗證；跌超過 3% 的模型沒有通過驗證，只寫平常的比例。一個月（20 個交易日）內漲或跌超過 8% 是轉多、轉空預警，也有歷史驗證。",
     ),
     (
         &["確認轉向", "轉折", "轉向", "拐點"],
@@ -2922,12 +2948,16 @@ const GLOSSARY: &[(&[&str], &str, &str)] = &[
         "四種走勢",
         "接下來 30 個交易日一路漲、先漲後跌、先跌後漲、一路跌的機會，各自校正過；每檔差別不大，不要加起來看漲跌。",
     ),
-    (&["跑贏加權指數", "跑贏大盤"], "跑贏加權指數", "這檔股票接下來一個月的報酬（含股利）比加權指數高。平常一檔股票跑贏的機會不到一半。"),
+    (
+        &["跑贏加權指數", "跑輸加權指數", "跑贏大盤", "跑輸大盤"],
+        "跑贏、跑輸加權指數",
+        "跑贏是這檔股票接下來一個月的報酬（含股利）比加權指數高，跑輸是比加權指數低，兩個機會加起來是 100%。平常一檔股票跑贏的機會不到一半，跑輸的超過一半。",
+    ),
     (
         &["選股範圍", "名單範圍"],
         "選股範圍",
         "系統每天看的股票分兩層，都照過去 60 個交易日的成交金額、每月換一次。外層約 270 檔：成交金額前 300 名裡、曾經進過前 150 名、資料齊全的，每天由核心 AI 排名，\
-         看好、不看好名單和燈號都從這裡來（2026-12-23 起）。裡層約 100 檔：成交金額最大、資料齊全的前 100 檔，風險、跑贏大盤的機會、一週內轉向的機會、權證組合這些模型只在它們身上檢驗過，\
+         看好、不看好名單和燈號都從這裡來（2026-12-23 起）。裡層約 100 檔：成交金額最大、資料齊全的前 100 檔，風險、跑贏或跑輸大盤的機會、一週內轉向的機會、權證組合這些模型只在它們身上檢驗過，\
          外層的其他股票沒有這幾項，或只供參考。另外加上自選清單的 ETF。",
     ),
     (
@@ -3075,8 +3105,8 @@ const CHECKED_KINDS: &[&str] = &["rank", "list", "turn"];
 const LIGHT_COUNT_WORDS: &[&str] = &["沒有", "怎麼沒", "幾檔", "多少檔", "幾支", "多少支", "幾隻", "都是", "全部", "全都"];
 /// 不懂的問題用來找「你可能想問」的例句
 const EXAMPLES: &[&str] = &[
-    "台積電怎麼樣", "大盤現在怎樣", "會大跌嗎", "做多名單", "做空名單", "認售權證前 10 名", "認購權證", "權證組合", "一週內可能轉向的股票",
-    "15 天下跌前 10 名", "有幾檔綠燈", "15 天上漲前 10 名", "下跌機會最高的股票", "上漲機會最高的股票", "紅色系 15 天上漲前 10 名的權證", "淺紅的股票有哪些",
+    "台積電怎麼樣", "大盤現在怎樣", "會大漲嗎", "會大跌嗎", "做多名單", "做空名單", "認售權證前 10 名", "認購權證", "權證組合", "一週內可能轉向的股票",
+    "15 天下跌前 10 名", "有幾檔綠燈", "15 天上漲前 10 名", "下跌機會最高的股票", "上漲機會最高的股票", "紅色系 15 天上漲前 10 名的權證", "淺紅的股票有哪些", "淺綠的股票有哪些",
     "系統準不準", "系統健康嗎", "你學了什麼", "技術指標有用嗎", "Graham 有用嗎", "燈號是什麼意思", "轉折燈是什麼意思", "可行機率是什麼",
     "你讀過哪些書", "大盤方向機率", "方向機率是什麼",
 ];
@@ -3606,7 +3636,7 @@ fn tally_line(n: &Value) -> Option<String> {
     };
     let stirred = |k: &str, name: &str| {
         let f = |f: &str| t[k][f].as_u64().unwrap_or(0);
-        if f("days") == 0 { String::new() } else { format!("說{name}的 {} 次，真的大動（漲跌超過 2%）{} 次。", f("days"), f("moved")) }
+        if f("days") == 0 { String::new() } else { format!("說{name}的 {} 次，真的大動 {} 次。", f("days"), f("moved")) }
     };
     let mut out = format!(
         "已經有答案的 {days} 次裡，{}{}{}{}照系統說的機會加起來，漲超過 2% 應該約 {said_up:.0} 次、跌超過 2% 約 {said_down:.0} 次；實際是 {up} 次和 {down} 次，{}。",
@@ -3667,7 +3697,7 @@ fn month_said_about(n: &Value, day: &str) -> Option<(String, String)> {
 }
 
 /// 系統事先說的和實際比對：過去每 5 個交易日一段（由舊到新，最後一段到今天），前一晚說的燈號講的就是這 5 天，`ret` 是這 5 天實際漲跌多少。
-/// 第一段的前一晚是 30 個交易日前（`look` 的 `from`）。回傳（哪 5 天、前一晚說的那一筆）；和頁面的 saidBlocks 相同
+/// 第一段的前一晚是 `before`（以前的檔是 30 個交易日前的 `look` 的 `from`）。回傳（哪 5 天、前一晚說的那一筆）；和頁面的 saidBlocks 相同
 fn said_blocks(n: &Value) -> Vec<(String, &Value)> {
     let Some(past) = n["history"].as_array() else { return Vec::new() };
     let as_of = n["as_of"].as_str().unwrap_or("");
@@ -3678,6 +3708,7 @@ fn said_blocks(n: &Value) -> Vec<(String, &Value)> {
             let at = past.len() - 5 * k;
             let said = match at.checked_sub(1) {
                 Some(i) => &past[i],
+                None if n["before"].is_object() => &n["before"],
                 None if n["look"]["actual"][0]["date"] == past[0]["date"] => first,
                 None => return None,
             };
@@ -3688,15 +3719,39 @@ fn said_blocks(n: &Value) -> Vec<(String, &Value)> {
     out
 }
 
-/// 前一晚說的會不會大動（漲、跌超過 2% 的機會加起來）和平常的機會；沒有平常的比例時是 None。
+/// 大動是什麼（[`fincial_features::next5::big_move`]，使用者 2026-12-24 指定）；和頁面的 BIG_WHAT 相同
+const BIG_WHAT: &str = "大動是 5 天合起來漲跌超過 2%，或中間有一段漲、跌超過 3%（先漲後跌、最後走回來也算）。";
+
+/// 前一晚說的會不會大動：機會、平常的機會、算哪一種；沒有平常的比例時是 None。
+/// 2026-12-24 以前的檔沒有 `big`，用漲、跌超過 2% 的機會加起來（大動至少有這麼多）。和頁面的 sizeOf 相同
 fn size_of(d: &Value) -> Option<(f64, f64, i32)> {
-    let (up, down, bu, bd) = (num(&d["up"])?, num(&d["down"])?, num(&d["base_up"])?, num(&d["base_down"])?);
-    Some((up + down, bu + bd, fincial_features::lookback::size_says(up, down, bu, bd)))
+    let (p, base) = match (num(&d["big"]["p"]), num(&d["big"]["base"])) {
+        (Some(p), Some(b)) => (p, b),
+        _ => (num(&d["up"])? + num(&d["down"])?, num(&d["base_up"])? + num(&d["base_down"])?),
+    };
+    Some((p, base, fincial_features::lookback::size_says(p, base)))
+}
+
+/// 後來這 5 天中間最多漲過、跌過多少（各要 3% 以上才算一段）；和頁面的 swungOf 相同。
+fn swung_of(d: &Value) -> (Option<f64>, Option<f64>) {
+    let one = |k: usize| num(&d["swung"][k]).filter(|v| *v >= fincial_features::next5::SWING);
+    (one(0), one(1))
+}
+
+/// 後來有沒有大動；和頁面的 movedBig 相同。
+fn moved_big(d: &Value, ret: f64) -> bool {
+    ret.abs() >= 0.02 || swung_of(d) != (None, None)
+}
+
+/// 合計不到 2%、中間卻漲、跌過 3% 以上：把那一段寫出來，不然看不出為什麼算大動。和頁面的 midText 相同。
+fn mid_text(d: &Value, ret: f64) -> String {
+    let (up, down) = swung_of(d);
+    let parts: Vec<String> = [(up, "漲"), (down, "跌")].iter().filter_map(|(v, w)| v.map(|v| format!("{w} {}", pct(v)))).collect();
+    if ret.abs() >= 0.02 || parts.is_empty() { String::new() } else { format!("中間曾{}", parts.join("、")) }
 }
 
 /// 會不會大動說對了嗎；和頁面的 sizeAnswer 相同。
-fn size_answer(says: i32, ret: f64) -> String {
-    let moved = ret.abs() >= 0.02;
+fn size_answer(says: i32, moved: bool) -> String {
     let fact = if moved { "有大動" } else { "沒有大動" };
     match says {
         0 => fact.into(),
@@ -3714,15 +3769,22 @@ fn size_seen_line(n: &Value) -> Option<String> {
             None => format!("{} 年起", r["from"]),
         })
         .collect();
-    let all = |k: &str| rows.iter().map(|r| num(&r[k]).map(pct)).collect::<Option<Vec<_>>>().map(|v| v.join("、"));
-    Some(format!(
-        "看得準的是會不會大動（有歷史驗證，{}）：說比平常容易大動的日子，後來有 {} 真的大動，說比平常平靜的只有 {}。往哪邊看不太準：真的大動的時候，紅色系的日子有 {} 是往上，不看燈號本來就有 {}。",
+    let each = |f: &dyn Fn(&Value) -> Option<String>| rows.iter().map(f).collect::<Option<Vec<_>>>().map(|v| v.join("、"));
+    let all = |k: &str| each(&|r| num(&r[k]).map(pct));
+    let mut out = format!(
+        "看得準的是會不會大動（有歷史驗證，{}）：說比平常容易大動的日子，後來有 {} 真的大動，說比平常平靜的只有 {}。往哪邊看不太準：5 天合計真的漲跌超過 2% 的時候，紅色系的日子有 {} 是漲，不看燈號本來就有 {}",
         years.join("、"),
         all("big")?,
         all("calm")?,
         all("red_up")?,
         all("up")?
-    ))
+    );
+    if let (Some(down), Some(days), Some(usual)) =
+        (all("green_down"), each(&|r| r["green_days"].as_i64().map(|d| format!("{d} 天"))), each(&|r| num(&r["up"]).map(pct_rest)))
+    {
+        out += &format!("；綠色系的日子有 {down} 是跌（只有 {days}），不看燈號本來就有 {usual}");
+    }
+    Some(out + "。")
 }
 
 /// 燈號講的那 5 天實際的漲跌和燈號比；和頁面的 answerOf 相同。
@@ -3744,7 +3806,32 @@ fn up_down(x: f64) -> String {
     }
 }
 
-/// 大盤燈號的過去 30 天（系統預測和實際比對；使用者 2026-12-22：「過去 30 天是指系統預測與實際比對」）和未來 30 天
+/// 這幾段加起來說對幾段：會不會大動、往哪邊；和頁面標題下面那一句相同
+fn block_score(blocks: &[(String, &Value)]) -> String {
+    let done: Vec<(&Value, f64)> = blocks.iter().filter_map(|(_, d)| Some((*d, num(&d["ret"])?))).collect();
+    let told: Vec<bool> = done.iter().filter_map(|(d, r)| size_of(d).filter(|s| s.2 != 0).map(|s| (s.2 > 0) == moved_big(d, *r))).collect();
+    let side: Vec<f64> = done
+        .iter()
+        .filter_map(|(d, r)| family(d["light"].as_str().unwrap_or("")).filter(|s| *s != 0).map(|s| f64::from(s) * r))
+        .collect();
+    let mut parts = Vec::new();
+    if !told.is_empty() {
+        parts.push(format!("會不會大動，有說的 {} 段對 {} 段", told.len(), told.iter().filter(|ok| **ok).count()));
+    }
+    if !side.is_empty() {
+        let n = |ok: fn(f64) -> bool| side.iter().filter(|x| ok(**x)).count();
+        parts.push(format!(
+            "往哪邊，有說的 {} 段，同一邊 {} 段、相反 {} 段、持平 {} 段",
+            side.len(),
+            n(|x| x >= 0.02),
+            n(|x| x <= -0.02),
+            n(|x| x.abs() < 0.02)
+        ));
+    }
+    if parts.is_empty() { "這幾段都還沒有答案。".into() } else { format!("合計：{}。", parts.join("；")) }
+}
+
+/// 大盤燈號的過去 60 天（系統預測和實際比對；使用者 2026-12-22：「過去 30 天是指系統預測與實際比對」，2026-12-24 改成 60 天）和未來 30 天
 /// （docs/preregistration/market_light_30d.md），都在 market_next5.json；和頁面的 marketMonths 相同。沒有資料時是空的。
 fn month_lights(n: &Value) -> Vec<Section> {
     let as_of = n["as_of"].as_str().unwrap_or("");
@@ -3769,19 +3856,20 @@ fn month_lights(n: &Value) -> Vec<Section> {
             let size = size_of(d);
             let said = size.map_or(String::new(), |(p, usual, _)| format!("會大動的機會 {}（平常 {}）、往哪邊：", pct(p), pct(usual)));
             let ret = num(&d["ret"]).map_or("—".into(), |r| {
-                let moved = size.map_or(String::new(), |(_, _, says)| format!("{}；", size_answer(says, r)));
-                format!("{}（{moved}{}）", up_down(r), answer(&light(d), r))
+                let moved = size.map_or(String::new(), |(_, _, says)| format!("{}；", size_answer(says, moved_big(d, r))));
+                let mid = Some(mid_text(d, r)).filter(|m| !m.is_empty()).map_or(String::new(), |m| format!("，{m}"));
+                format!("{}{mid}（{moved}{}）", up_down(r), answer(&light(d), r))
             });
             s = s.fact(days.clone(), format!("前一晚（{}）說{said}{}；這 5 天實際{ret}", date(&d["date"]), light(d)), "");
         }
-        s = s.line("大動是 5 天合起來漲或跌超過 2%。");
+        s = s.line(BIG_WHAT);
         if let Some(l) = size_seen_line(n) {
             s = s.line(l);
         }
         if let Some(l) = tally_line(n) {
             s = s.line(format!("其實每天晚上都會說一次，講的都是之後 5 個交易日。{l}次數不多、時間又重疊，不能單靠這段判斷準不準。"));
         }
-        out.push(s.line("想看某一天，直接問「11/20 的大盤燈號」這樣的問題；每一次的都在今日重點的大盤那張卡片。"));
+        out.push(s.line(block_score(&blocks)).line("想看某一天，直接問「11/20 的大盤燈號」這樣的問題；每一次的都在今日重點的大盤那張卡片。"));
     }
 
     // 過去：30 個交易日前說的接下來 30 天，和後來實際走的
@@ -3892,13 +3980,17 @@ fn light_why(x: &Value) -> String {
     }
     let lead = match family(l) {
         Some(1) => format!("上漲的機會比平常{}", degree(l)),
-        Some(-1) => format!("上漲的機會比平常低（下跌的機會{}）", degree(l)),
-        _ => "上漲的機會和平常差不多".into(),
+        Some(-1) => format!("下跌的機會比平常{}", degree(l)),
+        _ => "上漲、下跌的機會都和平常差不多".into(),
     };
-    let up = num(&x["prob"]["up"]).map_or("—".into(), pct);
-    let base = num(&x["light_base"]).map_or(String::new(), |b| format!("（平常 {}）", pct(b)));
+    let up = num(&x["prob"]["up"]).map_or("—".into(), |u| format!("{}、比現在低 {}", pct(u), pct_rest(u)));
+    let base = num(&x["light_base"]).map_or(String::new(), |b| format!("（平常 {}、{}）", pct(b), pct_rest(b)));
     let place = rank_place(x).map_or(String::new(), |p| format!("{p}；過去排在這裡的，"));
-    let weak = if !place.is_empty() && family(l) == Some(-1) { "；綠色系是比其他股票弱，不是一定會跌" } else { "" };
+    let weak = match family(l) {
+        Some(1) if !place.is_empty() => "；紅色系是比其他股票強，不是一定會漲",
+        Some(-1) if !place.is_empty() => "；綠色系是比其他股票弱，不是一定會跌",
+        _ => "",
+    };
     format!("{l}：{place}一個月後{lead}——比現在高的機會 {up}{base}，有歷史驗證{weak}；{CHANCE_NOTE}")
 }
 
@@ -3932,11 +4024,11 @@ fn range_text(d: &Value) -> String {
 }
 
 fn keep_text(t: &Value) -> Option<String> {
-    let p = |k: &str| num(&t[k]).map(pct);
+    let p = |k: &str| num(&t[k]).map(|v| format!("{} 上漲、{} 下跌", pct(v), pct_rest(v)));
     let week = |k: &str| num(&t[k]).map(|v| format!("{:.2}%", v * 100.0));
     Some(format!(
         "進過名單、今天掉到第 11～20 名的叫「續看」，掉出前 20 名（不看好是最後 20 名）才離開（2026-12-23 起，你要求的），比較不會天天換股。\
-         檢驗（{}–{} 年，有歷史驗證）：看好的續看一個月後 {} 上漲、不看好的續看 {}，同一天全部股票是 {}；\
+         檢驗（{}–{} 年，有歷史驗證）：看好的續看一個月後 {}，不看好的續看 {}，同一天全部股票是 {}；\
          扣掉換股的手續費和稅，一週平均比一直換成前 10 名多 {}（{} 年以後 {}）。",
         t["from"].as_i64()?, t["to"].as_i64()?, p("good_up")?, p("bad_up")?, p("all_up")?, week("week_gain")?, t["recent"].as_i64()?, week("week_gain_recent")?
     ))
@@ -4151,9 +4243,11 @@ fn next5_line(t: &Value) -> Option<String> {
     let r = num(&t["next5"]["up_rate"])?;
     let since = t["next5"]["since"].as_str().and_then(|s| s.get(..4)).map_or(String::new(), |y| format!("{y} 年起 "));
     Some(format!(
-        "平常約 {} 成會漲（{since}5 個交易日後比當天高的比例 {}）。測過 7 種方法都沒有比這個比例準，這次會漲還是會跌，看不出和平常有什麼不同",
+        "平常約 {} 成會漲、{} 成會跌（{since}5 個交易日後比當天高的比例 {}、比當天低 {}）。測過 7 種方法都沒有比這個比例準，這次會漲還是會跌，看不出和平常有什麼不同",
         (r * 10.0).round() as i64,
-        pct(r)
+        10 - (r * 10.0).round() as i64,
+        pct(r),
+        pct_rest(r)
     ))
 }
 
@@ -4180,14 +4274,18 @@ fn next5_parts(n: &Value) -> Option<FactsAndLines> {
     let (u, d) = ((up * 100.0).round(), (down * 100.0).round());
     let f = (100.0 - u - d).max(0.0);
     let base = |k: &str| num(&n[k]).map_or(String::new(), |b| format!("（平常 {}）", pct(b)));
-    let usual = num(&n["base_up"]).zip(num(&n["base_down"])).map_or(String::new(), |(a, b)| format!("（平常 {}）", pct(a + b)));
+    // 大動包含漲、跌超過 2%：不會比兩邊加起來小；舊的檔案沒有 `big` 時就是兩邊加起來
+    let big = num(&n["big"]["p"]).map_or(u + d, |p| (p * 100.0).round().max(u + d));
+    let usual = num(&n["big"]["base"])
+        .or_else(|| num(&n["base_up"]).zip(num(&n["base_down"])).map(|(a, b)| a + b))
+        .map_or(String::new(), |b| format!("（平常 {}）", pct(b)));
     let facts = vec![
-        ("大動（漲或跌超過 2%）的機會".to_string(), format!("{:.0}%{usual}", u + d)),
+        ("大動的機會".to_string(), format!("{big:.0}%{usual}")),
         ("漲超過 2% 的機會".to_string(), format!("{u:.0}%{}", base("base_up"))),
         ("在 ±2% 以內（盤整）的機會".to_string(), format!("{f:.0}%{}", base("base_flat"))),
         ("跌超過 2% 的機會".to_string(), format!("{d:.0}%{}", base("base_down"))),
     ];
-    let mut lines = vec!["做多看漲的機會，做空看跌的機會，空手看盤整的機會。".to_string()];
+    let mut lines = vec!["做多看漲的機會，做空看跌的機會，空手看盤整的機會。".to_string(), BIG_WHAT.to_string()];
     for (v, top, name) in [(up, num(&n["up_top"]), "漲"), (down, num(&n["down_top"]), "跌")] {
         if top.is_some_and(|t| v > t) {
             lines.push(format!("{name}的機會比 2023 年起 95% 的日子都高，這麼高的數字很少見，驗證的依據比較少。"));
@@ -4220,6 +4318,11 @@ fn looks_like_date(s: &str) -> bool {
 /// 和頁面相同：四捨五入到整數百分比（.5 進位，和瀏覽器的 toFixed 一樣）。
 fn pct(p: f64) -> String {
     if p.is_finite() { format!("{}%", (p * 100.0).round()) } else { "—".into() }
+}
+
+/// 另一邊的機會：漲跌（或跑贏、跑輸）兩邊都寫時，先四捨五入一邊、另一邊是 100 減它，加起來剛好 100%
+fn pct_rest(p: f64) -> String {
+    if p.is_finite() { format!("{}%", 100.0 - (p * 100.0).round()) } else { "—".into() }
 }
 
 fn pct1(p: f64) -> String {
@@ -4426,7 +4529,7 @@ mod tests {
                       "確認反轉的價位（20%）": 43239.948, "一個月內確認反轉的機率": 0.5366, "機率的驗證": "僅供參考"},
             "next5": {"up_rate": 0.5754, "since": "2010-01-04", "days": 4089}});
         let pt = json!({"direction": {"market": {"10": {"up": 0.66, "base": 0.61, "feasibility": [0.15, 0.28]}},
-            "big_down": {"p": 0.14, "base": 0.047, "calib_max": 0.12}, "big_up": {"p": 0.58, "base": 0.21}}});
+            "big_down": {"p": 0.14, "base": 0.047, "calib_max": 0.12}, "big_up5": {"p": 0.16, "base": 0.079, "calib_max": 0.157}, "big_up": {"p": 0.58, "base": 0.21}}});
         let wt = json!({"as_of": "2026-12-03", "horizon": 15, "directional": {"rule": "方向機率", "light_rule": true,
             "each": {"2330": {"puts": [{"code": "07001P", "name": "台積電售01", "last_day": "2027-02-01", "feasibility": 0.12, "strike": 2200.0, "ask": 1.5}],
                               "calls": [], "n_puts": 3, "n_calls": 0},
@@ -4612,7 +4715,7 @@ mod tests {
         assert_eq!(ask("方向機率").headline, m.headline, "「方向機率」問的是大盤");
         let titles: Vec<&str> = m.sections.iter().map(|s| s.title.as_str()).collect();
         let at = |name: &str| titles.iter().position(|s| s.starts_with(name));
-        let (Some(dir_at), Some(alarm), Some(light)) = (at("方向機率（"), at("大跌預警"), titles.iter().position(|s| *s == "燈號")) else {
+        let (Some(dir_at), Some(alarm), Some(light)) = (at("方向機率（"), at("大漲、大跌預警"), titles.iter().position(|s| *s == "燈號")) else {
             panic!("{titles:?}");
         };
         assert!(dir_at < alarm && alarm < light, "{titles:?}");
@@ -4629,7 +4732,7 @@ mod tests {
         let facts: Vec<(&str, &str, &str)> = dir.facts.iter().map(|f| (f.label.as_str(), f.value.as_str(), f.check.as_str())).collect();
         // 先說會不會大動（看得準的那一件），再說往哪邊（使用者 2026-12-23「結果預測差太多」；market_morning.md）
         assert_eq!(&facts[..4], &[
-            ("5 個交易日後大動（漲或跌超過 2%）", "78%（平常 38%）", VERIFIED),
+            ("5 個交易日內大動", "78%（平常 38%）", VERIFIED),
             ("5 個交易日後漲超過 2%", "59%（平常 22%）", VERIFIED),
             ("5 個交易日後在 ±2% 以內（盤整）", "22%（平常 62%）", VERIFIED),
             ("5 個交易日後跌超過 2%", "19%（平常 16%）", VERIFIED),
@@ -4640,17 +4743,27 @@ mod tests {
         assert!(!facts.iter().any(|f| f.0.contains("5%")), "跌超過 5% 不在方向機率裡：{facts:?}");
         assert!(dir.lines[0].starts_with("怎麼看：每段期間漲、跌用同一個門檻"), "{:?}", dir.lines);
         assert_eq!(dir.lines[1], "做多看漲的機會，做空看跌的機會，空手看盤整的機會。");
-        assert!(dir.lines[2].starts_with("漲的機會比 2023 年起 95% 的日子都高"), "{:?}", dir.lines);
+        assert!(dir.lines[2].starts_with("大動是 5 天合起來漲跌超過 2%，或中間有一段漲、跌超過 3%"), "{:?}", dir.lines);
+        assert!(dir.lines[3].starts_with("漲的機會比 2023 年起 95% 的日子都高"), "{:?}", dir.lines);
         // 很少見的高數字：接著說像 2008 年的長空頭裡實際怎麼走（crisis_check_5d.md）
         assert_eq!(
-            dir.lines[3],
+            dir.lines[4],
             "像 2008 年那樣的長空頭裡，模型說漲的機會 55% 以上的 179 天，實際漲超過 2% 只有 41%、跌超過 2% 有 31%（僅供參考）。"
         );
         assert!(dir.lines.iter().any(|l| l.contains("只比丟銅板好一點")), "{:?}", dir.lines);
         assert!(dir.lines.iter().any(|l| l.starts_with("兩週跌超過 3% 的模型 2026-12-08 檢驗沒有通過")), "{:?}", dir.lines);
         let alarm = &m.sections[alarm];
-        assert_eq!(alarm.title, "大跌預警（兩週後跌超過 5%）");
-        assert!(alarm.facts.iter().all(|f| f.check == VERIFIED));
+        // 有大跌預警就有大漲預警（使用者 2026-12-24）
+        assert_eq!(alarm.title, "大漲、大跌預警（兩週後漲、跌超過 5%）");
+        let both: Vec<(&str, &str, &str)> = alarm.facts.iter().map(|f| (f.label.as_str(), f.value.as_str(), f.check.as_str())).collect();
+        assert_eq!(both, [
+            ("大漲預警：兩週（10 個交易日）後漲超過 5% 的機會", "16%（平常 8%），比驗證過的都高", VERIFIED),
+            ("大跌預警：兩週（10 個交易日）後跌超過 5% 的機會", "14%（平常 5%），比驗證過的都高", VERIFIED),
+        ]);
+        let mut one = brain();
+        one.pt["direction"]["big_up5"] = Value::Null;
+        let a = one.ask("大盤現在怎樣", &BrainCtx::default());
+        assert!(a.sections.iter().flat_map(|s| &s.facts).any(|f| f.label.starts_with("大漲預警") && f.value == "今天沒有算出來"), "少一邊要說");
         // 有兩週的平常比例時寫出來
         let mut b = brain();
         b.n5["two_week"] = json!({"horizon": 10, "threshold": 0.03, "up": 0.22, "down": 0.152, "days": 4900});
@@ -4663,11 +4776,14 @@ mod tests {
         let (f, l) = next5_parts(&calm).unwrap();
         // 大動、漲、盤整、跌；沒有平常的比例時不寫
         assert_eq!(f.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["30%", "20%", "70%", "10%"]);
-        assert_eq!(l[1], "今天有 1 項資料還沒更新，用最近一天的值算。");
+        assert_eq!(l[2], "今天有 1 項資料還沒更新，用最近一天的值算。");
+        // 新的檔案：大動的機會另外算（中間漲、跌過 3% 也算），不會比漲、跌加起來小
+        let with = |p: f64| next5_parts(&json!({"up": 0.32, "down": 0.4, "big": {"p": p, "base": 0.45, "raw": p}})).unwrap().0.remove(0);
+        assert_eq!((with(0.783).1.as_str(), with(0.72).1.as_str()), ("78%（平常 45%）", "72%（平常 45%）"));
         assert!(!l.iter().any(|x| x.contains("2008")), "數字不高時不提 2008 年：{l:?}");
         assert_eq!(next5_parts(&json!({})), None);
         // 沒有 market_next5.json：退回平常的上漲比例
-        assert!(next5_line(&json!({"next5": {"up_rate": 0.5754, "since": "2010-01-04"}})).unwrap().starts_with("平常約 6 成會漲"));
+        assert!(next5_line(&json!({"next5": {"up_rate": 0.5754, "since": "2010-01-04"}})).unwrap().starts_with("平常約 6 成會漲、4 成會跌（2010 年起 5 個交易日後比當天高的比例 58%、比當天低 42%）"));
         assert_eq!(next5_line(&json!({})), None);
         // 個股的第一句：方向機率（一個月後比現在高、比現在低，和平常比），再說燈號；跟著大盤的 ETF 用大盤的說法；沒有驗證過的不給燈號
         let h = ask("3661").headline;
@@ -4679,7 +4795,7 @@ mod tests {
         assert!(ask("00632R").headline.contains("深綠：跟著大盤燈號反過來（大盤之後 5 個交易日"), "{}", ask("00632R").headline);
         assert_eq!(stock_direction_line(&json!({"prob": {"up": 0.6, "up_label": "僅供參考"}})), None);
         assert!(light_why(&json!({"prob": {"up": 0.6}})).starts_with("沒有燈號"));
-        assert!(light_why(&json!({"light": "灰", "light_base": 0.54, "prob": {"up": 0.55}})).starts_with("灰：一個月後上漲的機會和平常差不多——比現在高的機會 55%（平常 54%）"));
+        assert!(light_why(&json!({"light": "灰", "light_base": 0.54, "prob": {"up": 0.55}})).starts_with("灰：一個月後上漲、下跌的機會都和平常差不多——比現在高的機會 55%、比現在低 45%（平常 54%、46%）"));
         // 反彈到高點又跌回來：和頁面「現在的位置」相同的說明
         let lines: Vec<String> = ask("2330").sections.iter().flat_map(|s| s.lines.clone()).collect();
         assert!(lines.contains(&"11/20 最低 2100 之後反彈到 12/1 的 2450（漲了 17%），接著 2 個交易日又跌了 6%。".to_string()), "{lines:?}");
@@ -4731,12 +4847,18 @@ mod tests {
             }
         };
         let (a, b) = ([T.top_up, T.all_up, T.bottom_up].map(pct), [R.top_up, R.all_up, R.bottom_up].map(pct));
+        let (c, e) = ([T.top_up, T.all_up, T.bottom_up].map(|v| pct_rest(v)), [R.top_up, R.all_up, R.bottom_up].map(|v| pct_rest(v)));
         has("看好、不看好名單", &[
-            format!("檢驗 {}–{} 年：看好的 10 檔一個月後 {} 上漲、全部股票 {}、不看好的 {}；{} 年以後是 {}、{}、{}。", T.from, T.to, a[0], a[1], a[2], R.from, b[0], b[1], b[2]),
-            format!("檢驗裡平均跌 {}，全部股票平均漲 {}", pct1(-T.bottom_ret), pct1(T.all_ret)),
+            format!(
+                "檢驗 {}–{} 年：看好的 10 檔一個月後 {} 上漲、{} 下跌，全部股票 {}、{}，不看好的 {}、{}；{} 年以後上漲的是 {}、{}、{}，下跌的是 {}、{}、{}。",
+                T.from, T.to, a[0], c[0], a[1], c[1], a[2], c[2], R.from, b[0], b[1], b[2], e[0], e[1], e[2]
+            ),
+            format!("不是一定會漲（檢驗裡平均漲 {}，全部股票平均漲 {}）", pct1(T.top_ret), pct1(T.all_ret)),
+            format!("不是一定會跌（檢驗裡平均跌 {}）", pct1(-T.bottom_ret)),
         ]);
         has("續看", &[
-            format!("看好的續看一個月後 {} 上漲、同一天全部股票 {}、不看好的續看 {}。", pct(K.good_up), pct(K.all_up), pct(K.bad_up)),
+            format!("看好的續看一個月後 {} 上漲、{} 下跌，同一天全部股票 {}、{}，不看好的續看 {}、{}。",
+                pct(K.good_up), pct_rest(K.good_up), pct(K.all_up), pct_rest(K.all_up), pct(K.bad_up), pct_rest(K.bad_up)),
             format!("一週平均比一直換成前 10 名多 {:.2}%。", K.week_gain * 100.0),
         ]);
     }
@@ -4746,7 +4868,7 @@ mod tests {
     fn ai_lists_say_rank_and_tested_numbers() {
         let mut b = brain();
         let tested = |from: i32, all: f64, top: f64, bottom: f64| {
-            json!({"from": from, "to": 2026, "all_up": all, "top_up": top, "bottom_up": bottom, "all_ret": 0.0179, "bottom_ret": 0.0076})
+            json!({"from": from, "to": 2026, "all_up": all, "top_up": top, "bottom_up": bottom, "all_ret": 0.0179, "top_ret": 0.0262, "bottom_ret": 0.0076})
         };
         b.wt["directional"] = json!({"rule": RULE, "light_rule": false, "rank_n": 99, "rank_as_of": "2026-12-03", "base": 0.54,
             "ranks": {"2454": 1, "2330": 41, "2317": 99}, "left_out": {"3661": "上市不到 750 個交易日，或那天沒有成交"},
@@ -4766,8 +4888,9 @@ mod tests {
         for want in [
             "第 1 名　2454 聯發科：認購權證 聯發科購01（代號 070001、履約價 1500、到期 2027-03-01、賣價 1.20 元），可行機率 66%；一個月後比現在高的機會 57%",
             "第 99 名　2317 鴻海：沒有符合條件的認售權證（市場上沒有這檔的認售權證）；一個月後比現在低的機會 —",
-            "看好的 10 檔一個月後有 59% 上漲，同一天全部股票是 53%；2021 年以後是 56% 比 51%",
-            "不看好的 10 檔一個月後有 49% 上漲",
+            "看好的 10 檔一個月後有 59% 上漲、41% 下跌，同一天全部股票是 53%、47%；2021 年以後是 56% 上漲、44% 下跌，全部股票是 51%、49%",
+            "不看好的 10 檔一個月後有 49% 上漲、51% 下跌",
+            "不是一定會漲：檢驗裡這 10 檔一個月後平均 +2.6%（全部股票平均 +1.8%）",
             "不是一定會跌：檢驗裡這 10 檔一個月後平均 +0.8%（全部股票平均 +1.8%）",
             "1 檔沒有符合條件的認售權證",
             "燈號和旁邊的機會這次照線圖比對（排名沒有接上）",
@@ -4794,7 +4917,7 @@ mod tests {
             "第 13 名　2330 台積電（續看，12/1 進名單）：認購權證 台積購09",
             "續看的 1 檔：進過名單，今天不在前 10 名，但還在前 20 名，所以先不用換；掉出去才離開名單。",
             "今天離開名單的：3661 世芯-KY（第 70 名）。",
-            "看好的續看一個月後 61% 上漲、不看好的續看 45%，同一天全部股票是 52%",
+            "看好的續看一個月後 61% 上漲、39% 下跌，不看好的續看 45% 上漲、55% 下跌，同一天全部股票是 52% 上漲、48% 下跌",
         ] {
             assert!(t.contains(want), "沒有「{want}」：\n{t}");
         }
@@ -5039,12 +5162,12 @@ mod tests {
         }
         b.st["watch"][0]["light"] = json!("灰");
         let lines = |b: &Brain| -> Vec<String> { b.ask("做空名單", &BrainCtx::default()).sections.iter().flat_map(|s| s.lines.clone()).collect() };
-        assert!(lines(&b).iter().any(|l| l == "今天沒有：沒有一檔股票是綠色系燈號（一個月後上漲的機會都沒有比平常低）。"), "{:?}", lines(&b));
+        assert!(lines(&b).iter().any(|l| l == "今天沒有：沒有一檔股票是綠色系燈號（一個月後比現在低的機會都沒有比平常高）。"), "{:?}", lines(&b));
         // 綠色系只有跟著大盤反過來的 ETF（2026-12-08 的情形）：另外說
         b.st["watch"][0]["light"] = json!("深綠");
         assert!(
             lines(&b).iter().any(|l| l
-                == "今天沒有：個股沒有一檔是綠色系燈號（一個月後上漲的機會都沒有比平常低）；綠色系燈號只有自選清單的 00632R 元大台灣50反1（跟著大盤燈號），沒有符合條件的認售權證。"),
+                == "今天沒有：個股沒有一檔是綠色系燈號（一個月後比現在低的機會都沒有比平常高）；綠色系燈號只有自選清單的 00632R 元大台灣50反1（跟著大盤燈號），沒有符合條件的認售權證。"),
             "{:?}",
             lines(&b)
         );
@@ -5350,13 +5473,25 @@ mod tests {
             r#""label":"12/21–12/25","value":"前一晚（12/20）說會大動的機會 70%（平常 38%）、往哪邊：紅；這 5 天實際跌 3.1%（有大動，說對了；和燈號相反）""#,
             r#""label":"12/26–12/30","value":"前一晚（12/25）說會大動的機會 70%（平常 38%）、往哪邊：深紅；這 5 天實際漲 5.0%（有大動，說對了；和燈號同一邊）""#,
             r#""label":"12/1–12/5","value":"前一晚（11/30）說會大動的機會 70%（平常 38%）、往哪邊：灰；這 5 天實際跌 1.5%（沒有大動，說錯了；灰燈沒有說哪一邊）""#,
-            "說比平常容易大動的 25 次，真的大動（漲跌超過 2%）22 次。紅色系 23 次",
+            "說比平常容易大動的 25 次，真的大動 22 次。紅色系 23 次",
             "看得準的是會不會大動（有歷史驗證，2019–2022 年、2023 年起）：說比平常容易大動的日子，後來有 50%、63% 真的大動，說比平常平靜的只有 22%、30%。",
-            "紅色系的日子有 64%、71% 是往上，不看燈號本來就有 59%、67%。",
+            "5 天合計真的漲跌超過 2% 的時候，紅色系的日子有 64%、71% 是漲，不看燈號本來就有 59%、67%。",
+            "大動是 5 天合起來漲跌超過 2%，或中間有一段漲、跌超過 3%（先漲後跌、最後走回來也算）。",
         ] {
             assert!(t[0].contains(want), "{want}：{}", t[0]);
         }
         assert_eq!(t[0].matches("前一晚（").count(), 6, "30 天是 6 段：{}", t[0]);
+        assert!(t[0].contains("合計：會不會大動，有說的 6 段對 5 段；往哪邊，有說的 5 段，同一邊 4 段、相反 1 段、持平 0 段。"), "{}", t[0]);
+        // 60 個交易日（使用者 2026-12-24）是 12 段，第一段的前一晚另外存在 before
+        let mut long = n.clone();
+        let mut days: Vec<Value> = (1..=30).map(|k| day(&format!("2026-11-{k:02}"), "灰", json!(0.001))).collect();
+        days.extend(n["history"].as_array().unwrap().iter().cloned());
+        long["history"] = json!(days);
+        assert_eq!(said_blocks(&long).len(), 11, "沒有 before、look 又對不上：第一段不列");
+        long["before"] = day("2026-10-30", "淺綠", json!(0.03));
+        let l = text(&long).swap_remove(0);
+        assert!(l.contains("過去 60 個交易日") && l.matches("前一晚（").count() == 12, "{l}");
+        assert!(l.contains(r#""label":"11/1–11/5","value":"前一晚（10/30）說會大動的機會 70%（平常 38%）、往哪邊：淺綠；這 5 天實際漲 3.0%（有大動，說對了；和燈號相反）""#), "{l}");
         assert!(!t[0].contains("綠色系 0 次") && !t[0].contains("平靜的 0 次") && !t[0].contains("當天"), "{}", t[0]);
         // 舊的資料檔沒有平常的比例、也沒有歷史數字：只比往哪邊
         let mut old = n.clone();
@@ -5364,7 +5499,19 @@ mod tests {
         old["size_seen"] = Value::Null;
         let o = text(&old).swap_remove(0);
         assert!(o.contains("前一晚（12/20）說紅；這 5 天實際跌 3.1%（和燈號相反）") && !o.contains("看得準的是"), "{o}");
-        assert_eq!([(1, 0.03), (1, -0.01), (-1, 0.01), (-1, -0.02), (0, 0.05)].map(|(s, r)| size_answer(s, r)),
+        // 先漲 7%、再跌 6%，合計只漲 1.1%：算大動，並寫出中間那一段（使用者 2026-12-24 問 12/17–12/23）
+        let mut back = n.clone();
+        back["history"][24] = json!({"date": "2026-12-25", "light": "紅", "ret": 0.011, "up": 0.53, "down": 0.27, "base_up": 0.22, "base_down": 0.16,
+            "big": {"p": 0.84, "base": 0.45, "raw": 0.84}, "swung": [0.072, 0.0569]});
+        back["size_seen"][0]["green_down"] = json!(0.375);
+        back["size_seen"][0]["green_days"] = json!(16);
+        back["size_seen"][1]["green_down"] = json!(0.5);
+        back["size_seen"][1]["green_days"] = json!(70);
+        let b = text(&back).swap_remove(0);
+        assert!(b.contains("前一晚（12/25）說會大動的機會 84%（平常 45%）、往哪邊：紅；這 5 天實際漲 1.1%，中間曾漲 7%、跌 6%（有大動，說對了；漲跌不到 2%）"), "{b}");
+        assert!(b.contains("；綠色系的日子有 38%、50% 是跌（只有 16 天、70 天），不看燈號本來就有 41%、33%。"), "{b}");
+        assert_eq!(mid_text(&json!({"swung": [0.072, 0.02]}), 0.05), "", "合計就超過 2% 的不用多寫");
+        assert_eq!([(1, true), (1, false), (-1, false), (-1, true), (0, true)].map(|(s, r)| size_answer(s, r)),
             ["有大動，說對了", "沒有大動，說錯了", "沒有大動，說對了", "有大動，說錯了", "有大動"]);
         // 30 個交易日前說的不是第一天的前一晚（資料對不上）：那一段不列；不到 5 天的舊檔案整段不列
         let mut odd = n.clone();

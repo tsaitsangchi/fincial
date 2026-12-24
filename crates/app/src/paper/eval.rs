@@ -356,16 +356,14 @@ pub(crate) fn weekly_report(cx: &Ctx, as_of: &str, meta: &J, latest: &J, ev: &BT
         items.sort_by_key(|(h, _)| h.parse::<i64>().unwrap_or(0));
         for (h, v) in items {
             let f = v.get("feasibility").arr();
-            lines.push(format!("- 未來 {h} 日上漲機率 {}（可行機率 {}–{}）", p0(v.get("up")), p0(&f[0]), p0(&f[1])));
+            let down = J::from(1.0 - v.get("up").f64().unwrap_or(f64::NAN));
+            lines.push(format!("- 未來 {h} 日上漲機率 {}、下跌機率 {}（可行機率 {}–{}）", p0(v.get("up")), p0(&down), p0(&f[0]), p0(&f[1])));
         }
-        let bu = direction.get("big_up");
-        if bu.truthy() {
-            lines.push(format!(
-                "- 未來 10 日大漲（> 3%）機率 {}（平常 {}；可行機率 {}）",
-                p0(bu.get("p")),
-                p0(bu.get("base")),
-                p0(bu.get("feasibility"))
-            ));
+        for (key, what) in [("big_up", "漲超過 3%"), ("big_up5", "大漲（漲超過 5%）"), ("big_down", "大跌（跌超過 5%）")] {
+            let b = direction.get(key);
+            if b.truthy() {
+                lines.push(format!("- 未來 10 日{what}機率 {}（平常 {}；可行機率 {}）", p0(b.get("p")), p0(b.get("base")), p0(b.get("feasibility"))));
+            }
         }
         lines.push(String::new());
     }

@@ -13,6 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 
+use crate::bigmove::Side;
 use crate::stockrank::keep;
 use crate::stockrank::live::{OUT as RANK_FILE, RULE};
 use crate::stockturn::airank;
@@ -34,8 +35,8 @@ const CAL_FILE: &str = "live_calibration.json";
 pub const OFFICIAL_FILE: &str = "official_sync.json";
 /// 大盤之後 5 個交易日的三個機會（fincial market-next5）
 const N5_FILE: &str = "market_next5.json";
-/// 和 crates/features/src/next5.rs 的 KIND_UP、KIND_DOWN 相同
-const N5_KINDS: [&str; 2] = ["大盤 5 日漲 ≥ 2%", "大盤 5 日跌 ≤ −2%"];
+/// 5 天的兩個機會和「大動」在對帳裡的名稱
+const N5_KINDS: [&str; 3] = [fincial_features::next5::KIND_UP, fincial_features::next5::KIND_DOWN, fincial_features::next5::KIND_BIG];
 /// 連動的 ETF：代號、標的、1 = 同方向（兩倍槓桿）、−1 = 反方向
 const LINKED: [(&str, &str, i32); 2] = [("00631L", "0050", 1), ("00632R", "0050", -1)];
 /// 同一個模型的同一個數字：頁面顯示到整數百分比，差半個百分點以內算相同
@@ -111,6 +112,14 @@ fn lname(light: Option<&str>) -> String {
 
 fn pc(x: Option<f64>) -> String {
     x.map_or_else(|| "—".to_string(), |v| py_pct(v, 0, false))
+}
+
+/// 漲的機會 → 「漲 62%、跌 38%」：兩邊都寫，加起來剛好 100%
+fn both(x: Option<f64>) -> String {
+    x.map_or_else(|| "—".to_string(), |v| {
+        let up = (v * 100.0).round();
+        format!("漲 {up:.0}%、跌 {:.0}%", 100.0 - up)
+    })
 }
 
 fn pcj(v: &J) -> String {
@@ -194,12 +203,11 @@ fn dates(st: &J, cc: &J, pt: &J, w: &J, risk: &(Option<String>, Option<String>),
     result(name, OK, format!("都是 {last} 的資料。"), vec![])
 }
 
-/// 今日風險和今日重點、操作建議的大漲／大跌（2026-12-03 起今日風險的大跌也用大跌模型）
+/// 今日風險和今日重點、操作建議的大漲／大跌（2026-12-03 起今日風險的大跌也用大跌模型；2026-12-24 起有大漲預警）
 fn market(pt: &J, mk: &HashMap<String, Option<f64>>) -> J {
-    let name = "大盤兩週後漲超過 3%、大跌預警的機會";
+    let name = "大盤兩週後漲超過 3%、大漲預警、大跌預警的機會";
     let d = pt.get("direction");
     let bu = val(d.get("big_up").get("p"));
-    let bd = val(d.get("big_down").get("p"));
     let bu_raw = if d.get("big_up").has("p_raw") { val(d.get("big_up").get("p_raw")) } else { bu };
     let up_r = mk.get("p_up3_10").copied().flatten();
     let (mut status, mut ok, mut ex) = (OK, Vec::new(), Vec::new());
@@ -211,28 +219,34 @@ fn market(pt: &J, mk: &HashMap<String, Option<f64>>) -> J {
             ok.push(format!("兩週後漲超過 3% 都是 {}", pc(Some(bu))));
         }
     }
-    if bd.is_some() {
-        ok.push(format!("大跌預警（兩週後跌超過 5%）都用大跌模型（有歷史驗證），{}", pc(bd)));
-    } else {
-        status = worse(status, NOTE);
-        ex.push("大跌模型今天沒有資料：今日風險暫時顯示風險模型的數字（僅供參考），今日重點和操作建議不顯示".into());
+    for (key, what) in [("big_up5", "大漲預警（兩週後漲超過 5%）"), ("big_down", "大跌預警（兩週後跌超過 5%）")] {
+        let p = val(d.get(key).get("p"));
+        if p.is_none() {
+            status = worse(status, NOTE);
+            ex.push(format!("{what}的模型今天沒有資料：各頁都不顯示這一項"));
+        } else if key == "big_up5" && bu.zip(p).is_some_and(|(three, five)| five > three + SAME) {
+            status = BAD;
+            ex.push(format!("漲超過 5% 的機會 {} 比漲超過 3% 的 {} 還高，互相矛盾", pc(p), pc(bu)));
+        } else {
+            ok.push(format!("{what}各頁都是 {}", pc(p)));
+        }
     }
     if ok.is_empty() && ex.is_empty() {
         return result(name, NOTE, "沒有資料，沒有檢查。", vec![]);
     }
     let oks = if ok.is_empty() { String::new() } else { format!("{}。", ok.join("；")) };
     if status == BAD {
-        return result(name, BAD, format!("同一件事在今日風險和今日重點是不同的數字。{oks}"), ex);
+        return result(name, BAD, format!("大盤大漲、大跌的數字對不起來。{oks}"), ex);
     }
     if status == NOTE {
-        return result(name, NOTE, format!("{oks}大跌見下面。"), ex);
+        return result(name, NOTE, format!("{oks}缺的見下面。"), ex);
     }
     result(name, OK, format!("今日風險和今日重點相同：{}。", ok.join("；")), vec![])
 }
 
 /// 「上漲／下跌的機會」：名單上的股票在個股燈號都有這個數字（沒有時頁面顯示「—」）
 fn stock_up(st: &J, pt: &J) -> J {
-    let name = "個股上漲的機會";
+    let name = "個股上漲、下跌的機會";
     let mut probs: HashMap<String, &J> = HashMap::new();
     for x in all_stocks(st) {
         probs.insert(sid_of(x), x.get("prob"));
@@ -258,13 +272,13 @@ fn stock_up(st: &J, pt: &J) -> J {
             name,
             NOTE,
             format!(
-                "今日重點、操作建議和個股燈號都用同一個上漲機會（{by}）；名單上 {} 檔在個股燈號沒有這個數字，頁面顯示「—」。",
+                "今日重點、操作建議和個股燈號都用同一組上漲、下跌機會（{by}）；名單上 {} 檔在個股燈號沒有這個數字，頁面顯示「—」。",
                 missing.len()
             ),
             missing,
         );
     }
-    result(name, OK, format!("今日重點、操作建議和個股燈號都用同一個上漲機會（{by}，有歷史驗證）；名單上 {} 檔都有數字。", listed.len()), vec![])
+    result(name, OK, format!("今日重點、操作建議和個股燈號都用同一組上漲、下跌機會（{by}，有歷史驗證；兩邊加起來 100%）；名單上 {} 檔都有數字。", listed.len()), vec![])
 }
 
 /// 「跑贏大盤（加權指數）的機會」：個股燈號、今日重點、操作建議、權證都來自同一個方向模型，應該完全相同
@@ -272,7 +286,7 @@ fn stock_beat(st: &J, pt: &J, w: &J) -> J {
     let s = pt.get("direction").get("stocks");
     let rel_full = if s.get("relative_name").truthy() { py_text(s.get("relative_name")) } else { "跑贏大盤".into() };
     let rel = rel_full.split('（').next().unwrap_or("").to_string();
-    let name = format!("個股{rel}的機會");
+    let name = format!("個股{}的機會", rel.replace("跑贏", "跑贏、跑輸"));
     let (mut beat, mut names): (HashMap<String, Option<f64>>, HashMap<String, String>) = (HashMap::new(), HashMap::new());
     for x in all_stocks(st) {
         beat.insert(sid_of(x), val(x.get("prob").get("beat")));
@@ -315,7 +329,7 @@ fn stock_beat(st: &J, pt: &J, w: &J) -> J {
         .map(|(wh, sid, a, b)| format!("{sid} {}：{wh} {}、個股燈號換算 {}", names.get(sid).cloned().unwrap_or_default(), pc(Some(*a)), pc(*b)))
         .collect();
     if !bad.is_empty() {
-        return result(&name, BAD, format!("同一個方向模型的「{rel}的機會」在不同分頁不同（{} 個）。{POOL_WHY}", bad.len()), bad);
+        return result(&name, BAD, format!("同一個方向模型的「{}的機會」在不同分頁不同（{} 個）。{POOL_WHY}", rel.replace("跑贏", "跑贏、跑輸"), bad.len()), bad);
     }
     result(&name, OK, format!("個股燈號、今日重點、操作建議、權證都來自同一個方向模型，{} 個數字都相同。", both.len()), vec![])
 }
@@ -368,8 +382,10 @@ pub fn rows_for(d: &J) -> Vec<(String, String, String, i64, f64)> {
     if d.get("big_up").truthy() {
         rows.push((ds.clone(), "大盤 10 日大漲 > 3%".into(), "TAIEX".into(), 10, f(d.get("big_up").get("p"))));
     }
-    if d.get("big_down").truthy() {
-        rows.push((ds.clone(), "大盤 10 日大跌 < −5%".into(), "TAIEX".into(), 10, f(d.get("big_down").get("p"))));
+    for (key, side) in [("big_up5", Side::Up), ("big_down", Side::Down)] {
+        if d.get(key).truthy() {
+            rows.push((ds.clone(), side.kind().into(), "TAIEX".into(), 10, f(d.get(key).get("p"))));
+        }
     }
     let st = d.get("stocks");
     let h = if st.get("horizon").truthy() { num(st.get("horizon")).unwrap_or(0.0).trunc() as i64 } else { 0 };
@@ -436,7 +452,11 @@ fn ledger(con: &Connection, st: &J, cc: &J, pt: &J, n5: &J, ck: &Checks) -> Resu
     if n5.get("as_of").truthy() && !n5.get("up").is_null() && !n5.get("down").is_null() {
         let d = py_text(n5.get("as_of"));
         exp.push((d.clone(), N5_KINDS[0].into(), "TAIEX".into(), num(n5.get("up")).unwrap_or(f64::NAN)));
-        exp.push((d, N5_KINDS[1].into(), "TAIEX".into(), num(n5.get("down")).unwrap_or(f64::NAN)));
+        exp.push((d.clone(), N5_KINDS[1].into(), "TAIEX".into(), num(n5.get("down")).unwrap_or(f64::NAN)));
+        // 2026-12-24 起另外算大動的機會；以前的檔沒有
+        if let Some(p) = num(n5.get("big").get("p")) {
+            exp.push((d, N5_KINDS[2].into(), "TAIEX".into(), p));
+        }
     }
     if exp.is_empty() {
         return Ok(result(name, NOTE, "沒有資料，沒有檢查。", vec![]));
@@ -585,7 +605,7 @@ fn warrant_lights(st: &J, w: &J) -> J {
             return if wrong.is_empty() {
                 result(name, OK, "名單和燈號都照核心 AI 的排名：看好的都是紅色系、不看好的都是綠色系。", vec![])
             } else {
-                let why = if moved { "上漲的機會照上線結果校正過，顏色跟著移動。" } else { "名單和燈號用的可能不是同一天的排名。" };
+                let why = if moved { "上漲、下跌的機會照上線結果校正過，顏色跟著移動。" } else { "名單和燈號用的可能不是同一天的排名。" };
                 result(name, if moved { NOTE } else { BAD }, format!("名單裡有 {} 檔的燈號不是那個方向的顏色：{why}", wrong.len()), wrong)
             };
         }
@@ -932,7 +952,7 @@ fn level(e: f64) -> usize {
 
 /// 大盤燈號的未來 30 天（docs/preregistration/market_light_30d.md）和 30 個交易日前說的那一次：每一格的燈號照那一格的機會換算；
 /// 第 20 天就是卡片上的一個月內漲、跌超過 8%，兩個數字要相同（那一格的燈號照校正前的數字，所以只比數字）。
-/// 過去 30 天的最後一格就是今天的燈號，和 0050 的燈號歷程是同一串；30 個交易日前說的那一次，實際要走到今天
+/// 過去 60 天的最後一格就是今天的燈號，最近 30 天和 0050 的燈號歷程是同一串；30 個交易日前說的那一次，實際要走到今天
 fn ahead_lights(st: &J, tpj: &J, n5: &J, bad: &mut Vec<String>) {
     let want: Vec<i64> = (6..=30).collect();
     for (name, days) in [("未來 30 天", n5.get("ahead").arr()), ("30 天前說的", n5.get("look").get("ahead").arr())] {
@@ -966,13 +986,15 @@ fn ahead_lights(st: &J, tpj: &J, n5: &J, bad: &mut Vec<String>) {
     }
     let past = n5.get("history").arr();
     if past.last().is_some_and(|d| d.get("light") != n5.get("light")) {
-        bad.push("大盤過去 30 天的最後一格不是今天的燈號".into());
+        bad.push("大盤過去這段日子的最後一格不是今天的燈號".into());
     }
     let lh = st.get("light_history");
+    // 個股頁的燈號歷程是 30 天，大盤卡片是 60 天：比同樣的那幾天
+    let past = &past[past.len().saturating_sub(lh.get("days").arr().len())..];
     let same_days = lh.get("days").arr().iter().eq(past.iter().map(|d| d.get("date")));
     let codes: String = past.iter().map(|d| light_code(sval(d.get("light"))).unwrap_or_else(|| "-".into())).collect();
     if !past.is_empty() && same_days && sval(lh.get("watch").get("0050")).is_some_and(|s| s != codes) {
-        bad.push(format!("大盤過去 30 天的燈號（{codes}）和 0050 的燈號歷程（{}）不同", py_text(lh.get("watch").get("0050"))));
+        bad.push(format!("大盤最近 30 天的燈號（{codes}）和 0050 的燈號歷程（{}）不同", py_text(lh.get("watch").get("0050"))));
     }
     if let Some(last) = n5.get("look").get("actual").arr().last()
         && last.get("date") != n5.get("as_of")
@@ -981,26 +1003,36 @@ fn ahead_lights(st: &J, tpj: &J, n5: &J, bad: &mut Vec<String>) {
     }
 }
 
-/// 大盤過去 30 天的每一格：「大盤當天」就是資料庫裡那天和前一個交易日的收盤比（使用者 2026-12-22 看著格子問
+/// 大盤過去 60 天的每一格：「大盤當天」就是資料庫裡那天和前一個交易日的收盤比（使用者 2026-12-22 看著格子問
 /// 「12/17與12/18實際不是漲的嗎?」，讀的就是那一天自己的漲跌），5 天後的答案也照資料庫核對。舊檔案沒有這些數字時不檢查
 fn past_days(con: &Connection, n5: &J, bad: &mut Vec<String>) -> Result<()> {
     let past = n5.get("history").arr();
     if past.iter().all(|d| d.get("moved").is_null()) {
         return Ok(());
     }
-    let mut q = con.prepare("SELECT date, close FROM daily_bars WHERE stock_id = 'TAIEX' AND close > 0 AND volume > 0 ORDER BY date DESC LIMIT 60")?;
-    let mut bars: Vec<(String, f64)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut q = con.prepare("SELECT date, close FROM daily_bars WHERE stock_id = 'TAIEX' AND close > 0 AND volume > 0 ORDER BY date DESC LIMIT ?")?;
+    let mut bars: Vec<(String, f64)> = q.query_map([past.len() as i64 + 30], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     bars.reverse();
     let change = |a: Option<usize>, b: usize| Some(bars.get(b)?.1 / bars.get(a?)?.1 - 1.0);
+    let closes: Vec<f64> = bars.iter().map(|b| b.1).collect();
     for d in past {
         let day = py_text(d.get("date"));
         let Some(i) = bars.iter().position(|b| b.0 == day) else {
-            bad.push(format!("大盤過去 30 天有 {day}，但資料庫那天沒有收盤"));
+            bad.push(format!("大盤過去的日子有 {day}，但資料庫那天沒有收盤"));
             continue;
         };
         for (what, said, real) in [("當天的漲跌", num(d.get("moved")), change(i.checked_sub(1), i)), ("5 個交易日後的漲跌", num(d.get("ret")), change(Some(i), i + 5))] {
             if said.is_some() != real.is_some() || said.zip(real).is_some_and(|(a, b)| (a - b).abs() > 1e-9) {
                 bad.push(format!("大盤 {day} {what}：檔案是 {}，照資料庫的收盤是 {}", pc(said), pc(real)));
+            }
+        }
+        // 之後 5 天中間最多漲過、跌過多少（大動用的；以前的檔沒有）
+        let real = closes.get(i..=i + 5).map(fincial_features::next5::swings);
+        for (k, what) in ["漲", "跌"].iter().enumerate() {
+            let said = num(d.get("swung").arr().get(k).unwrap_or(&J::Null));
+            let real = real.map(|r| if k == 0 { r.0 } else { r.1 });
+            if said.is_some() && said.zip(real).is_none_or(|(a, b)| (a - b).abs() > 1e-9) {
+                bad.push(format!("大盤 {day} 之後 5 天中間最多{what}：檔案是 {}，照資料庫的收盤是 {}", pc(said), pc(real)));
             }
         }
     }
@@ -1056,10 +1088,10 @@ fn future_lights(con: &Connection, st: &J, tpj: &J, n5: &J) -> Result<J> {
         name,
         OK,
         format!(
-            "大盤燈號{}和 5 天的機會一致{}；個股和 ETF 共 {n} 檔的燈號都和一個月後上漲的機會（平常 {}）一致。燈號只說未來的機會，不說過去的走勢。",
+            "大盤燈號{}和 5 天的機會一致{}；個股和 ETF 共 {n} 檔的燈號都和一個月後上漲、下跌的機會（平常 {}）一致。燈號只說未來的機會，不說過去的走勢。",
             lname(sval(n5.get("light"))),
-            if n5.get("ahead").arr().is_empty() { "" } else { "，過去和未來 30 天的每一格也對得上" },
-            pc(base)
+            if n5.get("ahead").arr().is_empty() { "" } else { "，過去 60 天和未來 30 天的每一格也對得上" },
+            both(base)
         ),
         vec![],
     ))
@@ -1356,11 +1388,11 @@ fn linked(st: &J, cc: &J, pt: &J, tpj: &J) -> J {
         let pair = format!("{sid}／{base}");
         if let (Some(ux), Some(uu)) = (val(px.get("up")), val(pu.get("up"))) {
             if sign > 0 && opposite(ux, uu) {
-                f.flag(BAD, format!("{pair} 每天同方向走，上漲的機會卻一個偏漲、一個偏跌：{}、{}", pc(Some(ux)), pc(Some(uu))));
+                f.flag(BAD, format!("{pair} 每天同方向走，上漲、下跌的機會卻一個偏漲、一個偏跌：{}、{}", both(Some(ux)), both(Some(uu))));
             } else if sign > 0 && (ux - uu).abs() > 0.10 {
                 f.flag(
                     NOTE,
-                    format!("{pair} 每天同方向走，上漲的機會差 {} 個百分點：{}、{}", py_fixed((ux - uu).abs() * 100.0, 0, false), pc(Some(ux)), pc(Some(uu))),
+                    format!("{pair} 每天同方向走，上漲、下跌的機會差 {} 個百分點：{}、{}", py_fixed((ux - uu).abs() * 100.0, 0, false), both(Some(ux)), both(Some(uu))),
                 );
             } else if sign < 0 {
                 let g = charts.get(sid).get("mirror_of").get("gap");
@@ -1369,7 +1401,7 @@ fn linked(st: &J, cc: &J, pt: &J, tpj: &J) -> J {
                 if (ux - expect).abs() > 0.02 || (ux > 0.5 && uu > 0.5) {
                     f.flag(
                         BAD,
-                        format!("{pair} 每天反方向走，{sid} 上漲的機會應該約 {}（{base} {} 反過來），頁面是 {}", pc(Some(expect)), pc(Some(uu)), pc(Some(ux))),
+                        format!("{pair} 每天反方向走，{sid} 上漲、下跌的機會應該約 {}（{base} {} 反過來），頁面是 {}", both(Some(expect)), both(Some(uu)), both(Some(ux))),
                     );
                 }
             }
@@ -1377,9 +1409,9 @@ fn linked(st: &J, cc: &J, pt: &J, tpj: &J) -> J {
         // 30 天上漲的機會（2026-12-03 起）
         if let (Some(a), Some(b)) = (val(px.get("up30")), val(pu.get("up30"))) {
             if sign > 0 && opposite(a, b) {
-                f.flag(BAD, format!("{pair} 每天同方向走，30 天上漲的機會卻一個偏漲、一個偏跌：{}、{}", pc(Some(a)), pc(Some(b))));
+                f.flag(BAD, format!("{pair} 每天同方向走，30 天上漲、下跌的機會卻一個偏漲、一個偏跌：{}、{}", both(Some(a)), both(Some(b))));
             } else if sign < 0 && a > 0.5 && b > 0.5 {
-                f.flag(BAD, format!("{pair} 每天反方向走，30 天上漲的機會卻都偏漲：{}、{}", pc(Some(a)), pc(Some(b))));
+                f.flag(BAD, format!("{pair} 每天反方向走，30 天上漲、下跌的機會卻都偏漲：{}、{}", both(Some(a)), both(Some(b))));
             }
         }
         // 兩檔都跟著大盤燈號時，燈號、轉向的機會和確認價位上面已經各自對過大盤燈號
@@ -1430,7 +1462,7 @@ fn linked(st: &J, cc: &J, pt: &J, tpj: &J) -> J {
         } else {
             ""
         };
-        return result(name, OK, format!("上漲的機會（20 天和 30 天）、燈號、四種走勢都合理：00631L 和 0050 同方向，00632R 和 0050 反過來{how}。"), vec![]);
+        return result(name, OK, format!("上漲、下跌的機會（20 天和 30 天）、燈號、四種走勢都合理：00631L 和 0050 同方向，00632R 和 0050 反過來{how}。"), vec![]);
     }
     let detail = if f.worst == NOTE { "連動的 ETF 有數字要注意，見下面。" } else { "連動的 ETF 有互相矛盾的數字。" };
     result(name, f.worst, detail, f.ex)
@@ -1497,7 +1529,8 @@ fn ranges(st: &J, cc: &J, pt: &J, w: &J) -> J {
     for (h, m) in d.get("market").entries() {
         chk(format!("大盤 {h} 日上漲"), m.get("up"), &mut bad);
     }
-    chk("大盤大漲".into(), d.get("big_up").get("p"), &mut bad);
+    chk("大盤漲超過 3%".into(), d.get("big_up").get("p"), &mut bad);
+    chk("大盤大漲".into(), d.get("big_up5").get("p"), &mut bad);
     chk("大盤大跌".into(), d.get("big_down").get("p"), &mut bad);
     for side in ["long", "short", "model_long", "model_short", "model_all"] {
         for it in d.get("stocks").get(side).arr() {
@@ -1877,14 +1910,32 @@ mod tests {
     #[test]
     fn ledger_rows_follow_the_direction_file() {
         let d: J = serde_json::from_str(
-            r#"{"date": "2026-12-16", "market": {"10": {"up": 0.6}}, "big_down": {"p": 0.1},
+            r#"{"date": "2026-12-16", "market": {"10": {"up": 0.6}}, "big_up5": {"p": 0.2}, "big_down": {"p": 0.1},
                 "stocks": {"horizon": 21, "relative_name": "跑贏加權指數（到下次換股）", "short_base": {"5": 0.5},
                            "model_long": [{"stock_id": "2330", "p": 0.7, "p5": 0.6}], "model_short": [{"stock_id": "2317", "p": 0.4}]}}"#,
         )
         .unwrap();
         let rows = rows_for(&d);
         let kinds: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
-        assert_eq!(kinds, ["大盤 10 日上漲", "大盤 10 日大跌 < −5%", "個股跑贏加權指數（方向型名單）", "個股 5 日跑贏加權指數（方向型名單）", "個股跑贏加權指數（方向型名單）"]);
-        assert!((rows[4].4 - 0.6).abs() < 1e-12, "不看好的記跑贏的機會 = 1 − p");
+        assert_eq!(kinds, ["大盤 10 日上漲", "大盤 10 日大漲 > 5%", "大盤 10 日大跌 < −5%", "個股跑贏加權指數（方向型名單）", "個股 5 日跑贏加權指數（方向型名單）", "個股跑贏加權指數（方向型名單）"]);
+        assert!((rows[5].4 - 0.6).abs() < 1e-12, "不看好的記跑贏的機會 = 1 − p");
+    }
+
+    #[test]
+    fn a_five_percent_rise_is_never_likelier_than_three() {
+        let mk = HashMap::from([("p_up3_10".to_string(), Some(0.43))]);
+        let say = |up5: f64| {
+            let pt: J = serde_json::from_str(&format!(
+                r#"{{"direction": {{"big_up": {{"p": 0.43}}, "big_up5": {{"p": {up5}}}, "big_down": {{"p": 0.16}}}}}}"#
+            ))
+            .unwrap();
+            let r = market(&pt, &mk);
+            (py_text(r.get("status")), py_text(r.get("detail")))
+        };
+        let (s, d) = say(0.16);
+        assert!(s == OK && d.contains("大漲預警（兩週後漲超過 5%）各頁都是") && d.contains("大跌預警（兩週後跌超過 5%）各頁都是"), "{s} {d}");
+        assert_eq!(say(0.5).0, BAD, "漲超過 5% 的一定也漲超過 3%");
+        let only: J = serde_json::from_str(r#"{"direction": {"big_up": {"p": 0.43}, "big_down": {"p": 0.16}}}"#).unwrap();
+        assert_eq!(py_text(market(&only, &mk).get("status")), NOTE, "少一邊要說");
     }
 }

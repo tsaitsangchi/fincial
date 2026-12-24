@@ -7,6 +7,7 @@ use chrono::NaiveDate;
 
 use super::rules::{C4_WEIGHTS, c1_composite, high_asof};
 use super::{Ctx, N_SIDE, STOCK_DIR_TODAY, Table, fill, order, rank_pct, write_text};
+use crate::bigmove::Side;
 use crate::stockturn::json::{J, jo, py_dumps};
 use crate::stockturn::pd::np_interp;
 use crate::stockturn::probs::Calibration;
@@ -177,14 +178,14 @@ fn read_if(path: &std::path::Path) -> Result<Option<J>> {
     if path.exists() { Ok(Some(J::read(path)?)) } else { Ok(None) }
 }
 
-/// 大跌模型（ml/big_down.py 的上線模型）今天的機率：特徵取最新的值（缺的用訓練期平均），標準化後邏輯迴歸
-fn big_down_p(cx: &Ctx, mdl: &J) -> Result<(String, f64)> {
+/// 大跌、大漲預警的模型（[`crate::bigmove`]）今天的機率：特徵取最新的值（缺的用訓練期平均），標準化後邏輯迴歸
+fn big_move_p(cx: &Ctx, mdl: &J) -> Result<(String, f64)> {
     let f = crate::dirtoday::load(&cx.conn)?;
     let feats: Vec<&str> = mdl.get("features").arr().iter().filter_map(J::str).collect();
     let (mean, std, coef) = (mdl.get("mean").f64s(), mdl.get("std").f64s(), mdl.get("coef").f64s());
     if feats.len() >= 16 || mean.len() != feats.len() || std.len() != feats.len() || coef.len() != feats.len() {
         // numpy 的一維內積（OpenBLAS ddot）在 16 個以上時改用向量化的加法順序，這裡只照抄 16 個以下的
-        bail!("大跌模型的特徵數 {} 不在 Rust 版照抄的範圍", feats.len());
+        bail!("大漲、大跌預警的特徵數 {} 不在照抄的範圍", feats.len());
     }
     let mut dot = 0.0f64;
     for (k, name) in feats.iter().enumerate() {
@@ -194,9 +195,31 @@ fn big_down_p(cx: &Ctx, mdl: &J) -> Result<(String, f64)> {
         let z = (x - mean[k]) / std[k];
         dot += z * coef[k];
     }
-    let b = mdl.get("intercept").f64().context("大跌模型沒有截距")?;
+    let b = mdl.get("intercept").f64().context("大漲、大跌預警的模型沒有截距")?;
     let p = 1.0 / (1.0 + (-(dot + b)).exp());
     Ok((f.dates.last().cloned().unwrap_or_default(), p))
+}
+
+/// 大跌、大漲預警（兩週後跌、漲超過 5%）：檢驗通過的才寫
+fn big_move(cx: &Ctx, side: Side, cal: &Calibration) -> Result<Option<J>> {
+    let Some(m) = read_if(&cx.dir.join(side.file()))?.filter(|m| m.get("放上頁面").truthy()) else { return Ok(None) };
+    let (date, p) = big_move_p(cx, m.get("上線模型"))?;
+    let calib = m.get("校準").arr();
+    // max(b[0] for b in 校準)；max(校準)[1]（串列逐項比大小：第一項最大的，同的再比第二項）
+    let calib_max = calib.iter().filter_map(|b| b.arr().first().and_then(J::f64)).fold(f64::NEG_INFINITY, f64::max);
+    let best = calib.iter().max_by(|a, b| {
+        let (a, b) = (a.f64s(), b.f64s());
+        a.partial_cmp(&b).expect("數字")
+    });
+    let mut item = jo! {"date" => date, "p" => adjust(cal, side.kind(), p), "base" => m.get(&format!("{}比例", side.word())).clone()};
+    if cal.active() {
+        item.set("p_raw", p);
+    }
+    item.set("feasibility", m.at(&["vs 歷史頻率", "可行機率"]).clone());
+    item.set("feasibility_alt", m.at(&["vs 固定 5%", "可行機率"]).clone());
+    item.set("calib_max", calib_max);
+    item.set("calib_max_actual", best.map_or(J::Null, |b| b.arr().get(1).cloned().unwrap_or_default()));
+    Ok(Some(item))
 }
 
 /// 操作建議頁的方向機率：大盤（最佳模型的上漲機率、大漲、大跌）與個股（C4 前 10／後 10、方向型名單、全部股票）
@@ -258,27 +281,19 @@ pub(crate) fn direction_today(cx: &Ctx, sc: &Table, ds: &str, cal: &Calibration)
         }
         out.set("big_up", item);
     }
-    // 大跌 < −5%：ml/big_down.py 的模型（檢驗通過才顯示）
-    if let Some(bd) = read_if(&dir.join("big_down_model.json"))?
-        && bd.get("放上頁面").truthy()
-    {
-        let (date, p) = big_down_p(cx, bd.get("上線模型"))?;
-        let calib = bd.get("校準").arr();
-        // max(b[0] for b in 校準)；max(校準)[1]（串列逐項比大小：第一項最大的，同的再比第二項）
-        let calib_max = calib.iter().filter_map(|b| b.arr().first().and_then(J::f64)).fold(f64::NEG_INFINITY, f64::max);
-        let best = calib.iter().max_by(|a, b| {
-            let (a, b) = (a.f64s(), b.f64s());
-            a.partial_cmp(&b).expect("數字")
-        });
-        let mut item = jo! {"date" => date, "p" => adjust(cal, "大盤 10 日大跌 < −5%", p), "base" => bd.get("大跌比例").clone()};
-        if cal.active() {
-            item.set("p_raw", p);
+    // 大漲 > +5%、大跌 < −5%（使用者 2026-12-24：「有大跌預警，就要有大漲預警」）
+    for (key, side) in [("big_up5", Side::Up), ("big_down", Side::Down)] {
+        if let Some(mut item) = big_move(cx, side, cal)? {
+            // 漲超過 5% 一定也漲超過 3%：兩個模型各算各的，大約 2% 的日子會反過來，這時用小的那個
+            let up3 = out.get("big_up");
+            if let (Side::Up, Some(p), Some(p3)) = (side, item.get("p").f64(), up3.get("p").f64())
+                && p > p3
+                && up3.get("date").str() == item.get("date").str()
+            {
+                item.set("p", p3);
+            }
+            out.set(key, item);
         }
-        item.set("feasibility", bd.at(&["vs 歷史頻率", "可行機率"]).clone());
-        item.set("feasibility_alt", bd.at(&["vs 固定 5%", "可行機率"]).clone());
-        item.set("calib_max", calib_max);
-        item.set("calib_max_actual", best.map_or(J::Null, |b| b.arr().get(1).cloned().unwrap_or_default()));
-        out.set("big_down", item);
     }
     // 個股：C4 的選股（營收年增＋外資持股變化），機率 = 2015–2022 同名次的歷史命中率（ml/c4_check.py）
     let allowed = cx.allowed_ids(ds)?;

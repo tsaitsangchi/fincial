@@ -3,7 +3,7 @@
 //! 每晚由 `fincial market-next5`（`fincial daily` 的一步）計算：結果寫到資料庫旁的 [`NEXT5_FILE`]，
 //! 頁面上的數字記進預測對帳，並對帳 5 個交易日前的預測。模型見 [`fincial_features::next5`]。
 //!
-//! 大盤燈號的過去 30 天（系統預測和實際比對：`history`、`tally`、`look`，[`fincial_features::lookback`]）和未來 30 天（`ahead`，
+//! 大盤燈號的過去 60 天（系統預測和實際比對：`before`、`history`、`tally`；30 個交易日前說的那一次是 `look`，[`fincial_features::lookback`]）和未來 30 天（`ahead`，
 //! [`fincial_features::ahead`]，docs/preregistration/market_light_30d.md）也在同一個檔。每晚說的整排存進 `market_light_log`，
 //! 30 個交易日後拿出來和實際比。
 
@@ -15,7 +15,7 @@ use chrono::{NaiveDate, NaiveDateTime};
 use fincial_core::decimal;
 use fincial_features::ahead::{self, AheadDay};
 use fincial_features::lookback::{self, Look};
-use fincial_features::next5::{self, FEATURES, HORIZON, Inputs, KIND_DOWN, KIND_UP, LightDay, Next5};
+use fincial_features::next5::{self, Big, FEATURES, HORIZON, Inputs, KIND_BIG, KIND_DOWN, KIND_UP, LightDay, Next5};
 use fincial_storage::{LightCell, PredictionRow, SqliteStorage, Storage};
 
 use crate::paper::Cal;
@@ -33,14 +33,19 @@ fn calendar(store: &SqliteStorage) -> Result<(Vec<NaiveDate>, Vec<f64>)> {
     Ok((bars.iter().map(|b| b.date).collect(), bars.iter().map(|b| decimal::to_f64(b.close)).collect()))
 }
 
-/// 用資料庫裡全部的資料算今天的三個機會、燈號、未來 30 個交易日的燈號，和過去 30 個交易日的預測和實際比對
+/// 用資料庫裡全部的資料算今天的三個機會、燈號、未來 30 個交易日的燈號，和過去 [`next5::HISTORY_DAYS`] 個交易日的預測和實際比對
 /// （有當天的記錄就用記錄，沒有的用那天以前的資料重新訓練）。
 pub fn compute(store: &SqliteStorage) -> Result<Next5> {
     let inp = inputs(store)?;
     let mut r = next5::next5(&inp).map_err(anyhow::Error::msg)?;
-    r.history = next5::history(&inp, next5::HISTORY_DAYS);
-    let today = r.history.len().saturating_sub(1);
-    as_told(store, &mut r.history[..today])?;
+    let mut days = next5::history(&inp, next5::HISTORY_DAYS + 1);
+    let today = days.len().saturating_sub(1);
+    as_told(store, &mut days[..today])?;
+    // 多出來的那一天是第一段的前一晚
+    if days.len() > next5::HISTORY_DAYS {
+        r.before = Some(days.remove(0));
+    }
+    r.history = days;
     r.tally = lookback::tally(&inp, &r.history);
     r.look = lookback::look_back(&inp).ok();
     if let Some(look) = &mut r.look {
@@ -59,12 +64,16 @@ fn as_told(store: &SqliteStorage, days: &mut [LightDay]) -> Result<()> {
     let told = |kind: &str| -> Result<HashMap<NaiveDate, (f64, f64)>> {
         Ok(store.recorded_predictions(kind, "TAIEX")?.into_iter().filter_map(|(d, p, base)| Some((d, (p, base?)))).collect())
     };
-    let (ups, downs) = (told(KIND_UP)?, told(KIND_DOWN)?);
+    let (ups, downs, bigs) = (told(KIND_UP)?, told(KIND_DOWN)?, told(KIND_BIG)?);
     let from: NaiveDate = LIGHT_FROM.parse().expect("日期");
     for d in days.iter_mut().filter(|d| d.date >= from) {
         let (Some(&(up, base_up)), Some(&(down, base_down))) = (ups.get(&d.date), downs.get(&d.date)) else { continue };
         let light = next5::market_light(up, down, base_up, base_down).to_string();
         *d = LightDay { up, down, base_up, base_down, light, logged: true, ..d.clone() };
+        // 會不會大動 2026-12-24 起才有記錄；更早的日子是重算的
+        if let Some(&(p, base)) = bigs.get(&d.date) {
+            (d.big, d.big_logged) = (Some(Big { p, base, raw: p }), true);
+        }
     }
     Ok(())
 }
@@ -134,6 +143,7 @@ pub fn record(store: &mut SqliteStorage, r: &Next5) -> Result<usize> {
         p_raw,
     };
     let mut rows = vec![row(KIND_UP, r.up, r.base_up, raw(r.up, r.up_raw)), row(KIND_DOWN, r.down, r.base_down, raw(r.down, r.down_raw))];
+    rows.extend(r.big.map(|b| row(KIND_BIG, b.p, b.base, raw(b.p, b.raw))));
     // 未來 30 天：檢查日的兩個機會（第 20 天由大盤拐點燈號那一步記）
     for a in r.ahead.iter().filter(|a| ahead::LOGGED.contains(&a.day)) {
         for (up, p, base) in [(true, a.up, a.base_up), (false, a.down, a.base_down)] {
@@ -171,6 +181,12 @@ pub fn resolve(store: &mut SqliteStorage) -> Result<usize> {
             store.resolve_prediction(date, kind, &id, hit, dates[i + HORIZON])?;
             done += 1;
         }
+    }
+    // 會不會大動：要看中間每一天的收盤
+    for (date, id) in store.open_predictions(KIND_BIG)? {
+        let Some(&i) = pos.get(&date).filter(|&&i| i + HORIZON < dates.len()) else { continue };
+        store.resolve_prediction(date, KIND_BIG, &id, next5::big_move(&close[i..=i + HORIZON]), dates[i + HORIZON])?;
+        done += 1;
     }
     for (day, up) in ahead::LOGGED.into_iter().flat_map(|k| [(k, true), (k, false)]) {
         let kind = ahead::kind(day, up);
@@ -220,6 +236,9 @@ mod tests {
             ret: Some(-0.03),
             close: Some(38_000.0),
             moved: Some(0.021),
+            big: Some(Big { p: up + down, base: 0.45, raw: up + down }),
+            big_logged: false,
+            swung: Some((0.01, 0.03)),
         }
     }
 
@@ -263,6 +282,7 @@ mod tests {
                 row("2026-12-10", KIND_UP, 5, 0.60, 0.22),
                 row("2026-12-10", KIND_DOWN, 5, 0.20, 0.16),
                 row("2026-12-11", KIND_UP, 5, 0.70, 0.22), // 只記到一邊的也不用
+                row("2026-12-10", KIND_BIG, 5, 0.85, 0.44),
             ])
             .unwrap();
         let mut days = ["2026-12-07", "2026-12-09", "2026-12-10", "2026-12-11"].map(|x| told(x, 0.3, 0.3));
@@ -271,6 +291,8 @@ mod tests {
         assert_eq!((days[2].up, days[2].down, days[2].light.as_str(), days[2].ret), (0.60, 0.20, "深紅", Some(-0.03)), "實際的漲跌不變");
         assert_eq!((days[2].close, days[2].moved), (Some(38_000.0), Some(0.021)));
         assert_eq!(days[0].up, 0.3);
+        assert_eq!(days.iter().map(|x| x.big_logged).collect::<Vec<_>>(), [false, false, true, false]);
+        assert_eq!((days[2].big.unwrap().p, days[2].big.unwrap().base, days[2].swung), (0.85, 0.44, Some((0.01, 0.03))));
     }
 
     #[test]
@@ -321,9 +343,11 @@ mod tests {
         store.upsert_daily_bars(&bars).unwrap();
         let mut r = result("2026-01-15"); // 第 14 天：10 天後漲約 4%，30 天後漲約 26%
         r.ahead = ahead_days(0.4, 0.2);
-        assert_eq!(record(&mut store, &r).unwrap(), 6, "5 天的兩個，加上第 10、30 天各兩個");
+        r.big = Some(Big { p: 0.8, base: 0.45, raw: 0.7 });
+        assert_eq!(record(&mut store, &r).unwrap(), 7, "5 天的三個，加上第 10、30 天各兩個");
         assert_eq!(record(&mut store, &r).unwrap(), 0, "同一天只記一次");
-        assert_eq!(resolve(&mut store).unwrap(), 6);
+        assert_eq!(resolve(&mut store).unwrap(), 7);
+        assert!(store.open_predictions(KIND_BIG).unwrap().is_empty());
         for (day, up, want) in [(10, true, false), (10, false, false), (30, true, true), (30, false, false)] {
             let kind = ahead::kind(day, up);
             assert!(store.open_predictions(&kind).unwrap().is_empty(), "{kind} 應該有答案了");

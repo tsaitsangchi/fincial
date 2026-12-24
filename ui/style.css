@@ -296,6 +296,13 @@ svg.lh-sw, .cc svg.lh-sw { display: block; width: 10px; height: 20px; min-width:
 /* 過去的實際燈號與當時的預測、接下來 30 天換邊的機會：左邊名稱、右邊色塊，每列同樣寬，日子對齊 */
 .lh-rows { display: grid; grid-template-columns: max-content minmax(0, 480px); gap: 3px 10px; align-items: center; margin: 2px 0 6px; }
 .lh-rows svg.lh-strip.big, .cc .lh-rows svg.lh-strip.big { max-width: none; margin: 0; }
+/* 過去 60 個交易日：電腦上一排 12 段，窄的畫面分成兩張各 30 天 */
+.mm-wide .lh-rows { grid-template-columns: max-content minmax(0, 900px); }
+.mm-narrow { display: none; }
+@media (max-width: 900px) {
+  .mm-wide { display: none; }
+  .mm-narrow { display: block; }
+}
 .lh-lab { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .lh-sub { font-weight: 600; margin: 10px 0 2px; }
 .lh-p { fill: var(--accent); }

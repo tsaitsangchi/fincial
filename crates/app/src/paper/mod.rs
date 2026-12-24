@@ -16,7 +16,7 @@
 
 mod direction;
 mod eval;
-mod ledger;
+pub(crate) mod ledger;
 mod rules;
 
 use std::collections::{BTreeSet, HashMap, HashSet};

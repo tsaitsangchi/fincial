@@ -1079,7 +1079,10 @@ pub fn report(r: &Ranking) -> Vec<String> {
         r.different
     )];
     let line = |s: &Ranked| {
-        let up = s.up.map_or(String::new(), |u| format!("、一個月後上漲的機會 {:.0}%", u * 100.0));
+        let up = s.up.map_or(String::new(), |u| {
+            let u = (u * 100.0).round();
+            format!("、一個月後上漲的機會 {u:.0}%、下跌 {:.0}%", 100.0 - u)
+        });
         let since = match s.since {
             Some(d) if d == r.as_of && r.list_before.is_some() => "，今天新進".to_string(),
             Some(d) if d < r.as_of => format!("，{} 進名單", d.format("%m-%d")),

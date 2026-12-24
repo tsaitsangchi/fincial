@@ -29,10 +29,12 @@ fn print(r: &DecisionReport) {
     match &r.breadth_warning {
         Some(w) => {
             println!(
-                "- 注意：少於 {MIN_RECOMMENDED} 檔。歷史上隨機持有約 {} 檔一年，有 {} 的機率落後 100 檔等權重超過 10%，{} 的機率完全錯過前 10% 的大漲股",
+                "- 注意：少於 {MIN_RECOMMENDED} 檔。歷史上隨機持有約 {} 檔一年，比 100 檔等權重少賺超過 10% 的機率 {}、多賺超過 10% {}；完全沒挑到漲最多那一成的機率 {}（跌最多那一成 {}）",
                 w.sample_size,
                 pct(w.p_lag_10pct),
-                pct(w.p_miss_top10)
+                pct(w.p_lead_10pct),
+                pct(w.p_miss_top10),
+                pct(w.p_miss_bottom10)
             );
             println!("- 報酬集中在少數股票（前 20% 貢獻 77% 的正報酬）；挑不出是哪些時，分散或以 ETF 為主較安全");
         }

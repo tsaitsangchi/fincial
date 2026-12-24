@@ -63,7 +63,8 @@ fincial universe                    # 建立候選池
 fincial sync universe --wait        # 候選池的除權息、法人、融資融券、本益比、營收、財報、籌碼等
 fincial universe                    # 資料補齊後重建選股範圍
 fincial market-features             # 大盤特徵與標籤
-fincial market-next5                # 大盤之後 5 個交易日漲 ≥ 2%、盤整、跌 ≤ −2% 的機會
+fincial market-next5                # 大盤之後 5 個交易日漲 ≥ 2%、盤整、跌 ≤ −2% 的機會，和會不會大動
+fincial big-move                    # 大漲、大跌預警：大盤兩週後漲、跌超過 5% 的機會
 fincial stock-features              # 個股面板
 fincial feeds read                  # 讀 RSS、AI 研究、GitHub、Hugging Face（docs/LIBRARY.md「每晚自動讀」）
 fincial wiki read --minutes 60      # 讀維基百科的投資、預測、AI 條目；wiki books 放進書庫

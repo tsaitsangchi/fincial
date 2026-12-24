@@ -20,8 +20,15 @@ use fincial_storage::{RiskStorage, SqliteStorage, StockStorage, Storage};
 use serde::Serialize;
 
 /// 分散程度回測（ml/decision_backtest.py，2015–2022，隨機挑股持有 12 個月）。
-/// (檔數, 落後 100 檔等權重超過 10% 的機率, 完全錯過前 10% 大漲股的機率)
-pub const BREADTH: &[(usize, f64, f64)] = &[(5, 0.352, 0.581), (10, 0.270, 0.331), (20, 0.179, 0.096), (30, 0.130, 0.022), (50, 0.080, 0.001)];
+/// (檔數, 比 100 檔等權重少賺超過 10% 的機率, 多賺超過 10% 的機率, 完全沒挑到漲最多那一成的機率, 完全沒挑到跌最多那一成的機率)；
+/// 另一邊（多賺、跌最多）2026-12-24 用同一套抽法補算
+pub const BREADTH: &[(usize, f64, f64, f64, f64)] = &[
+    (5, 0.352, 0.249, 0.581, 0.584),
+    (10, 0.270, 0.194, 0.331, 0.328),
+    (20, 0.179, 0.128, 0.096, 0.097),
+    (30, 0.130, 0.090, 0.022, 0.024),
+    (50, 0.080, 0.046, 0.001, 0.001),
+];
 pub const MIN_RECOMMENDED: usize = 30;
 /// 實際波動超過預估的這個倍數時，提醒波動正在急升。
 pub const SPIKE_RATIO: f64 = 1.25;
@@ -104,8 +111,12 @@ pub enum VolMethod {
 pub struct BreadthWarning {
     /// 最接近（不超過）持股檔數的回測列
     pub sample_size: usize,
+    /// 比 100 檔等權重少賺、多賺超過 10% 的機率
     pub p_lag_10pct: f64,
+    pub p_lead_10pct: f64,
+    /// 完全沒挑到漲最多、跌最多那一成的機率
     pub p_miss_top10: f64,
+    pub p_miss_bottom10: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -345,8 +356,8 @@ pub fn decision_report(store: &SqliteStorage, target_vol: f64, holdings: &[Strin
 
     let n = chosen.len();
     let breadth_warning = (n < MIN_RECOMMENDED).then(|| {
-        let row = BREADTH.iter().rev().find(|(k, _, _)| *k <= n).unwrap_or(&BREADTH[0]);
-        BreadthWarning { sample_size: row.0, p_lag_10pct: row.1, p_miss_top10: row.2 }
+        let row = BREADTH.iter().rev().find(|r| r.0 <= n).unwrap_or(&BREADTH[0]);
+        BreadthWarning { sample_size: row.0, p_lag_10pct: row.1, p_lead_10pct: row.2, p_miss_top10: row.3, p_miss_bottom10: row.4 }
     });
 
     let mut order: Vec<usize> = (0..n).collect();

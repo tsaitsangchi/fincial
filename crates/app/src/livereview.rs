@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use chrono::{Datelike, Months, NaiveDate, Weekday};
 use rusqlite::Connection;
 
+use crate::paper::ledger::SELF_RESOLVED;
 use crate::stockrank::live::{self, KEEP_TESTED, Outcome, TESTED_RECENT};
 use crate::stockrank::{keep, lists};
 use crate::stockturn::json::{J, py_dumps, py_fixed as fixed, py_pct as pct, py_text as pystr};
@@ -47,9 +48,6 @@ pub const MILESTONES: [(&str, &str); 5] = [
     ("滿 9 個月", "2027-09-01"),
     ("滿 12 個月", "2027-12-01"),
 ];
-/// prediction_ledger.SELF_RESOLVED：每天固定天數、自己對答案的機會
-const SELF_RESOLVED: [&str; 7] =
-    ["確認轉向", "線圖比對", "5 日漲 ≥ 2%", "5 日跌 ≤ −2%", "大盤 10 日內", "大盤 30 日內", "核心 AI 的排名"];
 /// 和 Python 版建表的語法相同（ml/prediction_ledger.py 的 SCHEMA、LIGHT_SCHEMA，ml/live_review.py 的 SNAP_SCHEMA）
 const PL_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS prediction_log (
@@ -411,7 +409,7 @@ fn ledger_items(con: &Connection, ctx: &Ctx) -> Result<Vec<J>> {
             item.set("status", format!("累積中（最近 {idle} 個交易日沒有新的預測）"));
         } else if periods_n < MIN_JUDGE {
             // 持有到下次到期的名單（每天的持有天數不同）：第一期到第一個到期日，之後一期約是一個到期週期（21 個交易日）
-            // 每天固定天數的機會（轉折、線圖比對；prediction_ledger.SELF_RESOLVED）：一期就是那個天數，例如四種走勢 30 個交易日
+            // 每天固定天數的機會（轉折、線圖比對等）：一期就是那個天數，例如四種走勢 30 個交易日
             let fixed_days = SELF_RESOLVED.iter().any(|k| kind.contains(k));
             let varies_h = nunique(g.iter().map(|r| r.horizon as f64)) > 1;
             let length = if fixed_days {
@@ -733,7 +731,7 @@ fn rank_items(con: &Connection, ctx: &Ctx, from: NaiveDate) -> Result<Vec<J>> {
                 )
             }
             Some(a) => format!(
-                "上漲的比例比同一天全部股票{} {}（檢驗時 2021 年以後{word} {}）",
+                "上漲的比例比同一天全部股票{} {}，下跌的比例剛好反過來（檢驗時 2021 年以後{word} {}）",
                 match (a >= 0.0, word) {
                     (true, w) => w,
                     (false, "多") => "少",
@@ -1055,8 +1053,8 @@ mod tests {
         let get = |i: usize, k: &str| items[i].get(k).f64();
         assert_eq!((get(0, "periods"), get(0, "resolved"), get(0, "pending"), get(0, "actual")), (Some(1.0), Some(2.0), Some(1.0), Some(0.5)));
         assert_eq!(get(1, "actual"), Some(0.5));
-        assert_eq!(items[0].get("compare").str(), Some("上漲的比例比同一天全部股票多 50.0 個百分點（檢驗時 2021 年以後多 10.0 個百分點）"));
-        assert_eq!(items[1].get("compare").str(), Some("上漲的比例比同一天全部股票少 50.0 個百分點（檢驗時 2021 年以後少 7.6 個百分點）"));
+        assert_eq!(items[0].get("compare").str(), Some("上漲的比例比同一天全部股票多 50.0 個百分點，下跌的比例剛好反過來（檢驗時 2021 年以後多 10.0 個百分點）"));
+        assert_eq!(items[1].get("compare").str(), Some("上漲的比例比同一天全部股票少 50.0 個百分點，下跌的比例剛好反過來（檢驗時 2021 年以後少 7.6 個百分點）"));
         // 還沒到期：只說記了幾天、什麼時候有第一批
         let items = rank_items(&sample(10, &[0]), &ctx(10)).unwrap();
         assert!(items[0].get("compare").str().unwrap().starts_with("已記錄 1 天，第一批 20 個交易日後對答案"), "{:?}", items[0].get("compare"));

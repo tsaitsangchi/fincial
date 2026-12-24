@@ -286,6 +286,15 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// 大跌預警、大漲預警（大盤兩週後跌、漲超過 5% 的機會）的模型：檢驗並訓練，寫資料庫旁的 big_down_model.json、big_up_model.json
+    BigMove {
+        /// 30 天內訓練過的跳過（每日更新用）
+        #[arg(long)]
+        if_stale: bool,
+        /// 只算一邊：down（大跌）或 up（大漲）；預設兩邊都算
+        #[arg(long)]
+        side: Option<String>,
+    },
     /// 紙上交易（crates/app/src/paper）：依各策略版本的規則產生今天的股票期貨名單、評估已完成的部位、自動汰換，
     /// 算操作建議頁的方向機率與預測對帳，寫資料庫旁的 paper_trading.json、stock_direction_today.json 和當週的週報。
     /// ml/paper_trade.py 的 Rust 版（樹模型由 ml/gbdt_train.py paper 每月訓練、存成 JSON）
@@ -725,6 +734,18 @@ async fn main() -> Result<()> {
                 println!("{line}");
             }
         }
+        Command::BigMove { if_stale, side } => {
+            use fincial_app::bigmove::{Side, run};
+            let sides: &[Side] = match side.as_deref() {
+                None => &[Side::Down, Side::Up],
+                Some("down") => &[Side::Down],
+                Some("up") => &[Side::Up],
+                Some(x) => anyhow::bail!("--side 只能是 down 或 up，不是「{x}」"),
+            };
+            for line in run(&cli.db, &daily::data_dir(&cli.db), sides, taiwan_today(), if_stale)? {
+                println!("{line}");
+            }
+        }
         Command::PaperTrade { report, python } => {
             let dir = daily::data_dir(&cli.db);
             let lines = fincial_app::paper::run(&cli.db, &dir, &fincial_app::paper::Opts { report, python })?;
@@ -892,6 +913,9 @@ fn market_next5(store: &mut SqliteStorage, db: &std::path::Path, dry_run: bool, 
         println!("  漲 ≥ +2%：{:>6}（平常 {}）", pct(r.up), pct(r.base_up));
         println!("  盤整    ：{:>6}（平常 {}）", pct(r.flat), pct(r.base_flat));
         println!("  跌 ≤ −2%：{:>6}（平常 {}）", pct(r.down), pct(r.base_down));
+        if let Some(b) = r.big {
+            println!("  大動    ：{:>6}（平常 {}）：合計漲跌 2% 以上，或中間有一段漲、跌 3% 以上", pct(b.p), pct(b.base));
+        }
         if r.up != r.up_raw || r.down != r.down_raw {
             println!("  兩個模型加起來超過 100%，已等比例縮小（原本 漲 {}、跌 {}）", pct(r.up_raw), pct(r.down_raw));
         }
@@ -916,7 +940,7 @@ fn market_next5(store: &mut SqliteStorage, db: &std::path::Path, dry_run: bool, 
                 t.rare.map_or("—".into(), pct)
             );
             println!(
-                "    會不會大動（漲跌超過 2%）：說比平常容易大動的 {} 天，真的大動 {} 天；說比平常平靜的 {} 天，真的大動 {} 天",
+                "    會不會大動：說比平常容易大動的 {} 天，真的大動 {} 天；說比平常平靜的 {} 天，真的大動 {} 天",
                 t.big.days, t.big.moved, t.calm.days, t.calm.moved
             );
         }

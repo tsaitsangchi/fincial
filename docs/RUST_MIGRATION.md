@@ -31,6 +31,7 @@
 | **梯度提升樹算機率**（2026-12-21） | `crates/app/src/gbdt.rs`：讀 `ml/gbdt_train.py` 存的樹（JSON），算出的機率和 scikit-learn 逐位元組相同。訓練照舊用 Python（使用者「樹存成檔、Rust 算」） |
 | **大盤方向機率**（2026-12-21 換） | `fincial direction-today`（`crates/app/src/dirtoday.rs`）：寫 `data/direction_today.json` |
 | **紙上交易**（2026-12-21 換） | `fincial paper-trade`（`crates/app/src/paper/`）：股票期貨名單（paper_signals／paper_lots）、評估與汰換、操作建議頁的方向機率、預測對帳，寫 `data/paper_trading.json`、`stock_direction_today.json`、`weekly/週報_*.md`。`--report`（只評估） |
+| **大漲、大跌預警**（2026-12-24 換，大漲是新的） | `fincial big-move`（`crates/app/src/bigmove.rs`）：寫 `data/big_down_model.json`、`data/big_up_model.json` |
 
 ### 形狀比對的圖庫怎麼換的（2026-12-14，有實測）
 
@@ -134,12 +135,18 @@
 - 每晚的「大盤方向機率」「紙上交易」2026-12-21 起先跑 Rust，失敗才跑 Python（紀錄裡寫「（Python 備案）」）。
   紙上交易的樹檔不是這個月的時候（`ml/gbdt_train.py paper` 沒跑成）Rust 會停下來，改跑 Python。
 
+### 大跌預警怎麼換的、加上大漲預警（2026-12-24，有實測）
+
+- `fincial big-move`（`crates/app/src/bigmove.rs`）取代 `ml/big_down.py`：同一份算法算兩邊，寫 `data/big_down_model.json`、`data/big_up_model.json`，每 30 天重訓。
+- 同一份資料（到 2026-12-23）：期數、大跌次數、訓練期間的比例、校準每一組的實際比例和期數完全一樣。
+  Python 用 scikit-learn 預設的設定會提早停，機會差 0.07 個百分點；讓 Python 也算到底以後，67 個數字最多差 1.6e-7。
+
 ## 還是 Python 的每晚步驟（建議的順序）
 
 | 步驟 | 程式 | 行數 | 說明 |
 |---|---|---|---|
 | 樹模型訓練 | `ml/gbdt_train.py` | 72 | 使用者決定照舊用 Python（「樹存成檔、Rust 算」） |
-| 每月重訓 | `ml/stock_direction.py`、`ml/big_down.py`、`ml/free_turning.py` | 376、102、422 | 邏輯迴歸 Rust 已經有對得上的版本；個股方向模型是梯度提升樹＋isotonic 校準 |
+| 每月重訓 | `ml/stock_direction.py`、`ml/free_turning.py` | 376、422 | 邏輯迴歸 Rust 已經有對得上的版本；個股方向模型是梯度提升樹＋isotonic 校準 |
 | 股票期貨流動性名單 | `ml/stock_futures_check.py` | 137 | 每月換股日一次，由 Rust 的紙上交易呼叫 |
 
 ## AI 核心的股票檢驗

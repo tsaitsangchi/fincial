@@ -1,4 +1,4 @@
-//! 大盤燈號的過去 30 個交易日：系統的預測和實際比對（使用者 2026-12-22：「過去 30 天是指系統預測與實際比對」）。
+//! 大盤燈號的過去 60 個交易日：系統的預測和實際比對（使用者 2026-12-22：「過去 30 天是指系統預測與實際比對」；2026-12-24 改成 60 天）。
 //!
 //! 兩種比法，頁面和 AI 對話都放：
 //! - 每天晚上說的燈號講的是之後 5 個交易日，和同樣那 5 天的實際（[`LightDay::ret`]）比，加總在 [`tally`]。頁面每 5 天一欄，
@@ -20,11 +20,11 @@ use crate::next5::{self, HORIZON, Inputs, KIND_DOWN, KIND_UP, LightDay, outcome}
 /// 「差這麼多有多少見」從這一年起算（5 天模型的樣本外機會從這一年開始有）
 pub const SINCE: i32 = 2012;
 
-/// 「會不會大動」（之後 5 天漲或跌超過 2%）說的是哪一種：漲、跌的機會加起來，比平常多 5 點以上是 1（比平常容易大動）、
+/// 「會不會大動」（[`next5::big_move`]）說的是哪一種：機會比平常多 5 點以上是 1（比平常容易大動）、
 /// 少 5 點以上是 −1（比平常平靜）、其他是 0（和平常差不多）。和燈號的淺紅、淺綠同一條線；和頁面的 sizeSays 相同。
 /// 使用者 2026-12-23 貼那張比對的卡片說「結果預測差太多」：六段都說會大動、對五段，但卡片只比往哪邊，看不到（market_morning.md）
-pub fn size_says(up: f64, down: f64, base_up: f64, base_down: f64) -> i32 {
-    match up + down - base_up - base_down {
+pub fn size_says(p: f64, base: f64) -> i32 {
+    match p - base {
         e if e >= 0.05 => 1,
         e if e <= -0.05 => -1,
         _ => 0,
@@ -32,10 +32,11 @@ pub fn size_says(up: f64, down: f64, base_up: f64, base_down: f64) -> i32 {
 }
 
 /// 現在的模型在沒看過的年份（逐年重新訓練）：看得準的是會不會大動，往哪邊看不太準。
-/// `data/market_morning.json`「現在的模型，會不會大動和往哪邊」，2026-12-23；docs/preregistration/market_morning.md
+/// 會不會大動：`data/market_big_5d.json`（2026-12-24 換定義，docs/preregistration/market_big_5d.md）；
+/// 往哪邊：`data/market_morning.json`「現在的模型，會不會大動和往哪邊」，2026-12-23（docs/preregistration/market_morning.md）
 pub const SIZE_SEEN: [SizeSeen; 2] = [
-    SizeSeen { from: 2019, to: Some(2022), big: 0.502, calm: 0.217, up: 0.590, red_up: 0.642 },
-    SizeSeen { from: 2023, to: None, big: 0.634, calm: 0.304, up: 0.669, red_up: 0.712 },
+    SizeSeen { from: 2019, to: Some(2022), big: 0.608, calm: 0.248, up: 0.590, red_up: 0.642, green_down: 0.375, green_days: 16 },
+    SizeSeen { from: 2023, to: None, big: 0.744, calm: 0.364, up: 0.669, red_up: 0.712, green_down: 0.500, green_days: 70 },
 ];
 
 /// [`SIZE_SEEN`] 的一段期間（沒有 `to` 是到現在）。
@@ -46,9 +47,14 @@ pub struct SizeSeen {
     /// 說比平常容易大動、比平常平靜的日子，真的大動的比例
     pub big: f64,
     pub calm: f64,
-    /// 真的大動的日子裡往上的比例：不看燈號、紅色系的日子
+    /// 5 天合計真的漲跌超過 2% 的日子裡漲的比例：不看燈號、紅色系的日子
     pub up: f64,
     pub red_up: f64,
+    /// 5 天合計真的漲跌超過 2%、當時是綠色系的日子裡跌的比例，和有幾天（很少，所以天數也寫出來）
+    #[serde(default)]
+    pub green_down: f64,
+    #[serde(default)]
+    pub green_days: u32,
 }
 
 /// 滿 5 天的日子加起來：系統說的機會合計應該有幾天漲、跌超過 2%，實際有幾天。
@@ -123,8 +129,8 @@ pub fn tally(inp: &Inputs, days: &[LightDay]) -> Option<Tally> {
         Sided { days: days.len(), same: days.iter().filter(|d| hit(same, d)).count(), against: days.iter().filter(|d| hit(against, d)).count() }
     };
     let stirred = |says: i32| {
-        let days: Vec<&&LightDay> = done.iter().filter(|d| size_says(d.up, d.down, d.base_up, d.base_down) == says).collect();
-        Stirred { days: days.len(), moved: days.iter().filter(|d| hit(KIND_UP, d) || hit(KIND_DOWN, d)).count() }
+        let days: Vec<&&LightDay> = done.iter().filter(|d| d.big.is_some_and(|b| size_says(b.p, b.base) == says)).collect();
+        Stirred { days: days.len(), moved: days.iter().filter(|d| d.moved_big() == Some(true)).count() }
     };
     let mut t = Tally {
         days: n,
@@ -192,6 +198,7 @@ pub fn look_back(inp: &Inputs) -> Result<Look, String> {
 mod tests {
     use super::*;
     use crate::ahead::tests::waves;
+    use crate::next5::Big;
 
     /// 只用那天以前的資料：改掉後來的收盤，說的不變，實際的才變
     #[test]
@@ -227,9 +234,15 @@ mod tests {
         let m = tally(&inp, &mixed).unwrap();
         assert_eq!((m.red, m.green), (Sided { days: 3, same: 1, against: 1 }, Sided { days: 2, same: 1, against: 1 }));
         // 會不會大動：說容易大動的三天（漲、跌、都沒有）、說平靜的一天（跌），差不多的不算
-        let size = |up: f64, down: f64, ret: f64| LightDay { up, down, base_up: 0.22, base_down: 0.16, ..some("灰", ret) };
-        let s = tally(&inp, &[size(0.5, 0.3, 0.04), size(0.3, 0.14, -0.02), size(0.4, 0.4, 0.01), size(0.2, 0.12, -0.03), size(0.22, 0.2, 0.05)]).unwrap();
+        let size = |p: f64, ret: f64, swung: (f64, f64)| LightDay { big: Some(Big { p, base: 0.45, raw: p }), swung: Some(swung), ..some("灰", ret) };
+        let s = tally(&inp, &[size(0.8, 0.04, (0.04, 0.0)), size(0.51, -0.02, (0.0, 0.02)), size(0.7, 0.01, (0.02, 0.01)), size(0.3, -0.03, (0.0, 0.03)), size(0.46, 0.05, (0.05, 0.0))]).unwrap();
         assert_eq!((s.big, s.calm), (Stirred { days: 3, moved: 2 }, Stirred { days: 1, moved: 1 }));
+        // 合計走回原點，但中間漲過 7%、跌過 6%：算大動（使用者 2026-12-24 說的 12/17–12/23）
+        let back = tally(&inp, &[size(0.8, 0.011, (0.072, 0.057))]).unwrap();
+        assert_eq!(back.big, Stirred { days: 1, moved: 1 });
+        // 以前的檔沒有這幾欄：不算進去
+        let old = LightDay { big: None, swung: None, ..some("紅", 0.03) };
+        assert_eq!(tally(&inp, &[old]).unwrap().big, Stirred::default());
         // 說的和實際完全相反時差得更多，也就更少見
         let wrong: Vec<LightDay> = days.iter().cloned().map(|d| LightDay { up: d.down, down: d.up, ..d }).collect();
         let w = tally(&inp, &wrong).unwrap();

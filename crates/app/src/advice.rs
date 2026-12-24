@@ -88,7 +88,7 @@ pub struct MarketDirection {
     pub feasibility: (f64, f64),
 }
 
-/// 風險模型的大盤 10 日大漲（> +3%）機率（已驗證：比歷史頻率準）
+/// 大盤兩週後大漲或大跌的機率（通過檢驗的才有：比歷史頻率準）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BigMove {
     pub date: NaiveDate,
@@ -128,7 +128,9 @@ pub struct Direction {
     pub date: NaiveDate,
     /// 期間（交易日數，例如 "10"、"20"）→ 大盤方向
     pub market: BTreeMap<String, MarketDirection>,
+    /// 兩週後漲超過 3%；漲超過 5%（大漲預警）；跌超過 5%（大跌預警）
     pub big_up: Option<BigMove>,
+    pub big_up5: Option<BigMove>,
     pub big_down: Option<BigMove>,
     /// 個股名單用的策略（例如 C4）
     pub stock_strategy: Option<String>,
@@ -252,6 +254,8 @@ struct DirectionFile {
     market: BTreeMap<String, MarketDirection>,
     big_up: Option<BigMove>,
     #[serde(default)]
+    big_up5: Option<BigMove>,
+    #[serde(default)]
     big_down: Option<BigMove>,
     stocks: Option<StockSet>,
 }
@@ -296,6 +300,7 @@ pub fn advice(store: &SqliteStorage, path: &Path) -> Result<AdviceReport> {
             date: d.date,
             market: d.market,
             big_up: d.big_up,
+            big_up5: d.big_up5,
             big_down: d.big_down,
             stock_strategy: None,
             stock_horizon: None,
