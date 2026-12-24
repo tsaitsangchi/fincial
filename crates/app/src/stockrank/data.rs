@@ -328,14 +328,29 @@ pub struct PanelCheck {
     pub different: Vec<(NaiveDate, String, &'static str, f64, f64)>,
     /// 建整份時：「有沒有資料」可能洩漏後來的事的線索（哪一種後來、線索、那群的缺值比例、其他的）
     pub telling: Vec<(&'static str, &'static str, f64, f64)>,
+    /// 只建一天時：每一檔原本的線索（換成百分位以前，照 [`FEATURE_NAMES`]；缺值是 NaN）
+    pub raw: HashMap<String, Vec<f32>>,
 }
 
 /// 要建哪些日子
 enum Span {
     /// 從 [`START`] 起每 [`STEP`] 個交易日一天；`latest`：最後一個交易日不在格子上時也加進來
     Grid { latest: bool },
-    /// 只有一天（沒給就是最後一個交易日）、只有那天候選池裡的股票
+    /// 只有一天（沒給就是最後一個交易日）、只有那天候選池和名單範圍裡的股票
     Day(Option<NaiveDate>),
+}
+
+/// `day` 那天名單的範圍：成交金額前 300 名裡、進過候選池、資料齊的（`fincial universe` 每月算好存在資料庫；
+/// docs/preregistration/stock_range_300.md，使用者 2026-12-23「直接換」）。資料庫還沒有這張表時是空的
+pub fn listed_on(store: &SqliteStorage, day: NaiveDate) -> Result<HashSet<String>> {
+    Ok(range_on(store, day)?.into_iter().filter(|m| m.complete).map(|m| m.stock_id).collect())
+}
+
+/// `day` 那天名單的範圍，資料不齊的也在裡面（要說為什麼沒有排）
+pub fn range_on(store: &SqliteStorage, day: NaiveDate) -> Result<Vec<UniverseMember>> {
+    let all = store.list_range()?;
+    let last = all.iter().map(|m| m.rebalance_date).filter(|d| *d <= day).max();
+    Ok(all.into_iter().filter(|m| Some(m.rebalance_date) == last).collect())
 }
 
 /// 從資料庫建整份資料（還沒有近鄰分數，之後用 [`Dataset::set_neighbours`]）；順便和資料庫裡的個股面板逐格比（`check`）。
@@ -344,7 +359,7 @@ pub fn build(db: &Path, threads: usize, latest: bool, log: &(impl Fn(&str) + Syn
     gather(db, threads, &Span::Grid { latest }, &SAME_DAY, log, check)
 }
 
-/// 一天的候選池（每晚打分數用；沒給日子就是最後一個交易日）。和 [`build`] 同一套算法：
+/// 一天的候選池，加上名單範圍裡、不在候選池的（每晚打分數用；沒給日子就是最後一個交易日）。和 [`build`] 同一套算法：
 /// 百分位、同業都只看候選池，所以和整份資料裡那一天的列完全一樣（還沒有近鄰分數，見 [`Dataset::near_of`]）
 pub fn one_day(db: &Path, threads: usize, day: Option<NaiveDate>, day_trade: &RangeInclusive<usize>, check: &mut PanelCheck) -> Result<Dataset> {
     gather(db, threads, &Span::Day(day), day_trade, &|_: &str| {}, check)
@@ -380,10 +395,13 @@ fn gather(
     let grid: HashSet<usize> = grid_list.iter().copied().collect();
     let members = store.universe()?;
     let pool = Pool::new(&members);
-    // 只建一天時，只要那天候選池裡的
-    let only = match span {
+    // 只建一天時，只要那天候選池裡的，和名單範圍裡的
+    let only: Option<HashSet<String>> = match span {
         Span::Grid { .. } => None,
-        Span::Day(_) => Some(pool.on(calendar[grid_list[0]]).context("那天還沒有候選池")?),
+        Span::Day(_) => {
+            let day = calendar[grid_list[0]];
+            Some(pool.on(day).context("那天還沒有候選池")?.keys().cloned().chain(listed_on(&store, day)?).collect())
+        }
     };
     let mut entry: BTreeMap<String, NaiveDate> = BTreeMap::new();
     for m in &members {
@@ -391,7 +409,7 @@ fn gather(
         *e = (*e).min(m.rebalance_date);
     }
     let mut ids: Vec<String> = Vec::new();
-    for id in entry.keys().filter(|id| only.is_none_or(|p| p.contains_key(*id))) {
+    for id in entry.keys().filter(|id| only.as_ref().is_none_or(|p| p.contains(*id))) {
         if store.last_synced("TaiwanStockDividendResult", id)?.is_some() {
             ids.push(id.clone());
         }
@@ -444,6 +462,9 @@ fn gather(
         out[..N_STOCK].copy_from_slice(&r.feat);
         out[SHAPE..SHAPE + N_SHAPE].copy_from_slice(&r.shape);
         out[MARKET..].copy_from_slice(&market_state(&close, r.cal));
+    }
+    if only.is_some() {
+        check.raw = raws.iter().zip(&ids).filter_map(|(r, id)| Some((id.clone(), r.first()?.feat[..FEATURE_NAMES.len()].to_vec()))).collect();
     }
     drop(raws);
     let mut data = Dataset { days, entry: ids.iter().map(|id| entry[id]).collect(), sids: ids, rows, shape: shapes, x };
@@ -639,6 +660,16 @@ pub(super) fn read_floats(f: &mut impl Read, len: usize) -> Result<Vec<f32>> {
 const MAGIC: &[u8; 8] = b"fcrank02";
 
 impl Dataset {
+    /// 當時在候選池裡的列
+    pub fn hot_rows(&self) -> Vec<u32> {
+        self.pick(Row::hot)
+    }
+
+    /// 符合條件的列，照順序
+    pub fn pick(&self, keep: impl Fn(&Row) -> bool) -> Vec<u32> {
+        (0..self.rows.len()).filter(|&i| keep(&self.rows[i])).map(|i| i as u32).collect()
+    }
+
     /// [`LEAKING`] 的欄全部當缺值（0，也就是最中間）
     fn drop_leaking(&mut self) {
         let cols: Vec<usize> = (0..N_STOCK).filter(|c| LEAKING.contains(&FEATURE_NAMES[*c])).collect();

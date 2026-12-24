@@ -379,28 +379,32 @@ pub async fn sync_universe(
     let ids: Vec<String> = ordered.into_iter().map(|(id, _)| id).collect();
     let listed: BTreeSet<String> = store.securities()?.into_iter().map(|s| s.stock_id).collect();
     let delisted = delisting_dates(store)?;
-    let targets: Vec<Target> = ids
-        .into_iter()
-        .map(|id| {
-            let delisted_on = if listed.contains(&id) { None } else { delisted.get(&id).copied() };
-            Target { stock_id: id, delisted_on }
-        })
-        .collect();
+    let target = |id: String| {
+        let delisted_on = if listed.contains(&id) { None } else { delisted.get(&id).copied() };
+        Target { stock_id: id, delisted_on }
+    };
+    // 名單的範圍裡、候選池以外的：核心 AI 要用的資料也要每天補（2026-12-23 起，名單從這個範圍挑）
+    let wider: Vec<Target> = if current { list_only(store, &ids)?.into_iter().map(&target).collect() } else { Vec::new() };
+    let targets: Vec<Target> = ids.into_iter().map(target).collect();
 
     let datasets = match only {
         Some(key) => vec![StockDataset::from_key(key).with_context(|| format!("未知的資料種類 {key}"))?],
         None if current => std::iter::once(StockDataset::Price).chain(StockDataset::DETAIL).collect(),
         None => StockDataset::DETAIL.to_vec(),
     };
+    let wider_sets: Vec<StockDataset> = [StockDataset::Price].into_iter().chain(StockDataset::LIST).filter(|d| datasets.contains(d)).collect();
     let scope = if current { format!("最新一期（{latest}）候選池") } else { "歷史上曾進入候選池".into() };
     println!("{scope}的股票 {} 檔 × {} 個資料集", targets.len(), datasets.len());
+    if !wider.is_empty() {
+        println!("名單範圍裡、候選池以外的股票 {} 檔 × {} 個資料集", wider.len(), wider_sets.len());
+    }
 
     // 官方資料放在最前面：FinMind 的額度用完或連不上時，當天的每日資料照樣寫得進去
     let mut closed_since = None;
     let mut around: Option<(Vec<String>, Vec<String>)> = None;
     if official && current && only.is_none() {
         // 自選清單（ETF）也一起補：後面的「同步自選清單」看到已經是最新就不用再抓
-        let mut stocks: Vec<String> = targets.iter().filter(|t| t.delisted_on.is_none()).map(|t| t.stock_id.clone()).collect();
+        let mut stocks: Vec<String> = targets.iter().chain(&wider).filter(|t| t.delisted_on.is_none()).map(|t| t.stock_id.clone()).collect();
         for id in store.watchlist()? {
             if !stocks.contains(&id) {
                 stocks.push(id);
@@ -422,8 +426,18 @@ pub async fn sync_universe(
         n += outside(client, store, others, stocks, start, today, wait).await?;
     }
     n += run(client, store, &targets, &datasets, start, today, wait, closed_since).await?;
+    if !wider.is_empty() {
+        n += run(client, store, &wider, &wider_sets, start, today, wait, closed_since).await?;
+    }
     println!("完成，本次發出 {n} 次請求");
     Ok(())
+}
+
+/// 最新一期名單的範圍裡、不在 `pool` 的股票，照成交金額排（還沒算過範圍是空的）
+fn list_only(store: &SqliteStorage, pool: &[String]) -> Result<Vec<String>> {
+    let range = store.list_range()?;
+    let latest = range.last().map(|m| m.rebalance_date);
+    Ok(range.into_iter().filter(|m| Some(m.rebalance_date) == latest && !pool.contains(&m.stock_id)).map(|m| m.stock_id).collect())
 }
 
 /// 選股範圍以外、還要向 FinMind 補的一點點：
@@ -534,6 +548,7 @@ pub async fn sync_options(
     Ok(())
 }
 
+/// 每月的候選池和入選的股票，順便決定名單的範圍（[`universe::list_range`]）。
 ///
 /// `keep_current`（每晚用）：最近一期的候選池已經決定過就沿用，不因為後來補到的資料在月中換人；
 /// 只重看資料齊不齊、更新入選名次。更早的月份照舊全部重算（訓練用，資料越完整越好）
@@ -554,7 +569,8 @@ pub fn build_universe(store: &mut SqliteStorage, size: usize, pool: usize, windo
         listed_missing += usize::from(bars.is_empty() && t.delisted_on.is_none());
         builder.add_stock(&t.stock_id, &bars);
     }
-    let mut members = builder.build(pool);
+    let ranked = builder.build(pool.max(universe::LIST_SIZE));
+    let mut members: Vec<fincial_core::UniverseMember> = ranked.iter().filter(|m| m.liquidity_rank as usize <= pool).cloned().collect();
     if keep_current && universe::keep_decided(&mut members, &store.universe()?, pool) {
         println!("這一期的候選池已經決定過，沿用（要用現在的資料重新決定：fincial universe）");
     }
@@ -565,8 +581,14 @@ pub fn build_universe(store: &mut SqliteStorage, size: usize, pool: usize, windo
     for id in ids {
         dates.insert(id.to_string(), DataDates::load(store, id)?);
     }
-    universe::select(&mut members, size, |id, date| dates.get(id).is_some_and(|d| d.complete_on(date)));
+    let complete = |id: &str, date: NaiveDate| dates.get(id).is_some_and(|d| d.complete_on(date));
+    universe::select(&mut members, size, complete);
     store.replace_universe(&members)?;
+    // 名單的範圍：同一天的前 300 名裡，進過候選池的（所以上面都載入過了）
+    let ranked = ranked.into_iter().filter(|m| m.liquidity_rank as usize <= universe::LIST_SIZE).collect();
+    let decided = if keep_current { store.list_range()? } else { Vec::new() };
+    let range = universe::list_range(ranked, &members, &decided, complete);
+    store.replace_list_range(&range)?;
 
     println!("候選 {} 檔，其中 {with_data} 檔有日 K", targets.len());
     // 很早就下市的股票本來就沒有資料；只有「目前上市櫃卻沒有日 K」才代表同步沒跑完
@@ -587,6 +609,8 @@ pub fn build_universe(store: &mut SqliteStorage, size: usize, pool: usize, windo
     let ever_pool: BTreeSet<&str> = members.iter().map(|m| m.stock_id.as_str()).collect();
     let ever_selected: BTreeSet<&str> = members.iter().filter(|m| m.selected()).map(|m| m.stock_id.as_str()).collect();
     let full_months = per_month.values().filter(|(_, sel)| *sel == size).count();
+    let now: Vec<_> = range.iter().filter(|m| m.rebalance_date == *last).collect();
+    println!("名單的範圍（{last}，成交金額前 {} 名裡進過候選池的）：{} 檔，資料齊全的 {} 檔", universe::LIST_SIZE, now.len(), now.iter().filter(|m| m.complete).count());
     println!("調整日 {} 個（{first} ~ {last}）；候選池每月前 {pool} 名，歷史上共 {} 檔", per_month.len(), ever_pool.len());
     println!("資料完整而入選（每月前 {size} 名）：{} 個月湊滿 {size} 檔，歷史上共 {} 檔曾入選", full_months, ever_selected.len());
     if ever_selected.is_empty() {

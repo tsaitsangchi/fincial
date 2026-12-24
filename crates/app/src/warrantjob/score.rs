@@ -637,7 +637,7 @@ pub fn directional(
                 jo! {
                     "from" => i64::from(t.from), "to" => i64::from(t.to), "all_up" => t.all_up, "good_up" => t.good_up, "bad_up" => t.bad_up,
                     "recent" => i64::from(t.recent), "all_up_recent" => t.all_up_recent, "good_up_recent" => t.good_up_recent, "bad_up_recent" => t.bad_up_recent,
-                    "swaps" => t.swaps, "swaps_daily" => t.swaps_daily, "week_gain" => t.week_gain, "week_gain_recent" => t.week_gain_recent,
+                    "swaps" => t.swaps, "week_gain" => t.week_gain, "week_gain_recent" => t.week_gain_recent,
                 }
             }),
             "each" => J::Obj(each),
@@ -657,9 +657,12 @@ pub fn directional(
             "left_out" => J::Obj(r.left_out.iter().map(|l| (l.stock_id.clone(), J::Str(l.why.clone()))).collect()),
             "tested" => tested(&r.tested),
             "tested_recent" => tested(&r.tested_recent),
-            "note" => "做法（2026-12-22 起，你決定「換成核心 AI」）：核心 AI 每天把選股範圍的股票和同一天其他股票比，排出誰比較會漲、誰比較弱；\
-                       最看好的 10 檔買認購、最不看好的 10 檔買認售。一個月的機會和燈號也照這個排名換算：看好的是紅色系、不看好的是綠色系。\
-                       看好、不看好是和其他股票比，不看好不等於會跌。進過名單的，掉出前 20 名（從最後面數也是 20 名）才離開，叫「續看」（2026-12-23 起）。\
+            // 名單從成交金額前幾名裡挑、哪一天開始的（2026-12-22 以前沒有：從約 100 檔裡挑）
+            "range" => r.range,
+            "range_from" => r.range_from.map(|d| d.to_string()),
+            "note" => "做法（2026-12-22 起，你決定「換成核心 AI」）：核心 AI 每天把成交金額前 300 名裡、資料齊全的股票互相比（2026-12-23 起，\
+                       你決定「直接換」；以前從約 100 檔裡挑），排出誰比較會漲、誰比較弱；最看好的 10 檔買認購、最不看好的 10 檔買認售。一個月的機會和燈號也照這個排名換算：看好的是紅色系、不看好的是綠色系。\
+                       看好、不看好是和其他股票比，不看好不是一定會跌。進過名單的，掉出前 20 名（從最後面數也是 20 名）才離開，叫「續看」（2026-12-23 起）。\
                        權證貴不貴不影響挑哪幾檔（你要求的，2026-12-07 起：只看方向）；\
                        沒有符合條件權證的股票照樣列出來。可行機率不押方向，只看權證本身貴不貴，只供參考；假設權證的貴度不變；機率沒算手續費。",
         };
@@ -787,7 +790,9 @@ mod tests {
             model_from: None,
             model_made: String::new(),
             examples: 1,
-            pool: 150,
+            pool: 60,
+            range: Some(300),
+            range_from: "2026-12-23".parse().ok(),
             stocks,
             left_out: vec![LeftOut { stock_id: "7769".into(), stock_name: "新股".into(), why: "上市不到 750 個交易日".into() }],
             checked: 1,
@@ -814,6 +819,7 @@ mod tests {
         let all = [w("1160", false, "days"), w("1160", false, "money"), w("1160", true, "days"), w("1159", true, "volume")];
         let d = directional(&BTreeMap::new(), &c, &lights, Some(&r), &all, &mut lines);
         assert_eq!((d.get("rule").str(), d.get("rank_n").f64(), d.at(&["left_out", "7769"]).str()), (Some(RULE), Some(60.0), Some("上市不到 750 個交易日")));
+        assert_eq!((d.get("range").f64(), d.get("range_from").str()), (Some(300.0), Some("2026-12-23")));
         let top = d.get("top").arr();
         let ids = |s: &str| top.iter().filter(|x| x.get("side").str() == Some(s)).filter_map(|x| x.get("stock_id").str()).collect::<Vec<_>>();
         assert_eq!(ids("看多"), (1101..1111).map(|i| i.to_string()).collect::<Vec<_>>());

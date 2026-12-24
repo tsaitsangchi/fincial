@@ -1,10 +1,14 @@
-//! 每晚的名單：核心 AI 把選股範圍的股票由最看好排到最不看好，前 10 檔看好、後 10 檔不看好
+//! 每晚的名單：核心 AI 把名單範圍的股票由最看好排到最不看好，前 10 檔看好、後 10 檔不看好
 //! （docs/preregistration/stock_rank_ai_core.md；2026-12-22 名單的檢驗通過，使用者決定「換成核心 AI」）。
 //!
+//! - 名單範圍（2026-12-23 起；docs/preregistration/stock_range_300.md，使用者決定「直接換」）：成交金額前 300 名裡、進過候選池、資料齊的，
+//!   約 270 檔（[`data::listed_on`]）。模型沒有重新訓練，只是多排一些股票：線索的百分位還是和候選池 150 檔比，
+//!   每一票在名單範圍裡互相比，和檢驗時一樣。
+//! - 以前的名單（選股範圍約 100 檔裡挑）在旁邊繼續記（[`SHADOW`]）：新的如果實際上比較差，照事先寫好的條件換回來。
 //! - 一年訓練兩次（[`train`]，1 月、7 月的第一個交易日）：只用 1 月 1 日、7 月 1 日以前就知道的，15 個小神經網路加上 9 片提升樹
 //!   （[`super::forest`]）投票；設定、亂數、比重、λ 和檢驗時一模一樣，存在資料庫旁的 [`MODEL_FILE`]。
 //!   檔案不見、換到下一段、線索的欄改了就重新訓練（約 10 分鐘、約 2 GB 記憶體）。
-//! - 每晚（[`run`]）只算最新一天候選池 150 檔的線索（幾秒鐘、約 300 MB），寫 [`OUT`]，並把每一檔的名次記進資料庫的
+//! - 每晚（[`run`]）只算最新一天的線索（十幾秒、約 400 MB），寫 [`OUT`]，並把每一檔的名次記進資料庫的
 //!   `stock_rank_log`（只新增、不改寫；20 個交易日後對答案，見 crate::livereview）。
 //! - 每一檔也寫一個月、30 個交易日後比現在高的機會：照名次換算（[`Places`]），個股燈號照它亮，名單和燈號用同一把尺
 //!   （docs/preregistration/stock_light_rank.md；使用者 2026-12-22 問「為什麼不看好不是綠燈」，檢驗通過後換上）。
@@ -22,7 +26,11 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use fincial_nn::batch::{Net, Table};
 use fincial_nn::trees::Forest;
 use fincial_nn::Act;
-use fincial_storage::{SqliteStorage, Storage};
+use fincial_core::{RiskPrediction, StockPanelRow};
+use fincial_features::risk::{self, RiskModels};
+use fincial_features::stock::FEATURE_NAMES;
+use fincial_features::universe::LIST_SIZE;
+use fincial_storage::{RiskStorage, SqliteStorage, Storage};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +52,8 @@ pub const MODEL_FILE: &str = "stock_rank_model.bin";
 pub const RULE: &str = "核心 AI";
 /// 排名最多可以是幾個交易日以前的（今天的沒算出來時先用上一次的；再舊就換回以前的挑法）
 pub const MAX_AGE: usize = 5;
+/// 從哪一天起名單改從成交金額前 300 名裡挑
+pub const RANGE_FROM: NaiveDate = NaiveDate::from_ymd_opt(2026, 12, 23).expect("日期");
 /// 訓練前至少要有這麼多可用記憶體；不夠就等（書庫閉環可能正在同時跑）
 const TRAIN_MB: u64 = 3500;
 const WAIT: (u32, Duration) = (120, Duration::from_secs(30));
@@ -54,7 +64,7 @@ const BASE: Recipe =
 pub const RECIPES: [Recipe; 3] = [BASE, Recipe { epochs: 1, ..BASE }, Recipe { epochs: 3, ..BASE }];
 pub const LAMBDA: f64 = 0.5;
 
-/// 檢驗的結果（2026-12-23 拿掉偷看未來的 4 個線索以後重考的，docs/preregistration/stock_range_300.md 的 A1）：一個月後上漲的比例、平均漲跌幅。
+/// 檢驗的結果（成交金額前 300 名裡挑，docs/preregistration/stock_range_300.md 的 C，2026-12-23）：一個月後上漲的比例、平均漲跌幅。
 /// 頁面和 AI 對話都讀這裡寫出去的
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Tested {
@@ -71,12 +81,23 @@ pub struct Tested {
 }
 
 pub const TESTED: Tested =
-    Tested { from: 2016, to: 2026, days: 530, all_up: 0.5253, top_up: 0.5934, bottom_up: 0.4845, all_ret: 0.0179, top_ret: 0.0271, bottom_ret: 0.0062 };
+    Tested { from: 2016, to: 2026, days: 530, all_up: 0.5162, top_up: 0.6175, bottom_up: 0.4338, all_ret: 0.0140, top_ret: 0.0239, bottom_ret: -0.0067 };
 /// 最近幾年（好處比較小，對照上線以後的結果用這個）
 pub const TESTED_RECENT: Tested =
-    Tested { from: 2021, to: 2026, days: 285, all_up: 0.5104, top_up: 0.5646, bottom_up: 0.4796, all_ret: 0.0208, top_ret: 0.0264, bottom_ret: 0.0093 };
+    Tested { from: 2021, to: 2026, days: 285, all_up: 0.5010, top_up: 0.6014, bottom_up: 0.4246, all_ret: 0.0146, top_ret: 0.0228, bottom_ret: -0.0084 };
 
-/// 名單加緩衝的檢驗（docs/preregistration/stock_list_buffer.md；2026-12-23 重考的，data/stock_list_buffer_now.json）：
+/// 以前的名單（選股範圍約 100 檔裡挑，2026-12-22 為止）同一次檢驗的結果：兩張名單準不準的差別，和實際的比
+pub const OLD_TESTED: Tested =
+    Tested { from: 2016, to: 2026, days: 530, all_up: 0.5253, top_up: 0.5934, bottom_up: 0.4845, all_ret: 0.0179, top_ret: 0.0271, bottom_ret: 0.0062 };
+
+impl Tested {
+    /// 看好和不看好的差的一半：每一邊平均比整體準多少（整體漲得多不多不影響）
+    pub fn half(&self) -> f64 {
+        (self.top_up - self.bottom_up) / 2.0
+    }
+}
+
+/// 名單加緩衝的檢驗（docs/preregistration/stock_list_buffer.md；在名單範圍裡重算的，data/stock_list_buffer_wide.json）：
 /// 續看的（進過名單、第 11～20 名）一個月後上漲的比例，和掉出前 20 名才換的好處
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct KeepTested {
@@ -92,9 +113,8 @@ pub struct KeepTested {
     pub bad_up_recent: f64,
     /// 照看好、不看好的方向，比同一天全部股票好多少（兩邊平均，`recent` 起）；上線以後的結果和它比
     pub gain_recent: f64,
-    /// 換股次數是「一直換成前 10 名」的幾成：每 5 個交易日換一次、每天都換
+    /// 換股次數是「一直換成前 10 名」的幾成（每 5 個交易日換一次）
     pub swaps: f64,
-    pub swaps_daily: f64,
     /// 扣掉換股的手續費和稅，一週比「一直換成前 10 名」多賺多少（兩邊平均）
     pub week_gain: f64,
     pub week_gain_recent: f64,
@@ -103,18 +123,17 @@ pub struct KeepTested {
 pub const KEEP_TESTED: KeepTested = KeepTested {
     from: 2016,
     to: 2026,
-    all_up: 0.5253,
-    good_up: 0.5673,
-    bad_up: 0.4752,
+    all_up: 0.5162,
+    good_up: 0.6067,
+    bad_up: 0.4515,
     recent: 2021,
-    all_up_recent: 0.5104,
-    good_up_recent: 0.5491,
-    bad_up_recent: 0.4394,
-    gain_recent: 0.0562,
-    swaps: 0.51,
-    swaps_daily: 0.35,
-    week_gain: 0.0007,
-    week_gain_recent: 0.0014,
+    all_up_recent: 0.5010,
+    good_up_recent: 0.5948,
+    bad_up_recent: 0.4331,
+    gain_recent: 0.0756,
+    swaps: 0.60,
+    week_gain: 0.0008,
+    week_gain_recent: 0.0005,
 };
 
 // ---------------------------------------------------------------- 名次 → 一個月後上漲的機會
@@ -175,22 +194,22 @@ impl Places {
     }
 }
 
-/// 上線用的對照表：核心 AI 2016–2026 每半年都只用以前的資料訓練出來的排名，加上後來的漲跌學的
-/// （data/stock_light_rank_now.json、stock_light_rank_now_30.json 的「上線用」；2026-12-23 拿掉偷看的線索以後，照同一套步驟重做的）。
+/// 上線用的對照表：核心 AI 2016–2026 每半年都只用以前的資料訓練出來的排名（成交金額前 300 名裡），加上後來的漲跌學的
+/// （data/stock_light_rank_wide.json、stock_light_rank_wide_30.json 的「上線用」，照 stock_light_rank.md 同一套步驟）。
 /// 一個月（20 個交易日）後
 pub const UP20: Places = Places {
-    usual: 0.5254,
+    usual: 0.5172,
     diff: [
-        0.0681, 0.0681, 0.0313, 0.0293, 0.0293, 0.0189, 0.0021, 0.0021, 0.0013, 0.0013, -0.0125, -0.0125, -0.0213, -0.0213, -0.0256, -0.0256,
-        -0.0256, -0.0256, -0.0298, -0.0517,
+        0.0965, 0.0637, 0.0433, 0.0356, 0.0237, 0.0172, 0.0090, 0.0007, -0.0046, -0.0046, -0.0046, -0.0046, -0.0194, -0.0194,
+        -0.0194, -0.0237, -0.0356, -0.0393, -0.0401, -0.0741,
     ],
 };
 /// 30 個交易日後
 pub const UP30: Places = Places {
-    usual: 0.5292,
+    usual: 0.5192,
     diff: [
-        0.0827, 0.0649, 0.0301, 0.0281, 0.0281, 0.0196, 0.0027, 0.0027, -0.0075, -0.0075, -0.0075, -0.0075, -0.0206, -0.0206, -0.0206, -0.0206,
-        -0.0206, -0.0206, -0.0432, -0.0625,
+        0.1145, 0.0614, 0.0519, 0.0358, 0.0253, 0.0168, 0.0105, -0.0013, -0.0013, -0.0023, -0.0025, -0.0057, -0.0213, -0.0216,
+        -0.0216, -0.0232, -0.0370, -0.0439, -0.0459, -0.0883,
     ],
 };
 
@@ -208,7 +227,7 @@ pub struct LightTested {
 }
 
 pub const LIGHT_TESTED: LightTested =
-    LightTested { from: 2018, to: 2026, days: 432, red: 0.0399, green: -0.0253, recent: 2021, red_recent: 0.0349, green_recent: -0.0282 };
+    LightTested { from: 2018, to: 2026, days: 432, red: 0.0499, green: -0.0422, recent: 2021, red_recent: 0.0501, green_recent: -0.0443 };
 
 // ---------------------------------------------------------------- 模型
 
@@ -503,17 +522,19 @@ impl Model {
         Ok(Self { head, nets, forests, points, z })
     }
 
-    /// 一天候選池（[`data::one_day`]）每一檔的分數，照 `data.rows` 的順序；越高越看好
-    pub fn scores(&self, data: &mut Dataset) -> Vec<f64> {
+    /// 補上一天（[`data::one_day`]）每一檔的近鄰線索；[`Self::scores`]、[`Self::explain`] 之前先做
+    pub fn look_back(&self, data: &mut Dataset) {
         let index = Index::new(self.points.iter().enumerate().map(|(i, p)| (i as u32, *p)).collect());
         data.near_of(&index, &self.z);
-        drop(index);
-        let ask = Ask::new(data, data.days[0].year());
-        assert_eq!((ask.rows.len(), ask.days.len()), (data.rows.len(), 1), "只有候選池裡的股票、只有一天");
-        let mut out = vec![0.0; ask.rows.len()];
+    }
+
+    /// `rows`（同一天的列）互相比的分數，照 `rows` 的順序；越高越看好
+    pub fn scores(&self, data: &Dataset, rows: &[u32]) -> Vec<f64> {
+        let mut out = vec![0.0; rows.len()];
         for b in self.benches() {
-            out.iter_mut().zip(b.ask(&data.x, &ask.rows).score).for_each(|(o, s)| *o += b.weight() * s);
+            out.iter_mut().zip(b.ask(&data.x, rows).score).for_each(|(o, s)| *o += b.weight() * s);
         }
+        let ask = Ask { year: data.days[0].year(), rows: rows.to_vec(), days: std::iter::once(0..rows.len()).collect() };
         neutralize(data, &ask, &mut out, self.head.lambda);
         out
     }
@@ -576,7 +597,7 @@ impl Ranked {
     }
 }
 
-/// 選股範圍裡沒有排的
+/// 名單範圍裡沒有排的
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LeftOut {
     pub stock_id: String,
@@ -607,9 +628,14 @@ pub struct Ranking {
     pub model_from: Option<NaiveDate>,
     pub model_made: String,
     pub examples: usize,
-    /// 候選池幾檔（分數是和它們比出來的）
+    /// 幾檔互相比（分數是和它們比出來的）
     pub pool: usize,
-    /// 由最看好到最不看好（選股範圍的股票）
+    /// 名單從成交金額前幾名裡挑（2026-12-22 以前的檔沒有：那時從選股範圍約 100 檔裡挑）、從哪一天開始的
+    #[serde(default)]
+    pub range: Option<usize>,
+    #[serde(default)]
+    pub range_from: Option<NaiveDate>,
+    /// 由最看好到最不看好（名單範圍的股票）
     pub stocks: Vec<Ranked>,
     pub left_out: Vec<LeftOut>,
     /// 線索和當天的個股面板核對過幾格、幾格不一樣
@@ -719,26 +745,88 @@ fn order(mut v: Vec<(String, String, f64, Vec<Reason>)>) -> Vec<Ranked> {
         .collect()
 }
 
-/// 用 `model` 排 `day` 那天的選股範圍
-pub fn rank(db: &Path, model: &Model, day: NaiveDate, now: &str, threads: usize) -> Result<Ranking> {
+/// 一晚算出來的
+pub struct Night {
+    pub list: Ranking,
+    /// 以前的名單範圍（選股範圍約 100 檔）的名次：只在旁邊記，見 [`SHADOW`]
+    pub old: Vec<Ranked>,
+    /// 名單範圍裡、不在選股範圍的：風險模型照每檔自己的線索預測的波動。權證的可行機率用；這些股票沒有檢驗過，只供參考
+    pub vol: Vec<RiskPrediction>,
+}
+
+/// 名單範圍裡、不在選股範圍的股票，波動記在 risk_predictions 的這個 scope（選股範圍的是 stock，不混在一起）
+pub const RANGE_SCOPE: &str = "range";
+
+/// 風險模型照每檔自己的線索（`raw`，照 [`FEATURE_NAMES`]）預測的 20 日波動
+fn range_vol(store: &SqliteStorage, day: NaiveDate, raw: &HashMap<String, Vec<f32>>, ids: &[&str]) -> Result<Vec<RiskPrediction>> {
+    let models = RiskModels::from_rows(&store.risk_models(None)?).map_err(anyhow::Error::msg)?;
+    let columns: Vec<String> = FEATURE_NAMES.iter().map(|c| (*c).to_string()).collect();
+    let rows: Vec<StockPanelRow> = ids
+        .iter()
+        .filter_map(|id| {
+            let values = raw.get(*id)?.iter().map(|v| Some(f64::from(*v)).filter(|v| v.is_finite())).collect();
+            Some(StockPanelRow { date: day, stock_id: (*id).to_string(), industry: String::new(), values })
+        })
+        .collect();
+    let row = |s: risk::StockRisk| RiskPrediction {
+        date: day,
+        scope: RANGE_SCOPE.into(),
+        id: s.stock_id,
+        metric: "pred_vol_20".into(),
+        value: s.pred_vol,
+        model_version: models.version.clone(),
+    };
+    Ok(risk::stock_risk(&models, &columns, &rows).map_err(anyhow::Error::msg)?.into_iter().map(row).collect())
+}
+
+/// 用 `model` 排 `day` 那天
+pub fn rank(db: &Path, model: &Model, day: NaiveDate, now: &str, threads: usize) -> Result<Night> {
     let mut check = PanelCheck::default();
     let mut data = data::one_day(db, threads, Some(day), &LAST_KNOWN, &mut check)?;
-    ensure!(data.rows.iter().any(|r| r.panel), "{day} 的個股面板還沒有，排不出來");
-    let scores = model.scores(&mut data);
-    let why = model.explain(&data);
+    let store = SqliteStorage::open(db)?;
+    let range = data::range_on(&store, day)?;
+    ensure!(!range.is_empty(), "還沒有名單的範圍，請先執行：fincial universe");
+    model.look_back(&mut data);
     let con = shape::open(db)?;
     let names = crate::warrantjob::stock_names(&con)?;
-    let (mut ranked, mut left_out) = (Vec::new(), Vec::new());
-    for ((r, s), why) in data.rows.iter().zip(scores).zip(why).filter(|((r, _), _)| r.panel) {
-        let sid = data.sids[r.sid as usize].clone();
-        let name = names.get(&sid).cloned().unwrap_or_default();
-        // 和檢驗時一樣，只排形狀比對也算得出來的（頁面上才有燈號和機會可以對照）
-        match shape::stock_frame(&con, &sid, Some(day))? {
-            Some(f) if f.dates.last() == Some(&day) => ranked.push((sid, name, s, why)),
-            _ => left_out.push(LeftOut { stock_id: sid, stock_name: name, why: format!("上市不到 {} 個交易日，或那天沒有成交", shape::MIN_BARS) }),
-        }
+    let name = |sid: &str| names.get(sid).cloned().unwrap_or_default();
+    // 和檢驗時一樣，只排形狀比對也算得出來的（頁面上才有線圖和虛線可以對照）
+    let mut charted: HashMap<u32, bool> = HashMap::new();
+    for r in &data.rows {
+        let ok = shape::stock_frame(&con, &data.sids[r.sid as usize], Some(day))?.is_some_and(|f| f.dates.last() == Some(&day));
+        charted.insert(r.sid, ok);
     }
-    ensure!(ranked.len() >= MIN_STOCKS, "只有 {} 檔排得出來（至少要 {MIN_STOCKS} 檔）", ranked.len());
+    // 分數和 `rows` 全部比，排得出來的才留下
+    let list = |rows: &[u32], why: Vec<Vec<Reason>>, keep: &dyn Fn(&data::Row) -> bool| {
+        let v = rows.iter().zip(model.scores(&data, rows)).zip(why).map(|((&i, s), why)| (&data.rows[i as usize], s, why));
+        let v = v.filter(|(r, _, _)| keep(r) && charted[&r.sid]);
+        order(v.map(|(r, s, why)| (data.sids[r.sid as usize].clone(), name(&data.sids[r.sid as usize]), s, why)).collect())
+    };
+    let listed: std::collections::HashSet<&str> = range.iter().filter(|m| m.complete).map(|m| m.stock_id.as_str()).collect();
+    let rows = data.pick(|r| listed.contains(data.sids[r.sid as usize].as_str()));
+    let stocks = list(&rows, model.explain(&data, &rows), &|_| true);
+    ensure!(stocks.len() >= MIN_STOCKS, "只有 {} 檔排得出來（至少要 {MIN_STOCKS} 檔）", stocks.len());
+    // 少了一成以上就不是檢驗過的那張名單（多半是那天的日 K 還沒到齊）：先用上一次的
+    ensure!(stocks.len() * 10 >= listed.len() * 9, "名單範圍 {} 檔裡只有 {} 檔排得出來（{day} 的資料沒有到齊），先用上一次的名單", listed.len(), stocks.len());
+    let hot = data.hot_rows();
+    let old = list(&hot, vec![vec![]; hot.len()], &|r| r.panel);
+    let inside: std::collections::HashSet<&str> = data.rows.iter().filter(|r| r.panel).map(|r| data.sids[r.sid as usize].as_str()).collect();
+    let others: Vec<&str> = stocks.iter().map(|s| s.stock_id.as_str()).filter(|s| !inside.contains(s)).collect();
+    // 還沒有風險模型時（新裝的系統）先沒有波動，名單照排
+    let vol = range_vol(&store, day, &check.raw, &others).unwrap_or_default();
+    let ranked: std::collections::HashSet<&str> = stocks.iter().map(|s| s.stock_id.as_str()).collect();
+    let left_out = range
+        .iter()
+        .filter(|m| !ranked.contains(m.stock_id.as_str()))
+        .map(|m| {
+            let why = match (m.complete, data.rows.iter().any(|r| data.sids[r.sid as usize] == m.stock_id)) {
+                (false, _) => "這個月初決定範圍時，資料還不齊".to_string(),
+                (true, false) => "那天沒有成交，或歷史不夠長，算不出線索".to_string(),
+                (true, true) => format!("上市不到 {} 個交易日，或那天沒有成交", shape::MIN_BARS),
+            };
+            LeftOut { stock_id: m.stock_id.clone(), stock_name: name(&m.stock_id), why }
+        })
+        .collect();
     let mut out = Ranking {
         as_of: day,
         made_at: now.to_string(),
@@ -746,8 +834,10 @@ pub fn rank(db: &Path, model: &Model, day: NaiveDate, now: &str, threads: usize)
         model_from: Some(model.head.from),
         model_made: model.head.made.clone(),
         examples: model.head.examples,
-        pool: data.rows.len(),
-        stocks: order(ranked),
+        pool: rows.len(),
+        range: Some(LIST_SIZE),
+        range_from: Some(RANGE_FROM),
+        stocks,
         left_out,
         checked: check.cells,
         different: check.different.len(),
@@ -761,13 +851,21 @@ pub fn rank(db: &Path, model: &Model, day: NaiveDate, now: &str, threads: usize)
         keep_tested: Some(KEEP_TESTED),
     };
     out.mark(keep::before(&con, day)?, &names);
-    Ok(out)
+    Ok(Night { list: out, old, vol })
 }
 
 // ---------------------------------------------------------------- 記錄、對答案
 
-pub const LOG_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS stock_rank_log (
+/// 名單的紀錄。2026-12-22 以前的是以前的名單（選股範圍約 100 檔裡挑）
+pub const LOG: &str = "stock_rank_log";
+/// 以前的名單，換了以後在旁邊繼續記的（表一樣；頁面不顯示，只給每晚的檢討比）
+pub const SHADOW: &str = "stock_rank_shadow_log";
+
+/// 紀錄表 `table`（[`LOG`]、[`SHADOW`]）
+pub fn log_schema(table: &str) -> String {
+    format!(
+        "
+CREATE TABLE IF NOT EXISTS {table} (
     date  TEXT    NOT NULL,   -- 照哪一天收盤的資料排的
     id    TEXT    NOT NULL,
     rank  INTEGER NOT NULL,   -- 1 = 最看好
@@ -777,7 +875,14 @@ CREATE TABLE IF NOT EXISTS stock_rank_log (
     made  TEXT    NOT NULL,   -- 什麼時候記的（下一個交易日開盤前才記）
     PRIMARY KEY (date, id)
 ) WITHOUT ROWID;
-";
+"
+    )
+}
+
+/// 有沒有這張紀錄表
+pub fn has_log(con: &Connection, table: &str) -> Result<bool> {
+    Ok(con.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get::<_, i64>(0))? > 0)
+}
 
 /// 下一個交易日開盤以後才排出來的不記：那時已經看得到一部分的結果
 pub fn in_time(as_of: NaiveDate, now: NaiveDateTime) -> bool {
@@ -786,21 +891,36 @@ pub fn in_time(as_of: NaiveDate, now: NaiveDateTime) -> bool {
 
 /// 記下每一檔的名次（只新增：那天記過的不改）。回傳新增幾列
 pub fn log(con: &Connection, r: &Ranking) -> Result<usize> {
-    con.execute_batch(LOG_SCHEMA)?;
+    log_to(con, LOG, r, &r.stocks)
+}
+
+/// 以前的名單 `old` 也記一份。第一次記的時候，先把換之前記過的那幾天搬過來（那時的名單就是它）
+pub fn log_shadow(con: &Connection, r: &Ranking, old: &[Ranked]) -> Result<usize> {
+    let before = if has_log(con, SHADOW)? { None } else { r.range_from };
+    let n = log_to(con, SHADOW, r, old)?;
+    if let (Some(from), true) = (before, has_log(con, LOG)?) {
+        con.execute(&format!("INSERT OR IGNORE INTO {SHADOW} SELECT * FROM {LOG} WHERE date < ?1"), [from.to_string()])?;
+    }
+    Ok(n)
+}
+
+fn log_to(con: &Connection, table: &str, r: &Ranking, stocks: &[Ranked]) -> Result<usize> {
+    con.execute_batch(&log_schema(table))?;
     let tx = con.unchecked_transaction()?;
-    let had: i64 = tx.query_row("SELECT COUNT(*) FROM stock_rank_log WHERE date = ?1", [r.as_of.to_string()], |x| x.get(0))?;
+    let had: i64 = tx.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE date = ?1"), [r.as_of.to_string()], |x| x.get(0))?;
     if had > 0 {
         return Ok(0);
     }
     {
         let model = r.model_from.map_or(r.model_year * 100 + 1, |d| d.year() * 100 + d.month() as i32);
-        let mut st = tx.prepare("INSERT OR IGNORE INTO stock_rank_log (date, id, rank, n, score, model, made) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
-        for s in &r.stocks {
-            st.execute(rusqlite::params![r.as_of.to_string(), s.stock_id, s.rank as i64, r.stocks.len() as i64, s.score, model, r.made_at])?;
+        let mut st =
+            tx.prepare(&format!("INSERT OR IGNORE INTO {table} (date, id, rank, n, score, model, made) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"))?;
+        for s in stocks {
+            st.execute(rusqlite::params![r.as_of.to_string(), s.stock_id, s.rank as i64, stocks.len() as i64, s.score, model, r.made_at])?;
         }
     }
     tx.commit()?;
-    Ok(r.stocks.len())
+    Ok(stocks.len())
 }
 
 /// 記過的一天，結果知道以後：全部股票、看好 10 檔、不看好 10 檔一個月後上漲的比例；
@@ -813,15 +933,21 @@ pub struct Outcome {
     pub kept: Option<f64>,
 }
 
-/// 每個記過的日子和它的結果（還沒到期、或算得出來的不到 [`MIN_STOCKS`] 檔是 None）。
+impl Outcome {
+    /// 看好和不看好的差的一半（和 [`Tested::half`] 同樣的算法）
+    pub fn half(&self) -> f64 {
+        (self.top - self.bottom) / 2.0
+    }
+}
+
+/// `table`（[`LOG`]、[`SHADOW`]）每個記過的日子和它的結果（還沒到期、或算得出來的不到 [`MIN_STOCKS`] 檔是 None）。
 /// 漲跌的算法和檢驗時一樣：那檔股票自己的 [`H`] 個交易日後，還原除權息的收盤價比那天高
-pub fn outcomes(con: &Connection) -> Result<BTreeMap<String, Option<Outcome>>> {
-    let have: i64 = con.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'stock_rank_log'", [], |r| r.get(0))?;
-    if have == 0 {
+pub fn outcomes(con: &Connection, table: &str) -> Result<BTreeMap<String, Option<Outcome>>> {
+    if !has_log(con, table)? {
         return Ok(BTreeMap::new());
     }
     let rows: Vec<(String, String, i64, i64)> = con
-        .prepare("SELECT date, id, rank, n FROM stock_rank_log ORDER BY date, rank")?
+        .prepare(&format!("SELECT date, id, rank, n FROM {table} ORDER BY date, rank"))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut ups: HashMap<(&str, &str), f64> = HashMap::new();
@@ -841,7 +967,7 @@ pub fn outcomes(con: &Connection) -> Result<BTreeMap<String, Option<Outcome>>> {
             }
         }
     }
-    let lists: HashMap<String, keep::Sides> = keep::history(con, None)?.into_iter().map(|(d, s)| (d.to_string(), s)).collect();
+    let lists: HashMap<String, keep::Sides> = keep::history_of(con, table, None)?.into_iter().map(|(d, s)| (d.to_string(), s)).collect();
     let mut out: BTreeMap<String, Option<Outcome>> = BTreeMap::new();
     for day in rows.chunk_by(|a, b| a.0 == b.0) {
         let share = |keep: &dyn Fn(&(String, String, i64, i64)) -> bool| {
@@ -919,14 +1045,19 @@ pub fn run(db: &Path, o: &Opts, say: &(impl Fn(&str) + Sync)) -> Result<Ranking>
             m
         }
     };
-    let r = rank(db, &model, day, &made, o.threads)?;
+    let Night { list: r, old, vol } = rank(db, &model, day, &made, o.threads)?;
     if !o.dry_run {
         r.write(&o.dir)?;
+        SqliteStorage::open(db)?.upsert_risk_predictions(&vol)?;
         if in_time(r.as_of, o.now) {
             let con = Connection::open(db).with_context(|| format!("開不了 {}", db.display()))?;
             con.busy_timeout(Duration::from_secs(120))?;
             let n = log(&con, &r)?;
             say(&if n > 0 { format!("記下 {n} 檔的名次（{H} 個交易日後對答案）") } else { format!("{} 的名次已經記過，不改", r.as_of) });
+            let n = log_shadow(&con, &r, &old)?;
+            if n > 0 {
+                say(&format!("以前的名單（約 100 檔裡挑）也記下 {n} 檔：新的實際上比較差就換回來"));
+            }
         } else {
             say(&format!("{} 的名次不記：下一個交易日已經開盤，看得到一部分的結果了", r.as_of));
         }
@@ -937,10 +1068,11 @@ pub fn run(db: &Path, o: &Opts, say: &(impl Fn(&str) + Sync)) -> Result<Ranking>
 /// 印出來的摘要
 pub fn report(r: &Ranking) -> Vec<String> {
     let mut out = vec![format!(
-        "核心 AI 的名單（{} 收盤的資料；{}起用的模型，學了 {} 個例子）：候選池 {} 檔、選股範圍排了 {} 檔；和個股面板核對 {} 格，不一樣的 {} 格",
+        "核心 AI 的名單（{} 收盤的資料；{}起用的模型，學了 {} 個例子）：成交金額前 {} 名裡，{} 檔互相比、排了 {} 檔；和個股面板核對 {} 格，不一樣的 {} 格",
         r.as_of,
         r.model_from.map_or_else(|| format!("{} 年", r.model_year), |d| format!("{} 年 {} 月", d.year(), d.month())),
         r.examples,
+        r.range.unwrap_or(150),
         r.pool,
         r.stocks.len(),
         r.checked,
@@ -957,7 +1089,7 @@ pub fn report(r: &Ranking) -> Vec<String> {
     };
     for (good, title, first) in [
         (true, "看好（和同一天其他股票比，最可能漲的）：", r.top().iter().collect::<Vec<_>>()),
-        (false, "不看好（和同一天其他股票比最弱的，不等於會跌）：", r.bottom()),
+        (false, "不看好（和同一天其他股票比最弱的，不是一定會跌）：", r.bottom()),
     ] {
         out.push(title.into());
         out.extend(first.into_iter().map(line));
@@ -999,6 +1131,8 @@ pub(crate) mod tests {
             model_made: "2026-12-22 14:00".into(),
             examples: 1,
             pool: 150,
+            range: Some(LIST_SIZE),
+            range_from: Some(RANGE_FROM),
             stocks: order((0..n).map(|i| (format!("{}", 1101 + i), format!("股{i}"), i as f64 / 10.0, vec![])).collect()),
             left_out: vec![],
             checked: 1,
@@ -1062,10 +1196,10 @@ pub(crate) mod tests {
         assert!(old.keep_tested.is_none() && old.kept(true).is_empty() && old.top().len() == 10);
     }
 
-    /// 名單上的燈號一定是同一邊的顏色（選股範圍約 100 檔，排得出來的 91 檔以上時）
+    /// 名單上的燈號一定是同一邊的顏色（名單範圍約 270 檔）
     #[test]
     fn names_on_the_list_have_the_matching_light() {
-        for n in 91..=130 {
+        for n in 130..=300 {
             for place in 1..=KEEP {
                 let light = |rank: usize| crate::stockturn::probs::stock_light(Some(UP20.of_rank(rank, n)), Some(UP20.usual)).unwrap();
                 assert!(["深紅", "紅", "淺紅"].contains(&light(place)), "{n} 檔的第 {place} 名是 {}", light(place));
@@ -1084,7 +1218,7 @@ pub(crate) mod tests {
         assert_eq!((r.bottom().len(), r.bottom()[0].stock_id.as_str(), r.bottom()[9].rank), (10, "1101", 90));
         assert_eq!(ranking(7).top().len() + ranking(7).bottom().len(), 6, "檔數太少時兩邊不重疊");
         let text = report(&r).join("\n");
-        assert!(text.contains("  1. 1199 股98") && text.contains(" 99. 1101 股0") && text.contains("不等於會跌"), "{text}");
+        assert!(text.contains("  1. 1199 股98") && text.contains(" 99. 1101 股0") && text.contains("不是一定會跌"), "{text}");
     }
 
     #[test]
@@ -1120,7 +1254,7 @@ pub(crate) mod tests {
              CREATE TABLE corporate_actions (stock_id TEXT, date TEXT, before_price REAL, reference_price REAL);",
         )
         .unwrap();
-        assert!(outcomes(&con).unwrap().is_empty(), "還沒有紀錄表");
+        assert!(outcomes(&con, LOG).unwrap().is_empty(), "還沒有紀錄表");
         for i in 0..60 {
             let id = format!("{}", 1101 + i);
             let up = i < 10 || (i < 50 && i % 2 == 0);
@@ -1171,12 +1305,12 @@ pub(crate) mod tests {
     #[test]
     fn outcomes_need_twenty_trading_days() {
         let con = sample(30, &[0, 9, 10]);
-        let got = outcomes(&con).unwrap();
+        let got = outcomes(&con, LOG).unwrap();
         let want = Outcome { all: 0.5, top: 1.0, bottom: 0.0, kept: None };
         assert_eq!((got[&date(0)], got[&date(9)], got[&date(10)]), (Some(want), Some(want), None), "第 10 天的還沒滿 20 個交易日");
         // 除息那檔沒有還原的話是跌的
         con.execute("DELETE FROM dividend_events", []).unwrap();
-        assert_eq!(outcomes(&con).unwrap()[&date(0)].unwrap().top, 0.9);
+        assert_eq!(outcomes(&con, LOG).unwrap()[&date(0)].unwrap().top, 0.9);
         // 第 9 天：第 1 名（漲）換到第 11 名、最後一名（跌）換到倒數第 11 名：續看的，兩邊都比全部股票好 0.5
         let swap = |a: i64, b: i64| {
             for (x, y) in [(a, 999), (b, a), (999, b)] {
@@ -1186,7 +1320,7 @@ pub(crate) mod tests {
         con.execute("INSERT INTO dividend_events VALUES ('1101', ?1, 104, 54)", [date(5)]).unwrap();
         swap(1, 11);
         swap(60, 50);
-        let got = outcomes(&con).unwrap();
+        let got = outcomes(&con, LOG).unwrap();
         assert_eq!((got[&date(0)].unwrap().kept, got[&date(9)].unwrap().kept), (None, Some(0.5)));
     }
 
@@ -1244,13 +1378,23 @@ pub(crate) mod tests {
             shape: data.shape[from * N_SHAPE..].to_vec(),
             x: data.x[from * WIDTH..].to_vec(),
         };
-        let (a, b) = (m.scores(&mut one()), back.scores(&mut one()));
+        let scores = |m: &Model| {
+            let mut day = one();
+            m.look_back(&mut day);
+            let rows = day.hot_rows();
+            (m.scores(&day, &rows), day, rows)
+        };
+        let ((a, day, rows), (b, _, _)) = (scores(&m), scores(&back));
         assert_eq!(a.len(), 60);
         assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()) && a.iter().any(|x| x.abs() > 0.1));
+        // 只比一部分的列：分數是那一部分互相比的（平均是 0），多放別的列進來也不影響
+        let some: Vec<u32> = rows.iter().copied().step_by(2).collect();
+        let half = m.scores(&day, &some);
+        assert!(half.len() == 30 && half.iter().sum::<f64>().abs() < 1e-9 && half[1] != a[2]);
         // 原因：每一檔都說得出來，而且拉高、拉低加起來，排在前面的比排在後面的高
-        let mut day = one();
-        let s = m.scores(&mut day);
-        let why = m.explain(&day);
+        let s = a;
+        let why = m.explain(&day, &rows);
+        assert!(m.explain(&day, &some).len() == 30);
         assert!(why.len() == 60 && why.iter().all(|w| !w.is_empty() && w.windows(2).all(|x| x[0].effect.abs() >= x[1].effect.abs())));
         let mut v: Vec<(f64, f64)> = s.iter().zip(&why).map(|(s, w)| (*s, w.iter().map(|r| r.effect).sum())).collect();
         v.sort_by(|a, b| b.0.total_cmp(&a.0));

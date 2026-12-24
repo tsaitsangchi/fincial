@@ -12,7 +12,7 @@ use chrono::NaiveDate;
 use rusqlite::Connection;
 
 use super::lists::N;
-use super::live::MAX_AGE;
+use super::live::{has_log, LOG, MAX_AGE};
 
 /// 還在前幾名就不用換
 pub const KEEP: usize = 20;
@@ -72,13 +72,17 @@ pub fn next(before: Option<&Sides>, order: &[&str], day: NaiveDate) -> Sides {
 /// 記過名次的每一天的名單（`until` 那天以前的；None 是全部）。隔了超過 [`MAX_AGE`] 個交易日沒有排名，就從前 10 名重新開始
 /// （檢驗是每 5 個交易日換一次，沒有看過隔更久的）
 pub fn history(con: &Connection, until: Option<NaiveDate>) -> Result<Vec<(NaiveDate, Sides)>> {
-    let have: i64 = con.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'stock_rank_log'", [], |r| r.get(0))?;
-    if have == 0 {
+    history_of(con, LOG, until)
+}
+
+/// [`history`]，紀錄表 `table`（[`LOG`] 或以前的名單 [`super::live::SHADOW`]）的
+pub fn history_of(con: &Connection, table: &str, until: Option<NaiveDate>) -> Result<Vec<(NaiveDate, Sides)>> {
+    if !has_log(con, table)? {
         return Ok(Vec::new());
     }
     let end = until.map_or_else(|| "9999-12-31".to_string(), |d| d.to_string());
     let rows: Vec<(String, String)> = con
-        .prepare("SELECT date, id FROM stock_rank_log WHERE date < ?1 ORDER BY date, rank")?
+        .prepare(&format!("SELECT date, id FROM {table} WHERE date < ?1 ORDER BY date, rank"))?
         .query_map([&end], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut out: Vec<(NaiveDate, Sides)> = Vec::new();
@@ -171,7 +175,7 @@ mod tests {
         let con = Connection::open_in_memory().unwrap();
         con.execute_batch("CREATE TABLE daily_bars (stock_id TEXT, date TEXT);").unwrap();
         assert!(history(&con, None).unwrap().is_empty() && before(&con, d(9)).unwrap().is_none(), "還沒有紀錄表");
-        con.execute_batch(super::super::live::LOG_SCHEMA).unwrap();
+        con.execute_batch(&super::super::live::log_schema(LOG)).unwrap();
         for k in 1..=28 {
             con.execute("INSERT INTO daily_bars VALUES ('TAIEX', ?1)", [d(k).to_string()]).unwrap();
         }

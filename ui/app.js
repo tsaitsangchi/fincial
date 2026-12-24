@@ -268,10 +268,14 @@ function myHoldingsCard(stl) {
 
 // 個股燈號對照（觀察的股票＋自選清單）：代號 → 燈號資料；side（看多／看空）有給時，另外標出和模型一不一致
 const lightMap = (stl) => new Map([...(stl?.stocks ?? []), ...(stl?.watch ?? [])].map((x) => [x.stock_id, x]));
-// 名單由核心 AI 挑（2026-12-22 起，使用者決定「換成核心 AI」；crates/app/src/stockrank/live.rs）：每天把選股範圍的股票和同一天其他股票比，
+// 名單由核心 AI 挑（2026-12-22 起，使用者決定「換成核心 AI」；crates/app/src/stockrank/live.rs）：每天把一批股票互相比，
 // 由最看好排到最不看好，前 10 名看好、最後 10 名不看好。那天的排名沒有算出來時，權證步驟才用以前的挑法（方向機率）
 const AI_RULE = "核心 AI";
 const byAi = (d) => d?.rule === AI_RULE;
+// 從哪一批股票裡挑（使用者 2026-12-23「直接換」：成交金額前 300 名裡、資料齊全的；docs/preregistration/stock_range_300.md）。
+// 以前的檔沒有 range：選股範圍約 100 檔
+const rangeText = (d) => (d?.range ? `成交金額前 ${d.range} 名裡的 ${d.rank_n ?? "—"} 檔` : `選股範圍的 ${d?.rank_n ?? "—"} 檔`);
+const rangeSince = (d) => (d?.range && d.range_from ? `（${mdDate(d.range_from)} 起，你決定的；以前從約 100 檔裡挑）` : "");
 // 個股燈號和名單是同一把尺（使用者 2026-12-22 問「為什麼不看好不是綠燈」）：一個月後上漲的機會照核心 AI 的名次換算，燈號照它亮
 // （檢驗通過，docs/preregistration/stock_light_rank.md；crates/app/src/stockturn/airank.rs）
 const aiLight = (x) => x?.prob?.up_by === AI_RULE;
@@ -297,7 +301,7 @@ function aiTested(d, up) {
   const ret = (v) => `${v >= 0 ? "漲" : "跌"} ${pct(Math.abs(v), 1)}`;
   return `檢驗 ${t.from}–${t.to} 年（有歷史驗證）：${up ? "看好" : "不看好"}的 10 檔一個月後 ${pct(t[k])} 上漲，同一天全部股票是 ${pct(t.all_up)}`
     + (r ? `；${r.from} 年以後是 ${pct(r[k])} 比 ${pct(r.all_up)}，差距比較小` : "") + "。"
-    + (up ? "" : `不看好是比其他股票弱，不等於會跌：檢驗裡這 10 檔一個月後平均還是${ret(t.bottom_ret)}（全部股票平均${ret(t.all_ret)}），買認售要股價真的跌才會賺。`);
+    + (up ? "" : `不看好是比其他股票弱，不是一定會跌：檢驗裡這 10 檔一個月後平均${ret(t.bottom_ret)}（全部股票平均${ret(t.all_ret)}），買認售要股價真的跌才會賺。`);
 }
 // 名單加緩衝（使用者 2026-12-23「名單加緩衝」；docs/preregistration/stock_list_buffer.md，檢驗通過；crates/app/src/stockrank/keep.rs）：
 // 看好、不看好每天還是各 10 檔（directional.top）；進過名單、今天是第 11～20 名的「續看」（directional.kept），掉出前 20 名才離開（directional.gone）。
@@ -344,7 +348,7 @@ function lightAgree(top, lights, d = null) {
   if (byAi(d)) {
     const none = [["看多", "看好"], ["看空", "不看好"]].map(([s, t]) => [t, (d.top ?? []).filter((c) => c.side === s && !c.leg).length]).filter(([, n]) => n);
     return "操作建議的做多、做空就是這份名單的看好、不看好（你要求的，2026-12-04 起）。挑法（2026-12-22 起，你決定的）："
-      + `核心 AI 每天把選股範圍的 ${d.rank_n ?? "—"} 檔和同一天其他股票比，由最看好排到最不看好；前 10 名買認購、最後 10 名買認售。`
+      + `核心 AI 每天把${rangeText(d)}${rangeSince(d)}互相比，由最看好排到最不看好；前 10 名買認購、最後 10 名買認售。`
       + (none.length ? `沒有符合條件權證的股票照樣列出來（今天${none.map(([t, n]) => `${t} ${n} 檔`).join("、")}）。` : "")
       + aiTested(d, true) + aiTested(d, false) + keepText(d) + aiVsLight(lights)
       + "權證貴不貴不影響挑哪幾檔（你要求的：只看方向）；可行機率不押方向，只看權證本身貴不貴，只供參考。";
@@ -868,7 +872,7 @@ function directionTable(title, rows, up, lights, beatName, base, src = null, cc 
   const ai = src?.ai ?? null;
   if (!rows.length) {
     const pool = src?.pool?.[up ? "看多" : "看空"];
-    // 個股（選股範圍）有沒有這一邊的燈號；自選清單的 ETF 跟著大盤燈號（00632R 反過來），不放進名單，另外說
+    // 個股（名單範圍的股票）有沒有這一邊的燈號；自選清單的 ETF 跟著大盤燈號（00632R 反過來），不放進名單，另外說
     // （2026-12-15 修正：以前 00632R 是綠的時候，頁面說成「綠色系燈號的股票都沒有符合條件的認售權證」，好像權證不存在；大腦本來就分開說）
     const side = up ? 1 : -1;
     const inUni = (id) => !uni?.size || uni.has(id);
@@ -908,7 +912,7 @@ function directionTable(title, rows, up, lights, beatName, base, src = null, cc 
   table.className = "stocks";
   const head = document.createElement("thead");
   const withDash = !!cc?.stocks;
-  head.innerHTML = `<tr>${ai ? `<th class="num" title="核心 AI 把選股範圍的 ${ai.rank_n ?? ""} 檔和同一天其他股票比，第 1 名最看好">名次</th>` : ""}`
+  head.innerHTML = `<tr>${ai ? `<th class="num" title="核心 AI 把${rangeText(ai)}互相比，第 1 名最看好">名次</th>` : ""}`
     + `<th>代號</th><th>名稱</th>${withDash ? `<th title="${DASH_TH_TIP}">${DASH_TH}</th>` : ""}`
     + `<th class="num" title="方向機率：接下來 20 個交易日後比現在${up ? "高" : "低"}的機會（有歷史驗證）">一個月後${up ? "上漲" : "下跌"}的機會</th>`
     + (src ? `<th class="num" title="權證分頁方向型名單上這檔的${kind}權證：放 15 個交易日賺錢的可行機率（不押方向，只看權證貴不貴，只供參考）">${kind}權證可行機率</th>` : "")
@@ -1098,8 +1102,8 @@ function directionCard(d, lights, uni = null, w = null, n5 = null, stl = null, c
     + "你要的是一週內的紅色系、綠色系；一週的機會 2026-12-09 檢驗沒有通過（沒有比只看平常的比例準），所以用一個月的。";
   if (fromW && ai) {
     const old = wd.rank_as_of && wd.rank_as_of !== w.as_of ? `這次用的是 ${wd.rank_as_of} 的排名（今天的沒有算出來）。` : "";
-    pairs.push(["做多、做空名單", `核心 AI 挑的（2026-12-22 起，你決定的）：每天把選股範圍的 ${wd.rank_n ?? "—"} 檔和同一天其他股票比`
-      + `（股價走勢、營收、外資、融資等線索），由最看好排到最不看好；前 10 名做多、最後 10 名做空`
+    pairs.push(["做多、做空名單", `核心 AI 挑的（2026-12-22 起，你決定的）：每天把${rangeText(wd)}${rangeSince(wd)}互相比`
+      + `（看股價走勢、營收、外資、融資等線索），由最看好排到最不看好；前 10 名做多、最後 10 名做空`
       + (wd.keep ? `；進過名單的，掉出前 ${wd.keep} 名（做空是最後 ${wd.keep} 名）才離開，不用天天換（續看）` : "") + `。${aiVsLight(lights)}`
       + `和權證（放 ${w.horizon ?? 15} 個交易日）的方向型名單是同一批股票，每檔對應的權證列在名單下面。`
       + old + strat]);
@@ -1110,7 +1114,7 @@ function directionCard(d, lights, uni = null, w = null, n5 = null, stl = null, c
       + `沒有符合條件權證的股票跳過、往下遞補（權證貴不貴不影響，你要求的，2026-12-07 起：只看方向），`
       + `所以可能不到 ${DIR_N} 檔（今天做多 ${longs.length} 檔、做空 ${shorts.length} 檔）。` + stale + strat]);
   } else if (lit) {
-    pairs.push(["做多、做空名單", `權證名單還沒算好，這次照同樣的挑法自己排（沒有看權證），從選股範圍的 ${ids.length} 檔股票裡排（不含 ETF）。`
+    pairs.push(["做多、做空名單", `權證名單還沒算好，這次照同樣的挑法自己排（沒有看權證），從有燈號的 ${ids.length} 檔股票裡排（不含 ETF）。`
       + how + strat]);
   }
   if (d.long.length) {
@@ -1238,7 +1242,7 @@ async function loadAdvice() {
     }));
     return;
   }
-  const uni = new Set((stl?.stocks ?? []).map((x) => x.stock_id));  // 選股範圍的股票（不含自選清單的 ETF）
+  const uni = new Set((stl?.stocks ?? []).map((x) => x.stock_id));  // 每天有燈號的股票（不含自選清單的 ETF）
   const top = r.direction ? [directionCard(r.direction, lightMap(stl), uni, w, n5, stl, cc)] : [];
   if (r.ledger?.kinds?.length) top.push(ledgerCard(r.ledger));
   if (review?.items?.length) top.push(reviewCard(review));
@@ -2663,7 +2667,7 @@ function lightHistoryBlock(lh, id, x, ai = null) {
   } else if (!follow && origin) {
     box.append(Object.assign(document.createElement("p"), {
       className: "small muted",
-      textContent: `${mdDate(origin)} 那天這檔不在選股範圍，那時沒有算換邊的機會，所以沒有當時的預測可以對照。`,
+      textContent: `${mdDate(origin)} 那天沒有算這檔換邊的機會（不在當時看的股票裡），所以沒有當時的預測可以對照。`,
     }));
   }
   // 接下來：換邊的機會（預測）
@@ -2743,7 +2747,7 @@ function lightHistoryCard(r) {
         textContent: `預測和實際對照：${mdDate(origin)} 那天${lh.forecast.recon ? "（重算）" : ""}算的「30 個交易日內上漲／下跌趨勢會換」，`
           + `${pairs.length} 檔平均 ${pct(avg)}（加起來約 ${Math.round(avg * pairs.length)} 檔）；實際換了 ${pairs.filter((v) => v.hit).length} 檔。`
           + `說 50% 以上的 ${grp((p) => p >= 0.5)}；說不到 20% 的 ${grp((p) => p < 0.2)}。`
-          + (stocks.length > pairs.length ? `另外 ${stocks.length - pairs.length} 檔那天不在選股範圍、沒有預測（表上是「—」）。` : "")
+          + (stocks.length > pairs.length ? `另外 ${stocks.length - pairs.length} 檔那天沒有預測（不在當時看的股票裡，表上是「—」）。` : "")
           + rare
           + `只看一段時間不算檢驗${rare ? "" : "：同一段時間很多股票會一起漲跌，一起換邊"}；2016 年起的檢驗，機會說 59% 的那組實際 59%（有歷史驗證）。`,
       }));
@@ -2935,7 +2939,7 @@ function warrantListBody(r, reasons, preset = "") {
   search.setAttribute("aria-label", "搜尋這檔股票的權證");
   const holder = document.createElement("div");
   const fix = (v) => (v == null ? "—" : v.toFixed(2));
-  // 預設打開的一組：符合條件的；選股範圍以外的標的沒有，打開「只列出」的那一組（2026-12-15 起清單有全部標的）
+  // 預設打開的一組：符合條件的；名單範圍以外的標的沒有，打開「只列出」的那一組（2026-12-15 起清單有全部標的）
   const first = groups.get("ok")?.length ? "ok" : groups.get("other")?.length ? "other" : null;
   const draw = () => {
     const q = search.value.trim();
@@ -3015,7 +3019,7 @@ function warrantLookupCard() {
   form.append(input, Object.assign(document.createElement("button"), { type: "submit", className: "primary", textContent: "查詢" }));
   card.append(Object.assign(document.createElement("h2"), { textContent: "查權證：所有還在交易的權證" }),
     para("輸入股票代號或名稱（例如 2330、宜鼎、IX0001 臺股指數），或權證代號（例如 043363），列出那個標的全部還在交易的權證，"
-      + "包括剛發行、還沒開始交易的。資料是證交所、櫃買中心那天收盤的官方資料。選股範圍以外的標的只列出，不算可行機率。"),
+      + "包括剛發行、還沒開始交易的。資料是證交所、櫃買中心那天收盤的官方資料。系統每天看的股票以外的標的只列出，不算可行機率。"),
     form, out);
   warrantLookupEl = card;
   return card;
@@ -3082,7 +3086,7 @@ function stockWarrants(wt, id, x) {
         + (aiRank ? `；核心 AI 和同一天其他股票比，這檔排第 ${aiRank} 名（共 ${wt.directional.rank_n} 檔，第 1 名最看好），`
           + (inList ? `在${inList.side === "看多" ? "看好名單上（買認購；也是操作建議的做多）" : "不看好名單上（買認售；也是操作建議的做空）"}`
             + (inList.kept ? `，是續看的（${listedText(inList)}，還在${edgeOf(inList.side === "看多", wt.directional.keep)}，先不用換）` : "") : "不在看好或不看好的名單裡")
-          : `；核心 AI 沒有排這檔${wt.directional.left_out?.[id] ? `（${wt.directional.left_out[id]}）` : "（不在選股範圍）"}`)
+          : `；核心 AI 沒有排這檔${wt.directional.left_out?.[id] ? `（${wt.directional.left_out[id]}）` : wt.directional.range ? `（不在成交金額前 ${wt.directional.range} 名裡）` : "（不在選股範圍）"}`)
       : wt.directional.rule === "方向機率" || wt.directional.rule === "虛線"
       ? "權證的漲跌只照這檔平常的漲跌幅度推算，不押會漲還是會跌"
         + (e.p_up == null ? "" : `；一個月後比現在高的機會 ${pct(e.p_up)}、比現在低 ${pct(1 - e.p_up)}（方向機率，有歷史驗證）`)

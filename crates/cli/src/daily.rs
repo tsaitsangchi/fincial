@@ -258,7 +258,7 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     }
 
     // 核心 AI 的排名（Rust，crates/app/src/stockrank/live.rs；2026-12-22 名單的檢驗通過，使用者決定「換成核心 AI」）：
-    // 把選股範圍由最看好排到最不看好。放在個股燈號之前：每檔一個月後上漲的機會和燈號照這個排名（docs/preregistration/stock_light_rank.md，
+    // 把成交金額前 300 名裡、資料齊全的約 270 檔由最看好排到最不看好（2026-12-23 起，使用者「直接換」，docs/preregistration/stock_range_300.md）。放在個股燈號之前：每檔一個月後上漲的機會和燈號照這個排名（docs/preregistration/stock_light_rank.md，
     // 名單和燈號同一把尺）；權證步驟（操作建議的做多、做空和對應的權證）也用它挑。平常幾秒鐘；1 月、7 月的第一個交易日重新訓練
     // （約 10 分鐘、2 GB，記憶體不夠時會等書庫閉環做完）。失敗時燈號和名單都先用最近 5 個交易日內的排名，再沒有就照以前的算法
     let out = dir.join(format!("stock_rank_{today}.txt"));

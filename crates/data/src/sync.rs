@@ -239,6 +239,22 @@ impl StockDataset {
         StockDataset::Series(&stock_series::SHORT_SUSPENSION),
     ];
 
+    /// 只在名單範圍、不在候選池的股票需要的（日 K 另外處理）：核心 AI 沒有用到的（股利政策、當沖、借券賣出餘額、
+    /// 暫停融券）不抓，見 `fincial_app::stockrank::data::LEAKING`
+    pub const LIST: [StockDataset; 11] = [
+        StockDataset::Dividend,
+        StockDataset::Institutional,
+        StockDataset::Margin,
+        StockDataset::Valuation,
+        StockDataset::Revenue,
+        StockDataset::CapitalReduction,
+        StockDataset::Shareholding,
+        StockDataset::Series(&stock_series::FINANCIALS),
+        StockDataset::Series(&stock_series::BALANCE_SHEET),
+        StockDataset::Series(&stock_series::CASH_FLOW),
+        StockDataset::Series(&stock_series::LENDING),
+    ];
+
     /// 命令列用的名稱。
     pub fn key(self) -> &'static str {
         match self {

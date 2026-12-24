@@ -21,11 +21,12 @@ use serde_json::Value;
 pub const CONFIG: &str = "live_backup.json";
 pub const PREFIX: &str = "fincial_live_record_";
 /// （表格, 篩選條件）：只存無法重做的部分
-pub const TABLES: [(&str, &str); 15] = [
+pub const TABLES: [(&str, &str); 16] = [
     ("prediction_log", ""),
     ("light_log", ""),
     ("turn_curve_log", ""),
     ("stock_rank_log", ""),
+    ("stock_rank_shadow_log", ""),
     ("market_light_log", ""),
     ("live_review_snapshots", ""),
     ("paper_strategies", ""),

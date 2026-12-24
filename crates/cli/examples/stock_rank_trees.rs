@@ -487,7 +487,8 @@ fn step_check(work: &Path, from: NaiveDate, threads: usize) -> Result<()> {
             shape: part(&data.shape, N_SHAPE),
             x: part(&data.x, WIDTH),
         };
-        for (i, v) in hot.iter().zip(model.scores(&mut one)) {
+        model.look_back(&mut one);
+        for (i, v) in hot.iter().zip(model.scores(&one, &one.hot_rows())) {
             worst = worst.max((v - want[*i]).abs());
             n += 1;
         }

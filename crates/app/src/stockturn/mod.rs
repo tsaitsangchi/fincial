@@ -36,6 +36,7 @@ use ledger::LedgerRow;
 use pattern::Models;
 use probs::{Calibration, Checks, Item, INVERSE, LIGHTS, MARKET_LINKED};
 use crate::shape;
+use crate::stockrank::live::Ranking;
 
 pub const OUT: &str = "stock_turning.json";
 pub const CHART_OUT: &str = "chart_compare.json";
@@ -124,7 +125,11 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
     let panel = pattern::Panel::load(&conn)?;
     let names = names(&conn)?;
     let (rows, latest) = frames::frames(db, &panel.ids)?;
-    let extra: Vec<String> = watchlist(&conn)?.into_iter().filter(|s| !latest.contains_key(s)).collect();
+    // 核心 AI 排過的（成交金額前 300 名裡，2026-12-23 起）也都有燈號和比較圖；以前沒有進過選股範圍的另外算
+    let listed: Vec<String> = Ranking::read(&data_dir)?.filter(|r| r.range.is_some()).map_or(vec![], |r| r.stocks.into_iter().map(|s| s.stock_id).collect());
+    let more: Vec<String> = listed.iter().filter(|s| !latest.contains_key(*s)).cloned().collect();
+    let (more_rows, latest_more) = frames::frames(db, &more)?;
+    let extra: Vec<String> = watchlist(&conn)?.into_iter().filter(|s| !latest.contains_key(s) && !latest_more.contains_key(s)).collect();
     let (_, latest_watch) = frames::frames(db, &extra)?;
     let mut winfo: Vec<(String, Item)> = latest_watch.iter().map(|(s, l)| (s.clone(), Item::from_latest(l))).collect();
     // 0050、00631L、00632R 跟著大盤燈號（00632R 反過來）；沒跟上時反向 ETF 照標的反過來（備案）
@@ -188,6 +193,14 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
             x
         })
         .collect();
+    // 不在選股範圍的：沒有價量型態的低檔區、高檔區（那只在選股範圍檢驗過），其他一樣
+    let last_day: HashMap<&str, NaiveDate> = rows.iter().chain(&more_rows).map(|(s, r)| (s.as_str(), r.date)).collect();
+    for s in listed.iter().filter(|s| !pmap.contains_key(s.as_str()) && last_day.get(s.as_str()) == Some(&last)) {
+        let info = latest.get(s).or_else(|| latest_more.get(s)).map_or_else(|| empty.clone(), Item::from_latest);
+        let mut x = new_item(jo! {"stock_id" => s, "name" => name(s), "p_low" => J::Null, "p_high" => J::Null}, &info, &["short"]);
+        x.j.set("light", J::Null);
+        items.push(x);
+    }
     let n_stocks = items.len();
     let shorts: Vec<(String, Vec<(&'static str, f64)>)> =
         pt.iter().filter_map(|(s, _, _)| latest.get(s).map(|l| (s.clone(), l.short.clone()))).collect();
@@ -234,13 +247,15 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
             ch.set("scenario_label", "僅供參考");
         }
     }
-    let breadth = breadth(&conn, &stocks, last)?;
-    let mut hist = history::light_history(&conn, db, &out_dir, &data_dir, &lib, &allx, &stocks, &watch, last)?;
+    let inside: Vec<&Item> = stocks.iter().filter(|x| pmap.contains_key(x.sid())).collect();
+    let breadth = breadth(&conn, &inside, last)?;
+    let every: Vec<(&String, &Row)> = allx.iter().copied().chain(more_rows.iter().map(|(s, r)| (s, r))).collect();
+    let mut hist = history::light_history(&conn, db, &out_dir, &data_dir, &lib, &every, &stocks, &watch, last)?;
     let shown: Vec<&str> = stocks.iter().chain(&watch).map(Item::sid).collect();
-    let moves = history::own_moves(hist.get("days"), &shown, &[&latest, &latest_watch]);
+    let moves = history::own_moves(hist.get("days"), &shown, &[&latest, &latest_more, &latest_watch]);
     hist.set("moves", moves);
     let out = jo! {
-        "as_of" => last.to_string(), "horizon" => probs::H, "universe" => pt.len(),
+        "as_of" => last.to_string(), "horizon" => probs::H, "universe" => stocks.len(), "inside" => pt.len(),
         "base" => jo! {"beat" => dm_check.at(&["相對（跑贏大盤）", "訓練期比例"]), "up" => dm_check.at(&["絕對（會漲）", "訓練期比例"])},
         "threshold" => jo! {"低檔" => live.low.q90, "高檔" => live.high.q90},
         "low" => low.iter().map(|s| item(s, true)).collect::<Vec<_>>(), "high" => high.iter().map(|s| item(s, false)).collect::<Vec<_>>(),
@@ -363,7 +378,7 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
     }
     lines.push(format!("今天各燈號股數：{}", counts.compact()));
     let show = |v: &[String], low: bool| v.iter().map(|s| format!("{s} {} {}", name(s), pct(&item(s, low).get("p").clone()))).collect::<Vec<_>>().join("、");
-    lines.push(format!("今天（{last}，{} 檔）低檔區：{}", pt.len(), show(&low, true)));
+    lines.push(format!("今天（{last}，{} 檔，其中選股範圍 {} 檔）低檔區：{}", stocks.len(), pt.len(), show(&low, true)));
     lines.push(format!("高檔區：{}", show(&high, false)));
     let n_chart = ledger_rows.iter().filter(|r| r.kind == probs::TURN20).count();
     lines.push(format!(
@@ -372,11 +387,11 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
         ledger_rows.len(),
         resolved.len()
     ));
-    Ok(Report { as_of: last, universe: pt.len(), train, live, ledger: ledger_rows, resolved, lights, curves, lines })
+    Ok(Report { as_of: last, universe: stocks.len(), train, live, ledger: ledger_rows, resolved, lights, curves, lines })
 }
 
 /// 所有個股的加權上漲比例（大盤燈號卡片的參考）：權重 = 過去 60 個交易日（不含當天）的平均成交金額
-fn breadth(conn: &Connection, stocks: &[Item], last: NaiveDate) -> Result<J> {
+fn breadth(conn: &Connection, stocks: &[&Item], last: NaiveDate) -> Result<J> {
     let from = (last - chrono::Duration::days(150)).to_string();
     let to = last.to_string();
     let mut st = conn.prepare("SELECT turnover FROM daily_bars WHERE stock_id = ? AND date >= ? AND date < ? ORDER BY date")?;

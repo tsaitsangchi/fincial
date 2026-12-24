@@ -751,7 +751,8 @@ fn rank_list(con: &Connection, st: &J, w: &J, rk: &J) -> Result<J> {
         name,
         OK,
         format!(
-            "看好、不看好各 {n} 檔就是核心 AI 排名（{day}，選股範圍 {} 檔）的前 {n} 名和最後 {n} 名{}，機會和個股燈號相同；操作建議的做多、做空直接用這份名單。{}",
+            "看好、不看好各 {n} 檔就是核心 AI 排名（{day}，{} {} 檔）的前 {n} 名和最後 {n} 名{}，機會和個股燈號相同；操作建議的做多、做空直接用這份名單。{}",
+            val(rk.get("range")).map_or("選股範圍".into(), |n| format!("成交金額前 {n:.0} 名裡的")),
             ids.len(),
             if kept.is_empty() { String::new() } else { format!("，另外續看 {} 檔（進過名單、還在前 {} 名，照記下來的名次重算一樣）", kept.len(), keep::KEEP) },
             if logged.is_empty() { "這一天的名次沒有記進對帳（下一個交易日開盤後才算的不記）。" } else { "名次已經記下，20 個交易日後對答案。" }

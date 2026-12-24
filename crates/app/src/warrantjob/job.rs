@@ -15,6 +15,7 @@ use super::lists::{self, early_reason, data_reason, liquidity_reason, list_only,
 use super::official::{self, tables};
 use super::paper::{self, Quote};
 use super::score::read_lights;
+use crate::stockrank::live::RANGE_SCOPE;
 use super::{commas, dashed, finish, stock_names, write_candidates, write_official, write_out, Candidates, Official, Off, Warrant, MAX_MONEY, MAX_SPREAD, MIN_DAYS, MIN_DEPTH, MIN_VOLUME, OK, OUT};
 use crate::stockturn::json::J;
 use crate::stockturn::nprng::Pcg64;
@@ -197,20 +198,20 @@ fn ro(db: &Path) -> Result<Connection> {
         .with_context(|| format!("無法開啟資料庫 {}", db.display()))
 }
 
-fn latest_vol(conn: &Connection) -> Result<Vec<(String, f64)>> {
+fn latest_vol(conn: &Connection, scope: &str) -> Result<Vec<(String, f64)>> {
     let pred_date: Option<String> = conn.query_row(
-        "SELECT MAX(date) FROM risk_predictions WHERE scope = 'stock' AND metric = 'pred_vol_20'",
-        [],
+        "SELECT MAX(date) FROM risk_predictions WHERE scope = ?1 AND metric = 'pred_vol_20'",
+        [scope],
         |r| r.get(0),
     )?;
-    let Some(pd) = pred_date else { bail!("沒有風險模型的個股預測波動") };
+    let Some(pd) = pred_date else { return Ok(Vec::new()) };
     let mut st = conn.prepare(
-        "SELECT id, value FROM risk_predictions WHERE scope = 'stock' AND metric = 'pred_vol_20' AND date = ?1 ORDER BY model_version, id",
+        "SELECT id, value FROM risk_predictions WHERE scope = ?1 AND metric = 'pred_vol_20' AND date = ?2 ORDER BY model_version, id",
     )?;
     // Python 的 dict：同一個代號後面的版本蓋過前面的，位置照第一次出現
     let mut vol: Vec<(String, f64)> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
-    for r in st.query_map([&pd], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?)))? {
+    for r in st.query_map([scope, &pd], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?)))? {
         let (id, v) = r?;
         let Some(v) = v else { continue };
         match at.get(&id) {
@@ -241,7 +242,12 @@ pub async fn run_live<S: Source>(src: &S, db: &Path, o: &Opts, say: &mut dyn FnM
         let mut st = conn.prepare("SELECT stock_id FROM universe WHERE rebalance_date = ?1 AND rank IS NOT NULL")?;
         st.query_map([&latest_uni], |r| r.get(0))?.collect::<Result<_, _>>()?
     };
-    let vol = latest_vol(&conn)?;
+    let vol = latest_vol(&conn, "stock")?;
+    if vol.is_empty() {
+        bail!("沒有風險模型的個股預測波動");
+    }
+    // 名單範圍裡、不在選股範圍的（每晚的 stock-rank 算好的）
+    let range_vol: Vec<(String, f64)> = latest_vol(&conn, RANGE_SCOPE)?.into_iter().filter(|(s, _)| !universe.contains(s)).collect();
     let data_date: String = conn
         .query_row("SELECT MAX(date) FROM daily_bars WHERE stock_id = 'TAIEX'", [], |r| r.get::<_, Option<String>>(0))?
         .context("資料庫沒有加權指數")?;
@@ -267,7 +273,7 @@ pub async fn run_live<S: Source>(src: &S, db: &Path, o: &Opts, say: &mut dyn FnM
     let open_codes = paper::open_codes(rw.as_ref().unwrap_or(&conn))?;
     let held: Vec<Warrant> = basic.iter().filter(|r| open_codes.contains(&r.code)).cloned().collect();
     let today = o.today;
-    let model_ids: HashSet<String> = universe.iter().filter(|s| vol.iter().any(|(v, _)| v == *s)).cloned().collect();
+    let model_ids: HashSet<String> = vol.iter().filter(|(s, _)| universe.contains(s)).chain(&range_vol).map(|(s, _)| s.clone()).collect();
     let lights = read_lights(&o.dir)?;
     let chart: HashSet<String> = lights.chart.iter().cloned().collect();
     let in_scope = |r: &Warrant| r.stock_id.as_ref().is_some_and(|s| model_ids.contains(s) || chart.contains(s));
@@ -314,7 +320,7 @@ pub async fn run_live<S: Source>(src: &S, db: &Path, o: &Opts, say: &mut dyn FnM
     }
     let w_codes: HashSet<String> = allw.iter().filter(|r| r.reason.is_none()).map(|r| r.code.clone()).collect();
     say(&format!(
-        "上市＋上櫃權證 {} 檔；標的在選股範圍內或比較圖上、還在交易的 {} 檔；一般型（含掛牌當天重設的重設型）、距到期 ≥ {MIN_DAYS} 天、價內外 ±{:.0}%：{} 檔",
+        "上市＋上櫃權證 {} 檔；標的在名單範圍內或比較圖上、還在交易的 {} 檔；一般型（含掛牌當天重設的重設型）、距到期 ≥ {MIN_DAYS} 天、價內外 ±{:.0}%：{} 檔",
         commas(basic.len()),
         commas(allw.len()),
         MAX_MONEY * 100.0,
@@ -361,7 +367,7 @@ pub async fn run_live<S: Source>(src: &S, db: &Path, o: &Opts, say: &mut dyn FnM
     let mut allw: Vec<Warrant> = allw.into_iter().filter(|r| r.reason.is_some()).collect();
     allw.extend(lw);
     say(&format!(
-        "有買賣報價、價差 ≤ {:.0}%、當天成交 ≥ {MIN_VOLUME} 張、買賣各掛 ≥ {MIN_DEPTH} 張：{} 檔（選股範圍內，算機率用）",
+        "有買賣報價、價差 ≤ {:.0}%、當天成交 ≥ {MIN_VOLUME} 張、買賣各掛 ≥ {MIN_DEPTH} 張：{} 檔（名單範圍內，算機率用）",
         MAX_SPREAD * 100.0,
         commas(allw.iter().filter(|r| r.in_model && r.reason.as_deref() == Some(OK)).count())
     ));
@@ -369,7 +375,7 @@ pub async fn run_live<S: Source>(src: &S, db: &Path, o: &Opts, say: &mut dyn FnM
     let mut tpex = None;
     let (mut off, mut otc) = official_close(src, &qd, &mi_qd, &mut tpex, say).await;
     if !otc {
-        // 上櫃收盤行情沒有買賣價時，照舊另外查即時報價（只查選股範圍和比較圖上的上櫃權證）
+        // 上櫃收盤行情沒有買賣價時，照舊另外查即時報價（只查名單範圍和比較圖上的上櫃權證）
         otc = otc_list_quotes(src, &allw, &q, &ex_of, &quote_date, &mut off, say).await;
     }
     let official_cache = Official { date: quote_date.clone(), off, otc: Some(otc) };
@@ -379,7 +385,7 @@ pub async fn run_live<S: Source>(src: &S, db: &Path, o: &Opts, say: &mut dyn FnM
     let n_ids = others.iter().filter_map(|r| r.stock_id.as_ref()).collect::<HashSet<_>>().len();
     say(&format!("其他標的的權證 {} 檔（{n_ids} 個標的）：只列出收盤資料，不算機率", commas(others.len())));
     allw.extend(others);
-    let cand = Candidates { quote_date: Some(quote_date.clone()), spot, vol, allw };
+    let cand = Candidates { quote_date: Some(quote_date.clone()), spot, vol, range_vol, allw };
     write_candidates(&o.dir, &cand)?;
     let mut lines = Vec::new();
     let mut out = finish(&conn, &o.dir, &cand, &names, Some(&official_cache), &mut lines)?;

@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 
 use super::data::{rank_labels, Dataset, IND, MARKET, NB, SHAPE, UNIT, WIDTH};
 use super::live::Model;
-use super::model::Ask;
 
 /// 一檔最多寫幾個拉高、幾個拉低；影響比這小的不寫（分數一天的標準差是 1）
 pub const MOST: usize = 3;
@@ -168,18 +167,15 @@ fn choose(themes: &[f64; THEMES], parts: &[(usize, f64, String)]) -> Vec<Reason>
 }
 
 impl Model {
-    /// 候選池裡每一檔（照 `data.rows` 的順序）排在前面、後面的原因；要先跑過 [`Model::scores`]（近鄰的線索那時候才有）
-    pub fn explain(&self, data: &Dataset) -> Vec<Vec<Reason>> {
-        use chrono::Datelike;
-        let ask = Ask::new(data, data.days[0].year());
-        let n = data.rows.len();
-        assert_eq!(ask.rows.len(), n, "只有候選池裡的股票");
+    /// `rows`（同一天、互相比的列）每一檔排在前面、後面的原因；要先跑過 [`Model::look_back`]（近鄰的線索那時候才有）
+    pub fn explain(&self, data: &Dataset, rows: &[u32]) -> Vec<Vec<Reason>> {
+        let n = rows.len();
         let clues = clues();
         // 每一檔的各種樣子：[0] 都在中間（只留大盤狀態）、每一類（拿掉、只放）、每一個線索（拿掉、只放）
         let kinds = 1 + 2 * (THEMES + clues.len());
         let mut x: Vec<f32> = Vec::with_capacity(n * kinds * WIDTH);
-        for r in 0..n {
-            let full = &data.x[r * WIDTH..][..WIDTH];
+        for &r in rows {
+            let full = &data.x[r as usize * WIDTH..][..WIDTH];
             let mut none = [0.0f32; WIDTH];
             none[MARKET..].copy_from_slice(&full[MARKET..]);
             x.extend(none);
@@ -198,7 +194,7 @@ impl Model {
         let mut score = vec![0.0; n];
         let mut effect = vec![vec![0.0; THEMES + clues.len()]; n];
         for bench in self.benches() {
-            let now = bench.ask(&data.x, &ask.rows);
+            let now = bench.ask(&data.x, rows);
             score.iter_mut().zip(&now.score).for_each(|(s, v)| *s += bench.weight() * v);
             for ((raw, unit), other) in now.each.iter().zip(bench.again(&x, &every)) {
                 let unit = 0.5 * bench.weight() * unit;
@@ -211,7 +207,7 @@ impl Model {
             }
         }
         // 最後一步（見 model::neutralize）：平常漲跌大的股票，分數扣掉一部分「因為波動」的
-        let t: Vec<f64> = rank_labels(&data.rows.iter().map(|r| f64::from(r.m)).collect::<Vec<_>>()).into_iter().map(f64::from).collect();
+        let t: Vec<f64> = rank_labels(&rows.iter().map(|&i| f64::from(data.rows[i as usize].m)).collect::<Vec<_>>()).into_iter().map(f64::from).collect();
         let (mean, var) = (score.iter().sum::<f64>() / n as f64, t.iter().map(|v| v * v).sum::<f64>());
         let slope = if var > 0.0 { t.iter().zip(&score).map(|(a, s)| a * (s - mean)).sum::<f64>() / var } else { 0.0 };
         (0..n)
@@ -220,7 +216,7 @@ impl Model {
                 let mut themes: [f64; THEMES] = std::array::from_fn(|k| effect[r][k]);
                 themes[SWING] += shift;
                 let mut parts: Vec<(usize, f64, String)> =
-                    clues.iter().enumerate().map(|(k, c)| (c.1, effect[r][THEMES + k], say(c.0, c.2, data.x[r * WIDTH + c.0]))).collect();
+                    clues.iter().enumerate().map(|(k, c)| (c.1, effect[r][THEMES + k], say(c.0, c.2, data.x[rows[r] as usize * WIDTH + c.0]))).collect();
                 parts.push((SWING, shift, say(WIDTH, USUAL_WORD, t[r] as f32)));
                 parts.push((LINE, themes[LINE], LINE_WORD.to_string()));
                 choose(&themes, &parts)

@@ -662,11 +662,13 @@ fn step_live(a: &Args) -> Result<()> {
     let got = data::par(a.threads, &jobs, || Ok(()), |(), (d, w)| {
         let mut check = PanelCheck::default();
         let mut one = data::one_day(&a.db, 1, Some(days[*d]), &ways[*w].1, &mut check)?;
-        let scores = model.scores(&mut one);
+        model.look_back(&mut one);
+        let scores = model.scores(&one, &one.hot_rows());
         let have = one.rows.iter().filter(|r| r.panel).count();
         let s: BTreeMap<String, f64> = one
             .rows
             .iter()
+            .filter(|r| r.hot())
             .zip(scores)
             .filter(|(r, _)| r.panel)
             .map(|(r, s)| (one.sids[r.sid as usize].clone(), s))

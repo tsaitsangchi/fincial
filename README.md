@@ -32,6 +32,8 @@
 - **跨平台**：純 Rust 與 SQLite，日後可包成 Android、Windows、iOS；訓練與推論都不依賴 Python。
 - **不偷看未來**：每個特徵都記錄可取得日期（美股與總體資料延後一日、季報以法定期限 + 1 日），以密集截止日測試與突變測試檢查。
 - **選股範圍**：每月依過去 60 日成交金額選 150 檔候選（含已下市股票，避免倖存者偏差），資料完整的取前 100 檔。
+- **名單範圍**（2026-12-23 起）：看好／不看好名單、個股燈號、續看和對應的權證看得更廣——成交金額前 300 名裡，進過候選池、資料完整的（約 270 檔）。
+  風險、跑贏大盤、轉向、權證組合這些模型照舊只看選股範圍。
 
 ## 安裝
 
@@ -156,11 +158,13 @@ scikit-learn 預設設定（lbfgs、tol 1e-4）其實沒有收斂（同一目標
 | `stock_institutional`、`stock_margin`、`stock_valuation`、`monthly_revenue`、`stock_shareholding` | 個股籌碼、估值、營收、外資持股 |
 | `stock_series` | 財報、資產負債、現金流量、股利政策、當沖、借券等長格式資料（含 `available` 可取得日期） |
 | `universe` | 每月選股範圍（`liquidity_rank`、`complete`、`rank`） |
+| `list_range` | 每月名單範圍：成交金額前 300 名裡進過候選池的（`complete` 是資料齊不齊） |
 | `feature_values`、`labels` | 大盤特徵與未來報酬標籤 |
 | `stock_panel` | 個股面板（每檔每日特徵與 1／10／20／40 日標籤） |
 | `risk_models` | 訓練好的係數（JSON） |
 | `risk_predictions` | 每日風險預測（紙上交易紀錄；`risk-v1-walkforward` 為回測） |
 | `stock_rank_log` | 核心 AI 每晚的名次（開盤前記下，20 個交易日後對答案；`fincial stock-rank`） |
+| `stock_rank_shadow_log` | 同一晚用以前的範圍（約 100 檔）排的名次，不顯示；新名單比較差就照事先寫好的條件換回來 |
 | `market_light_log` | 大盤燈號每晚說的整排機會（第 5 天、第 6–30 天；開盤前記下，之後和實際比對；`fincial market-next5`） |
 | `sync_log` | 增量同步紀錄（資料集名稱加 `#checked` 的是「一週查一次的資料上次查是哪天」；`TaiwanStockPrice#event` 是日 K 看到除權息、減資的最後一天） |
 

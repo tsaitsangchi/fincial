@@ -5,6 +5,9 @@
 //! 只用到調整日當天以前的資料，所以已下市的股票在下市前也會被選入。
 //!
 //! 候選池之後再檢查資料完整性（[`select`]），完整的依流動性取前 `size` 名。
+//!
+//! 看好／不看好名單和個股燈號的範圍比較大（2026-12-23 起，docs/preregistration/stock_range_300.md）：
+//! 同一天前 [`LIST_SIZE`] 名裡，進過候選池、資料齊全的（[`list_range`]）。風險模型、訓練用的還是上面的候選池。
 
 use std::collections::HashMap;
 
@@ -17,6 +20,8 @@ pub const DEFAULT_WINDOW: usize = 60;
 pub const DEFAULT_SIZE: usize = 100;
 /// 候選池比最終範圍多留的名額，用來遞補資料不完整的股票。
 pub const DEFAULT_POOL: usize = 150;
+/// 名單的範圍：每月成交金額前幾名裡挑。
+pub const LIST_SIZE: usize = 300;
 /// 掛牌至少這麼多個交易日才有資格（250 日特徵需要約一年的歷史）。
 pub const MIN_LISTED_DAYS: usize = 250;
 /// 調整日前這麼多個交易日內必須有成交，否則視為停牌或已下市。
@@ -127,6 +132,33 @@ pub fn keep_decided(members: &mut Vec<UniverseMember>, stored: &[UniverseMember]
     true
 }
 
+/// 名單的範圍：`ranked`（每個調整日的前 [`LIST_SIZE`] 名）裡，那個調整日以前（含）進過候選池 `pool` 的。
+/// 最近一期已經決定過（`stored` 裡有）就沿用，不因為後來補到的資料在月中換人。
+/// `is_complete` 和 [`select`] 的一樣，每次都重看；不齊全的留著（補到資料就算進來），要用的人自己看 `complete`。
+/// `rank` 用不到，都是 None
+pub fn list_range(
+    ranked: Vec<UniverseMember>,
+    pool: &[UniverseMember],
+    stored: &[UniverseMember],
+    is_complete: impl Fn(&str, NaiveDate) -> bool,
+) -> Vec<UniverseMember> {
+    let mut entry: HashMap<&str, NaiveDate> = HashMap::new();
+    for m in pool {
+        let e = entry.entry(&m.stock_id).or_insert(m.rebalance_date);
+        *e = (*e).min(m.rebalance_date);
+    }
+    let latest = ranked.iter().map(|m| m.rebalance_date).max();
+    let decided: Vec<UniverseMember> = stored.iter().filter(|m| Some(m.rebalance_date) == latest).cloned().collect();
+    let mut out = ranked;
+    out.retain(|m| (decided.is_empty() || Some(m.rebalance_date) != latest) && entry.get(m.stock_id.as_str()).is_some_and(|e| *e <= m.rebalance_date));
+    out.extend(decided);
+    out.sort_by(|a, b| a.rebalance_date.cmp(&b.rebalance_date).then(a.liquidity_rank.cmp(&b.liquidity_rank)));
+    for m in &mut out {
+        (m.complete, m.rank) = (is_complete(&m.stock_id, m.rebalance_date), None);
+    }
+    out
+}
+
 /// 標記資料完整性，並在每個調整日依流動性名次給完整的股票最終名次（前 `size` 名）。
 /// `is_complete(股票, 調整日)` 只能使用調整日當天以前的資料。
 pub fn select(members: &mut [UniverseMember], size: usize, is_complete: impl Fn(&str, NaiveDate) -> bool) {
@@ -167,6 +199,26 @@ mod tests {
         assert!(!keep_decided(&mut next, &stored, 2));
         assert_eq!(next[0].stock_id, "4", "已經不是最近一期的月份照新的");
         assert!(!keep_decided(&mut now, &stored, 3));
+    }
+
+    /// 名單的範圍：進過候選池的才算；最近一期決定過就沿用，只重看資料齊不齊
+    #[test]
+    fn the_list_range_needs_a_past_in_the_pool() {
+        let m = |date: &str, id: &str, k: u32| UniverseMember { rebalance_date: d(date), stock_id: id.into(), liquidity_rank: k, avg_turnover: 100.0 / f64::from(k), complete: false, rank: Some(9) };
+        let (oct, nov) = ("2026-10-30", "2026-11-30");
+        let ranked = || vec![m(oct, "1", 1), m(oct, "2", 2), m(oct, "3", 3), m(nov, "2", 1), m(nov, "3", 2), m(nov, "1", 3), m(nov, "4", 4)];
+        // 候選池是前 1 名：10 月是 1、11 月是 2；2 在 10 月還沒進過，3、4 從來沒有
+        let pool = [m(oct, "1", 1), m(nov, "2", 1)];
+        let ids = |v: &[UniverseMember]| v.iter().map(|x| (x.rebalance_date.month(), x.stock_id.clone(), x.liquidity_rank, x.complete, x.rank)).collect::<Vec<_>>();
+        let a = list_range(ranked(), &pool, &[], |id, _| id == "1");
+        assert_eq!(ids(&a), [(10, "1".into(), 1, true, None), (11, "2".into(), 1, false, None), (11, "1".into(), 3, true, None)]);
+        // 後來補到資料，1 掉到第 5 名以外、4 進過候選池：10 月照新的，11 月沿用決定過的；資料齊不齊重看
+        let later = vec![m(oct, "2", 1), m(nov, "4", 1), m(nov, "2", 2)];
+        let b = list_range(later, &[m(oct, "2", 1), m(oct, "4", 9), m(nov, "2", 1)], &a, |id, _| id == "2");
+        assert_eq!(ids(&b), [(10, "2".into(), 1, true, None), (11, "2".into(), 1, true, None), (11, "1".into(), 3, false, None)]);
+        // 新的一期還沒決定過：照新的算
+        let c = list_range(vec![m("2026-12-31", "2", 7)], &pool, &b, |_, _| true);
+        assert_eq!(ids(&c), [(12, "2".into(), 7, true, None)]);
     }
 
     fn d(s: &str) -> NaiveDate {

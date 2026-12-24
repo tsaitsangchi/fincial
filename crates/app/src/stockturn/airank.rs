@@ -115,7 +115,7 @@ mod tests {
         let used = apply(&conn, &dir, day, &cal, &mut stocks).unwrap().unwrap();
         assert_eq!((used.n, used.as_of, used.usual), (60, day, r.usual.unwrap()));
         let light = |x: &Item| stock_light(x.j.at(&["prob", "up"]).f64(), Some(used.usual));
-        assert_eq!((light(&stocks[0]), light(&stocks[1])), (Some("淺綠"), Some("淺紅")), "最後一名綠、第一名紅（更正後的對照表，兩邊都是淺色的）");
+        assert_eq!((light(&stocks[0]), light(&stocks[1])), (Some("淺綠"), Some("紅")), "最後一名綠、第一名紅（前 300 名裡挑的對照表）");
         let p = stocks[0].j.get("prob");
         assert!(ranked(p) && p.get("up_raw").is_null() && p.get("live_raw").is_null());
         assert_eq!((p.get("up_chart").f64(), p.get("up_chart_raw").f64(), p.get("up30_chart").f64()), (Some(0.59), Some(0.6), Some(0.58)));

@@ -42,6 +42,56 @@ impl SqliteStorage {
 /// 資料庫才能直接跳到起日；寫成 `?2 IS NULL OR …` 會從頭掃。
 const RANGE: &str = "stock_id = ?1 AND date >= COALESCE(?2, '') AND (?3 IS NULL OR date <= ?3)";
 
+/// 名單的範圍（`fincial_features::universe::list_range`）。衍生資料，每晚整組重寫；不算在資料庫的版本裡，以前的程式不受影響
+const LIST_RANGE: &str = "
+CREATE TABLE IF NOT EXISTS list_range (
+    rebalance_date TEXT    NOT NULL,
+    stock_id       TEXT    NOT NULL,
+    liquidity_rank INTEGER NOT NULL,  -- 全市場的成交金額名次
+    avg_turnover   REAL    NOT NULL,
+    complete       INTEGER NOT NULL,  -- 1 = 調整日當時資料齊全，排得進名單
+    PRIMARY KEY (rebalance_date, stock_id)
+) STRICT, WITHOUT ROWID;
+";
+
+impl SqliteStorage {
+    /// 整組取代名單的範圍。
+    pub fn replace_list_range(&mut self, members: &[UniverseMember]) -> Result<usize> {
+        let tx = self.conn.transaction().map_err(backend)?;
+        tx.execute_batch(LIST_RANGE).map_err(backend)?;
+        tx.execute("DELETE FROM list_range", []).map_err(backend)?;
+        {
+            let mut st = tx
+                .prepare_cached("INSERT INTO list_range (rebalance_date, stock_id, liquidity_rank, avg_turnover, complete) VALUES (?1, ?2, ?3, ?4, ?5)")
+                .map_err(backend)?;
+            for m in members {
+                st.execute(params![date_str(m.rebalance_date), m.stock_id, m.liquidity_rank, m.avg_turnover, m.complete]).map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)?;
+        Ok(members.len())
+    }
+
+    /// 名單的範圍，依調整日、名次排序；還沒算過是空的。
+    pub fn list_range(&self) -> Result<Vec<UniverseMember>> {
+        let have: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'list_range'", [], |r| r.get(0))
+            .map_err(backend)?;
+        if have == 0 {
+            return Ok(Vec::new());
+        }
+        self.query_all(
+            "SELECT rebalance_date, stock_id, liquidity_rank, avg_turnover, complete FROM list_range ORDER BY rebalance_date, liquidity_rank",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |(date, stock_id, liquidity_rank, avg_turnover, complete)| {
+                Ok(UniverseMember { rebalance_date: parse_date(&date)?, stock_id, liquidity_rank, avg_turnover, complete, rank: None })
+            },
+        )
+    }
+}
+
 impl StockStorage for SqliteStorage {
     fn upsert_corporate_actions(&mut self, items: &[CorporateAction]) -> Result<usize> {
         self.upsert_each(
@@ -441,6 +491,14 @@ mod tests {
         assert_eq!(s.universe().unwrap()[1], u("2026-10-30", "2317", 2, None));
         s.replace_universe(&[u("2026-11-26", "2317", 1, Some(1))]).unwrap();
         assert_eq!(s.universe().unwrap(), vec![u("2026-11-26", "2317", 1, Some(1))]);
+
+        // 名單的範圍另外存，整組取代；還沒算過是空的
+        assert!(s.list_range().unwrap().is_empty());
+        s.replace_list_range(&[u("2026-10-30", "2330", 1, None), u("2026-11-30", "1101", 288, None)]).unwrap();
+        assert_eq!(s.list_range().unwrap()[1], u("2026-11-30", "1101", 288, None));
+        s.replace_list_range(&[u("2026-11-30", "2330", 1, None)]).unwrap();
+        assert_eq!(s.list_range().unwrap(), vec![u("2026-11-30", "2330", 1, None)]);
+        assert_eq!(s.universe().unwrap().len(), 1, "候選池不受影響");
     }
 
     #[test]

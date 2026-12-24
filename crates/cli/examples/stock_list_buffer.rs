@@ -242,9 +242,11 @@ fn daily(db: &Path, from: NaiveDate, out: &str) -> Result<()> {
     let calendar: Vec<NaiveDate> = SqliteStorage::open(db)?.daily_bars("TAIEX", None, None)?.iter().map(|b| b.date).filter(|d| *d >= from).collect();
     let got = par(THREADS, &calendar, || shape::open(db), |con, day| {
         let mut data = data::one_day(db, 1, Some(*day), &LAST_KNOWN, &mut PanelCheck::default())?;
-        let scores = model.scores(&mut data);
+        model.look_back(&mut data);
+        // 照以前的名單範圍（選股範圍約 100 檔；分數和候選池比）
+        let scores = model.scores(&data, &data.hot_rows());
         let mut v = Vec::new();
-        for (r, s) in data.rows.iter().zip(scores).filter(|(r, _)| r.panel) {
+        for (r, s) in data.rows.iter().filter(|r| r.hot()).zip(scores).filter(|(r, _)| r.panel) {
             let sid = data.sids[r.sid as usize].clone();
             if shape::stock_frame(con, &sid, Some(*day))?.is_some_and(|f| f.dates.last() == Some(day)) {
                 v.push((*day, Item { sid, score: s, up: None }));

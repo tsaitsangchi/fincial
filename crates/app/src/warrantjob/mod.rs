@@ -69,7 +69,7 @@ pub fn reasons_json() -> J {
         "volume" => "當天成交不到 10 張",
         "depth" => "買價或賣價掛單不到 10 張",
         "iv" => "算不出價格裡的漲跌幅度",
-        "other" => "標的不在選股範圍（只列出收盤資料，不算可行機率）",
+        "other" => "標的不在名單範圍（只列出收盤資料，不算可行機率）",
         "late" => "重新查詢時才查到的新權證（還沒評估，下一次每日更新才評估）",
     }
 }
@@ -201,6 +201,10 @@ pub struct Candidates {
     pub spot: BTreeMap<String, f64>,
     /// 風險模型的預測波動（照 Python dict 的順序：最會漲跌的分組遇到一樣的波動時照這個順序）
     pub vol: Vec<(String, f64)>,
+    /// 名單範圍裡、不在選股範圍的（2026-12-23 起；crate::stockrank::live::RANGE_SCOPE）：只給看好、不看好名單和每檔股票的權證用，
+    /// 權證組合照舊只從選股範圍挑
+    #[serde(default)]
+    pub range_vol: Vec<(String, f64)>,
     pub allw: Vec<Warrant>,
 }
 
@@ -260,7 +264,8 @@ pub fn dashed(quote_date: &str) -> String {
     }
 }
 
-/// 算機率（跨式、方向型、每檔股票的前 5 名）只用選股範圍內、符合條件的權證；每檔股票的全部權證和原因另外整理（頁面的權證清單）。
+/// 算機率只用有預測波動、符合條件的權證：跨式從選股範圍挑，方向型、每檔股票的前 5 名加上名單範圍的；
+/// 每檔股票的全部權證和原因另外整理（頁面的權證清單）。
 /// `dir`：讀 stock_turning.json、寫 warrants_by_stock.json 的資料夾。回傳 warrants_top.json 的內容（還沒有紙上交易的摘要）
 pub fn finish(
     conn: &Connection,
@@ -271,7 +276,7 @@ pub fn finish(
     lines: &mut Vec<String>,
 ) -> Result<J> {
     let w: Vec<&Warrant> = cand.allw.iter().filter(|r| r.in_model && r.reason.as_deref() == Some(OK)).collect();
-    let vol_of: HashMap<String, f64> = cand.vol.iter().cloned().collect();
+    let vol_of: HashMap<String, f64> = cand.range_vol.iter().chain(&cand.vol).cloned().collect();
     let mut today_vol: Vec<(String, f64)> = Vec::new();
     for r in &w {
         if let Some(s) = &r.stock_id {
@@ -283,10 +288,11 @@ pub fn finish(
     }
     let dists = dist::build(conn, &today_vol)?;
     let groups = score::by_stock(&w);
-    let best = score::pairs(&groups, &dists, &vol_of);
+    let inside: Vec<&Warrant> = w.iter().copied().filter(|r| r.stock_id.as_ref().is_some_and(|s| cand.vol.iter().any(|(v, _)| v == s))).collect();
+    let best = score::pairs(&score::by_stock(&inside), &dists, &vol_of);
     let ctx = score::ScoreCtx { dists: &dists, vol: &cand.vol, vol_of: &vol_of, spot: &cand.spot, names };
     let as_of = cand.quote_date.as_deref().map(dashed);
-    let mut out = score::score_json(&ctx, &best, w.len(), as_of, lines);
+    let mut out = score::score_json(&ctx, &best, inside.len(), as_of, lines);
     // 全部權證和原因（還沒開始交易的另外標）：頁面的權證清單、名單上沒有符合條件權證的股票要說為什麼
     let list = match off {
         Some(o) if !o.off.is_empty() => {

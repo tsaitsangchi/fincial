@@ -447,7 +447,13 @@ fn stock_light_item(con: &Connection, ctx: &Ctx, data_dir: &Path) -> Result<J> {
     item.set("horizon", LIGHT_H);
     item.set("expected_backtest", expected.clone());
     item.update(judge(&[], 0.0));
-    let mut st = con.prepare("SELECT date, id, state FROM light_log WHERE id != 'TAIEX' ORDER BY date, id")?;
+    // 名單範圍放大以後（2026-12-23 起）多記的股票不算：過去平均多少是用選股範圍的股票算的
+    let inside = if table_exists(con, "stock_panel")? {
+        format!("AND (date < '{}' OR EXISTS (SELECT 1 FROM stock_panel p WHERE p.date = light_log.date AND p.stock_id = light_log.id))", live::RANGE_FROM)
+    } else {
+        String::new()
+    };
+    let mut st = con.prepare(&format!("SELECT date, id, state FROM light_log WHERE id != 'TAIEX' {inside} ORDER BY date, id"))?;
     let mut lg: Vec<(String, String, i64)> = Vec::new();
     for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))? {
         let row = row?;
@@ -634,11 +640,32 @@ fn paper_items(con: &Connection, ctx: &Ctx, data_dir: &Path) -> Result<Vec<J>> {
     Ok(out)
 }
 
-/// 核心 AI 的名單（2026-12-22 起；docs/preregistration/stock_rank_ai_core.md）：看好、不看好 10 檔一個月後上漲的比例和同一天全部股票的比。
+/// 新名單比以前的名單準多少：檢驗裡全部年份的（比 2021 年以後的小，取小的）
+fn better() -> f64 {
+    live::TESTED.half() - live::OLD_TESTED.half()
+}
+
+/// 要不要換回以前的名單（docs/preregistration/stock_range_300.md 的「換回來的條件」，2026-12-23 還沒有任何結果時寫好）：
+/// `days` 天兩張名單都有答案、新的平均多準 `gain`
+fn switch_back(days: usize, gain: f64) -> &'static str {
+    if (days >= 100 && gain < 0.0) || (days >= 50 && gain < -0.08) {
+        "照事先寫好的條件，該換回以前的名單"
+    } else if days >= 100 {
+        "照事先寫好的條件，留著新的"
+    } else {
+        "還不能判斷要不要換回來（至少要 50 天）"
+    }
+}
+
+/// 核心 AI 的名單（`from` 起，從成交金額前 300 名裡挑；docs/preregistration/stock_range_300.md）：看好、不看好 10 檔一個月後上漲的比例和同一天全部股票的比。
 /// 預期用檢驗裡 2021 年以後的（比全部年份小）。上漲的算法和檢驗時一樣：20 個交易日後還原除權息的收盤價比較高。
-/// 續看的（2026-12-23 起；docs/preregistration/stock_list_buffer.md）另外一項，兩邊一起算：看好的多漲、不看好的少漲，平均多好
-fn rank_items(con: &Connection, ctx: &Ctx) -> Result<Vec<J>> {
-    let all = live::outcomes(con)?;
+/// 續看的（docs/preregistration/stock_list_buffer.md）另外一項，兩邊一起算：看好的多漲、不看好的少漲，平均多好。
+/// 最後一項和在旁邊繼續記的以前的名單（約 100 檔裡挑，[`live::SHADOW`]）比：兩張都有答案的日子，新的準多少
+fn rank_items(con: &Connection, ctx: &Ctx, from: NaiveDate) -> Result<Vec<J>> {
+    let since = from.to_string();
+    let mut all = live::outcomes(con, live::LOG)?;
+    all.retain(|d, _| *d >= since);
+    let old = live::outcomes(con, live::SHADOW)?;
     // 哪些日子有續看的（第一天沒有）
     let kept: HashSet<String> = keep::history(con, None)?
         .into_iter()
@@ -648,15 +675,23 @@ fn rank_items(con: &Connection, ctx: &Ctx) -> Result<Vec<J>> {
     let due = |d: &str| ctx.pos[d] + LIGHT_H <= ctx.last;
     let t = &TESTED_RECENT;
     let mut out = Vec::new();
+    type Gain = fn(&Outcome, Option<&Outcome>) -> Option<f64>;
     for (name, word, expected, gain) in [
-        ("核心 AI 看好的 10 檔：比同一天全部股票容易漲（一個月後）", "多", t.top_up - t.all_up, (|o| Some(o.top - o.all)) as fn(&Outcome) -> Option<f64>),
-        ("核心 AI 不看好的 10 檔：比同一天全部股票不容易漲（一個月後）", "少", t.all_up - t.bottom_up, |o| Some(o.all - o.bottom)),
-        (KEPT_ITEM, "好", KEEP_TESTED.gain_recent, |o| o.kept),
+        ("核心 AI 看好的 10 檔：比同一天全部股票容易漲（一個月後）", "多", t.top_up - t.all_up, (|o, _| Some(o.top - o.all)) as Gain),
+        ("核心 AI 不看好的 10 檔：比同一天全部股票不容易漲（一個月後）", "少", t.all_up - t.bottom_up, |o, _| Some(o.all - o.bottom)),
+        (KEPT_ITEM, "好", KEEP_TESTED.gain_recent, |o, _| o.kept),
+        (SHADOW_ITEM, "準", better(), |o, old| Some(o.half() - old?.half())),
     ] {
-        let days: Vec<&str> =
-            all.keys().map(String::as_str).filter(|d| ctx.pos.contains_key(*d) && (name != KEPT_ITEM || kept.contains(*d))).collect();
+        let days: Vec<&str> = all
+            .keys()
+            .map(String::as_str)
+            .filter(|d| ctx.pos.contains_key(*d) && (name != KEPT_ITEM || kept.contains(*d)) && (name != SHADOW_ITEM || old.contains_key(*d)))
+            .collect();
         let hz: BTreeMap<&str, i64> = days.iter().map(|d| (*d, LIGHT_H as i64)).collect();
-        let stats: BTreeMap<&str, f64> = days.iter().filter_map(|d| Some((*d, gain(all[*d].as_ref()?)?))).collect();
+        let stats: BTreeMap<&str, f64> = days
+            .iter()
+            .filter_map(|d| Some((*d, gain(all[*d].as_ref()?, old.get(*d).and_then(Option::as_ref))?)))
+            .collect();
         let x: Vec<f64> = periods(&days, &hz, &ctx.pos)
             .into_iter()
             .filter(|q| due(q[q.len() - 1]) && q.iter().any(|d| stats.contains_key(d)))
@@ -686,6 +721,17 @@ fn rank_items(con: &Connection, ctx: &Ctx) -> Result<Vec<J>> {
                 points(a.abs()),
                 points(expected)
             ),
+            Some(a) if name == SHADOW_ITEM => {
+                // 條件看的是每一天平均（不是每一期），和事先寫的一樣
+                let every = np_mean(&stats.values().copied().collect::<Vec<_>>());
+                format!(
+                    "看好和不看好分得比以前的名單{} {}（檢驗時準 {}）；{}",
+                    if a >= 0.0 { "準" } else { "不準" },
+                    points(a.abs()),
+                    points(expected),
+                    switch_back(stats.len(), every)
+                )
+            }
             Some(a) => format!(
                 "上漲的比例比同一天全部股票{} {}（檢驗時 2021 年以後{word} {}）",
                 match (a >= 0.0, word) {
@@ -696,7 +742,12 @@ fn rank_items(con: &Connection, ctx: &Ctx) -> Result<Vec<J>> {
                 points(a.abs()),
                 points(expected)
             ),
-            None => format!("已記錄 {} 天，第一批 {LIGHT_H} 個交易日後對答案（檢驗時 2021 年以後{word} {}）", days.len(), points(expected)),
+            None => format!(
+                "已記錄 {} 天，第一批 {LIGHT_H} 個交易日後對答案（檢驗時{}{word} {}）",
+                days.len(),
+                if name == SHADOW_ITEM { "" } else { " 2021 年以後" },
+                points(expected)
+            ),
         };
         item.set("compare", compare);
         if (py_int(item.get("periods"), 0) as usize) < MIN_JUDGE {
@@ -709,6 +760,8 @@ fn rank_items(con: &Connection, ctx: &Ctx) -> Result<Vec<J>> {
 
 /// 續看的那一項（[`rank_items`]）
 const KEPT_ITEM: &str = "核心 AI 續看的（進過名單、還在前 20 名）：照看好、不看好的方向，比同一天全部股票好（一個月後）";
+/// 和以前的名單比的那一項（[`rank_items`]）
+const SHADOW_ITEM: &str = "新名單（成交金額前 300 名裡挑）比以前的名單（約 100 檔裡挑）準（一個月後）";
 
 /// 權證組合與方向型權證：沿用原規則（滿 6 個月才算可行機率），顯示實際 vs 預估
 fn warrant_items(con: &Connection) -> Result<Vec<J>> {
@@ -837,7 +890,7 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path) -> Result<J> {
     };
     let mut items = ledger_items(&con, &ctx)?;
     items.push(stock_light_item(&con, &ctx, data_dir)?);
-    items.extend(rank_items(&con, &ctx)?);
+    items.extend(rank_items(&con, &ctx, live::RANGE_FROM)?);
     let mut review = J::obj();
     review.set("as_of", ctx.cal[ctx.last].as_str());
     review.set("since", START);
@@ -993,15 +1046,17 @@ mod tests {
             let cal: Vec<String> = (0..n).map(date).collect();
             Ctx { pos: cal.iter().enumerate().map(|(i, d)| (d.clone(), i)).collect(), last: cal.len() - 1, cal, holidays: HashSet::new() }
         };
+        let from: NaiveDate = date(0).parse().unwrap();
+        let rank_items = |con: &Connection, ctx: &Ctx| super::rank_items(con, ctx, from);
         let empty = rank_items(&Connection::open_in_memory().unwrap(), &ctx(5)).unwrap();
-        assert!(empty.len() == 3 && empty.iter().all(|i| i.get("compare").str() == Some("從下一次每日更新開始記錄") && i.get("status").str() == Some("累積中")));
+        assert!(empty.len() == 4 && empty.iter().all(|i| i.get("compare").str() == Some("從下一次每日更新開始記錄") && i.get("status").str() == Some("累積中")));
         // 第 0、5 天同一期（到第 25 天才算完）；第 21 天是下一期，還沒到期
         let items = rank_items(&sample(30, &[0, 5, 21]), &ctx(30)).unwrap();
         let get = |i: usize, k: &str| items[i].get(k).f64();
         assert_eq!((get(0, "periods"), get(0, "resolved"), get(0, "pending"), get(0, "actual")), (Some(1.0), Some(2.0), Some(1.0), Some(0.5)));
         assert_eq!(get(1, "actual"), Some(0.5));
-        assert_eq!(items[0].get("compare").str(), Some("上漲的比例比同一天全部股票多 50.0 個百分點（檢驗時 2021 年以後多 5.4 個百分點）"));
-        assert_eq!(items[1].get("compare").str(), Some("上漲的比例比同一天全部股票少 50.0 個百分點（檢驗時 2021 年以後少 3.1 個百分點）"));
+        assert_eq!(items[0].get("compare").str(), Some("上漲的比例比同一天全部股票多 50.0 個百分點（檢驗時 2021 年以後多 10.0 個百分點）"));
+        assert_eq!(items[1].get("compare").str(), Some("上漲的比例比同一天全部股票少 50.0 個百分點（檢驗時 2021 年以後少 7.6 個百分點）"));
         // 還沒到期：只說記了幾天、什麼時候有第一批
         let items = rank_items(&sample(10, &[0]), &ctx(10)).unwrap();
         assert!(items[0].get("compare").str().unwrap().starts_with("已記錄 1 天，第一批 20 個交易日後對答案"), "{:?}", items[0].get("compare"));
@@ -1016,7 +1071,8 @@ mod tests {
         }
         let items = rank_items(&con, &ctx(30)).unwrap();
         assert_eq!((items[2].get("resolved").f64(), items[2].get("actual").f64(), items[0].get("resolved").f64()), (Some(1.0), Some(0.5), Some(2.0)));
-        assert_eq!(items[2].get("compare").str(), Some("照看好、不看好的方向，比同一天全部股票好 50.0 個百分點（檢驗時 2021 年以後好 5.6 個百分點）"));
+        assert_eq!(items[3].get("compare").str(), Some("從下一次每日更新開始記錄"), "還沒有以前的名單可以比");
+        assert_eq!(items[2].get("compare").str(), Some("照看好、不看好的方向，比同一天全部股票好 50.0 個百分點（檢驗時 2021 年以後好 7.6 個百分點）"));
     }
 
     #[test]
