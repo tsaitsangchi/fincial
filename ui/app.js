@@ -1773,7 +1773,8 @@ function marketLight(t, n) {
   const c = t.light_chances ?? n ?? {};
   const both = (p, b) => (p == null ? "—" : `${pct(p)}${b == null ? "" : `（平常 ${pct(b)}）`}`);
   const s = LIGHT_SIDE[l];
-  const lead = s > 0 ? `往上的機會比平常${LIGHT_DEGREE[l]}` : s < 0 ? `往下的機會比平常${LIGHT_DEGREE[l]}` : "漲跌的機會和平常差不多，方向沒有把握";
+  const lead = s > 0 ? `往上的機會比平常${LIGHT_DEGREE[l]}` : s < 0 ? `往下的機會比平常${LIGHT_DEGREE[l]}` 
+    : `${c.base_up == null || c.base_down == null ? "漲跌的機會和平常差不多" : evenText(c.up, c.down, c.base_up, c.base_down)}，方向沒有把握`;
   const when = t.light_as_of && t.light_as_of !== t.as_of ? `（${t.light_as_of} 收盤後的機會）` : "";
   return `${l}：之後 5 個交易日${lead}${when}——漲超過 2% 的機會 ${both(c.up, c.base_up)}、跌超過 2% ${both(c.down, c.base_down)}（有歷史驗證）。`
     + "紅色系是漲的機會比平常多出的比跌的多，綠色系相反，灰是差不多；深淺是差多少。"
@@ -1784,7 +1785,13 @@ function marketLight(t, n) {
 // 和平常比，再說兩段各往哪邊。燈號放在後面的列。和大腦的大盤回答相同（brain.rs direction_headline、tilt）
 function tiltText(up, down, bu, bd) {
   const e = (up - bu) - (down - bd);
-  return e >= 0.05 ? "漲的機會比平常多出得比較多" : e <= -0.05 ? "跌的機會比平常多出得比較多" : "漲跌的機會和平常差不多";
+  return e >= 0.05 ? "漲的機會比平常多出得比較多" : e <= -0.05 ? "跌的機會比平常多出得比較多" : evenText(up, down, bu, bd);
+}
+// 兩邊多出的差不多時怎麼說：漲、跌一起變高是「會震很大，看不出往哪邊」，不能說成和平常差不多（和大腦的 even 相同）
+function evenText(up, down, bu, bd) {
+  const a = up - bu, b = down - bd;
+  return a >= 0.05 && b >= 0.05 ? "漲、跌的機會都比平常高，兩邊差不多"
+    : a <= -0.05 && b <= -0.05 ? "漲、跌的機會都比平常低，兩邊差不多" : "漲跌的機會和平常差不多";
 }
 function directionHeadline(t, n) {
   const parts = [], tilts = [];
@@ -2235,6 +2242,18 @@ function drawDashCell(c, id, x) {
   wrap.title = tip;
   wrap.append(svg, val);
   return wrap;
+}
+
+// 圖比手機寬：放進自己的捲軸，一打開就停在最右邊（未來那一段），不用先滑
+function toFuture(svg) {
+  const box = Object.assign(document.createElement("div"), { className: "to-future" });
+  box.append(svg);
+  new ResizeObserver((_, me) => {
+    if (!box.clientWidth) return;
+    box.scrollLeft = box.scrollWidth;
+    me.disconnect();
+  }).observe(box);
+  return box;
 }
 
 function compareSvg(c, id, x) {
@@ -3070,7 +3089,7 @@ function chartBody(cc, id, stl) {
         + (c.mirror_of ? "" : `四種走勢和漲跌的機會仍是用 ${id} 自己的走勢算的。`),
     }));
   }
-  out.push(compareSvg(c, id, x));
+  out.push(toFuture(compareSvg(c, id, x)));
   out.push(Object.assign(document.createElement("p"), {
     className: "small",
     textContent: `30 個交易日後的價格（${aiBand ? "AI 核心的範圍" : riskBand ? "風險模型的範圍" : "模型的範圍"}，${bandVerified ? "有歷史驗證" : "僅供參考"}）：`

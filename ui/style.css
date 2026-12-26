@@ -91,6 +91,8 @@ main { max-width: 1120px; margin: 0 auto; padding: 16px 20px 8px; }
 .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 16px; }
 .grid2 .card { margin-bottom: 0; }
 .grid2 + .card { margin-top: 16px; }
+/* 兩張並排的個股表：標題和產業可以換行，最後一欄才不會被切掉 */
+.grid2 table.stocks th, .grid2 table.stocks td.industry { white-space: normal; }
 .row-between { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-bottom: 8px; }
 .row-between h2 { margin: 0; }
 
@@ -223,6 +225,7 @@ td.warn { color: var(--warn); }
 }
 .cc-controls { display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; }
 .cc svg { display: block; width: 100%; min-width: 520px; height: auto; margin: 8px 0 4px; }
+.to-future { overflow-x: auto; }
 .cc .future { fill: var(--bg); }
 .cc .grid { stroke: var(--border); stroke-width: 1; }
 .cc .axis { fill: var(--muted); font-size: 11px; }
@@ -369,6 +372,7 @@ svg.lh-grad, .cc svg.lh-grad { display: block; width: 50px; height: 20px; min-wi
   table.lh-days { min-width: 0; }
   table.lh-days th, table.lh-days td { padding: 6px 4px; font-size: 13px; }
   table.lh-days td { white-space: nowrap; }
+  table.lh-days td:last-child { white-space: normal; }
   /* 標題欄很長（「接下來一個月正常的漲跌幅度」），手機上會把字擠成很窄的一欄：改成標題在上、內容在下 */
   .advice dl { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .advice dt { margin-top: 8px; }

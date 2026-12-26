@@ -45,6 +45,8 @@ fi
 [[ -f ~/.bashrc ]] && source ~/.bashrc
 [[ -f ~/.cargo/env ]] && source ~/.cargo/env
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+# cron 的環境沒有這個設定，下面的 systemctl --user 會連不上，網站就一直用舊的程式（2026-12-24、12-25 兩晚都是）
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 before=$(stat -c %Y target/release/fincial 2>/dev/null || echo 0)
 if ! cargo build -q --release -p fincial-cli >> "$log" 2>&1; then
   echo "編譯失敗 $(date '+%F %T')" >> "$log"

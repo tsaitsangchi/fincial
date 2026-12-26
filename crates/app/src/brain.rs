@@ -3683,7 +3683,13 @@ fn market_light_line(t: &Value, n5: &Value) -> String {
     let lead = match family(l) {
         Some(1) => format!("往上的機會比平常{}", degree(l)),
         Some(-1) => format!("往下的機會比平常{}", degree(l)),
-        _ => "漲跌的機會和平常差不多，方向沒有把握".into(),
+        _ => {
+            let same = match (num(&c["up"]), num(&c["down"]), num(&c["base_up"]), num(&c["base_down"])) {
+                (Some(u), Some(d), Some(bu), Some(bd)) => even(u, d, bu, bd),
+                _ => "漲跌的機會和平常差不多",
+            };
+            format!("{same}，方向沒有把握")
+        }
     };
     let when = match (t["light_as_of"].as_str(), t["as_of"].as_str()) {
         (Some(a), Some(b)) if a != b => format!("（{a} 收盤後的機會）"),
@@ -4218,6 +4224,18 @@ fn tilt(up: f64, down: f64, base_up: f64, base_down: f64) -> &'static str {
         "漲的機會比平常多出得比較多"
     } else if e <= -0.05 {
         "跌的機會比平常多出得比較多"
+    } else {
+        even(up, down, base_up, base_down)
+    }
+}
+
+/// 兩邊多出的差不多時怎麼說：漲、跌一起變高是「會震很大，看不出往哪邊」，不能說成和平常差不多（和頁面的 evenText 相同）
+fn even(up: f64, down: f64, base_up: f64, base_down: f64) -> &'static str {
+    let (a, b) = (up - base_up, down - base_down);
+    if a >= 0.05 && b >= 0.05 {
+        "漲、跌的機會都比平常高，兩邊差不多"
+    } else if a <= -0.05 && b <= -0.05 {
+        "漲、跌的機會都比平常低，兩邊差不多"
     } else {
         "漲跌的機會和平常差不多"
     }
@@ -4776,6 +4794,12 @@ mod tests {
         let up = json!({"today": {"轉空預警": 0.1, "轉多預警": 0.3}, "bases": {"轉空預警": 0.1, "轉多預警": 0.1},
             "warnings": {"轉空預警（20 日內跌 ≥ 8%）": ok, "轉多預警（20 日內漲 ≥ 8%）": ok}});
         assert!(direction_headline(&up, &n5).unwrap().ends_with("兩段都是漲的機會比平常多出得比較多。"));
+        // 漲、跌一起變高：不能說和平常差不多（2026-12-24 的數字：27%、26% 對平常 10%）
+        let wild = json!({"today": {"轉空預警": 0.263, "轉多預警": 0.266}, "bases": {"轉空預警": 0.104, "轉多預警": 0.102}});
+        let gray = json!({"up": 0.33, "down": 0.30, "base_up": 0.22, "base_down": 0.16});
+        assert!(direction_headline(&wild, &gray).unwrap().ends_with("兩段都是漲、跌的機會都比平常高，兩邊差不多。"));
+        let line = market_light_line(&json!({"light": "灰"}), &gray);
+        assert!(line.starts_with("灰：之後 5 個交易日漲、跌的機會都比平常高，兩邊差不多，方向沒有把握"), "{line}");
         assert_eq!(direction_headline(&Value::Null, &Value::Null), None);
 
         // 大盤的回答：第一句就是方向機率；方向機率一段放全部的漲跌機會，大跌預警另一段，再來是燈號、現在的位置
