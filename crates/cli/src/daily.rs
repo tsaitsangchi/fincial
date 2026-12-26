@@ -241,6 +241,10 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     // 放在最後，才有當天全部的紀錄；正式檢討日的結果存進資料庫
     let out = dir.join(format!("live_review_{today}.txt"));
     fincial(&mut log, "實際結果檢討", &["live-review"], Some(&out));
+    // 今天要做的事（買哪幾檔、幾股、多少錢，哪檔賣、哪檔留著；data/plan.json，網頁和 AI 對話用）：
+    // 照抄前面算好的名單、機會、權證和實際成績，所以放在它們之後
+    let out = dir.join(format!("plan_{today}.txt"));
+    fincial(&mut log, "今天要做的事", &["plan"], Some(&out));
     // 一致性檢查（同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳記下的數字；data/consistency.json，
     // 「系統健康」顯示）：放在所有產生頁面數字的步驟之後；只檢查、不改數字
     let out = dir.join(format!("consistency_{today}.txt"));

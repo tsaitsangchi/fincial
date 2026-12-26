@@ -78,6 +78,7 @@ fincial train                       # 訓練風險模型，寫入 risk_models
 fincial risk                        # 第一次風險報告
 fincial market-vol                  # 大盤一個月的漲跌幅度：照選擇權的價格修正（docs/preregistration/market_intraday_vol.md）
 fincial stock-think start           # 核心 AI 每晚自己寫公式、自己考、自己換（docs/preregistration/stock_think_live.md）
+fincial plan --show --money 100000   # 今天要做的事：拿 10 萬元照名單買哪幾檔、幾股，手上的賣哪檔、留哪檔（網頁最上面的單子、AI 對話同一份）
 ```
 
 ## 每日使用
@@ -224,7 +225,8 @@ scripts/build_android.sh          # NDK 位置：ANDROID_NDK_HOME（預設 ~/And
 ## 桌面版與網頁版（同一套畫面）
 
 畫面在 `ui/`，桌面版（Tauri）與網頁版（`fincial serve`）共用；計算都呼叫 `crates/app`，與 CLI 相同。
-兩者都**只讀取資料、不寫入紙上交易紀錄**（那由 `fincial daily` 負責）。分頁：今日重點、今日風險、我的持股、操作建議、個股燈號、權證組合、風險預測對帳、AI 對話。
+兩者都**只讀取資料、不寫入紙上交易紀錄**（那由 `fincial daily` 負責）。分頁：今日重點、今日風險、我的持股、操作建議、個股燈號、權證、風險預測對帳、AI 對話、讀書。
+「今日重點」「操作建議」「權證」最上面是同一張單子「今天要做的事」：填一次金額，就寫買哪幾檔、幾股、哪檔賣、哪檔留著，做完打勾，下一張單子會接著算（`crates/app/src/plan.rs`；金額、打勾和手上有什麼只存在瀏覽器裡）。
 「AI 對話」是和系統的大腦（Rust，`crates/app/src/brain.rs`）對話：用系統自己的數字回答，不用付費 AI，見 [docs/BRAIN.md](docs/BRAIN.md)。
 
 ### 網頁版（電腦瀏覽器、iPhone）

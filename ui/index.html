@@ -30,7 +30,7 @@
       <button role="tab" data-tab="holdings" aria-selected="false">我的持股</button>
       <button role="tab" data-tab="advice" aria-selected="false">操作建議</button>
       <button role="tab" data-tab="stocklights" aria-selected="false">個股燈號</button>
-      <button role="tab" data-tab="warrants" aria-selected="false">權證組合</button>
+      <button role="tab" data-tab="warrants" aria-selected="false">權證</button>
       <button role="tab" data-tab="eval" aria-selected="false">風險預測對帳</button>
       <button role="tab" data-tab="chat" aria-selected="false">AI 對話</button>
       <button role="tab" data-tab="library" aria-selected="false">讀書</button>
@@ -41,6 +41,7 @@
     <div id="error" class="error" hidden></div>
 
     <section id="tab-summary" class="tab">
+      <div class="todo-slot"></div>
       <div class="card">
         <h2>今日重點</h2>
         <p class="muted small" id="summary-asof"></p>
@@ -64,6 +65,7 @@
           <div><span class="label">大跌預警：兩週後跌超過 5% 的機會</span><span id="m-down" class="value">—</span><span id="m-down-hint" class="hint"></span></div>
           <div><span class="label">想讓風險和平常差不多，股票可放</span><span id="m-exp" class="value">—</span><span class="hint">其餘放現金；只控制風險，不會提高報酬</span></div>
         </div>
+        <p id="m-act" hidden></p>
         <p id="m-options" class="muted small" hidden></p>
       </div>
 
@@ -92,25 +94,26 @@
 
     <section id="tab-holdings" class="tab" hidden>
       <div class="card">
-        <h2>輸入持股</h2>
+        <h2>手上有哪些股票</h2>
         <form id="hold-form" class="hold-form" onsubmit="return false">
-          <label class="grow">股票代號（用逗號或空白隔開）
-            <input id="holdings" type="text" placeholder="例如 2330, 2317, 2454" autocomplete="off">
+          <label class="grow">代號或名稱（用逗號或空白隔開）
+            <input id="holdings" type="text" placeholder="例如 2330, 鴻海, 2454" autocomplete="off">
           </label>
           <label>能接受一年上下幾 %
             <span class="with-unit"><input id="target" type="number" min="1" max="100" step="1" value="15"><span>%</span></span>
           </label>
           <button id="calc" type="button" class="primary">計算</button>
         </form>
-        <p class="muted small">這裡不猜漲跌，只幫你分配：每檔買多少、股票總共放幾成，讓整體的漲跌在你能接受的範圍內。沒填股票時，用觀察中的股票示範。</p>
+        <p class="muted small">按「計算」會告訴你兩件事：照名單，手上的哪檔要賣、哪檔留著；還有每檔放幾成、股票總共放幾成，整體的漲跌才在你能接受的範圍內（這一段不猜漲跌）。沒填股票時，用觀察中的股票示範。</p>
       </div>
+      <div id="hold-plan"></div>
       <div id="decision" hidden>
         <div class="card">
           <div class="summary" id="summary"></div>
           <div id="warnings"></div>
         </div>
         <div class="card">
-          <h2>每檔建議比例 <span class="muted small">在股票部位裡；越會漲跌的股票比例越低，特別會漲跌的上限再減半</span></h2>
+          <h2>每檔放多少 <span class="muted small">占股票總金額的比例；越會漲跌的放越少，特別會漲跌的最多再減半</span></h2>
           <table class="stocks"><thead><tr><th>代號</th><th>名稱</th><th class="num">收盤價</th><th>比例</th><th class="num">一個月約上下</th><th class="num">暴漲暴跌機會</th><th></th></tr></thead><tbody id="positions"></tbody></table>
           <p id="missing" class="muted small"></p>
         </div>
@@ -123,12 +126,7 @@
     </section>
 
     <section id="tab-advice" class="tab" hidden>
-      <div class="card">
-        <h2>操作建議（紙上交易名單）</h2>
-        <p class="muted small" id="advice-asof"></p>
-        <p class="muted small">每個策略的規則定好後就不再改。每天收盤後照規則產生名單，假設隔天開盤用股票期貨（每口 2,000 股）買進或放空。
-          「建立前的回測」是用過去資料算的，只供參考；要等紙上交易累積 10 次以上的結果才算確認。這不是投資建議，請自己評估資金和風險。</p>
-      </div>
+      <div class="todo-slot"></div>
       <div id="advice-list"><p class="muted">載入中…</p></div>
     </section>
 
@@ -144,12 +142,14 @@
     </section>
 
     <section id="tab-warrants" class="tab" hidden>
+      <div class="todo-slot"></div>
       <div class="card">
-        <h2>權證：同一檔股票同時買認購和認售（跨式）的前 10 名</h2>
-        <p class="muted small" id="warrants-asof"></p>
-        <p class="muted small">每天收盤後，替每檔股票找出最好的「認購＋認售」組合：兩邊張數配好，小漲小跌時盈虧互抵，不押方向。只挑當天成交至少 10 張、買賣價各掛至少 10 張、買賣價差不超過 5% 的權證，假設買進後放 15 個交易日（約三週）。
-          可行機率 = 一直這樣做會賺錢的機率；單次賺錢的機會 = 做一次會賺錢的機率。
-          權證沒有免費的歷史價格可以回測，這些數字是用模型推算的。這不是投資建議。</p>
+        <h2>買權證以前，先知道這三件事</h2>
+        <ol class="small plain-list">
+          <li><strong>認購</strong>是股票漲才賺，<strong>認售</strong>是股票跌才賺。只動一點點通常還是賠：股價不動，權證也會一天比一天便宜。</li>
+          <li>1 張大約幾百到幾千元，最多賠光買的錢，不會倒欠；但是賠的次數比賺的多，只拿賠光也沒關係的錢來買。</li>
+          <li>買了大約放三個星期就賣，賺賠都賣，不要放到最後一天。</li>
+        </ol>
       </div>
       <div id="warrants-list"><p class="muted">載入中…</p></div>
     </section>
@@ -182,7 +182,7 @@
       <div class="chat-bar">
         <div id="chat-chips" class="chips"></div>
         <div class="chat-form">
-          <textarea id="chat-input" rows="1" placeholder="例如：台積電怎麼樣、大盤現在怎樣、做多名單、做空名單；也可以貼 Rust 程式請大腦檢查（換行按 Shift+Enter）" autocomplete="off" enterkeyhint="send" aria-label="問大腦"></textarea>
+          <textarea id="chat-input" rows="1" placeholder="例如：今天可以怎麼做、我有 10 萬元怎麼買、台積電可以買嗎；也可以貼 Rust 程式請大腦檢查（換行按 Shift+Enter）" autocomplete="off" enterkeyhint="send" aria-label="問大腦"></textarea>
           <button id="chat-send" type="button" class="primary">送出</button>
         </div>
         <button id="chat-clear" type="button" class="linkish small">清除對話</button>

@@ -34,7 +34,7 @@ function take(cmd) {
 }
 // 每晚更新一次的大份資料：同一次開頁時各分頁共用，切換分頁不再重新下載（10 分鐘後或重新整理頁面就重抓）。
 // 同時要同一份資料只抓一次；抓失敗的不留，下次再試。畫面只讀這些資料、不改動它們。
-const SHARED = new Set(["risk", "advice", "live_review", "stock_turning", "chart_compare", "warrants", "turning", "next5"]);
+const SHARED = new Set(["risk", "advice", "live_review", "stock_turning", "chart_compare", "warrants", "turning", "next5", "plan"]);
 const SHARED_TTL = 10 * 60 * 1000;
 const shared = new Map();
 function load(cmd) {
@@ -544,7 +544,7 @@ const nearNote = (stl) => probNote(stl) + "就算轉向了，也不代表會繼�
 // ---------------------------------------------------------------- 今日風險
 
 async function loadRisk() {
-  const [r, adv, n5] = await Promise.all([load("risk"), load("advice").catch(() => null), load("next5").catch(() => ({}))]);
+  const [r, adv, n5, plan] = await Promise.all([load("risk"), load("advice").catch(() => null), load("next5").catch(() => ({})), load("plan").catch(() => null)]);
   riskReport = r;
   $("meta").textContent = `大盤資料到 ${r.market_date}・個股資料到 ${r.panel_date}`;
   const m = r.market;
@@ -556,6 +556,9 @@ async function loadRisk() {
   // 2026-12-26 起照選擇權的價格修正（docs/preregistration/market_intraday_vol.md 問題 B 考過；r.model_vol 是風險模型原本的數字）。那天沒有行情就是原本的
   $("m-past").textContent = (r.model_vol != null ? `照選擇權的價格修正過（原本的算法說 ${monthly(r.model_vol)}；考試時誤差少 17–24%）；` : "")
     + `最近一個月實際約上下 ${monthly(m.past_vol)}；平常約上下 4–6%；${r.market_seen ?? US_RANGE_NOTE}`;
+  // 看完數字以後怎麼做（和 AI 對話同一句；使用者 2026-12-26「讓人可以更直接的進行操作」）
+  $("m-act").hidden = !plan?.market?.length;
+  $("m-act").textContent = plan?.market?.length ? `所以怎麼做：${plan.market.join("")}` : "";
   // 選擇權的價格認為會震多大、平常報得比實際大還是小（docs/preregistration/options_price.md；和 AI 對話同一句）
   $("m-options").hidden = !r.market_options;
   $("m-options").textContent = r.market_options ? `${r.market_options}。` : "";
@@ -603,8 +606,11 @@ function search() {
 
 // ---------------------------------------------------------------- 我的持股
 
+// 打名稱也可以（台積電 → 2330；「愛普*」不用打星號）：今日風險的股票清單讀到以後才認得
+const plainName = (s) => s.replace(/\*$/, "");
 function parseHoldings(text) {
-  return text.split(/[\s,，、]+/).map((s) => s.trim()).filter(Boolean);
+  const words = text.split(/[\s,，、]+/).map((s) => s.trim()).filter(Boolean);
+  return words.map((w) => riskReport?.stocks.find((s) => plainName(s.name) === plainName(w))?.stock_id ?? w.toUpperCase());
 }
 
 function summaryItem(label, value, hint) {
@@ -646,6 +652,7 @@ async function runDecision() {
   button.disabled = true;
   button.textContent = "計算中…";
   try {
+    loadHoldPlan().catch(showError);
     const r = await invoke("decision", { holdings: parseHoldings(text), targetVol: target });
     renderDecision(r);
   } catch (err) {
@@ -1415,12 +1422,11 @@ function reviewCard(r) {
 async function loadAdvice() {
   // 權證：做多、做空名單直接用權證的方向型名單（使用者 2026-12-04 要求「操作建議的做多與做空應與權證的個股一致」）
   // 線圖資料：做多、做空名單的虛線走勢用（2026-12-14 起）；讀不到就不畫那一欄
-  const [r, review, stl, w, n5, cc] = await Promise.all([load("advice"), load("live_review").catch(() => ({})),
+  const [r, review, stl, w, n5, cc, board] = await Promise.all([load("advice"), load("live_review").catch(() => ({})),
     load("stock_turning").catch(() => ({})), load("warrants").catch(() => ({})), load("next5").catch(() => ({})),
-    load("chart_compare").catch(() => ({}))]);
-  const key = changed("advice", [r, review, stl, w, n5, cc]);
+    load("chart_compare").catch(() => ({})), load("plan").catch(() => null)]);
+  const key = changed("advice", [r, review, stl, w, n5, cc, board]);
   if (!key) return;
-  $("advice-asof").textContent = r.as_of ? `資料到 ${r.as_of}` : "";
   if (!r.strategies.length) {
     $("advice-list").replaceChildren(Object.assign(document.createElement("p"), {
       className: "muted", textContent: "還沒有名單：等今晚的每日更新跑完就會出現。",
@@ -1428,9 +1434,9 @@ async function loadAdvice() {
     return;
   }
   const uni = new Set((stl?.stocks ?? []).map((x) => x.stock_id));  // 每天有燈號的股票（不含自選清單的 ETF）
-  const top = r.direction ? [directionCard(r.direction, lightMap(stl), uni, w, n5, stl, cc)] : [];
-  if (r.ledger?.kinds?.length) top.push(ledgerCard(r.ledger));
-  if (review?.items?.length) top.push(reviewCard(review));
+  // 2026-12-26 起（使用者「讓人可以更直接的進行操作」）：最上面是今天要做的事，再來是名單和對應的權證，其他收在下面（內容一樣，沒有少）
+  const why = r.direction ? directionCard(r.direction, lightMap(stl), uni, w, n5, stl, cc) : null;
+  const past = [r.ledger?.kinds?.length ? ledgerCard(r.ledger) : null, review?.items?.length ? reviewCard(review) : null].filter(Boolean);
   const main = r.strategies.filter((s) => !isLow(s));
   const low = r.strategies.filter(isLow);
   const card = (s) => strategyCard(s, r.as_of);
@@ -1460,7 +1466,12 @@ async function loadAdvice() {
   const cards = document.createElement("div");
   cards.className = "contents";
   cards.append(...main.slice(0, 2).map(card));
-  $("advice-list").replaceChildren(...top, adviceOverview(main), cards, ...rest);
+  const about = el("p", { className: "muted small", textContent: `資料到 ${r.as_of}。每個策略的規則定好後就不再改：每天收盤後照規則產生名單，假設隔天開盤用股票期貨（每口 2,000 股）買進或放空。`
+    + "「建立前的回測」是用過去資料算的，只供參考；要等紙上交易累積 10 次以上的結果才算確認。這不是投資建議。" });
+  fill($("advice-list"), board ? boardCard(board) : why,
+    board && why ? foldBar("每一檔為什麼看好或不看好、大盤會漲還是會跌", why) : null,
+    past.length ? foldBar("以前說的，後來準不準", ...past) : null,
+    foldBar(`其他挑股票的方法（${r.strategies.length} 種，只做紙上交易）`, about, adviceOverview(main), cards, ...rest));
   drawInBatches("advice", main.slice(2), (batch) => cards.append(...batch.map(card)));
   drawn.set("advice", key);
 }
@@ -1515,7 +1526,7 @@ function strategyCard(s, asOf) {
   return card;
 }
 
-// ---------------------------------------------------------------- 權證組合
+// ---------------------------------------------------------------- 權證
 
 function warrantLegs(legs) {
   const table = document.createElement("table");
@@ -1683,20 +1694,20 @@ function directionalCard(d, paper, horizon, lights = new Map()) {
 }
 
 async function loadWarrants() {
-  const [r, stl] = await Promise.all([load("warrants"), load("stock_turning").catch(() => ({}))]);
-  const key = changed("warrants", [r, stl]);
+  const [r, stl, board] = await Promise.all([load("warrants"), load("stock_turning").catch(() => ({})), load("plan").catch(() => null)]);
+  const key = changed("warrants", [r, stl, board]);
   if (!key) return;
   const lights = lightMap(stl);
-  $("warrants-asof").textContent = r.as_of
-    ? `報價日期 ${r.as_of}；比較了 ${r.stocks} 檔股票的 ${fmtNum(r.pairs)} 種組合（權證 ${fmtNum(r.candidates)} 檔）；假設買進後放 ${r.horizon} 個交易日`
-    : "";
+  // 2026-12-26 起：最上面是今天要做的事，再來是名單上每一檔合用的權證、查一檔股票的權證；算得比較細的收在下面
+  const first = [board ? foldBar(`名單上每一檔合用的權證（${mdDate(board.as_of)} 收盤的價格）`, el("div", { className: "card" }, board.late ? note(board.late) : null, legGrid(board))) : null, warrantLookupCard()];
   if (!r.top || !r.top.length) {
-    $("warrants-list").replaceChildren(warrantLookupCard(), Object.assign(document.createElement("p"), {
-      className: "muted", textContent: "還沒有權證組合：等今晚的每日更新跑完就會出現。",
-    }));
+    fill($("warrants-list"), ...first, el("p", { className: "muted", textContent: "還沒有權證的資料：等今晚的每日更新跑完就會出現。" }));
     return;
   }
-  const cards = [warrantLookupCard()];
+  const one = [], cards = [el("p", { className: "muted small", textContent: `每天收盤後，替每檔股票找出最好的「認購＋認售」組合：兩邊張數配好，小漲小跌時盈虧互抵，不押方向。`
+    + `只挑當天成交至少 10 張、買賣價各掛至少 10 張、買賣價差不超過 5% 的權證，假設買進後放 ${r.horizon} 個交易日（約三週）。`
+    + "可行機率 = 一直這樣做會賺錢的機率；單次賺錢的機會 = 做一次會賺錢的機率。權證沒有免費的歷史價格可以回測，這些數字是用模型推算的。"
+    + `報價日期 ${r.as_of}；比較了 ${r.stocks} 檔股票的 ${fmtNum(r.pairs)} 種組合（權證 ${fmtNum(r.candidates)} 檔）。這不是投資建議。` })];
   if (r.top[0].feasibility < 0.8) {
     cards.push(Object.assign(document.createElement("p"), {
       className: "card muted",
@@ -1704,19 +1715,19 @@ async function loadWarrants() {
         + "同時買認購和認售，平均是虧的。",
     }));
   }
-  if (r.directional?.top?.length) cards.push(directionalCard(r.directional, r.directional_paper, r.horizon, lights));
+  if (r.directional?.top?.length) one.push(directionalCard(r.directional, r.directional_paper, r.horizon, lights));
   const refs = putReference(r.directional, lights, null, "h2");
   if (refs.length) {
     const card = Object.assign(document.createElement("div"), { className: "card" });
     card.append(...refs);
-    cards.push(card);
+    one.push(card);
   }
   cards.push(warrantPaperCard(r.paper, r.horizon));
   if (r.groups?.length) {
     const card = document.createElement("div");
     card.className = "card";
     const h = document.createElement("h2");
-    h.textContent = "很會漲跌的股票，是不是比較適合跨式？";
+    h.textContent = "很會漲跌的股票，是不是比較適合認購和認售一起買？";
     card.append(h, simpleTable(
       [["分組"], ["股票數", "num"], ["模型預估的漲跌幅度（一年）", "num"], ["權證貴多少（價格裡的 − 模型預估）", "num"], ["權證貴多少（對到期前的預估）", "num"],
         ["最好組合的可行機率（平均）", "num"], ["可行機率 80% 以上的比例", "num"], ["平均報酬", "num"]],
@@ -1726,7 +1737,7 @@ async function loadWarrants() {
     ));
     card.append(Object.assign(document.createElement("p"), {
       className: "muted small",
-      textContent: "跨式要賺錢，股價實際的漲跌要比權證價格裡算進去的還大。很會漲跌的股票，權證也賣得比較貴；「貴多少」越小（甚至是負的）才越有利。",
+      textContent: "一起買要賺錢，股價實際的漲跌要比權證價格裡算進去的還大。很會漲跌的股票，權證也賣得比較貴；「貴多少」越小（甚至是負的）才越有利。",
     }));
     cards.push(card);
   }
@@ -1741,7 +1752,7 @@ async function loadWarrants() {
       [`平均報酬（${r.horizon} 個交易日）`, signedPct(c.mean)],
       ["股票", `收盤 ${fmtNum(c.spot)}；模型預估一年的漲跌幅度 ${pct(c.pred_vol)}（${c.tier}）；比較了 ${c.pairs} 種組合`],
       ["張數", `認購 ${c.lot_ratio[0]} 張配認售 ${c.lot_ratio[1]} 張：股價小漲小跌時兩邊盈虧互抵，不押方向`],
-      ["還剩多少方向性", c.net_delta_shares == null ? "—"
+      ["漲跌抵掉以後還剩", c.net_delta_shares == null ? "—"
         : `照建議張數，相當於 ${c.net_delta_shares >= 0 ? "+" : ""}${c.net_delta_shares.toFixed(1)} 股的股票（單邊約 ${c.side_delta_shares.toFixed(1)} 股）`],
       ["最少要買", c.lots
         ? `認購 ${c.lots[0]} 張＋認售 ${c.lots[1]} 張，約 ${money(c.cost)} 元（機率沒算手續費）`
@@ -1765,9 +1776,404 @@ async function loadWarrants() {
     cards.push(box);
   }
   cards.push(Object.assign(document.createElement("p"), { className: "muted small", textContent: r.note ?? "" }));
-  $("warrants-list").replaceChildren(...cards);
+  fill($("warrants-list"), ...first, one.length ? foldBar("名單上每一檔權證的完整數字和紙上交易", ...one) : null,
+    foldBar("另一種玩法：同一檔股票同時買認購和認售（不管漲跌，動得夠大才賺）",
+      ...(board?.pairs?.length ? [pairCard(board), foldBar("組合的完整數字、算法和紙上交易", ...cards)] : cards)));
   drawn.set("warrants", key);
 }
+
+// ---------------------------------------------------------------- 今天要做的事
+// 使用者 2026-12-26「你重新思考如何讓操作股票更簡單」：填一次金額，每天只看一張單子，做完就打勾；網頁記得手上有什麼，
+// 下一張單子就會說哪檔賣、哪檔留著。買幾股、賣哪檔、每一句話都是 Rust 算的（crates/app/src/plan.rs；AI 對話、指令
+// fincial plan 是同一份），這裡只管畫和記。金額、打勾、手上有什麼只存在這個瀏覽器，伺服器算完不留。
+// 同一天的單子照「那天開始時手上有的」（held0、listed0、legs0）算，打勾另外記在 done：打了勾單子不會變，也能取消。
+// 換了一天、改了金額或手上的股票，就把打過勾的算進手上有的，重新開一張。
+const TODO_KEY = "fincial.todo";
+const TODO_WAYS = [["stock", "買股票"], ["call", "權證：漲才賺"], ["put", "權證：跌才賺"]];
+const TODO_COUNTS = [[0, "10 檔"], [5, "5 檔"], [3, "3 檔"], [1, "1 檔"]];
+const todo = { tab: "summary", state: null, data: null, asked: "", at: 0, box: null };
+
+// 「10 萬」「100,000」「３０萬元」→ 元；空白是 0，看不懂是 null
+function parseMoney(text) {
+  const t = text.normalize("NFKC").replace(/[\s,、元]/g, "");
+  if (!t) return 0;
+  const m = /^(\d+(?:\.\d+)?)([萬億]?)$/.exec(t);
+  return m ? Math.round(Number(m[1]) * ({ 萬: 1e4, 億: 1e8 }[m[2]] ?? 1)) : null;
+}
+function moneyRead(v) {
+  const [n, unit] = v >= 1e8 ? [v / 1e8, "億元"] : v >= 1e4 ? [v / 1e4, "萬元"] : [v, "元"];
+  return `${fmtNum(n, { maximumFractionDigits: 2 })} ${unit}`;
+}
+
+// open：每一種買法最後一張單子上有哪幾件（換一天時問沒有打勾的做了沒有）；ask：還沒回答的那一次；quiet：說過「都沒有做」，下次打勾以前不再問
+function todoRead() {
+  const blank = { stock: 0, warrant: 0, way: "stock", wayW: "call", count: 0, all: false, day: "",
+    held0: [], listed0: [], legs0: [], done: [], open: {}, ask: null, quiet: false };
+  try {
+    const v = JSON.parse(localStorage.getItem(TODO_KEY) ?? "{}");
+    return v && typeof v === "object" ? { ...blank, ...v } : blank;
+  } catch (_) {
+    return blank;
+  }
+}
+function todoSave() {
+  try {
+    localStorage.setItem(TODO_KEY, JSON.stringify(todo.state));
+  } catch (_) {
+    /* 瀏覽器不給存：只記到關掉頁面 */
+  }
+}
+// 手上的股票：和「我的持股」分頁同一份；瀏覽器不給讀是 null
+function heldNow() {
+  try {
+    return [...new Set(parseHoldings(localStorage.getItem(HOLDINGS_KEY) ?? ""))];
+  } catch (_) {
+    return null;
+  }
+}
+function setHeld(ids) {
+  const text = ids.join(", ");
+  try {
+    localStorage.setItem(HOLDINGS_KEY, text);
+  } catch (_) {
+    /* 同上 */
+  }
+  $("holdings").value = text;
+  if (todo.held && document.activeElement !== todo.held) todo.held.value = text;
+}
+// 打了這些勾以後，手上有什麼（listed：照單子買的股票；legs：照單子買的權證，記得哪一天賣）
+function todoAfter(s) {
+  const held = new Set(s.held0), listed = new Set(s.listed0), legs = new Map(s.legs0.map((l) => [l.code, l]));
+  for (const t of s.done) {
+    if (t.leg) t.sell ? legs.delete(t.leg.code) : legs.set(t.leg.code, t.leg);
+    else for (const set of [held, listed]) t.sell ? set.delete(t.id) : set.add(t.id);
+  }
+  return { held: [...held], listed: [...listed].filter((id) => held.has(id)), legs: [...legs.values()] };
+}
+// 打過勾的算進手上有的
+function todoSnap(s) {
+  const a = todoAfter(s), ticked = new Set(s.done.map((t) => t.key));
+  for (const k of Object.keys(s.open)) s.open[k] = s.open[k].filter((t) => !ticked.has(t.key));
+  Object.assign(s, { held0: a.held, listed0: a.listed, legs0: a.legs, done: [] });
+}
+const todoWay = () => (todo.tab === "warrants" ? todo.state.wayW : todo.state.way);
+// 單子上的一件事；key 是打勾用的名字（買是 +、賣是 -，後面接股票或權證的代號）
+const todoWho = (a) => (a.leg ? `${a.leg.code} ${a.leg.name}` : `${a.id} ${a.name}`);
+const todoItem = (a, sell, way) => ({ key: `${sell ? "-" : "+"}${a.leg ? a.leg.code : a.id}`, sell, way, id: a.id, leg: a.leg ?? null, text: `${a.what} ${todoWho(a)}` });
+
+// 別的地方改過手上的股票（「我的持股」分頁）：照新的重新開一張
+function todoSync() {
+  const s = todo.state, now = heldNow(), a = todoAfter(s);
+  if (now && (now.length !== a.held.length || now.some((id) => !a.held.includes(id)))) {
+    todoSnap(s);
+    s.held0 = now;
+    s.listed0 = s.listed0.filter((id) => now.includes(id));
+    todoSave();
+  }
+  return todoLoad();
+}
+
+async function todoLoad() {
+  const s = todo.state, way = todoWay();
+  // 買了漲的又改看跌的（或反過來）：買的先算進手上有的，同一筆錢才不會花兩次
+  if (way !== "stock" && s.done.some((t) => t.leg && !t.sell && t.way !== way)) {
+    todoSnap(s);
+    todoSave();
+  }
+  const ask = { money: way === "stock" ? s.stock : s.warrant, count: s.count, way, all: s.all, held: s.held0, listed: s.listed0, legs: s.legs0 };
+  const key = JSON.stringify(ask);
+  if (todo.asked === key && Date.now() - todo.at < SHARED_TTL) return todoDraw();
+  const turn = (todo.turn = {});
+  let r;
+  try {
+    r = await invoke("todo", { ask });
+  } catch (e) {
+    if (todo.turn !== turn) return undefined;
+    Object.assign(todo, { asked: "", data: null });
+    return todoDraw(String(e?.message ?? e));
+  }
+  if (todo.turn !== turn) return undefined; // 又改了：等新的那一次
+  if (r.day !== s.day) {
+    // 新的一張：昨天打過勾的算進手上有的；沒有打勾的先問做了沒有（不然會叫人再買一次）
+    const ticked = new Set(s.done.map((t) => t.key));
+    const left = new Map(Object.values(s.open).flat().filter((t) => !ticked.has(t.key)).map((t) => [t.key, t]));
+    if (s.day && left.size && !s.quiet) s.ask = { day: s.day, items: [...left.values()] };
+    todoSnap(s);
+    Object.assign(s, { open: {}, day: r.day });
+    todoSave();
+    return todoLoad();
+  }
+  Object.assign(todo, { data: r, asked: key, at: Date.now() });
+  s.open[way] = r.sample ? [] : [...r.sell.map((a) => todoItem(a, true, way)), ...r.buy.map((a) => todoItem(a, false, way))];
+  todoSave();
+  return todoDraw();
+}
+
+// 「細節」：按了才在下面打開
+function moreRows(rows, ...extra) {
+  if (!rows?.length && !extra.length) return [];
+  const box = el("div", { className: "more advice", hidden: true }, rows?.length ? dl(rows) : null, ...extra);
+  const b = el("button", { type: "button", className: "more-btn", textContent: "細節" });
+  b.setAttribute("aria-expanded", "false");
+  b.addEventListener("click", () => {
+    box.hidden = !box.hidden;
+    b.setAttribute("aria-expanded", String(!box.hidden));
+    b.textContent = box.hidden ? "細節" : "收起";
+  });
+  return [b, box];
+}
+const sub = (text) => (text ? el("span", { className: "sub", textContent: text }) : null);
+const todoWhat = (a, sell) => el("span", { className: "what" }, el("b", { className: sell == null ? "" : sell ? "sell" : "buy", textContent: a.what }), ` ${todoWho(a)}`);
+
+function todoRow(a, sell) {
+  const s = todo.state, item = todoItem(a, sell, todoWay());
+  const box = el("input", { type: "checkbox", checked: s.done.some((t) => t.key === item.key) });
+  const li = el("li", { className: box.checked ? "done" : "" });
+  box.addEventListener("change", () => {
+    s.done = s.done.filter((t) => t.key !== item.key);
+    if (box.checked) {
+      s.done.push(item);
+      s.quiet = false;
+    }
+    li.classList.toggle("done", box.checked);
+    todoTicked();
+  });
+  li.append(el("label", {}, box, el("span", {}, todoWhat(a, sell),
+    sub([a.leg && a.id ? `${a.id} ${a.name}` : "", a.money].filter(Boolean).join("，")), sub(a.why))), ...moreRows(a.more));
+  return li;
+}
+// 打勾以後：記下來、手上的股票跟著變、數一數做完幾件
+function todoTicked() {
+  todoSave();
+  setHeld(todoAfter(todo.state).held);
+  todoCount();
+}
+function todoCount() {
+  const { data: r, bar } = todo;
+  if (!bar) return;
+  const way = todoWay(), done = new Set(todo.state.done.map((t) => t.key));
+  const items = [...r.sell.map((a) => todoItem(a, true, way)), ...r.buy.map((a) => todoItem(a, false, way))];
+  const n = items.filter((t) => done.has(t.key)).length;
+  const all = n === items.length;
+  fill(bar, el("span", { textContent: all ? r.after : `做完 ${n}／${items.length} 件` }),
+    el("button", { type: "button", className: "linkish small", textContent: all ? "全部取消" : "全部打勾", onclick: () => {
+      const keys = new Set(items.map((t) => t.key));
+      todo.state.done = [...todo.state.done.filter((t) => !keys.has(t.key)), ...(all ? [] : items)];
+      if (!all) todo.state.quiet = false;
+      todoTicked();
+      todoDraw();
+    } }));
+}
+// 手上的：留著、不用動（要賣的在上面打勾）
+function todoKeep(a) {
+  const gone = el("button", { type: "button", className: "linkish small", textContent: "手上已經沒有這檔了", onclick: () => {
+    const s = todo.state;
+    todoSnap(s);
+    if (a.leg) s.legs0 = s.legs0.filter((l) => l.code !== a.leg.code);
+    else [s.held0, s.listed0] = [s.held0, s.listed0].map((v) => v.filter((id) => id !== a.id));
+    todoSave();
+    setHeld(s.held0);
+    todoLoad().catch(showError);
+  } });
+  return el("li", {}, el("span", {}, todoWhat(a), sub(a.why)), ...moreRows(a.more, gone));
+}
+// 上一張單子沒有打勾的：做了哪幾件
+function todoLeft() {
+  const s = todo.state, { day, items } = s.ask, picked = new Set();
+  const answer = (xs) => {
+    s.done.push(...xs);
+    Object.assign(s, { quiet: !xs.length, ask: null });
+    todoSnap(s);
+    todoSave();
+    setHeld(s.held0);
+    todoLoad().catch(showError);
+  };
+  const some = el("button", { type: "button", textContent: "都沒有做", onclick: () => answer(items.filter((t) => picked.has(t.key))) });
+  const row = (t) => {
+    const box = el("input", { type: "checkbox" });
+    box.addEventListener("change", () => {
+      box.checked ? picked.add(t.key) : picked.delete(t.key);
+      some.textContent = picked.size ? "只做了打勾的" : "都沒有做";
+    });
+    return el("li", {}, el("label", {}, box, el("span", { textContent: t.text })));
+  };
+  return el("div", { className: "note info" }, el("p", { textContent: `${mdDate(day)} 的單子有 ${items.length} 件沒有打勾，做了哪幾件？（網頁要知道手上有什麼，才不會叫你再買一次）` }),
+    el("ul", { className: "todo-list" }, ...items.map(row)),
+    el("div", { className: "today-go" }, el("button", { type: "button", textContent: "全部都做了", onclick: () => answer(items) }), some));
+}
+
+function todoDraw(error = "") {
+  const { state: s, data: r, out } = todo, stock = todoWay() === "stock";
+  todo.bar = null;
+  todo.form.hidden = Boolean(error) && !r;
+  todo.asof.textContent = r ? `照 ${mdDate(r.as_of)} 收盤的資料算的` : "";
+  if (error || !r) return fill(out, el("p", { className: "muted", textContent: error || "計算中…" }));
+  const rows = [...r.sell.map((a) => todoRow(a, true)), ...r.buy.map((a) => todoRow(a, false))];
+  if (rows.length) todo.bar = el("div", { className: "todo-bar" });
+  const facts = [["會漲還是會跌", r.odds], ["會賺會賠多少", r.risk], ["之後怎麼做", r.next],
+    ["先不要買", r.avoid.length ? `${r.avoid.join("、")}（不看好的；手上有的，單子會寫「賣掉」）` : ""]].filter(([, v]) => v);
+  const para = (t) => el("p", { className: "small", textContent: t });
+  fill(out, s.ask ? todoLeft() : null, r.late ? note(r.late) : null,
+    r.sample ? note(`還沒有填金額，先用 ${moneyRead(r.sample)}示範。`, true) : null,
+    el("p", { className: "today-line", textContent: r.head }), todo.bar,
+    rows.length ? el("ul", { className: "todo-list" }, ...rows) : null,
+    r.keep.length ? el("details", { className: "fold", open: r.keep.length <= 6 }, el("summary", { textContent: `手上的 ${r.keep.length} 檔不用賣` }),
+      el("ul", { className: "todo-list" }, ...r.keep.map(todoKeep))) : null,
+    el("div", { className: "advice todo-facts" }, dl(facts)),
+    r.buy.length || r.sell.length ? fold(stock ? "怎麼下單" : "權證怎麼下單", el("ol", { className: "small" }, ...r.how.map((t) => el("li", { textContent: t })))) : null,
+    r.notes.length ? fold("為什麼這樣買", ...r.notes.map(para)) : null,
+    fold("有多少把握：以前的成績", para(r.sure)),
+    el("p", { className: "muted small", textContent: `${r.note}金額、打勾、手上有什麼只存在這個瀏覽器（手機和電腦各記各的）。` }));
+  todoCount();
+  return undefined;
+}
+
+// 上面的輸入：金額、買哪一種、幾檔、手上有什麼。force：換了分頁或買法，正在打字的那一格也要換
+function todoForm(force = false) {
+  const s = todo.state, way = todoWay(), stock = way === "stock", v = stock ? s.stock : s.warrant;
+  TODO_WAYS.forEach(([key], k) => {
+    todo.ways[k].setAttribute("aria-pressed", String(key === way));
+    todo.ways[k].hidden = key === "stock" && todo.tab === "warrants";
+  });
+  todo.label.textContent = stock ? "一共拿多少錢來做（含已經買的）" : "拿多少錢買權證（賠光也沒關係的錢）";
+  todo.money.placeholder = stock ? "例如 100000" : "例如 10000";
+  todo.options.textContent = stock ? "其他選項：買幾檔、全部拿去買、手上有什麼" : "其他選項：買幾檔";
+  todo.count.options[0].textContent = stock ? "10 檔（檢驗過的做法）" : "最多 10 檔";
+  if (force || document.activeElement !== todo.money) todo.money.value = v ? fmtNum(v) : "";
+  todo.read.textContent = v ? moneyRead(v) : "";
+  todo.count.value = String(s.count);
+  todo.all.checked = s.all;
+  if (document.activeElement !== todo.held) todo.held.value = holdingsText();
+  for (const x of todo.stockOnly) x.hidden = !stock;
+}
+
+function todoCard() {
+  if (todo.box) return todo.box;
+  const s = (todo.state = todoRead());
+  const later = (f) => {
+    clearTimeout(todo.timer);
+    todo.timer = setTimeout(() => f().catch(showError), 350);
+  };
+  const edit = (patch) => {
+    todoSnap(s);
+    Object.assign(s, patch);
+    todoSave();
+    todoForm();
+    later(todoLoad);
+  };
+  todo.money = el("input", { type: "text", inputMode: "decimal", autocomplete: "off" });
+  todo.money.addEventListener("input", () => {
+    const v = parseMoney(todo.money.value);
+    if (v == null) todo.read.textContent = "看不懂這個金額";
+    else edit({ [todoWay() === "stock" ? "stock" : "warrant"]: v });
+  });
+  todo.money.addEventListener("keydown", (e) => e.key === "Enter" && todo.money.blur());
+  todo.money.addEventListener("blur", () => todoForm(true));
+  todo.label = el("span");
+  todo.read = el("span", { className: "hint" });
+  todo.ways = TODO_WAYS.map(([key, text]) => el("button", { type: "button", textContent: text, onclick: () => {
+    if (todo.tab === "warrants") s.wayW = key;
+    else Object.assign(s, { way: key }, key === "stock" ? {} : { wayW: key });
+    todoSave();
+    todoForm(true);
+    todoLoad().catch(showError);
+  } }));
+  const ways = el("div", { className: "todo-ways", role: "group" }, ...todo.ways);
+  ways.setAttribute("aria-label", "買哪一種");
+  todo.count = el("select", { onchange: () => edit({ count: Number(todo.count.value) }) },
+    ...TODO_COUNTS.map(([v, t]) => el("option", { value: String(v), textContent: t })));
+  todo.all = el("input", { type: "checkbox", onchange: () => edit({ all: todo.all.checked }) });
+  todo.held = el("input", { type: "text", autocomplete: "off", placeholder: "代號或名稱，例如 2330、台積電" });
+  todo.held.addEventListener("input", () => later(() => {
+    const text = todo.held.value;
+    try {
+      localStorage.setItem(HOLDINGS_KEY, text);
+    } catch (_) {
+      /* 同上 */
+    }
+    $("holdings").value = text;
+    return todoSync();
+  }));
+  todo.stockOnly = [
+    el("label", { className: "check" }, todo.all, "全部拿去買（不留現金，賺賠都比較大）"),
+    el("label", { className: "grow" }, "我手上有的股票（買的時候打勾就會自動記）", todo.held)];
+  todo.asof = el("span", { className: "muted small" });
+  todo.options = el("summary");
+  todo.form = el("div", {}, ways, el("div", { className: "todo-ask" },
+    el("label", {}, todo.label, el("span", { className: "with-unit" }, todo.money, "元", todo.read))),
+  el("details", { className: "fold" }, todo.options, el("div", { className: "todo-ask" }, el("label", {}, "買幾檔", todo.count), ...todo.stockOnly)));
+  todo.out = el("div", {}, el("p", { className: "muted", textContent: "計算中…" }));
+  todo.box = el("div", { className: "card todo", id: "todo-card" },
+    el("div", { className: "row-between" }, el("h2", { textContent: "今天要做的事" }), todo.asof), todo.form, todo.out);
+  return todo.box;
+}
+// 同一張單子跟著分頁走：今日重點、操作建議、權證的最上面
+function todoPlace(tab) {
+  const slot = document.querySelector(`#tab-${tab} .todo-slot`);
+  if (!slot) return;
+  const card = todoCard();
+  todo.tab = tab;
+  if (card.parentNode !== slot) slot.append(card);
+  todoForm(true);
+  todoSync().catch(showError);
+}
+
+// 「我的持股」分頁：手上的每一檔照名單要怎麼做
+async function loadHoldPlan() {
+  const held = heldNow() ?? [], a = todoAfter(todo.state ?? todoRead());
+  if (!held.length && !a.legs.length) return fill($("hold-plan"));
+  const r = await invoke("todo", { ask: { held, listed: a.listed.filter((id) => held.includes(id)), legs: a.legs } });
+  const row = (x, sell) => el("li", {}, el("span", {}, todoWhat(x, sell), sub(x.why)), ...moreRows(x.more));
+  return fill($("hold-plan"), el("div", { className: "card" },
+    el("h2", { textContent: `照名單，手上的要怎麼做（${mdDate(r.as_of)} 收盤後算的）` }), r.late ? note(r.late) : null,
+    el("ul", { className: "todo-list" }, ...r.sell.map((x) => row(x, true)), ...r.keep.map((x) => row(x))),
+    el("p", { className: "muted small", textContent: `賣了就在「今日重點」最上面的單子打勾。${r.note}` })));
+}
+
+// 名單攤開：每檔排第幾、現在的價格、一個月後漲跌的機會、合用的權證（按「細節」看怎樣才賺）；整份名單都沒有合用的，只在上面說一次
+function boardList(lines, kind) {
+  const any = lines.some((l) => l.leg);
+  const none = any || !lines.length ? null : el("p", { className: "muted small", textContent: `這 ${lines.length} 檔今天都沒有合用的${kind}權證（按「細節」看原因）。` });
+  return [none, el("ul", { className: "todo-list" }, ...lines.map((l) => el("li", {}, el("span", {},
+    el("span", { className: "what" }, el("b", { textContent: `${l.id} ${l.name}` }), l.price == null ? "" : ` ${priceFmt(l.price)} 元`),
+    sub([l.place, l.up == null ? "" : `一個月後 ${l.up}% 會漲、${100 - l.up}% 會跌`].filter(Boolean).join("；")),
+    sub(l.leg ? `${kind}：${l.leg}` : any ? `今天沒有合用的${kind}權證` : "")), ...moreRows(l.rows))))];
+}
+// 權證分頁：以權證為主，股票寫在下面
+function legList(lines) {
+  return el("ul", { className: "todo-list" }, ...lines.filter((l) => l.leg).map((l) => el("li", {}, el("span", {},
+    el("span", { className: "what" }, el("b", { textContent: l.leg })), sub(`${l.id} ${l.name}${l.up == null ? "" : `：一個月後 ${l.up}% 會漲、${100 - l.up}% 會跌`}`),
+    sub(l.rows.find(([k]) => k === "怎樣才賺")?.[1])), ...moreRows(l.rows))));
+}
+const PUT_REF = "不看好的股票常常買不到認售權證，所以另外列名次也在後面、買得到的；這樣換沒有檢驗過，只當參考。";
+function boardCard(b) {
+  const more = (title, lines, kind, ...kids) => (lines.length ? fold(title, ...kids, boardList(lines, kind)) : null);
+  return el("div", { className: "card", id: "advice-board" }, el("h2", { textContent: `名單和對應的權證（${mdDate(b.as_of)} 收盤後算的）` }), b.late ? note(b.late) : null,
+    el("div", { className: "grid2" },
+      el("div", {}, el("h3", { textContent: `看好的 ${b.up.length} 檔：要買就從這裡買` }), boardList(b.up, "認購"),
+        more(`另外 ${b.up_kept.length} 檔進過名單、還在前 20 名：手上有的先留著，不用再買`, b.up_kept, "認購")),
+      el("div", {}, el("h3", { textContent: `不看好的 ${b.down.length} 檔：先不要買，手上有的先賣掉` }), boardList(b.down, "認售"),
+        more(`另外 ${b.down_kept.length} 檔進過名單、還在最後 20 名：一樣先不要買`, b.down_kept, "認售"),
+        more(`想買認售權證的參考：${b.puts.length} 檔`, b.puts, "認售", el("p", { className: "muted small", textContent: PUT_REF })))));
+}
+function legGrid(b) {
+  const part = (title, lines, ...kids) => {
+    const none = lines.filter((l) => !l.leg);
+    return el("div", {}, el("h3", { textContent: title }), ...kids, lines.length > none.length ? legList(lines) : null,
+      none.length ? el("p", { className: "muted small", textContent: `今天沒有合用的：${none.map((l) => `${l.id} ${l.name}`).join("、")}（原因在「操作建議」分頁，按那一檔的「細節」）。` }) : null);
+  };
+  return el("div", { className: "grid2 legs" }, part("看好的：買認購，股票漲才賺", b.up),
+    el("div", {}, part("不看好的：買認售，股票跌才賺", b.down), b.puts.length ? part("買認售的參考", b.puts, el("p", { className: "muted small", textContent: PUT_REF })) : null));
+}
+// 另一種玩法：同一檔股票的認購和認售一起買；先說今天能不能買，再列買什麼、多少錢、會賺會賠的機會
+function pairCard(b) {
+  return el("div", { className: "card" }, el("p", {}, el("b", { textContent: b.pairs_head })),
+    el("ul", { className: "todo-list" }, ...b.pairs.map((p) => el("li", {}, el("span", {},
+      el("span", { className: "what" }, el("b", { textContent: `${p.id} ${p.name}` }), p.good ? "" : el("span", { className: "muted small", textContent: "　不建議" })), sub(p.buy), sub(p.odds))))),
+    ...b.pairs_how.map((t) => el("p", { className: "muted small", textContent: t })));
+}
+// 收起來的整段（標題像一張卡片，點開才看裡面的卡片）
+const foldBar = (title, ...kids) => el("details", { className: "fold-bar" }, el("summary", { textContent: title }), ...kids);
 
 // ---------------------------------------------------------------- 今日重點
 
@@ -2051,16 +2457,18 @@ function todayTop(t, n, risk, stl, w) {
 }
 
 async function loadSummary() {
-  const [a, w, tp, stl, rv, n5, risk] = await Promise.all([load("advice"), load("warrants").catch(() => ({})), load("turning").catch(() => ({})),
-    load("stock_turning").catch(() => ({})), load("live_review").catch(() => ({})), load("next5").catch(() => ({})), load("risk").catch(() => null)]);
-  const key = changed("summary", [a, w, tp, stl, rv, n5, risk]);
+  const [a, w, tp, stl, rv, n5, risk, board] = await Promise.all([load("advice"), load("warrants").catch(() => ({})), load("turning").catch(() => ({})),
+    load("stock_turning").catch(() => ({})), load("live_review").catch(() => ({})), load("next5").catch(() => ({})), load("risk").catch(() => null),
+    load("plan").catch(() => null)]);
+  const key = changed("summary", [a, w, tp, stl, rv, n5, risk, board]);
   if (!key) return;
   $("summary-asof").textContent = a.as_of ? `資料到 ${a.as_of}${w.as_of ? `；權證報價 ${w.as_of}` : ""}` : "";
   $("summary-top").replaceChildren(...todayTop(tp, n5, risk, stl, w));
   const cards = [];
   const lights = lightMap(stl);
+  // 手上的哪檔賣、哪檔留在最上面的單子；這裡是每檔的燈號和機會，要看再打開
   const mine = myHoldingsCard(stl);
-  if (mine) cards.push(mine);
+  if (mine) cards.push(foldBar("我的持股：每一檔的燈號、漲跌和轉折的機會", mine));
   if (tp?.as_of) cards.push(turningCard(tp, risk, a?.direction, n5));
   if (stl?.counts) {
     const c = stl.counts;
@@ -2143,12 +2551,20 @@ async function loadSummary() {
   }
   const strat = (a.strategies ?? []).filter((s) => !isLow(s)).slice(0, 3);
   if (strat.length) {
-    cards.push(summaryCard("可行機率最高的策略", [simpleTable([["策略"], ["可行機率", "num"], ["這次到現在", "num"], ["換股日"], ["做多／做空檔數", "num"]],
+    cards.push(foldBar("其他挑股票的方法（只做紙上交易）", summaryCard("可行機率最高的策略", [simpleTable([["策略"], ["可行機率", "num"], ["這次到現在", "num"], ["換股日"], ["做多／做空檔數", "num"]],
       strat.map((s) => [[s.strategy], [pct(feasibilityOf(s)), "num"], [s.open_pnl ? signedPct(s.open_pnl.net) : "還沒進場", "num"], [s.exit_date],
-        [`${s.long.length}／${s.short.length}`, "num"]]))]));
+        [`${s.long.length}／${s.short.length}`, "num"]]))])));
   }
   const dir = w.directional?.top ?? [];
-  if (dir.length || w.top?.length) {
+  if (board?.up?.length || board?.down?.length) {
+    // 買哪一檔、多少錢都在最上面的單子；這裡只說買不買得到（使用者 2026-12-26「讓人可以更直接的進行操作」）
+    const got = [[board.up, "看好", "認購"], [board.down, "不看好", "認售"]].filter(([xs]) => xs.length).map(([xs, name, kind]) => {
+      const n = xs.filter((l) => l.leg).length;
+      return n ? `${name}的 ${xs.length} 檔裡，${n} 檔有合用的${kind}權證` : `${name}的 ${xs.length} 檔今天都沒有合用的${kind}權證`;
+    }).join("；");
+    cards.push(summaryCard("權證", [el("p", { className: "small", textContent: `${got}。要買的話，最上面的單子按「權證：漲才賺」或「權證：跌才賺」，會寫買哪一檔、幾張、什麼時候賣。` }),
+      fold("名單上每一檔合用的權證", legGrid(board))]));
+  } else if (dir.length || w.top?.length) {
     // 方向型各前 10 名（使用者 2026-12-04 要求，和操作建議的做多、做空名單相同；2026-12-22 起由核心 AI 挑）；跨式前 3 名
     // 跨式（不押方向）可行機率不到 50%（不建議）的不列；方向型 2026-12-07 起不看權證貴不貴（使用者要求「只要方向對就是好的」）
     const nDir = w.directional?.rule ? 10 : 3;
@@ -3169,7 +3585,10 @@ function chartBody(cc, id, stl) {
   const bandVerified = aiBand || String((riskBand ? cc.band_label : cc.range_label) ?? "").startsWith("有歷史驗證");
   const base = cc.scenario_check?.base ?? {};
   const lib = cc.library ?? {};
-  const out = [];
+  // 第一句就說照名單怎麼做（2026-12-26 起；和 AI 對話、今天要做的事同一份）
+  const plan = el("div");
+  invoke("stock_plan", { id }).then((v) => fill(plan, v.late ? note(v.late) : null, el("p", { className: "today-line", textContent: v.act }))).catch(() => {});
+  const out = [plan];
   // 漲跌只寫一個數字：一個月的上漲／下跌機會（和其他分頁、股票清單相同）；四種走勢另外列，不加總
   out.push(Object.assign(document.createElement("p"), {
     className: "small",
@@ -3463,7 +3882,7 @@ function stockWarrants(wt, id, x) {
       + `模型預估這檔一年的漲跌幅度約 ${pct(e.pred_vol)}：權證價格裡的漲跌幅度比它大，代表偏貴；認售通常比認購貴，可行機率通常比較低。`));
     out.push(para(`可行機率 = 一直這樣買、放 ${horizon} 個交易日後賣掉，長期會賺錢的機率（不押方向，只看權證本身貴不貴，只供參考；權證貴不貴不影響名單，你要求的）。單次賺錢的機會和平均報酬是做一次的結果。`
       + "價格裡的漲跌幅度 = 照權證現在的賣價反推，市場算進去的一年漲跌幅度；買進價是一單位權證的賣價（元；一張是 1,000 單位），成交是報價當天的張數。"
-      + `算法和「權證組合」分頁的方向型名單相同（這檔如果在那份名單上，名單上的權證就是這裡那一邊的第一名）：假設今天用賣價買、${horizon} 個交易日後用買價賣，`
+      + `算法和「權證」分頁收起來的「完整的數字」相同（這檔如果在那份名單上，名單上的權證就是這裡那一邊的第一名）：假設今天用賣價買、${horizon} 個交易日後用買價賣，`
       + "權證的貴度不變，沒算手續費。這些是模型推算的數字，沒有驗證過，僅供參考；不是投資建議。"));
   } else if (b?.total) {
     out.push(para(b.model === false
@@ -5067,6 +5486,8 @@ function selectTab(name) {
   for (const s of document.querySelectorAll(".tab")) {
     s.hidden = s.id !== `tab-${name}`;
   }
+  todoPlace(name);
+  if (name === "holdings") loadHoldPlan().catch(showError);
   if (name === "eval") {
     loadEvaluation().catch(showError);
     loadModel().catch(showError);
@@ -5120,6 +5541,7 @@ window.addEventListener("DOMContentLoaded", () => {
   if (q) $("search").value = q;
   loadRisk().catch(showError);
   loadHealth().catch(() => {});
+  todoPlace("summary");
   // 開頁畫完後，背景先抓線圖資料（操作建議、個股燈號分頁要用），切過去時就不用等
   loadSummary().catch(showError).finally(() => setTimeout(() => load("chart_compare").catch(() => {}), 300));
 });

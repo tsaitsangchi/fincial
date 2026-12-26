@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
+use fincial_app::plan;
 use fincial_storage::SqliteStorage;
 use serde::Deserialize;
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -62,6 +63,13 @@ impl Reply {
     fn json_bytes(body: Vec<u8>) -> Self {
         Self { status: 200, content_type: "application/json; charset=utf-8", body, cache: false }
     }
+}
+
+/// 今天要做的事：使用者填的金額、檔數、手上有的
+#[derive(Deserialize)]
+struct TodoArgs {
+    #[serde(default)]
+    ask: plan::Ask,
 }
 
 /// 一檔股票的代號（權證清單）。
@@ -192,9 +200,9 @@ fn authorized(header: Option<&str>, password: &str) -> bool {
 }
 
 /// 不用參數、只讀取的資料：也可以用 GET 取得，瀏覽器會記住內容和版本標記，下次資料沒變只回「沒變」（304），不重傳。
-const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants", "next5", "library", "feeds", "wiki", "model", "think"];
+const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants", "next5", "library", "feeds", "wiki", "model", "think", "plan"];
 /// 要帶參數（或會記錄）的功能只能用 POST。
-const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain", "library_book", "library_search", "feeds_find", "feeds_drop", "library_delete", "library_requeue", "brain_feedback", "web_books", "library_fetch", "coder", "code_check"];
+const POST_API: &[&str] = &["decision", "todo", "stock_plan", "warrant_list", "ui_log", "brain", "library_book", "library_search", "feeds_find", "feeds_drop", "library_delete", "library_requeue", "brain_feedback", "web_books", "library_fetch", "coder", "code_check"];
 /// 會改資料的功能：要帶這個標頭（值是 1）。跨網站的請求帶自訂標頭要先問伺服器，這裡不答應，所以別的網頁送不出來。
 const WRITE_HEADER: &str = "X-Fincial-Write";
 /// 寫程式（coder）也要：會開本機模型、用很多 CPU
@@ -227,6 +235,11 @@ pub fn route(cfg: &Config, method: &str, path: &str, auth: Option<&str>, body: &
     }
 }
 
+/// 每晚算好的「今天要做的事」
+fn plan_of(dir: &Path) -> Result<plan::Plan, String> {
+    plan::Plan::read(dir).map_err(|e| format!("{e:#}"))?.ok_or_else(|| "今天要做的事還沒有算好：要等每日更新跑過一次".into())
+}
+
 fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
     let open = || SqliteStorage::open(&cfg.db).map_err(|e| format!("無法開啟資料庫 {}：{e}", cfg.db.display()));
     let dir = cfg.db.parent().unwrap_or(Path::new("."));
@@ -237,6 +250,16 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
             let args: DecisionArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
             let holdings: Vec<String> = args.holdings.into_iter().map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect();
             fincial_app::decision_report(&open()?, args.target_vol, &holdings).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}"))
+        }
+        // 今天要做的事：使用者填的金額和持股只拿來算，不存、不記錄（crates/app/src/plan.rs）
+        "todo" => {
+            let args: TodoArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            Ok(Reply::json(&plan::todo(&plan_of(dir)?, &args.ask, plan::now())))
+        }
+        "plan" => Ok(Reply::json(&plan::board(&plan_of(dir)?, plan::now()))),
+        "stock_plan" => {
+            let args: IdArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            Ok(Reply::json(&plan::view(&plan_of(dir)?, args.id.trim(), plan::now())))
         }
         "evaluation" => fincial_app::evaluate_db(&cfg.db).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}")),
         "advice" => fincial_app::advice(&open()?, &dir.join(fincial_app::ADVICE_FILE)).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}")),

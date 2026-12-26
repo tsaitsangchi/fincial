@@ -25,6 +25,7 @@ pub mod gbdt;
 pub mod bigmove;
 pub mod dirtoday;
 pub mod paper;
+pub mod plan;
 pub mod risk;
 pub mod library;
 pub mod extra;

@@ -938,6 +938,50 @@ fn warrant_coverage(st: &J, w: &J) -> J {
     )
 }
 
+/// 今天要做的事（plan.json）和名單是不是同一份：日期、看好和不看好的 10 檔、買的權證和賣價、每檔的上漲機會
+fn todo_list(plan: &J, st: &J, w: &J) -> J {
+    let name = "今天要做的事";
+    if !plan.truthy() {
+        return result(name, NOTE, "還沒有算過（要等完整的每日更新跑過一次），沒有檢查。", vec![]);
+    }
+    let d = w.get("directional");
+    let mut bad = Vec::new();
+    if sval(plan.get("as_of")) != sval(w.get("as_of")) {
+        bad.push(format!("清單是 {} 的，權證和名單是 {} 的", py_text(plan.get("as_of")), py_text(w.get("as_of"))));
+    }
+    for (key, from, side, what) in
+        [("up", "top", "看多", "看好"), ("down", "top", "看空", "不看好"), ("up_kept", "kept", "看多", "看好續看"), ("down_kept", "kept", "看空", "不看好續看")]
+    {
+        let a: Vec<String> = plan.get(key).arr().iter().map(py_text).collect();
+        let b: Vec<String> = d.get(from).arr().iter().filter(|x| x.get("side").str() == Some(side)).map(sid_of).collect();
+        if a != b {
+            bad.push(format!("{what}：清單 {}，名單 {}", or_none(&a), or_none(&b)));
+        }
+    }
+    let stocks = plan.get("stocks");
+    for x in d.get("top").arr().iter().chain(d.get("kept").arr()) {
+        let (sid, call) = (sid_of(x), x.get("side").str() == Some("看多"));
+        let leg = |v: &J| (sval(v.get("code")).map(str::to_string), num(v.get("ask")));
+        let (a, b) = (leg(stocks.get(&sid).get(if call { "call" } else { "put" })), leg(x.get("leg")));
+        if b.0.is_some() && a != b {
+            bad.push(format!("{sid} {} 的權證：清單 {:?}，名單 {:?}", name_of(x), a, b));
+        }
+    }
+    let mut n = 0;
+    for x in all_stocks(st) {
+        let (a, b) = (num(stocks.get(&sid_of(x)).get("up")), num(x.get("prob").get("up")));
+        let Some((a, b)) = a.zip(b) else { continue };
+        n += 1;
+        if (a / 100.0 - b).abs() > SAME + 1e-9 {
+            bad.push(format!("{} {} 一個月後上漲的機會：清單 {a}%，燈號 {}", sid_of(x), name_of(x), pc(Some(b))));
+        }
+    }
+    if !bad.is_empty() {
+        return result(name, BAD, "清單和名單、燈號不是同一份。", bad);
+    }
+    result(name, OK, format!("買賣清單和看好、不看好名單、權證分頁是同一份，{n} 檔的上漲機會和燈號一樣。"), vec![])
+}
+
 /// e → 燈號的位置（和 Rust 的 next5::light_level、stock_light 相同）
 fn level(e: f64) -> usize {
     for (cut, k) in [(0.25, 0), (0.15, 1), (0.05, 2)] {
@@ -1707,6 +1751,7 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path) -> Result<J> {
         linked(&st, &cc, &pt, &tpj),
         ranges(&st, &cc, &pt, &w),
         ai_band(&con, &st, &cc, risk.1.as_deref())?,
+        todo_list(&r(crate::plan::PLAN_FILE)?, &st, &w),
     ];
     checks.extend(official_source(&r(OFFICIAL_FILE)?, as_of.as_deref()));
     let mut counts = J::obj();

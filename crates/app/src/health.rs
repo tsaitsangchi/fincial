@@ -123,6 +123,12 @@ pub fn next_open(dir: &Path, day: NaiveDate) -> NaiveDateTime {
     opening(day, &holidays(dir))
 }
 
+/// `day` 以後第 `n` 個交易日（照公布的休市日；臨時休市算不到，所以給人看時要寫「左右」）
+pub fn nth_open(dir: &Path, day: NaiveDate, n: usize) -> NaiveDate {
+    let off = holidays(dir);
+    day.iter_days().skip(1).filter(|d| is_trading(*d, &off)).nth(n.saturating_sub(1)).unwrap_or(day)
+}
+
 /// 今天不開盤（週末、放假）：下一個開盤日從什麼時候開始（那天的 0 點）；今天有開盤是 None
 pub fn closed_until(dir: &Path, now: NaiveDateTime) -> Option<NaiveDateTime> {
     closed(now, &holidays(dir))
@@ -360,9 +366,9 @@ mod tests {
     #[test]
     fn the_disk_that_fills_up_first_is_shown() {
         let gb = |free: u64, total: u64| Some((free << 30, total << 30));
-        let d = pick([("甲", gb(479, 1007)), ("乙", gb(41, 931))]).unwrap();
-        assert_eq!((d.name, d.free_gb, d.total_gb, d.low), ("乙", 41, 931, false));
-        assert!(pick([("甲", gb(14, 1007)), ("乙", None)]).unwrap().low && !pick([("甲", gb(15, 1007)), ("乙", None)]).unwrap().low);
+        let d = pick([("甲", gb(500, 1000)), ("乙", gb(40, 900))]).unwrap();
+        assert_eq!((d.name, d.free_gb, d.total_gb, d.low), ("乙", 40, 900, false));
+        assert!(pick([("甲", gb(14, 1000)), ("乙", None)]).unwrap().low && !pick([("甲", gb(15, 1000)), ("乙", None)]).unwrap().low);
         assert_eq!(pick([("甲", None), ("乙", None)]), None, "量不到就不說");
         #[cfg(unix)]
         {

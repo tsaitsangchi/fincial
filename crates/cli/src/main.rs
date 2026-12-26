@@ -14,7 +14,7 @@ mod stocks;
 mod train;
 mod warrants;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{FixedOffset, NaiveDate, Utc};
 use clap::{Parser, Subcommand};
 use fincial_data::{FinMindClient, SyncReport, market, official, sync};
@@ -367,6 +367,31 @@ enum Command {
         /// 寫到這個檔（預設：資料庫旁的 stock_futures_check.json）
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// 今天要做的事（crates/app/src/plan.rs）：照核心 AI 的名單，買哪幾檔、各買幾股；手上的哪檔賣、哪檔留著。
+    /// 讀當晚算好的名單、機會、權證，寫資料庫旁的 plan.json（網頁、AI 對話用），再印出來
+    Plan {
+        /// 不重寫 plan.json，只印出來
+        #[arg(long)]
+        show: bool,
+        /// 打算拿多少錢（元）；沒有給就用示範的金額
+        #[arg(long, default_value_t = 0.0)]
+        money: f64,
+        /// 買幾檔（預設 10 檔）
+        #[arg(long, default_value_t = 0)]
+        count: usize,
+        /// 股票 stock、漲才賺的權證 call、跌才賺的權證 put
+        #[arg(long, default_value = "stock")]
+        way: String,
+        /// 不管風險，全部拿去買
+        #[arg(long)]
+        all: bool,
+        /// 手上有的股票（用逗號分開）
+        #[arg(long, value_delimiter = ',')]
+        held: Vec<String>,
+        /// 其中照名單買的
+        #[arg(long, value_delimiter = ',')]
+        listed: Vec<String>,
     },
     /// 一致性檢查（crates/app/src/consistency.rs）：同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳記下的數字，
     /// 寫資料庫旁的 consistency.json（「系統健康」顯示）；只檢查、不改數字。ml/consistency_check.py 的 Rust 版
@@ -869,6 +894,25 @@ async fn main() -> Result<()> {
             let dir = daily::data_dir(&cli.db);
             let lines = fincial_app::paper::run(&cli.db, &dir, &fincial_app::paper::Opts { report })?;
             for line in lines {
+                println!("{line}");
+            }
+        }
+        Command::Plan { show, money, count, way, all, held, listed } => {
+            use fincial_app::plan;
+            let dir = daily::data_dir(&cli.db);
+            let p = if show {
+                plan::Plan::read(&dir)?.with_context(|| format!("還沒有 {}：先執行一次 fincial plan", dir.join(plan::PLAN_FILE).display()))?
+            } else {
+                plan::make(&SqliteStorage::open(&cli.db)?, &cli.db, &dir)?
+            };
+            let way = match way.as_str() {
+                "stock" => plan::Way::Stock,
+                "call" => plan::Way::Call,
+                "put" => plan::Way::Put,
+                other => bail!("--way 只能是 stock、call、put，不是「{other}」"),
+            };
+            let ask = plan::Ask { money, count, way, all, held, listed, legs: Vec::new() };
+            for line in plan::report(&plan::todo(&p, &ask, plan::now())) {
                 println!("{line}");
             }
         }

@@ -114,6 +114,43 @@ main { max-width: 1120px; margin: 0 auto; padding: 16px 20px 8px; }
 .today-go { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 2px; }
 .today-go button { padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--accent); font: inherit; font-size: 13.5px; cursor: pointer; }
 .today-go button:hover { background: var(--accent-soft); }
+/* 今天要做的事：可以打勾的單子（2026-12-26 起） */
+.todo { border-color: var(--accent); }
+.todo h2 { font-size: 17px; }
+.legs h3, #warrants-list h3, #hold-plan h3 { font-size: 14px; margin: 0 0 6px; }
+.todo [hidden], .todo-list [hidden] { display: none !important; }
+.todo-ways { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.todo-ways button { flex: 1 1 auto; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
+.todo-ways button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.todo-ask { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: flex-end; margin-bottom: 6px; }
+.todo-ask label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.todo-ask label.grow { flex: 1; min-width: min(260px, 100%); }
+.todo-ask label.check { flex-direction: row; align-items: center; gap: 8px; min-height: 36px; }
+.todo-ask .with-unit input { width: 150px; font-size: 18px; }
+.todo-ask select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; }
+.todo input[type="checkbox"] { width: 20px; height: 20px; margin: 0; flex: none; accent-color: var(--accent); }
+.todo-bar { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; font-size: 13.5px; color: var(--muted); }
+.todo-list { list-style: none; margin: 4px 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 0 28px; }
+.todo-list > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 8px; align-content: start; padding: 9px 0; border-bottom: 1px solid var(--border); }
+.todo-list label { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+.todo-list .what { display: block; }
+.todo-list b.buy { color: var(--rise); }
+.todo-list b.sell { color: var(--fall); }
+.todo-list .sub { display: block; font-size: 13px; color: var(--muted); }
+.todo-list li.done .what { text-decoration: line-through; opacity: .6; }
+.todo-list .more { grid-column: 1 / -1; margin: 6px 0 2px; padding: 8px 10px; border-radius: 8px; background: var(--bg); font-size: 13.5px; }
+.todo-list .more dl { grid-template-columns: minmax(0, 1fr); gap: 0; }
+.todo-list .more dt { margin-top: 4px; font-size: 12.5px; }
+.more-btn { align-self: start; padding: 2px 8px; border: 0; background: none; color: var(--accent); font: inherit; font-size: 13px; cursor: pointer; }
+.todo-facts { margin: 12px 0 8px; }
+.note .todo-list > li { border-color: transparent; padding: 5px 0; }
+.note .today-go button { background: var(--surface); }
+.plain-list { margin: 0; padding-left: 20px; }
+.plain-list li { margin: 4px 0; }
+/* 收起來的整段：標題像一張卡片，點開才看裡面 */
+.fold-bar { margin-bottom: 16px; }
+.fold-bar > summary { cursor: pointer; padding: 12px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); font-weight: 600; }
+.fold-bar[open] > summary { margin-bottom: 12px; }
 /* 收起來的細節 */
 .fold { margin: 6px 0; }
 .fold > summary { cursor: pointer; padding: 5px 0; font-size: 14px; color: var(--muted); }
@@ -190,6 +227,7 @@ footer { text-align: center; padding: 8px 20px 20px; }
   /* iOS 在字體小於 16px 的輸入框會自動放大頁面 */
   input[type="text"], input[type="search"], input[type="number"], textarea { font-size: 16px; }
   .hold-form .grow { min-width: 100%; }
+  .todo-ways button { flex: 1 1 0; padding: 9px 4px; font-size: 14px; }
 }
 
 /* iPhone 加入主畫面（全螢幕）時避開瀏海與底部橫條 */

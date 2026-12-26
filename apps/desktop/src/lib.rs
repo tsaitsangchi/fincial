@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use fincial_app::plan;
 use fincial_app::{AdviceReport, DecisionReport, RiskReport, VersionEvaluation};
 use fincial_storage::SqliteStorage;
 use serde::Serialize;
@@ -74,6 +75,29 @@ async fn decision(holdings: Vec<String>, target_vol: f64) -> Result<DecisionRepo
         fincial_app::decision_report(&open()?, target_vol, &holdings).map_err(|e| format!("{e:#}"))
     })
     .await
+}
+
+/// 每晚算好的「今天要做的事」（crates/app/src/plan.rs）
+fn todays() -> Result<plan::Plan, String> {
+    plan::Plan::read(&data_dir()?).map_err(|e| format!("{e:#}"))?.ok_or_else(|| "今天要做的事還沒有算好：要等每日更新跑過一次".into())
+}
+
+/// 今天要做的事：使用者填的金額和持股只拿來算，不存、不記錄
+#[tauri::command]
+async fn todo(ask: plan::Ask) -> Result<plan::Todo, String> {
+    blocking(move || Ok(plan::todo(&todays()?, &ask, plan::now()))).await
+}
+
+/// 名單上的每一檔和合用的權證
+#[tauri::command]
+async fn plan() -> Result<plan::Board, String> {
+    blocking(|| Ok(plan::board(&todays()?, plan::now()))).await
+}
+
+/// 一檔股票照名單怎麼做
+#[tauri::command]
+async fn stock_plan(id: String) -> Result<Option<plan::View>, String> {
+    blocking(move || Ok(plan::view(&todays()?, id.trim(), plan::now()))).await
 }
 
 #[tauri::command]
@@ -430,7 +454,7 @@ pub fn run() {
             let _ = data_dir();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, next5, brain, ui_log, library, library_book, library_search, library_download, library_delete, library_requeue, library_upload, brain_feedback, feeds, feeds_find, feeds_drop, wiki, model, model_download, think])
+        .invoke_handler(tauri::generate_handler![info, risk, decision, todo, plan, stock_plan, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, next5, brain, ui_log, library, library_book, library_search, library_download, library_delete, library_requeue, library_upload, brain_feedback, feeds, feeds_find, feeds_drop, wiki, model, model_download, think])
         .run(tauri::generate_context!())
         .expect("無法啟動 fincial");
 }
