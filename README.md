@@ -68,7 +68,9 @@ fincial big-move                    # 大漲、大跌預警：大盤兩週後漲
 fincial stock-features              # 個股面板
 fincial feeds read                  # 讀 RSS、AI 研究、GitHub、Hugging Face（docs/LIBRARY.md「每晚自動讀」）
 fincial wiki read --minutes 60      # 讀維基百科的投資、預測、AI 條目；wiki books 放進書庫
-fincial extra read                  # 個股期貨、注意股、處置股、庫藏股、集保（docs/DATA_SOURCES.md）
+fincial extra read                  # 個股期貨、臺指選擇權、注意股、處置股、庫藏股、集保（docs/DATA_SOURCES.md）
+fincial extra late                  # 早上收期交所前一個交易日的行情（每小時的排程會跑，收到了就不再連網）
+fincial extra market                # 不連網：用收好的期交所行情，把個股期貨、選擇權的數字重算一次
 fincial model make                  # 把每晚的模型包成一個檔（docs/MODEL_FILE.md）
 fincial train                       # 訓練風險模型，寫入 risk_models
 fincial risk                        # 第一次風險報告

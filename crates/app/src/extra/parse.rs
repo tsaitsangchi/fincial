@@ -2,7 +2,8 @@
 //! 期交所的個股期貨行情和大額交易人部位、證交所和櫃買中心的注意股與處置股、公開資訊觀測站的庫藏股。
 //!
 //! 這裡只負責認得內容（歷史檔和每晚抓的新資料用同一套）；抓網頁在 `fincial_data::extra`。
-//! 期交所的檔案是 Big5 的 CSV：要用的欄位（日期、代碼、數字）都是英數字，直接照位元組讀；名稱只拿來認「小型」。
+//! 期交所的歷史檔是 Big5 的 CSV：要用的欄位（日期、代碼、數字）都是英數字，直接照位元組讀；名稱只拿來認「小型」。
+//! 每晚的是它公開介面的 JSON（[`Row`]）：欄位一樣，只是名字變英文。
 //!
 //! 期貨代碼的前兩碼（例如 CD）同一季只對到一檔股票，下市後代碼會給別檔用，所以每一季照結算價和現貨收盤價重新認（[`owners`]）。
 
@@ -31,6 +32,7 @@ pub struct Future {
     pub code: String,
     /// 到期年月，例如 202612
     pub month: u32,
+    pub close: Option<f64>,
     pub settle: Option<f64>,
     pub volume: f64,
     pub open_interest: f64,
@@ -84,6 +86,7 @@ pub fn futures(csv: &[u8]) -> Vec<Future> {
                 date: day(r[0])?,
                 code: code.to_string(),
                 month: month.parse().ok()?,
+                close: number(r[6]).filter(|x| *x > 0.0),
                 settle: number(r[10]).filter(|x| *x > 0.0),
                 volume: number(r[9]).unwrap_or(0.0),
                 open_interest: number(r[11])?,
@@ -108,6 +111,79 @@ pub fn large_traders(csv: &[u8]) -> Vec<Large> {
                 institution: text(r[4]) == "1",
                 held: [number(r[5])?, number(r[6])?, number(r[7])?, number(r[8])?],
                 open_interest: number(r[9])?,
+            })
+        })
+        .collect()
+}
+
+/// 期交所公開介面的一列：值都是文字，沒有的寫 `-` 或 `NULL`
+pub struct Row(serde_json::Map<String, Value>);
+
+impl Row {
+    /// 一張表的每一列；內容不是表的時候是空的
+    pub fn all(json: &[u8]) -> Vec<Self> {
+        serde_json::from_slice::<Vec<_>>(json.strip_prefix(b"\xef\xbb\xbf").unwrap_or(json)).unwrap_or_default().into_iter().map(Self).collect()
+    }
+
+    pub fn text(&self, key: &str) -> &str {
+        self.0.get(key).and_then(Value::as_str).unwrap_or("").trim()
+    }
+
+    pub fn number(&self, key: &str) -> Option<f64> {
+        number(self.text(key).as_bytes()).filter(|x| x.is_finite())
+    }
+
+    pub fn day(&self) -> Option<NaiveDate> {
+        NaiveDate::parse_from_str(self.text("Date"), "%Y%m%d").ok()
+    }
+}
+
+/// 公開介面的期貨行情是全部商品：只留股票期貨。大額交易人表裡股票期貨的代碼是兩碼，指數、黃金、原油是三碼
+/// （沒有分開的話，價錢剛好像某檔股票的黃金期貨會被認成那一檔）
+pub fn stocks_only(futures: &mut Vec<Future>, large: &[Large]) {
+    let codes: HashSet<&str> = large.iter().map(|l| l.code.as_str()).collect();
+    futures.retain(|f| codes.contains(&f.code[..2]));
+}
+
+/// 期貨每日行情（公開介面 `DailyMarketReportFut`）：留的列和 [`futures`] 相同
+pub fn futures_day(json: &[u8]) -> Vec<Future> {
+    Row::all(json)
+        .iter()
+        .filter_map(|r| {
+            let (code, month) = (r.text("Contract"), r.text("ContractMonth(Week)"));
+            if code.len() != 3 || month.len() != 6 {
+                return None;
+            }
+            Some(Future {
+                date: r.day()?,
+                code: code.into(),
+                month: month.parse().ok()?,
+                close: r.number("Last").filter(|x| *x > 0.0),
+                settle: r.number("SettlementPrice").filter(|x| *x > 0.0),
+                volume: r.number("Volume").unwrap_or(0.0),
+                open_interest: r.number("OpenInterest")?,
+            })
+        })
+        .collect()
+}
+
+/// 期貨大額交易人（公開介面 `OpenInterestOfLargeTradersFutures`）：留的列和 [`large_traders`] 相同；全部月份合計在這裡寫 999912
+pub fn large_day(json: &[u8]) -> Vec<Large> {
+    Row::all(json)
+        .iter()
+        .filter_map(|r| {
+            let (code, name) = (r.text("Contract"), r.text("ContractName"));
+            if code.len() != 2 || !["999912", "999999"].contains(&r.text("SettlementMonth")) {
+                return None;
+            }
+            Some(Large {
+                date: r.day()?,
+                code: code.into(),
+                mini: name.contains("小型"),
+                etf: name.contains("ETF"),
+                institution: r.text("TypeOfTraders") == "1",
+                held: [r.number("Top5Buy")?, r.number("Top5Sell")?, r.number("Top10Buy")?, r.number("Top10Sell")?],
+                open_interest: r.number("OIOfMarket")?,
             })
         })
         .collect()
@@ -330,7 +406,7 @@ mod tests {
         csv.extend(b"2018/01/02,CDF,201803/201806,-,-,-,-,-,-,0,-,-,1,1,1,1,,\xbd\x4c\xab\xe1,,\r\n2018/01/02,TX,201803,1,1,1,1,0,0%,19,1,408,1,1,1,1\r\n");
         let v = futures(&csv);
         assert_eq!(v.len(), 2, "{v:?}");
-        assert_eq!(v[0], Future { date: d("2016-01-04"), code: "CDF".into(), month: 201_601, settle: Some(139.5), volume: 2505.0, open_interest: 3025.0 });
+        assert_eq!(v[0], Future { date: d("2016-01-04"), code: "CDF".into(), month: 201_601, close: Some(139.5), settle: Some(139.5), volume: 2505.0, open_interest: 3025.0 });
         assert_eq!((v[1].month, v[1].open_interest), (201_803, 408.0));
     }
 
@@ -344,6 +420,29 @@ mod tests {
         assert_eq!((v[0].held, v[0].open_interest), ([3326.0, 742.0, 3326.0, 1829.0], 8771.0));
     }
 
+    /// 公開介面的格式：留下的列、讀到的數字和歷史檔一樣
+    #[test]
+    fn the_open_interface_says_the_same_as_the_files() {
+        let row = |code: &str, month: &str, oi: &str| serde_json::json!({"Date": "20180102", "Contract": code, "ContractMonth(Week)": month, "Last": "1", "Volume": "19", "SettlementPrice": "112.19", "OpenInterest": oi});
+        let json = serde_json::to_vec(&[row("CDF", "201803", "408"), row("CDF", "201803", "-"), row("CDF", "201803/201806", "-"), row("TX", "201803", "408")]).unwrap();
+        let v = futures_day(&json);
+        assert_eq!(v, futures(b"2018/01/02,CDF,201803  ,1,1,1,1,0,0%,19,112.19,408,1,1,1,1,,\xa4\x40\xaf\xeb,,\r\n"));
+        assert_eq!(v.len(), 1);
+        let row = |code: &str, name: &str, month: &str, kind: &str| {
+            serde_json::json!({"Date": "20261223", "Contract": code, "ContractName": name, "SettlementMonth": month, "TypeOfTraders": kind, "Top5Buy": "1", "Top5Sell": "2", "Top10Buy": "3", "Top10Sell": "4", "OIOfMarket": "5"})
+        };
+        let json = serde_json::to_vec(&[row("CD", "台積電期貨", "202701", "0"), row("CD", "台積電期貨", "999912", "1"), row("QF", "小型台積電期貨", "999912", "0"), row("TJF", "x", "999912", "0"), row("NY", "元大台灣50ETF期貨", "999912", "0")]).unwrap();
+        let v = large_day(&json);
+        assert_eq!(v.iter().map(|l| (l.code.as_str(), l.mini, l.etf, l.institution)).collect::<Vec<_>>(), [("CD", false, false, true), ("QF", true, false, false), ("NY", false, true, false)]);
+        assert_eq!((v[1].date, v[1].held, v[1].open_interest), (d("2026-12-23"), [1.0, 2.0, 3.0, 4.0], 5.0));
+        // 黃金期貨（大額交易人表裡是三碼）不是股票期貨
+        let one = |code: &str| Future { date: d("2026-12-23"), code: code.into(), month: 202_701, close: None, settle: Some(1.0), volume: 0.0, open_interest: 0.0 };
+        let mut all = vec![one("GDF"), one("CDF")];
+        stocks_only(&mut all, &v);
+        assert_eq!(all.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(), ["CDF"]);
+        assert!(futures_day(b"<html>").is_empty() && large_day(b"{}").is_empty(), "看不懂的當作沒有");
+    }
+
     /// 代碼照價錢認股票；下市以後給別檔用，也認得出來；兩檔價錢差不多就不認
     #[test]
     fn a_code_belongs_to_the_stock_with_its_price() {
@@ -351,7 +450,7 @@ mod tests {
         let price = |base: f64, f: f64| -> HashMap<NaiveDate, f64> { days.iter().enumerate().map(|(i, d)| (*d, base * (1.0 + f * i as f64))).collect() };
         let close: HashMap<String, HashMap<NaiveDate, f64>> =
             [("1111", price(100.0, 0.001)), ("2222", price(50.0, 0.002)), ("3333", price(50.1, 0.002))].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        let f = |code: &str, id: &str, i: usize, month: u32| Future { date: days[i], code: code.into(), month, settle: Some(close[id][&days[i]] * 1.002), volume: 10.0, open_interest: 5.0 };
+        let f = |code: &str, id: &str, i: usize, month: u32| Future { date: days[i], code: code.into(), month, close: None, settle: Some(close[id][&days[i]] * 1.002), volume: 10.0, open_interest: 5.0 };
         let mut v: Vec<Future> = (0..60).flat_map(|i| [f("AAF", "1111", i, 202_601), f("AAF", "1111", i, 202_602), f("BBF", "2222", i, 202_601)]).collect();
         let who = owners(&v, &[], &close, &HashMap::new());
         assert_eq!(who.get(&("AA".into(), quarter(days[0]))).map(String::as_str), Some("1111"));

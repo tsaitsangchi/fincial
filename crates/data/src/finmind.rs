@@ -17,6 +17,7 @@ pub const DATASET_STOCK_INFO: &str = "TaiwanStockInfo";
 pub const DATASET_DELISTING: &str = "TaiwanStockDelisting";
 pub const DATASET_PRICE: &str = "TaiwanStockPrice";
 pub const DATASET_DIVIDEND_RESULT: &str = "TaiwanStockDividendResult";
+pub const DATASET_OPTION: &str = "TaiwanOptionDaily";
 
 /// 補跑時同步只抓到這一天（YYYY-MM-DD）的環境變數：`fincial daily --catch-up` 設定給同步子程序，
 /// 讓漏跑後隔天才補跑時，不會混入之後（甚至盤中）的資料。
@@ -124,6 +125,12 @@ impl FinMindClient {
     pub async fn delistings(&self) -> Result<Vec<Delisting>> {
         let rows: Vec<DelistingRow> = self.fetch(DATASET_DELISTING, None, None, None).await?;
         rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// 一種選擇權（例如 TXO）一天的行情，一個請求；免費版一次一種。平日 16:30 更新
+    /// （期交所自己的公開介面要到隔天早上才有）
+    pub async fn options(&self, id: &str, day: NaiveDate) -> Result<Vec<OptionDaily>> {
+        self.fetch(DATASET_OPTION, Some(id), Some(day), Some(day)).await
     }
 
     /// 日 K（原始價格），依日期遞增。
@@ -340,6 +347,22 @@ impl TryFrom<DividendResultRow> for DividendEvent {
     }
 }
 
+/// 選擇權一個契約、一個交易時段一天的行情；沒有成交、沒有結算價寫成 0
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct OptionDaily {
+    pub date: NaiveDate,
+    /// 到期年月（週別），例如 202612、202612W4
+    pub contract_date: String,
+    pub strike_price: f64,
+    /// call、put
+    pub call_put: String,
+    pub close: f64,
+    pub volume: f64,
+    pub settlement_price: f64,
+    /// position（一般交易時段）、after_market
+    pub trading_session: String,
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
@@ -362,6 +385,14 @@ mod tests {
         assert_eq!(capped_end("USStockPrice", Some(d("2026-11-01")), Some(d("2026-12-02")), until), Some(Some(d("2026-11-30"))));
         // 沒有日期的資料不受影響
         assert_eq!(capped_end(DATASET_STOCK_INFO, None, None, until), Some(None));
+    }
+
+    #[test]
+    fn parses_option_rows() {
+        let body = r#"{"msg":"success","status":200,"data":[{"date":"2026-12-24","option_id":"TXO","contract_date":"202612W5","strike_price":28000.0,"call_put":"put","open":10.0,"max":12.0,"min":9.0,"close":11.5,"volume":230,"settlement_price":11.4,"open_interest":51,"trading_session":"position"}]}"#;
+        let rows: Vec<OptionDaily> = parse_envelope(body).unwrap();
+        assert_eq!((rows[0].contract_date.as_str(), rows[0].strike_price, rows[0].settlement_price, rows[0].volume), ("202612W5", 28_000.0, 11.4, 230.0));
+        assert_eq!((rows[0].call_put.as_str(), rows[0].trading_session.as_str(), rows[0].date.to_string().as_str()), ("put", "position", "2026-12-24"));
     }
 
     #[test]

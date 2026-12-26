@@ -1,11 +1,13 @@
 //! 每晚自動讀的「可能讓個股預測更準」的官方資料（2026-12-24 使用者：「預測更準的相關資料也要自動讀」）。
 //!
-//! 個股期貨（未沖銷、成交、結算價、大額交易人）、注意股、處置股、庫藏股、集保戶股權分散，全部免費公布。
-//! 抓網頁在 `fincial_data::extra`、認內容在 [`parse`]；這裡存成資料庫旁的 `extra.db`：一檔一天一列、只用數字，16 年約 50 MB。
+//! 個股期貨（未沖銷、成交、結算價、大額交易人）、注意股、處置股、庫藏股、集保戶股權分散、盤中指數和委託（[`intraday`]），
+//! 全部免費公布。抓網頁在 `fincial_data::extra`、認內容在 [`parse`]；這裡存成資料庫旁的 `extra.db`：一檔一天一列、只用數字，16 年約 50 MB。
 //!
 //! **沒過考試以前不拿來預測**（docs/preregistration/stock_new_data.md）。
 
+pub mod intraday;
 pub mod parse;
+pub mod snaps;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -47,6 +49,9 @@ CREATE TABLE IF NOT EXISTS holders (           -- 集保戶股權分散（每週
 CREATE TABLE IF NOT EXISTS codes (             -- 期貨代碼前兩碼現在是哪一檔
     code TEXT PRIMARY KEY, stock INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS optvol (            -- 臺指選擇權的價格認為之後 5 天、20 天會震多大（年化波動取對數）、20 天的斜度（crate::marketvol）
+    date TEXT PRIMARY KEY, iv5 REAL NOT NULL, iv20 REAL NOT NULL, skew REAL NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS done (              -- 每個來源從哪天到哪天都有（中間沒有缺）
     source TEXT PRIMARY KEY, first INTEGER NOT NULL, last INTEGER NOT NULL, read_at TEXT NOT NULL, note TEXT NOT NULL
 ) WITHOUT ROWID;
@@ -79,7 +84,14 @@ pub fn open(dir: &Path) -> Result<Connection> {
     let con = Connection::open(dir.join(DB_FILE)).context("無法開啟 extra.db")?;
     con.busy_timeout(Duration::from_secs(30))?;
     con.execute_batch(SCHEMA)?;
+    con.execute_batch(intraday::SCHEMA)?;
+    con.execute_batch(snaps::SCHEMA)?;
     Ok(con)
+}
+
+/// `since` 以後的交易日（資料庫裡加權指數有的日子），照日期排
+pub fn trading_days(db: &Path, since: NaiveDate) -> Result<Vec<NaiveDate>> {
+    Ok(SqliteStorage::open(db)?.daily_bars("TAIEX", Some(since), None)?.iter().map(|b| b.date).collect())
 }
 
 /// 每一檔股票（含下市）的收盤價：認期貨代碼用。`since` 以後的就好
@@ -98,13 +110,15 @@ pub fn closes(db: &Path, since: NaiveDate) -> Result<HashMap<String, HashMap<Nai
     Ok(out)
 }
 
+/// 認得的期貨代碼（前兩碼 → 股票）
+pub fn codes(con: &Connection) -> Result<HashMap<String, String>> {
+    let mut q = con.prepare("SELECT code, stock FROM codes")?;
+    Ok(q.query_map([], |r| Ok((r.get(0)?, format!("{:04}", r.get::<_, i64>(1)?))))?.collect::<rusqlite::Result<_>>()?)
+}
+
 /// 存期貨和大額交易人；回傳（幾檔、幾列）。大額交易人晚一點才公布時，之後再讀到會補上
 pub fn save_futures(con: &mut Connection, futures: &[Future], large: &[Large], close: &HashMap<String, HashMap<NaiveDate, f64>>) -> Result<(usize, usize)> {
-    let before: HashMap<String, String> = {
-        let mut q = con.prepare("SELECT code, stock FROM codes")?;
-        q.query_map([], |r| Ok((r.get(0)?, format!("{:04}", r.get::<_, i64>(1)?))))?.collect::<rusqlite::Result<_>>()?
-    };
-    let owners = parse::owners(futures, large, close, &before);
+    let owners = parse::owners(futures, large, close, &codes(con)?);
     let rows: BTreeMap<(String, NaiveDate), FuturesDay> = parse::by_stock(futures, large, &owners);
     let tx = con.transaction()?;
     {
@@ -219,6 +233,8 @@ pub fn span(con: &Connection, source: &str) -> Result<Option<(NaiveDate, NaiveDa
 #[derive(Debug, Clone, Default)]
 pub struct Extra {
     pub futures: Vec<(NaiveDate, FuturesDay)>,
+    /// 期貨行情公布到哪一天（全部股票一起；當天的要隔天早上才公布）
+    pub futures_to: Option<NaiveDate>,
     pub notices: Vec<(NaiveDate, u32, bool, bool)>,
     /// 處置、庫藏股：（哪天知道、從哪天、到哪天、股數）
     pub dispositions: Vec<(NaiveDate, NaiveDate, NaiveDate)>,
@@ -237,6 +253,7 @@ impl Extra {
         out.futures = q
             .query_map([id], |r| Ok((date(r.get(0)?), FuturesDay { open_interest: r.get(1)?, volume: r.get(2)?, near: r.get(3)?, all: four(r, 4)?, institution: four(r, 8)? })))?
             .collect::<rusqlite::Result<_>>()?;
+        out.futures_to = span(con, FUTURES)?.map(|s| s.1);
         let mut q = con.prepare_cached("SELECT day, count, up, down FROM notices WHERE stock = ?1 ORDER BY day")?;
         out.notices = q.query_map([id], |r| Ok((date(r.get(0)?), r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut q = con.prepare_cached("SELECT kind, known, start, stop, shares FROM spells WHERE stock = ?1 ORDER BY kind, known")?;
@@ -255,6 +272,7 @@ impl Extra {
     pub fn as_of(&self, end: NaiveDate) -> Self {
         Self {
             futures: self.futures.iter().filter(|x| x.0 <= end).cloned().collect(),
+            futures_to: self.futures_to.map(|d| d.min(end)),
             notices: self.notices.iter().filter(|x| x.0 <= end).copied().collect(),
             dispositions: self.dispositions.iter().filter(|x| x.0 <= end).copied().collect(),
             buybacks: self.buybacks.iter().filter(|x| x.0 <= end).copied().collect(),
@@ -295,7 +313,7 @@ mod tests {
         let mut con = open(&dir).unwrap();
         let days: Vec<NaiveDate> = d("2026-12-01").iter_days().take(8).collect();
         let close: HashMap<String, HashMap<NaiveDate, f64>> = [("1101".to_string(), days.iter().map(|x| (*x, 50.0)).collect())].into();
-        let f: Vec<Future> = days.iter().map(|x| Future { date: *x, code: "DDF".into(), month: 202_612, settle: Some(50.2), volume: 3.0, open_interest: 7.0 }).collect();
+        let f: Vec<Future> = days.iter().map(|x| Future { date: *x, code: "DDF".into(), month: 202_612, close: None, settle: Some(50.2), volume: 3.0, open_interest: 7.0 }).collect();
         assert_eq!(save_futures(&mut con, &f, &[], &close).unwrap(), (1, 8));
         let l: Vec<Large> = [false, true].map(|i| Large { date: days[2], code: "DD".into(), mini: false, etf: false, institution: i, held: [4.0, 1.0, 5.0, 2.0], open_interest: 7.0 }).into();
         save_futures(&mut con, &f, &l, &close).unwrap();

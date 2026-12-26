@@ -6,7 +6,7 @@
 # Windows 請用工作排程器直接執行：fincial.exe daily
 #
 # 用法：scripts/daily.sh              # 平日 22:30 的排程
-#       scripts/daily.sh --catch-up   # 每小時：讀一次公告和新聞的 RSS，再看有沒有漏跑要補（見 scripts/install_cron.sh）：
+#       scripts/daily.sh --catch-up   # 每小時：讀一次公告和新聞的 RSS、早上收期交所前一天的行情，再看有沒有漏跑要補（見 scripts/install_cron.sh）：
 #                                     # 最近一個平日 22:30 的更新沒有開始或中途中斷時才執行，同步只抓到那一天；
 #                                     # 不用補跑時，接著讀維基百科（最多 8 分鐘，沒有該讀的就馬上結束）
 #
@@ -23,6 +23,8 @@ if [[ "${1:-}" == "--catch-up" ]]; then
   [[ -x target/release/fincial ]] || exit 0
   # 公告和新聞的 RSS 只留最近半天，每小時讀一次（讀書頁「每晚自動讀的 RSS」）；連不上也不影響補跑
   timeout 300 target/release/fincial feeds read --hourly > /dev/null 2>&1
+  # 期交所當天的期貨、選擇權行情隔天早上約 6:36 才公布，只留一天：早上 7 點以後收一份，收到了就不再連網
+  timeout 300 target/release/fincial extra late >> data/logs/extra.log 2>&1
   # 先用現有的程式判斷是否漏跑；不需要就直接結束（不編譯、不重啟網頁）
   if ! target/release/fincial daily --catch-up --check > /dev/null 2>&1; then
     timeout 720 target/release/fincial wiki read --minutes 8 > /dev/null 2>&1

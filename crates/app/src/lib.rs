@@ -37,6 +37,7 @@ pub mod liverecord;
 pub mod livecal;
 pub mod livereview;
 pub mod marketturn;
+pub mod marketvol;
 
 use chrono::NaiveDate;
 use serde::Serialize;
