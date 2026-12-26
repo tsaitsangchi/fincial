@@ -36,7 +36,7 @@ impl Formula {
     }
 
     /// 只用一個線索時，第二個一律寫成 0（同一個公式才不會算兩次）；兩個順序沒有差的，小的放前面
-    fn tidy(mut self) -> Self {
+    pub fn tidy(mut self) -> Self {
         if self.op == 0 {
             self.b = (0, 0);
         } else if matches!(self.op, 1 | 3 | 4 | 5) && self.b < self.a {

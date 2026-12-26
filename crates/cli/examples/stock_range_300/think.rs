@@ -46,14 +46,14 @@ const PER_MONTH: f64 = 4.0;
 const SEEDS: u64 = 5;
 const SEED: u64 = 20_261_224;
 const ROUNDS: [usize; 2] = [500, 5000];
-const OUT: &str = "data/stock_replay_think.json";
+pub const OUT: &str = "data/stock_replay_think.json";
 /// 「真的要贏過假的」走幾次假的
-const FAKES: u64 = 9;
+pub const FAKES: u64 = 9;
 /// 原料：每一列（資料的列）的線索（壓成 16 位元，一格 1/[`PACK`]），和 4 週、13 週前是哪一列
 pub struct Stuff {
     x: Vec<i16>,
     width: usize,
-    names: Vec<String>,
+    pub names: Vec<String>,
     /// 可以拿來想的欄
     cols: Vec<u16>,
     before: [Vec<u32>; 2],
@@ -114,6 +114,25 @@ impl Stuff {
         ensure!(values.len() * self.width == 4 * names.len() * self.x.len(), "線索和資料對不起來");
         let x = values.chunks_exact(4).map(|v| (f32::from_le_bytes(v.try_into().expect("4 個位元組")) * PACK).round().clamp(-32000.0, 32000.0) as i16).collect();
         Ok(Self { x, width: names.len(), names: names.iter().map(|n| n.to_string()).collect(), cols: (0..names.len() as u16).collect(), ..self })
+    }
+
+    /// 再多這幾個線索，先放 0；回傳它們是第幾欄
+    pub fn with(self, names: &[&str]) -> (Self, Vec<u16>) {
+        let (n, wide) = (self.x.len() / self.width, self.width + names.len());
+        let mut x = vec![0i16; n * wide];
+        x.chunks_exact_mut(wide).zip(self.x.chunks_exact(self.width)).for_each(|(o, v)| o[..self.width].copy_from_slice(v));
+        let new: Vec<u16> = (self.width as u16..wide as u16).collect();
+        let (mut all, mut cols) = (self.names, self.cols);
+        all.extend(names.iter().map(|n| n.to_string()));
+        cols.extend(&new);
+        (Self { x, width: wide, names: all, cols, ..self }, new)
+    }
+
+    /// 這幾欄換成 `of`（第幾列、第幾個新線索）
+    pub fn put(&mut self, new: &[u16], of: impl Fn(usize, usize) -> i16) {
+        for (i, r) in self.x.chunks_exact_mut(self.width).enumerate() {
+            new.iter().enumerate().for_each(|(k, &c)| r[usize::from(c)] = of(i, k));
+        }
     }
 
     fn value(&self, i: u32, p: (u16, u8)) -> f32 {
@@ -184,9 +203,14 @@ fn quarter_start(q: usize) -> NaiveDate {
 }
 
 impl<'a> Arena<'a> {
+    /// 只拿來算分數、不學的考場（300 名以外的股票）
+    pub fn bare(data: &'a Dataset, stuff: &'a Stuff) -> Self {
+        Self { data, stuff, sessions: Vec::new(), rows: Vec::new(), now: Vec::new(), change: [Vec::new(), Vec::new()], s: Vec::new(), y: Vec::new(), e: Vec::new(), days: Vec::new() }
+    }
+
     /// `base`：每一列現在的分數（不在考場的是 NaN）；`rel`：答案；`until`：這天以後才知道的答案當作沒有
     pub fn new(data: &'a Dataset, stuff: &'a Stuff, dates: &[(NaiveDate, Vec<u32>)], base: &[f64], rel: &[f32], until: Option<NaiveDate>) -> Self {
-        let mut out = Self { data, stuff, sessions: Vec::new(), rows: Vec::new(), now: Vec::new(), change: [Vec::new(), Vec::new()], s: Vec::new(), y: Vec::new(), e: Vec::new(), days: Vec::new() };
+        let mut out = Self::bare(data, stuff);
         for (date, rows) in dates {
             let (day, q) = (data.rows[rows[0] as usize].day as usize, quarter(*date));
             let mut s: Vec<f64> = rows.iter().map(|&i| base[i as usize]).collect();
@@ -324,7 +348,7 @@ impl<'a> Arena<'a> {
     }
 
     /// 這一天的新分數：現在的分數加公式，標準化以後照現在的 λ 扣掉大小的影響
-    fn say(&self, d: &Asked, fs: &[Formula], beta: &[f64]) -> Vec<f64> {
+    pub fn say(&self, d: &Asked, fs: &[Formula], beta: &[f64]) -> Vec<f64> {
         let mut v = self.plus(d, fs, beta);
         let days = vec![0..d.rows.len()];
         standardize(&mut v, &days);
@@ -370,13 +394,34 @@ pub struct Mind {
 /// 某一季開始時用的公式和係數
 pub type Chosen = (Vec<Formula>, Vec<f64>);
 
+/// 從第幾季開始想；每個公式至少要用到其中一個的線索（空的＝都可以）
+#[derive(Debug, Clone, Copy)]
+pub struct Route<'a> {
+    pub start: usize,
+    pub must: &'a [u16],
+}
+
+/// 時光機 B 的走法
+const B: Route = Route { start: START, must: &[] };
+
+/// 亂想一個公式。`must` 不是空的：其中一個位置換成它（只用一個線索的公式就是它；兩個線索的，哪一個位置用丟銅板決定）
+fn dream(rng: &mut Rng, cols: &[u16], must: &[u16]) -> Formula {
+    let mut f = Formula::random(rng, cols);
+    if !must.is_empty() {
+        let c = must[Formula::pick(rng, must.len())];
+        if f.op == 0 || Formula::pick(rng, 2) == 0 { f.a.0 = c } else { f.b.0 = c }
+        f = f.tidy();
+    }
+    f
+}
+
 /// 走一遍：每一季想一輪、挑公式。回傳兩種換法（門檻、很多個平均）在每一季開始時挑的
-fn walk(a: &Arena, m: Mind, until: usize) -> [Vec<Chosen>; 2] {
+fn walk(a: &Arena, m: Mind, until: usize, p: Route) -> [Vec<Chosen>; 2] {
     let mut rng = Rng::new(SEED * 10 + m.seed + if m.learns { 1000 } else { 0 });
     let (mut tried, mut seen): (Vec<Tried>, HashSet<Formula>) = (Vec::new(), HashSet::new());
     let mut buf = a.buffers();
     let mut out = [Vec::new(), Vec::new()];
-    for q in START..until {
+    for q in p.start..until {
         let mut order: Vec<(f64, usize)> = tried.iter().enumerate().map(|(k, t)| (t.z(q).abs(), k)).collect();
         order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let best: Vec<Formula> = order.iter().take(BEST).map(|x| tried[x.1].f).collect();
@@ -391,7 +436,7 @@ fn walk(a: &Arena, m: Mind, until: usize) -> [Vec<Chosen>; 2] {
                 let (f, g) = (one(), one());
                 f.cross(g, &mut rng)
             } else {
-                Formula::random(&mut rng, &a.stuff.cols)
+                dream(&mut rng, &a.stuff.cols, p.must)
             };
             if seen.insert(f) {
                 new.push(f);
@@ -434,8 +479,8 @@ fn walk(a: &Arena, m: Mind, until: usize) -> [Vec<Chosen>; 2] {
 }
 
 /// 第 `q` 季用哪一次挑的：每季換，或每年一月換
-fn in_force(v: &[Chosen], q: usize, yearly: bool) -> &Chosen {
-    let k = q - START;
+fn in_force(v: &[Chosen], q: usize, yearly: bool, start: usize) -> &Chosen {
+    let k = q - start;
     &v[if yearly { k - k % 4 } else { k }]
 }
 
@@ -476,34 +521,51 @@ impl Way {
 }
 
 /// 全部走一遍的結果：每種「想法」5 組亂數各自每季挑的公式
-pub struct Walks(Vec<(Mind, [Vec<Chosen>; 2])>);
+pub struct Walks {
+    start: usize,
+    all: Vec<(Mind, [Vec<Chosen>; 2])>,
+}
 
 impl Walks {
     pub fn run(a: &Arena, minds: &[Mind], threads: usize, until: usize) -> Result<Self> {
+        Self::along(a, minds, threads, until, B)
+    }
+
+    pub fn along(a: &Arena, minds: &[Mind], threads: usize, until: usize, p: Route) -> Result<Self> {
         // 大的先做
         let mut jobs = minds.to_vec();
         jobs.sort_by_key(|m| std::cmp::Reverse(m.round));
-        Ok(Self(jobs.iter().copied().zip(par(threads, &jobs, || Ok(()), |(), m| Ok(walk(a, *m, until)))?).collect()))
+        Ok(Self { start: p.start, all: jobs.iter().copied().zip(par(threads, &jobs, || Ok(()), |(), m| Ok(walk(a, *m, until, p)))?).collect() })
+    }
+
+    /// 一種做法的 5 組亂數各自每季挑的
+    fn of(&self, w: Way) -> Vec<&Vec<Chosen>> {
+        self.all.iter().filter(|(m, _)| (m.learns, m.round) == (w.learns, w.round)).map(|(_, v)| &v[usize::from(w.many)]).collect()
+    }
+
+    /// 最後一季用的公式（寫成字）
+    pub fn last(&self, w: Way, names: &[String]) -> Vec<Vec<String>> {
+        self.of(w).iter().map(|v| in_force(v, self.start + v.len() - 1, w.yearly, self.start).0.iter().map(|f| f.describe(names)).collect()).collect()
     }
 
     /// 一種做法這一天的分數，還沒有標準化、也還沒扣掉大小的影響：5 組亂數平均
     pub fn before_flat(&self, a: &Arena, d: &Asked, w: Way) -> Vec<f64> {
-        let mine: Vec<&Vec<Chosen>> = self.0.iter().filter(|(m, _)| (m.learns, m.round) == (w.learns, w.round)).map(|(_, v)| &v[usize::from(w.many)]).collect();
+        let mine = self.of(w);
         let mut sum = vec![0.0; d.rows.len()];
         for v in &mine {
-            let (fs, beta) = in_force(v, d.quarter, w.yearly);
+            let (fs, beta) = in_force(v, d.quarter, w.yearly, self.start);
             sum.iter_mut().zip(a.plus(d, fs, beta)).for_each(|(s, v)| *s += v / mine.len() as f64);
         }
         sum
     }
 
     /// 一種做法每一天的新分數：5 組亂數平均
-    fn scores(&self, a: &Arena, days: &[Asked], w: Way, threads: usize) -> Result<Vec<Vec<f64>>> {
-        let mine: Vec<&Vec<Chosen>> = self.0.iter().filter(|(m, _)| (m.learns, m.round) == (w.learns, w.round)).map(|(_, v)| &v[usize::from(w.many)]).collect();
+    pub fn scores(&self, a: &Arena, days: &[Asked], w: Way, threads: usize) -> Result<Vec<Vec<f64>>> {
+        let mine = self.of(w);
         par(threads, &days.iter().collect::<Vec<_>>(), || Ok(()), |(), d| {
             let mut sum = vec![0.0; d.rows.len()];
             for v in &mine {
-                let (fs, beta) = in_force(v, d.quarter, w.yearly);
+                let (fs, beta) = in_force(v, d.quarter, w.yearly, self.start);
                 sum.iter_mut().zip(a.say(d, fs, beta)).for_each(|(s, v)| *s += v / mine.len() as f64);
             }
             Ok(sum)
@@ -512,7 +574,7 @@ impl Walks {
 }
 
 /// 每一天（新的, 原本的）排名相關
-fn compare(rel: &[f32], days: &[Asked], new: &[Vec<f64>], old: &[Vec<f64>]) -> Vec<(NaiveDate, f64, f64)> {
+pub fn compare(rel: &[f32], days: &[Asked], new: &[Vec<f64>], old: &[Vec<f64>]) -> Vec<(NaiveDate, f64, f64)> {
     days.iter()
         .zip(new.iter().zip(old))
         .filter_map(|(d, (new, old))| {
@@ -524,7 +586,7 @@ fn compare(rel: &[f32], days: &[Asked], new: &[Vec<f64>], old: &[Vec<f64>]) -> V
         .collect()
 }
 
-fn gain(v: &[(NaiveDate, f64, f64)], years: Range<i32>) -> Vec<(NaiveDate, f64)> {
+pub fn gain(v: &[(NaiveDate, f64, f64)], years: Range<i32>) -> Vec<(NaiveDate, f64)> {
     v.iter().filter(|x| years.contains(&x.0.year())).map(|x| (x.0, x.1 - x.2)).collect()
 }
 
@@ -533,8 +595,20 @@ pub struct Setup {
     pub stuff: Stuff,
     pub dates: Vec<(NaiveDate, Vec<u32>)>,
     pub base: Vec<f64>,
-    beyond: Vec<(NaiveDate, Vec<u32>)>,
-    beyond_base: Vec<f64>,
+    pub beyond: Vec<(NaiveDate, Vec<u32>)>,
+    pub beyond_base: Vec<f64>,
+}
+
+/// 每一天要給分數的股票和現在的分數（當天標準化）
+pub fn asked(data: &Dataset, dates: &[(NaiveDate, Vec<u32>)], base: &[f64]) -> Vec<Asked> {
+    dates
+        .iter()
+        .map(|(date, rows)| {
+            let mut s: Vec<f64> = rows.iter().map(|&i| base[i as usize]).collect();
+            standardize(&mut s, std::slice::from_ref(&(0..rows.len())));
+            Asked { date: *date, day: data.rows[rows[0] as usize].day as usize, quarter: quarter(*date), rows: rows.clone(), s }
+        })
+        .collect()
 }
 
 pub fn setup(work: &Path) -> Result<Setup> {
@@ -619,7 +693,7 @@ pub fn check(work: &Path, threads: usize) -> Result<()> {
 }
 
 /// 每一季都一樣（例如一條公式都沒用上）時 t 算不出來：就是沒有差別
-fn or_zero(t: f64) -> f64 {
+pub fn or_zero(t: f64) -> f64 {
     if t.is_nan() { 0.0 } else { t }
 }
 
@@ -660,17 +734,8 @@ pub fn exam(work: &Path, threads: usize) -> Result<()> {
         println!("{} {}：2013–2019 {:+.4}（t {:+.2}）｜2020–2026 {:+.4}（t {:+.2}）", if k == pick { "→" } else if k == best { "＊" } else { "　" }, ways[k].describe(), of("2013-2019").0, of("2013-2019").1, of("2020-2026").0, of("2020-2026").1);
     }
     // 新考場：只算挑出來的
-    let b = Arena { data: &t.data, stuff: &t.stuff, sessions: Vec::new(), rows: Vec::new(), now: Vec::new(), change: [Vec::new(), Vec::new()], s: Vec::new(), y: Vec::new(), e: Vec::new(), days: Vec::new() };
-    let asked: Vec<Asked> = t
-        .beyond
-        .iter()
-        .filter(|(d, _)| d.year() >= 2016)
-        .map(|(date, rows)| {
-            let mut s: Vec<f64> = rows.iter().map(|&i| t.beyond_base[i as usize]).collect();
-            standardize(&mut s, std::slice::from_ref(&(0..rows.len())));
-            Asked { date: *date, day: t.data.rows[rows[0] as usize].day as usize, quarter: quarter(*date), rows: rows.clone(), s }
-        })
-        .collect();
+    let b = Arena::bare(&t.data, &t.stuff);
+    let asked = asked(&t.data, &t.beyond.iter().filter(|d| d.0.year() >= 2016).cloned().collect::<Vec<_>>(), &t.beyond_base);
     let plain: Vec<Vec<f64>> = asked.iter().map(|d| b.say(d, &[], &[])).collect();
     let beyond = compare(&rel, &asked, &w.scores(&b, &asked, ways[pick], threads)?, &plain);
     // 名單
@@ -705,13 +770,8 @@ pub fn exam(work: &Path, threads: usize) -> Result<()> {
     }
     let cadence = better && fakes.iter().all(|f| num(&main, "t") > *f);
     let adopt = cadence && num(&main, "t") >= bar(6) && num(&far, "quarterly") >= 0.0 && hit >= -0.005;
-    let last: Vec<Vec<String>> = w
-        .0
-        .iter()
-        .filter(|(m, _)| (m.learns, m.round) == (ways[pick].learns, ways[pick].round))
-        .map(|(_, v)| in_force(&v[usize::from(ways[pick].many)], Q - 1, ways[pick].yearly).0.iter().map(|f| f.describe(&t.stuff.names)).collect())
-        .collect();
-    let used: Vec<usize> = w.0.iter().map(|(_, v)| v[0].iter().filter(|c| !c.0.is_empty()).count()).collect();
+    let last = w.last(ways[pick], &t.stuff.names);
+    let used: Vec<usize> = w.all.iter().map(|(_, v)| v[0].iter().filter(|c| !c.0.is_empty()).count()).collect();
     println!("新考場 2016–2026：{:+.4}（t {:+.2}）；名單兩邊平均 {:+.2} 個百分點", num(&far, "quarterly"), num(&far, "t"), 100.0 * hit);
     println!("自己改進有沒有用（t ≥ 2、贏過每一次假的）：{}；放進現在的預測（t ≥ {:.2}）：{}", if cadence { "有" } else { "沒有" }, bar(6), if adopt { "過" } else { "沒過" });
     let v = json!({
@@ -859,5 +919,32 @@ mod tests {
         assert_eq!(t.z(11).to_bits(), u.z(11).to_bits());
         assert!(t.z(12) != u.z(12));
         assert_eq!((quarter(quarter_start(11)), quarter_start(11).to_string()), (11, "2012-10-01".into()));
+    }
+
+    #[test]
+    fn new_clues_can_be_required_without_changing_the_old_way() {
+        let cols: Vec<u16> = (0..40).collect();
+        let (mut a, mut b) = (Rng::new(5), Rng::new(5));
+        // 沒有指定的時候，和原本亂想的一模一樣
+        assert!((0..2000).all(|_| dream(&mut a, &cols, &[]) == Formula::random(&mut b, &cols)));
+        let must = [38u16, 39];
+        let v: Vec<Formula> = (0..4000).map(|_| dream(&mut a, &cols, &must)).collect();
+        assert!(v.iter().all(|f| must.contains(&f.a.0) || (f.op > 0 && must.contains(&f.b.0))));
+        // 只用一個線索的也有；兩個線索的，另一個大多是原本的
+        assert!(v.iter().any(|f| f.op == 0));
+        let two: Vec<&Formula> = v.iter().filter(|f| f.op > 0).collect();
+        let old = two.iter().filter(|f| !must.contains(&f.a.0) || !must.contains(&f.b.0)).count();
+        assert!(old * 10 > two.len() * 9, "{old} / {}", two.len());
+        assert!(v.iter().all(|f| f.tidy() == *f), "同一個公式只有一種寫法");
+    }
+
+    #[test]
+    fn clues_can_be_added_after_the_old_ones() {
+        let stuff = Stuff { x: vec![1, 2, 3, 4], width: 2, names: vec!["甲".into(), "乙".into()], cols: vec![1], before: [vec![NONE, 0], vec![NONE, NONE]], cond: vec![[true; 7]] };
+        let (mut s, new) = stuff.with(&["丙"]);
+        assert_eq!((new.as_slice(), s.cols.as_slice(), s.names.len()), ([2u16].as_slice(), [1u16, 2].as_slice(), 3));
+        s.put(&new, |i, _| 8000 * (i as i16 + 1));
+        assert_eq!(s.x, [1, 2, 8000, 3, 4, 16000]);
+        assert_eq!((s.value(1, (2, 0)), s.value(1, (2, 1)), s.value(0, (2, 1))), (2.0, 1.0, 0.0));
     }
 }

@@ -33,8 +33,10 @@
 
 mod again;
 mod evolve;
+mod links;
 mod more;
 mod newdata;
+mod queue;
 mod raw;
 mod recurse;
 mod renew;
@@ -382,7 +384,7 @@ impl Early {
         let asks = evolve::YEARS
             .map(|year| {
                 let rows: Vec<u32> = (0..data.rows.len()).filter(|&i| data.rows[i].hot() && ask(i) && data.days[data.rows[i].day as usize].year() == year).map(|i| i as u32).collect();
-                let picked: Vec<fincial_app::stockrank::data::Row> = rows.iter().map(|&i| data.rows[i as usize].clone()).collect();
+                let picked: Vec<fincial_app::stockrank::data::Row> = rows.iter().map(|&i| data.rows[i as usize]).collect();
                 Ask { year, days: by_day(&picked), rows }
             })
             .collect();
@@ -1372,8 +1374,22 @@ fn main() -> Result<()> {
         "think-same" => think::same(&work, threads)?,
         "think-same-days" => think::same_days(&db, &work, part.parse().unwrap_or(4), threads)?,
         // 多了一種新資料（docs/preregistration/stock_more_data.md）；--part 是零股原始檔的資料夾、成績放哪裡
-        "odd-clues" => more::clues(&db, &work, Path::new(&part), threads)?,
-        "odd-first" => more::first(&work, Path::new(&part), threads)?,
+        "odd-clues" => more::clues(&more::ODD, &db, &work, Path::new(&part), threads)?,
+        "odd-first" => more::first(&more::ODD, &work, db.parent().context("--db 的資料夾")?, threads)?,
+        "odd-check" => more::check(&more::ODD, &work, threads)?,
+        "odd" => more::exam(&more::ODD, &work, db.parent().context("--db 的資料夾")?, threads)?,
+        "us-clues" => more::clues(&more::US, &db, &work, Path::new(&part), threads)?,
+        "us-first" => more::first(&more::US, &work, db.parent().context("--db 的資料夾")?, threads)?,
+        "us-check" => more::check(&more::US, &work, threads)?,
+        "us" => more::exam(&more::US, &work, db.parent().context("--db 的資料夾")?, threads)?,
+        "queue-clues" => more::clues(&more::QUEUE, &db, &work, Path::new(&part), threads)?,
+        "queue-first" => more::first(&more::QUEUE, &work, db.parent().context("--db 的資料夾")?, threads)?,
+        "queue-check" => more::check(&more::QUEUE, &work, threads)?,
+        "queue" => more::exam(&more::QUEUE, &work, db.parent().context("--db 的資料夾")?, threads)?,
+        "wiki-clues" => more::clues(&more::WIKI, &db, &work, Path::new(&part), threads)?,
+        "wiki-first" => more::first(&more::WIKI, &work, db.parent().context("--db 的資料夾")?, threads)?,
+        "wiki-check" => more::check(&more::WIKI, &work, threads)?,
+        "wiki" => more::exam(&more::WIKI, &work, db.parent().context("--db 的資料夾")?, threads)?,
         "repair" if part == "early" => repair::design(&work, threads)?,
         "repair" if part == "final" => repair::exam(&work)?,
         _ => bail!("看不懂 {step}"),
