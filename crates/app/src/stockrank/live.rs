@@ -43,6 +43,7 @@ use super::model::{average, learn, neutralize, standardize, Ask, Recipe, FINAL_S
 use super::why::Reason;
 use crate::coder::mem_available_mb;
 use crate::shape;
+use crate::stockthink::night::{self, Tonight};
 
 /// 今天的排名
 pub const OUT: &str = "stock_rank.json";
@@ -531,12 +532,18 @@ impl Model {
         data.near_of(&index, &self.z);
     }
 
-    /// `rows`（同一天的列）互相比的分數，照 `rows` 的順序；越高越看好
-    pub fn scores(&self, data: &Dataset, rows: &[u32]) -> Vec<f64> {
+    /// 還沒扣掉平常波動大小的分數（自己寫線索的那一層用，見 crate::stockthink）
+    pub fn plain(&self, data: &Dataset, rows: &[u32]) -> Vec<f64> {
         let mut out = vec![0.0; rows.len()];
         for b in self.benches() {
             out.iter_mut().zip(b.ask(&data.x, rows).score).for_each(|(o, s)| *o += b.weight() * s);
         }
+        out
+    }
+
+    /// `rows`（同一天的列）互相比的分數，照 `rows` 的順序；越高越看好
+    pub fn scores(&self, data: &Dataset, rows: &[u32]) -> Vec<f64> {
+        let mut out = self.plain(data, rows);
         let ask = Ask { year: data.days[0].year(), rows: rows.to_vec(), days: std::iter::once(0..rows.len()).collect() };
         neutralize(data, &ask, &mut out, self.head.lambda);
         out
@@ -661,6 +668,23 @@ pub struct Ranking {
     pub gone: Vec<Gone>,
     #[serde(default)]
     pub keep_tested: Option<KeepTested>,
+    /// 名單加上了核心 AI 自己寫的公式（crate::stockthink）：第幾代、原本的核心 AI 怎麼排。沒有＝名單就是原本的核心 AI 排的
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<Layered>,
+}
+
+/// 見 [`Ranking::layer`]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Layered {
+    pub generation: u32,
+    /// 只用原本的核心 AI 時的名次（最看好的在前）
+    pub core: Vec<Plain>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Plain {
+    pub stock_id: String,
+    pub score: f64,
 }
 
 impl Ranking {
@@ -852,6 +876,7 @@ pub fn rank(db: &Path, model: &Model, day: NaiveDate, now: &str, threads: usize)
         list_before: None,
         gone: vec![],
         keep_tested: Some(KEEP_TESTED),
+        layer: None,
     };
     out.mark(keep::before(&con, day)?, &names);
     Ok(Night { list: out, old, vol })
@@ -1006,7 +1031,30 @@ pub struct Opts {
     pub now: NaiveDateTime,
 }
 
-/// 每晚更新的一步：需要時先訓練，再排最新一天、寫檔、記錄
+/// 照加了自己寫的公式的分數重排：股票一樣，名次、分數、照名次的機會換掉，原因最前面多一條
+fn relisted(core: &Ranking, t: &Tonight, chances: &[Places; 2]) -> Result<Vec<Ranked>> {
+    let found: Vec<_> =
+        core.stocks.iter().map(|s| Ok((s, t.score.get(&s.stock_id).with_context(|| format!("沒有算到 {}", s.stock_id))?))).collect::<Result<_>>()?;
+    // 兩邊各自算的核心 AI 分數要一樣。那一層先標準化才扣掉平常幅度的影響，整張表差一個固定的倍數，所以標準化以後才比
+    let (mut a, mut b): (Vec<f64>, Vec<f64>) = found.iter().map(|(s, x)| (s.score, x.1)).unzip();
+    [&mut a, &mut b].into_iter().for_each(|v| standardize(v, &[0..found.len()]));
+    let off = |k: &usize| (a[*k] - b[*k]).abs();
+    if let Some(k) = (0..found.len()).max_by(|x, y| off(x).total_cmp(&off(y))).filter(|k| off(k) >= 1e-6) {
+        bail!("{} 只用核心 AI 的分數兩邊不一樣（{} 對 {}）", found[k].0.stock_id, b[k], a[k]);
+    }
+    let v = found.into_iter().map(|(s, (score, _, why))| (s.stock_id.clone(), s.stock_name.clone(), *score, why.iter().chain(&s.reasons).cloned().collect()));
+    Ok(order(v.collect(), chances))
+}
+
+/// 自己寫公式那一層出任何錯（包括程式自己的），名單都要照樣出得來
+fn caught<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        let why = p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied());
+        bail!("程式出錯：{}", why.unwrap_or("不知道哪裡"))
+    })
+}
+
+/// 每晚更新的一步：需要時先訓練，再排最新一天、寫檔、記錄；然後自己寫公式的那一層對答案、想新的（[`night`]）
 pub fn run(db: &Path, o: &Opts, say: &(impl Fn(&str) + Sync)) -> Result<Ranking> {
     let day = {
         let store = SqliteStorage::open(db)?;
@@ -1048,7 +1096,21 @@ pub fn run(db: &Path, o: &Opts, say: &(impl Fn(&str) + Sync)) -> Result<Ranking>
             m
         }
     };
-    let Night { list: r, old, vol } = rank(db, &model, day, &made, o.threads)?;
+    let Night { list: core, old, vol } = rank(db, &model, day, &made, o.threads)?;
+    let layer = caught(|| night::tonight(db, &o.dir, &model, day, &made, o.dry_run, o.threads, say))
+        .and_then(|t| t.map(|t| Ok((relisted(&core, &t, &model.chances)?, t))).transpose())
+        .unwrap_or_else(|e| {
+            wrong(o, day, &e, say);
+            None
+        });
+    drop(model);
+    let mut r = core.clone();
+    if let Some((stocks, t)) = layer.as_ref().filter(|l| l.1.on) {
+        r.layer = Some(Layered { generation: t.generation, core: core.stocks.iter().map(|s| Plain { stock_id: s.stock_id.clone(), score: s.score }).collect() });
+        r.stocks.clone_from(stocks);
+        let con = shape::open(db)?;
+        r.mark(keep::before(&con, day)?, &crate::warrantjob::stock_names(&con)?);
+    }
     if !o.dry_run {
         r.write(&o.dir)?;
         SqliteStorage::open(db)?.upsert_risk_predictions(&vol)?;
@@ -1061,11 +1123,45 @@ pub fn run(db: &Path, o: &Opts, say: &(impl Fn(&str) + Sync)) -> Result<Ranking>
             if n > 0 {
                 say(&format!("以前的名單（約 100 檔裡挑）也記下 {n} 檔：新的實際上比較差就換回來"));
             }
+            if let Some((stocks, t)) = &layer {
+                log_to(&con, night::CORE_LOG, &r, &core.stocks)?;
+                let n = log_to(&con, night::THINK_LOG, &r, stocks)?;
+                if n > 0 {
+                    say(&format!("加了自己寫的公式的名次（第 {} 代）和只用核心 AI 的名次各記下 {n} 檔：{H} 個交易日後比誰準", t.generation));
+                }
+            }
         } else {
             say(&format!("{} 的名次不記：下一個交易日已經開盤，看得到一部分的結果了", r.as_of));
         }
+        if let Some((stocks, t)) = &layer {
+            let done = caught(|| {
+                let l = night::learn(db, &o.dir, t, &made, o.threads, say)?;
+                night::page(db, &o.dir, t, &l, stocks, &core.stocks, &made)?;
+                Ok(l)
+            });
+            match done {
+                Ok(l) => night::report(&l).iter().for_each(|l| say(l)),
+                Err(e) => wrong(o, day, &e, say),
+            }
+        }
     }
     Ok(r)
+}
+
+/// 「自己寫公式」的第一代剛寫好：照最新的資料先排一次，寫出頁面要看的檔。名單和紀錄都不動
+pub fn first_look(db: &Path, dir: &Path, now: &str, threads: usize) -> Result<()> {
+    let day = SqliteStorage::open(db)?.daily_bars("TAIEX", None, None)?.last().context("沒有加權指數的日 K")?.date;
+    let model = Model::load(&dir.join(MODEL_FILE))?;
+    let core = rank(db, &model, day, now, threads)?.list;
+    let t = night::first_look(db, dir, &model, day, threads)?;
+    night::page(db, dir, &t, &night::Learned::default(), &relisted(&core, &t, &model.chances)?, &core.stocks, now)
+}
+
+fn wrong(o: &Opts, day: NaiveDate, e: &anyhow::Error, say: &(impl Fn(&str) + Sync)) {
+    say(&format!("自己寫公式的那一層今晚出錯，名單不受影響：{e:#}"));
+    if !o.dry_run {
+        let _ = night::failed(&o.dir, day, &format!("{e:#}"));
+    }
 }
 
 /// 印出來的摘要
@@ -1151,7 +1247,37 @@ pub(crate) mod tests {
             list_before: None,
             gone: vec![],
             keep_tested: Some(KEEP_TESTED),
+            layer: None,
         }
+    }
+
+    /// 加了自己寫的公式：股票一樣，只換名次；下面那一層的分數對不起來就不用
+    #[test]
+    fn the_layer_only_reorders_the_same_stocks() {
+        let core = ranking(40);
+        let why = Reason { what: "自己寫的公式（主要看…）".into(), effect: 9.0 };
+        let mut t = Tonight::made_up(core.as_of, core.stocks.iter().map(|s| (s.stock_id.clone(), (s.score, s.score, None))).collect());
+        assert_eq!(relisted(&core, &t, &[UP20, UP30]).unwrap(), core.stocks, "沒有加分就一模一樣");
+        // 那一層的核心分數先標準化過：整張表差一個固定的倍數、平移，還是同一份分數
+        let scaled = Tonight::made_up(core.as_of, core.stocks.iter().map(|s| (s.stock_id.clone(), (s.score, 1.05 * s.score - 0.3, None))).collect());
+        assert_eq!(relisted(&core, &scaled, &[UP20, UP30]).unwrap(), core.stocks);
+        // 最後一名（1101）加了 9 分變第一名
+        t.score.insert("1101".into(), (9.0, 0.0, Some(why.clone())));
+        let v = relisted(&core, &t, &[UP20, UP30]).unwrap();
+        assert_eq!((v[0].stock_id.as_str(), v[0].rank, v[0].up, &v[0].reasons), ("1101", 1, core.stocks[0].up, &vec![why]));
+        assert_eq!((v[1].stock_id.as_str(), v.len()), (core.stocks[0].stock_id.as_str(), 40));
+        t.score.insert("1102".into(), (0.1, 0.2, None));
+        assert!(relisted(&core, &t, &[UP20, UP30]).unwrap_err().to_string().contains("1102"));
+        t.score.remove("1102");
+        assert!(relisted(&core, &t, &[UP20, UP30]).is_err());
+    }
+
+    #[test]
+    fn a_crash_in_the_layer_is_only_an_error() {
+        let e = caught(|| -> Result<()> { panic!("第 {} 格", 3) }).unwrap_err();
+        assert_eq!(e.to_string(), "程式出錯：第 3 格");
+        assert_eq!(caught(|| Ok(5)).unwrap(), 5);
+        assert_eq!(caught(|| -> Result<()> { bail!("資料沒有到齊") }).unwrap_err().to_string(), "資料沒有到齊");
     }
 
     /// 名單加緩衝：前 10 名照舊，另外標出續看的、今天新進的、離開的

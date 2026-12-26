@@ -148,7 +148,15 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         }
     }
     // 這個月的候選池決定後就不變（2026-12-22：每晚多存全市場日 K，後來補到的資料不讓名單在月中換人）
+    let period = |s: &SqliteStorage| s.list_range().ok().and_then(|r| r.last().map(|m| m.rebalance_date));
+    let before = period(store);
     fincial(&mut log, "更新選股範圍", &["universe", "--keep-current"], None);
+    // 每月換範圍的那一晚（下個月第一個交易日）：範圍以外的股票平常只存日 K，新進來的約 15～25 檔，籌碼、本益比還停在很久以前，
+    // 會被當成資料不齊、晚一天才進名單。馬上補齊（只補這幾檔，約 200～300 個請求），再重看一次；範圍決定了就不再變
+    if !opts.skip_sync && before.is_some() && period(store) != before {
+        fincial(&mut log, "換了新的範圍：補齊新進來的股票", &["sync", "universe", "--current", "--wait"], None);
+        fincial(&mut log, "新進來的股票資料齊了沒", &["universe", "--keep-current"], None);
+    }
     fincial(&mut log, "大盤特徵", &["market-features"], None);
     // 之後 5 個交易日漲、盤整、跌的機會（docs/preregistration/market_3way_5d.md）：寫 market_next5.json、記預測對帳
     fincial(&mut log, "5 天漲跌機會", &["market-next5"], None);

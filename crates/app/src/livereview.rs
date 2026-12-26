@@ -20,6 +20,7 @@ use crate::paper::ledger::SELF_RESOLVED;
 use crate::marketvol;
 use crate::stockrank::live::{self, KEEP_TESTED, Outcome, TESTED_RECENT};
 use crate::stockrank::{keep, lists};
+use crate::stockthink::night;
 use crate::stockturn::json::{J, py_dumps, py_fixed as fixed, py_pct as pct, py_text as pystr};
 use crate::stockturn::nprng::Pcg64;
 use crate::stockturn::pattern::Returns;
@@ -706,12 +707,18 @@ fn switch_back(days: usize, gain: f64) -> &'static str {
 /// 核心 AI 的名單（`from` 起，從成交金額前 300 名裡挑；docs/preregistration/stock_range_300.md）：看好、不看好 10 檔一個月後上漲的比例和同一天全部股票的比。
 /// 預期用檢驗裡 2021 年以後的（比全部年份小）。上漲的算法和檢驗時一樣：20 個交易日後還原除權息的收盤價比較高。
 /// 續看的（docs/preregistration/stock_list_buffer.md）另外一項，兩邊一起算：看好的多漲、不看好的少漲，平均多好。
-/// 最後一項和在旁邊繼續記的以前的名單（約 100 檔裡挑，[`live::SHADOW`]）比：兩張都有答案的日子，新的準多少
+/// 再來和在旁邊繼續記的以前的名單（約 100 檔裡挑，[`live::SHADOW`]）比：兩張都有答案的日子，新的準多少。
+/// 最後一項是核心 AI 自己寫的公式（docs/preregistration/stock_think_live.md）：加上去的名次比只用原本的核心 AI 準多少
 fn rank_items(con: &Connection, ctx: &Ctx, from: NaiveDate) -> Result<Vec<J>> {
     let since = from.to_string();
     let mut all = live::outcomes(con, live::LOG)?;
     all.retain(|d, _| *d >= since);
     let old = live::outcomes(con, live::SHADOW)?;
+    let (think, core) = (live::outcomes(con, night::THINK_LOG)?, live::outcomes(con, night::CORE_LOG)?);
+    // 換範圍好不好，用只有核心 AI 的名次比：名單加上自己寫的公式以後，兩件事才不會混在一起
+    let mut range = all.clone();
+    range.extend(core.iter().filter(|(d, _)| **d >= since).map(|(d, o)| (d.clone(), *o)));
+    let none = BTreeMap::new();
     // 哪些日子有續看的（第一天沒有）
     let kept: HashSet<String> = keep::history(con, None)?
         .into_iter()
@@ -722,21 +729,24 @@ fn rank_items(con: &Connection, ctx: &Ctx, from: NaiveDate) -> Result<Vec<J>> {
     let t = &TESTED_RECENT;
     let mut out = Vec::new();
     type Gain = fn(&Outcome, Option<&Outcome>) -> Option<f64>;
-    for (name, word, expected, gain) in [
-        ("核心 AI 看好的 10 檔：比同一天全部股票容易漲（一個月後）", "多", t.top_up - t.all_up, (|o, _| Some(o.top - o.all)) as Gain),
-        ("核心 AI 不看好的 10 檔：比同一天全部股票不容易漲（一個月後）", "少", t.all_up - t.bottom_up, |o, _| Some(o.all - o.bottom)),
-        (KEPT_ITEM, "好", KEEP_TESTED.gain_recent, |o, _| o.kept),
-        (SHADOW_ITEM, "準", better(), |o, old| Some(o.half() - old?.half())),
+    let over: Gain = |o, other| Some(o.half() - other?.half());
+    for (name, word, expected, mine, other, gain) in [
+        ("核心 AI 看好的 10 檔：比同一天全部股票容易漲（一個月後）", "多", t.top_up - t.all_up, &all, &none, (|o, _| Some(o.top - o.all)) as Gain),
+        ("核心 AI 不看好的 10 檔：比同一天全部股票不容易漲（一個月後）", "少", t.all_up - t.bottom_up, &all, &none, |o, _| Some(o.all - o.bottom)),
+        (KEPT_ITEM, "好", KEEP_TESTED.gain_recent, &all, &none, |o, _| o.kept),
+        (SHADOW_ITEM, "準", better(), &range, &old, over),
+        (THINK_ITEM, "準", night::EXAM_GAIN, &think, &core, over),
     ] {
-        let days: Vec<&str> = all
+        let two = [SHADOW_ITEM, THINK_ITEM].contains(&name);
+        let days: Vec<&str> = mine
             .keys()
             .map(String::as_str)
-            .filter(|d| ctx.pos.contains_key(*d) && (name != KEPT_ITEM || kept.contains(*d)) && (name != SHADOW_ITEM || old.contains_key(*d)))
+            .filter(|d| ctx.pos.contains_key(*d) && (name != KEPT_ITEM || kept.contains(*d)) && (!two || other.contains_key(*d)))
             .collect();
         let hz: BTreeMap<&str, i64> = days.iter().map(|d| (*d, LIGHT_H as i64)).collect();
         let stats: BTreeMap<&str, f64> = days
             .iter()
-            .filter_map(|d| Some((*d, gain(all[*d].as_ref()?, old.get(*d).and_then(Option::as_ref))?)))
+            .filter_map(|d| Some((*d, gain(mine[*d].as_ref()?, other.get(*d).and_then(Option::as_ref))?)))
             .collect();
         let x: Vec<f64> = periods(&days, &hz, &ctx.pos)
             .into_iter()
@@ -778,6 +788,13 @@ fn rank_items(con: &Connection, ctx: &Ctx, from: NaiveDate) -> Result<Vec<J>> {
                     switch_back(stats.len(), every)
                 )
             }
+            Some(a) if name == THINK_ITEM => format!(
+                "看好和不看好分得比只用原本的核心 AI {} {}（考試時準 {}）；滿 {} 天、平均不比原來差就換上名單，換上以後變差會換回來",
+                if a >= 0.0 { "準" } else { "不準" },
+                points(a.abs()),
+                points(expected),
+                crate::stockthink::judge::TO_START
+            ),
             Some(a) => format!(
                 "上漲的比例比同一天全部股票{} {}，下跌的比例剛好反過來（檢驗時 2021 年以後{word} {}）",
                 match (a >= 0.0, word) {
@@ -791,7 +808,7 @@ fn rank_items(con: &Connection, ctx: &Ctx, from: NaiveDate) -> Result<Vec<J>> {
             None => format!(
                 "已記錄 {} 天，第一批 {LIGHT_H} 個交易日後對答案（檢驗時{}{word} {}）",
                 days.len(),
-                if name == SHADOW_ITEM { "" } else { " 2021 年以後" },
+                if two { "" } else { " 2021 年以後" },
                 points(expected)
             ),
         };
@@ -806,6 +823,8 @@ fn rank_items(con: &Connection, ctx: &Ctx, from: NaiveDate) -> Result<Vec<J>> {
 
 /// 續看的那一項（[`rank_items`]）
 const KEPT_ITEM: &str = "核心 AI 續看的（進過名單、還在前 20 名）：照看好、不看好的方向，比同一天全部股票好（一個月後）";
+/// 自己寫的公式那一層（[`rank_items`]）
+const THINK_ITEM: &str = "名單加上核心 AI 自己寫的公式，比只用原本的核心 AI 準（一個月後）";
 /// 和以前的名單比的那一項（[`rank_items`]）
 const SHADOW_ITEM: &str = "新名單（成交金額前 300 名裡挑）比以前的名單（約 100 檔裡挑）準（一個月後）";
 
@@ -1116,7 +1135,7 @@ mod tests {
         let from: NaiveDate = date(0).parse().unwrap();
         let rank_items = |con: &Connection, ctx: &Ctx| super::rank_items(con, ctx, from);
         let empty = rank_items(&Connection::open_in_memory().unwrap(), &ctx(5)).unwrap();
-        assert!(empty.len() == 4 && empty.iter().all(|i| i.get("compare").str() == Some("從下一次每日更新開始記錄") && i.get("status").str() == Some("累積中")));
+        assert!(empty.len() == 5 && empty.iter().all(|i| i.get("compare").str() == Some("從下一次每日更新開始記錄") && i.get("status").str() == Some("累積中")));
         // 第 0、5 天同一期（到第 25 天才算完）；第 21 天是下一期，還沒到期
         let items = rank_items(&sample(30, &[0, 5, 21]), &ctx(30)).unwrap();
         let get = |i: usize, k: &str| items[i].get(k).f64();
@@ -1140,6 +1159,20 @@ mod tests {
         assert_eq!((items[2].get("resolved").f64(), items[2].get("actual").f64(), items[0].get("resolved").f64()), (Some(1.0), Some(0.5), Some(2.0)));
         assert_eq!(items[3].get("compare").str(), Some("從下一次每日更新開始記錄"), "還沒有以前的名單可以比");
         assert_eq!(items[2].get("compare").str(), Some("照看好、不看好的方向，比同一天全部股票好 50.0 個百分點（檢驗時 2021 年以後好 7.6 個百分點）"));
+        // 自己寫的公式那一層：兩種名次都記了才比；換範圍好不好改看只用核心 AI 的名次
+        let con = sample(30, &[0, 5]);
+        for (log, wrong) in [(night::THINK_LOG, false), (night::CORE_LOG, true), (live::SHADOW, true)] {
+            con.execute_batch(&format!("CREATE TABLE {log} AS SELECT * FROM {};", live::LOG)).unwrap();
+            if wrong {
+                // 名次整個倒過來：看好的都跌、不看好的都漲
+                con.execute(&format!("UPDATE {log} SET rank = 61 - rank"), []).unwrap();
+            }
+        }
+        let items = rank_items(&con, &ctx(30)).unwrap();
+        let of = |i: usize| (items[i].get("resolved").f64(), items[i].get("actual").f64());
+        assert_eq!((of(3), of(4)), ((Some(2.0), Some(0.0)), (Some(2.0), Some(1.0))));
+        let text = items[4].get("compare").str().unwrap();
+        assert!(text.starts_with("看好和不看好分得比只用原本的核心 AI 準 100.0 個百分點（考試時準 1.4 個百分點）；滿 20 天"), "{text}");
     }
 
     #[test]

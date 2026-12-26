@@ -200,6 +200,16 @@ footer { text-align: center; padding: 8px 20px 20px; }
 td.neg { color: var(--bad); }
 td.pos { color: var(--ok); }
 td.warn { color: var(--warn); }
+.think-found td.up { color: var(--rise); }
+.think-found td.down { color: var(--fall); }
+#think-body > .warn { color: var(--warn); }
+/* 手機：標題和內容上下排，表格的字可以換行 */
+@media (max-width: 560px) {
+  #think-body dl { grid-template-columns: 1fr; gap: 0; }
+  #think-body dt { margin-top: 8px; font-size: 12.5px; }
+  #think-body th, #think-body td { white-space: normal; vertical-align: top; }
+  .think-found th:nth-child(n + 2), .think-found td:nth-child(n + 2) { min-width: 3.6em; }
+}
 .health .cs-title { margin: 10px 0 0; font-weight: 600; color: var(--text); }
 .health table.cs td { vertical-align: top; white-space: normal; }
 .health table.cs td:first-child { min-width: 7em; }

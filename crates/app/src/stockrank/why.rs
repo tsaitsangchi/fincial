@@ -113,6 +113,18 @@ const NB_COLS: usize = MARKET - NB;
 const USUAL_WORD: &str = "平常一個月的漲跌幅度";
 const LINE_WORD: &str = "最近的線圖形狀";
 
+/// 核心 AI 每一欄的白話（`name` 是 [`crate::stockthink::table::core_names`] 的名字）；沒有的是 None
+pub fn word_of(name: &str) -> Option<&'static str> {
+    match name {
+        "is_loss" => Some("公司是不是在虧損"),
+        "shortable" => Some("能不能融券放空"),
+        "產業相對強弱" => Some(PEERS_WORD),
+        n if n.starts_with("線圖形狀") => Some(LINE_WORD),
+        n if n.starts_with("最像的") => super::data::NEAR.iter().zip(ALIKE_WORDS).find(|(k, _)| n == format!("最像的 {k} 張圖")).map(|x| x.1),
+        n => WORDS.iter().find(|w| w.0 == n).map(|w| w.2).filter(|w| !w.is_empty()),
+    }
+}
+
 /// 一個原因
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Reason {

@@ -833,6 +833,7 @@ mod tests {
             list_before: "2026-12-18".parse().ok(),
             gone: vec![Gone { stock_id: "1130".into(), stock_name: "股29".into(), good: true, since: "2026-12-18".parse().unwrap(), rank: Some(30) }],
             keep_tested: Some(KEEP_TESTED),
+            layer: None,
         };
         // 1101 紅、1160（最後一名）也紅：名單不看燈號；1102 沒有驗證過的機會
         let ups = HashMap::from([("1101".to_string(), (0.6, 0.61)), ("1160".to_string(), (0.58, 0.58))]);

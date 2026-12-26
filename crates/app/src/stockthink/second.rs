@@ -7,12 +7,12 @@ use std::sync::OnceLock;
 
 use anyhow::Result;
 use chrono::{Datelike, Days, Months, NaiveDate};
-use fincial_app::stockrank::data::{Dataset, by_day, calendar, par};
+use crate::stockrank::data::{Dataset, by_day, calendar, par};
 use fincial_features::ops::{self, Col, mean, std, sum};
 use fincial_features::stock::{self, StockInputs};
 use fincial_storage::{SqliteStorage, Storage};
 
-use crate::fresh::{collect, known, over, percentiles, places, share};
+use super::fresh::{collect, known, over, percentiles, places, share};
 
 pub const GROUPS: [&str; 9] = ["買的人賺還是賠", "和大盤、同伴比", "走勢的樣子", "股本、股利", "財報再看細", "評價和自己比", "營收再看細", "籌碼再看細", "國際連動"];
 pub const N: usize = 40;
@@ -60,7 +60,7 @@ pub const CLUES: [(&str, usize); N] = [
     ("台幣 20 天帶動多少", 8),
 ];
 /// 要和別檔一起算的三個（從這一欄開始）
-const PEERS: usize = 7;
+pub const PEERS: usize = 7;
 const LIKE: usize = 10;
 
 /// 一年、三年的交易日
@@ -468,7 +468,7 @@ pub fn build(db: &Path, data: &Dataset, threads: usize) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fincial_app::stockrank::data::Row;
+    use crate::stockrank::data::Row;
     use fincial_core::{DailyBar, MonthlyRevenue, StockInstitutional, StockMargin, StockSeriesPoint, StockShareholding, StockValuation};
 
     fn weekdays(from: NaiveDate, n: usize) -> Vec<NaiveDate> {

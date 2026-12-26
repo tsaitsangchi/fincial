@@ -330,10 +330,15 @@ fn same_as_site(dir: &Path, f: &Forecast) -> Result<()> {
     let site = Ranking::read(dir)?.context("還沒有今天的名單")?;
     ensure!(site.as_of == f.as_of, "名單是 {} 的，資料到 {}", site.as_of, f.as_of);
     ensure!(site.stocks.len() == f.stocks.len(), "名單有 {} 檔，模型檔排出 {} 檔", site.stocks.len(), f.stocks.len());
-    for (a, b) in site.stocks.iter().zip(&f.stocks) {
-        // 檔案裡的小數讀回來可能差最後一位
-        let same = a.stock_id == b.stock_id && (a.score - b.score).abs() < 1e-9 && (a.up, a.up30) == (b.up, b.up30);
-        ensure!(same, "第 {} 名不一樣：網站 {}（{}）、模型檔 {}（{}）", a.rank, a.stock_id, a.score, b.stock_id, b.score);
+    // 名單加上了自己寫的公式那一層時，模型檔裡是下面那一層（原本的核心 AI）：和它比
+    let core: Vec<(&str, f64)> = match &site.layer {
+        Some(l) => l.core.iter().map(|c| (c.stock_id.as_str(), c.score)).collect(),
+        None => site.stocks.iter().map(|s| (s.stock_id.as_str(), s.score)).collect(),
+    };
+    for (((id, score), b), a) in core.into_iter().zip(&f.stocks).zip(&site.stocks) {
+        // 檔案裡的小數讀回來可能差最後一位；機會只看名次，兩種排法一樣
+        let same = id == b.stock_id && (score - b.score).abs() < 1e-9 && (a.up, a.up30) == (b.up, b.up30);
+        ensure!(same, "第 {} 名不一樣：網站 {id}（{score}）、模型檔 {}（{}）", a.rank, b.stock_id, b.score);
     }
     let text = std::fs::read_to_string(dir.join(crate::next5::NEXT5_FILE)).context("還沒有今天的大盤燈號")?;
     let site: Next5 = serde_json::from_str(&text)?;

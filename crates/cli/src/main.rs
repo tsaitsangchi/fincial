@@ -9,6 +9,7 @@ mod model;
 mod wiki;
 mod risk;
 mod serve;
+mod think;
 mod stocks;
 mod train;
 mod warrants;
@@ -255,6 +256,10 @@ enum Command {
     /// 股市預測模型檔：包成一個檔（make）、看裡面有什麼（show）、用它預測（run）
     #[command(subcommand)]
     Model(model::ModelCommand),
+    /// 股市預測每晚自己依最新資料再進化的那一層（docs/preregistration/stock_think_live.md）：第一次開始、看現況、要不要放進名單。
+    /// 每晚的工作在 `fincial stock-rank` 裡一起做
+    #[command(subcommand)]
+    StockThink(think::ThinkCommand),
     /// 寫 Rust 程式（本機模型＋沙盒裡編譯）：確認考題（check）、照事先登記考試（bench）、寫一次（write）
     #[command(subcommand)]
     Coder(CoderCommand),
@@ -901,6 +906,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Model(cmd) => model::run(&cli.db, &daily::data_dir(&cli.db), cmd)?,
+        Command::StockThink(cmd) => think::run(&cli.db, &daily::data_dir(&cli.db), cmd)?,
         Command::Coder(cmd) => coder(&cli.db, cmd)?,
         Command::Watch(cmd) => match cmd {
             WatchCommand::Add { stock_ids } => {

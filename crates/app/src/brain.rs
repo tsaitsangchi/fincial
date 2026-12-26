@@ -436,6 +436,8 @@ fn table_label(name: &str) -> &'static str {
         "light_log" => "燈號紀錄",
         "stock_rank_log" => "核心 AI 的名單紀錄",
         "stock_rank_shadow_log" => "以前的名單（約 100 檔裡挑）的紀錄",
+        "stock_rank_think_log" => "加上核心 AI 自己寫的公式的名次紀錄",
+        "stock_rank_core_log" => "只用原本的核心 AI 的名次紀錄",
         "list_range" => "名單範圍（成交金額前 300 名）",
         "market_light_log" => "大盤燈號 30 天的紀錄",
         "live_review_snapshots" => "實際結果檢討",
@@ -847,6 +849,10 @@ impl Brain {
             && let Some(s) = &ctx.stock
         {
             return self.stock(s, q);
+        }
+        // 「股市預測怎麼自己進化」「核心 AI 自己寫的公式」：股市預測那一邊每晚自己再進化（要在書庫之前）
+        if has_any(q, THINK_WORDS) || (has_any(q, THINK_SUBJECTS) && has_any(q, THINK_ASKS)) {
+            return self.think_status();
         }
         // 「書庫」「AI 核心」「閉環」：書庫和閉環的狀態（要在「書」之前）；「核心 AI 的名單」「核心 AI 看好哪些」問的是股票名單
         if has_any(q, LIBRARY_WORDS) && !has_any(q, &["名單", "排名", "看好", "做多", "做空"]) {
@@ -2710,6 +2716,53 @@ impl Brain {
     // ---------------------------------------------------------------- 書庫
 
     /// 書庫和閉環的狀態（「書庫」「AI 核心」「閉環」「自我改進」）
+    /// 股市預測每晚自己再進化：昨晚做了什麼、第幾代、主要在看什麼、比原來準不準（docs/preregistration/stock_think_live.md）
+    fn think_status(&self) -> BrainReply {
+        use crate::stockthink::{evolve, judge, night};
+        let v = self.dir.as_ref().and_then(|d| read_json(&d.join(night::OUT))).unwrap_or_default();
+        if v["generation"].is_null() {
+            return BrainReply::new("think", "股市預測自己再進化：還沒開始，下一個交易日晚上的更新會第一次跑。");
+        }
+        let head = if v["use"]["on"] == true {
+            "名單已經加上核心 AI 自己寫的公式；它每晚看最新的資料繼續想、繼續對答案，變差會自己換回原來的。"
+        } else {
+            "核心 AI 每晚看最新的資料、自己寫新公式、自己對答案；現在先在旁邊一起排名，名單還是原來的，不比原來差才會自己換上。"
+        };
+        let two = |k: &str| {
+            let (a, b) = (v["exam"][k][0].as_f64().unwrap_or(f64::NAN), v["exam"][k][1].as_f64().unwrap_or(f64::NAN));
+            format!("上漲 {} → {}、下跌 {} → {}", pct1(a), pct1(b), pct1(1.0 - a), pct1(1.0 - b))
+        };
+        let years: Vec<(i64, f64)> = v["exam"]["by_year"].as_array().into_iter().flatten().filter_map(|y| Some((y[0].as_i64()?, y[1].as_f64()?))).collect();
+        let worse: Vec<String> = years.iter().filter(|y| y.1 < 0.0).map(|y| y.0.to_string()).collect();
+        let mut r = BrainReply::new("think", head)
+            .section(night::summary(&v).into_iter().fold(Section::new("現在"), Section::line))
+            .section(
+                Section::new("怎麼自己進化（每晚自動，不用下指令）")
+                    .line(format!("讀最新的資料 → 用現任的公式排名 → 對到期的答案 → 想 {} 個新公式，和以前想過的一起比 → 用最新的答案重寫一代。", v["a_night"]))
+                    .line(format!("換下一代看答案，不看日曆：每 {} 個考試日推出一個挑戰者；比現任準、現任變差、或做滿一年才換。", evolve::EVERY))
+                    .line(format!(
+                        "換上名單：對過 {} 天的答案、平均不比原來差。換上以後兩邊照記：滿 {} 天平均差 {:.0} 個百分點以上，或滿 {} 天平均比原來差，就自己換回來。",
+                        judge::TO_START,
+                        judge::FAR_WORSE.0,
+                        -100.0 * judge::FAR_WORSE.1,
+                        judge::WORSE
+                    )),
+            )
+            .section(
+                Section::new(format!("回頭考試（{} 年以後 {} 個考試日，照日期切、不偷看；一個月後）", v["exam"]["from"], v["exam"]["days"]))
+                    .fact("看好的 10 檔", two("good_up"), "")
+                    .fact("不看好的 10 檔", two("bad_up"), "")
+                    .line(format!("{} 年裡 {} 年排得比原來準、{} 年比較差（{}）。", years.len(), years.len() - worse.len(), worse.len(), worse.join("、"))),
+            );
+        let made: Vec<String> = v["decisions"].as_array().into_iter().flatten().take(5).filter_map(|d| Some(format!("{} {}", d[0].as_str()?, d[1].as_str()?))).collect();
+        if !made.is_empty() {
+            r = r.section(made.into_iter().fold(Section::new("它做過的決定"), Section::line));
+        }
+        r.as_of = v["as_of"].as_str().map(String::from);
+        r.note = Some("公式只說明它看到什麼，不是漲跌的原因。這是機會，不是買賣建議。".into());
+        r
+    }
+
     fn library_status(&self) -> BrainReply {
         let Some(dir) = &self.dir else {
             return BrainReply::new("library", "這裡沒有書庫（只有網頁版、桌面版有）。");
@@ -2733,7 +2786,8 @@ impl Brain {
                 .line("怎麼自我進化（自動的，不用下指令）：每一圈用現在的配方和 5 個改過的配方各學一次，先用 A 半的一部分題目（A2）挑出最好的，再用 B 半決定換不換。哪種改法比較常贏會記下來，下次多試；連續 3 圈沒換代，就一次多改 2～3 個地方。")
                 .line("什麼時候跑：平日和每晚更新一起跑，另外每天凌晨（02:00–05:59）看一次；沒有新書、新回饋，設定也沒換就不跑。到頂以後（連續 5 圈沒換代、B 半答對率 97% 以上）一週最多一次。新書照樣馬上讀、馬上找得到。")
                 .line("考題（2026-12-23 改公平）：同一句問題只問一次、別的段落也答得對的算對、沒有內容的標題不考；以前的答對率是舊考題的，不能和現在的直接比。")
-                .line("行動：採用過關的設定，用書庫回答問題；你按的「有幫助／不是我要的」和改問的說法，變成下一輪的資料，一輪接一輪。"),
+                .line("行動：採用過關的設定，用書庫回答問題；你按的「有幫助／不是我要的」和改問的說法，變成下一輪的資料，一輪接一輪。")
+                .line("這裡說的是找書的 AI 核心；股市預測那一邊每晚也會自己再進化，問「股市預測怎麼自己進化」。"),
         );
         if let Some(last) = &s.last_round {
             let mut sec = Section::new(format!("最近一輪（{}，{}）", last.at, last.trigger))
@@ -3036,6 +3090,10 @@ pub fn is_code_request(q: &str) -> bool {
     write && code
 }
 
+/// 問股市預測自己怎麼進化：直接說到自己寫的公式，或股市、選股加上進化
+const THINK_WORDS: &[&str] = &["自己寫的公式", "自己寫公式", "自己想的公式", "自己找的線索", "自己找線索", "自己想線索", "自己再進化"];
+const THINK_SUBJECTS: &[&str] = &["股市", "股票", "個股", "選股", "名單", "預測"];
+const THINK_ASKS: &[&str] = &["進化", "自我改進", "自己改進", "自己學", "遞迴", "越來越準", "愈來愈準", "第幾代", "幾代"];
 /// 問書庫、閉環、AI 核心的狀態
 const LIBRARY_WORDS: &[&str] =
     &["書庫", "讀書頁", "讀書分頁", "上傳", "閉環", "自我改進", "自我測驗", "AI核心", "AI 核心", "核心AI", "核心 AI", "神經網路", "遞迴", "自我進化", "AI進化", "AI 進化", "家譜"];
@@ -4985,6 +5043,12 @@ mod tests {
         assert_eq!(ask("核心 AI 的名單是什麼意思").kind, "glossary");
         assert!(text(&ask("核心 AI 的名單是什麼意思")).contains("由最看好排到最不看好"));
         assert_eq!((ask("核心 AI 看好哪幾檔").kind.as_str(), ask("核心 AI 的名單").kind.as_str(), ask("AI 核心").kind.as_str()), ("list", "list", "library"));
+        // 股市預測自己再進化：問的是那一邊的才回那一邊
+        for q in ["股市預測怎麼自己進化", "核心 AI 自己寫的公式是什麼", "選股的核心 AI 進化到第幾代"] {
+            let r = ask(q);
+            assert!(r.kind == "think" && r.headline.contains("還沒開始"), "{q}：{} {}", r.kind, r.headline);
+        }
+        assert_eq!(ask("核心 AI 進化到幾代").kind, "library");
         // 用的是前一天的排名時要說
         b.wt["directional"]["rank_as_of"] = json!("2026-12-02");
         assert!(text(&b.ask("做多名單", &BrainCtx::default())).contains("這次用的是 2026-12-02 的排名（今天的沒有算出來）"));
@@ -5759,6 +5823,22 @@ mod tests {
         let b = Brain::load(&dir);
         assert_eq!(b.knowledge().learned_at, k.learned_at);
         assert_eq!(b.ask("你學了什麼", &BrainCtx::default()).kind, "learned");
+        // 股市預測自己再進化：漲跌、看好不看好兩邊都說
+        let v = json!({
+            "as_of": "2026-12-28", "a_night": 400, "tried": 1_500_400, "groups": 5, "each": 50, "answers_in": 20,
+            "generation": {"number": 1, "from": "2026-12-24", "through": "2026-11-24"},
+            "use": {"on": false, "why": "先在旁邊排", "judged": 0, "gain": null}, "lists": {"same_good": 7, "same_bad": 8},
+            "found": [{"clue": "去年下個月的基期", "share": 0.6, "lean": -0.9}],
+            "exam": {"by_year": [[2025, 0.01], [2026, -0.01]], "good_up": [0.601, 0.626], "bad_up": [0.428, 0.424], "from": 2020, "days": 334},
+            "decisions": [["2026-12-28", "第 1 代上任"]],
+        });
+        std::fs::write(dir.join(crate::stockthink::night::OUT), v.to_string()).unwrap();
+        let r = b.ask("股市預測怎麼自己進化", &BrainCtx::default());
+        let t = r.sections.iter().flat_map(|s| s.lines.iter().cloned().chain(s.facts.iter().map(|f| f.value.clone()))).collect::<Vec<_>>().join("\n");
+        assert_eq!((r.kind.as_str(), r.as_of.as_deref()), ("think", Some("2026-12-28")));
+        for want in ["第 1 代", "去年下個月的基期（占 60%；低的比較看好、高的比較不看好）", "上漲 60.1% → 62.6%、下跌 39.9% → 37.4%", "上漲 42.8% → 42.4%、下跌 57.2% → 57.6%", "2 年裡 1 年排得比原來準、1 年比較差（2026）", "第一個答案還要等 20 個交易日", "2026-12-28 第 1 代上任"] {
+            assert!(t.contains(want), "沒有「{want}」：\n{t}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -182,6 +182,12 @@ async fn wiki() -> Result<serde_json::Value, String> {
     blocking(|| fincial_app::wiki::page(&data_dir()?).map_err(|e| format!("{e:#}"))).await
 }
 
+/// 核心 AI 每晚自己再進化：昨晚學了什麼、第幾代、比原來準不準
+#[tauri::command]
+async fn think() -> Result<serde_json::Value, String> {
+    blocking(|| fincial_app::turning(&data_dir()?.join(fincial_app::stockthink::night::OUT)).map_err(|e| format!("{e:#}"))).await
+}
+
 /// 找公告、新聞、文章：股票代號、名稱或關鍵字
 #[tauri::command]
 async fn feeds_find(q: String, kind: String) -> Result<serde_json::Value, String> {
@@ -418,7 +424,7 @@ pub fn run() {
             let _ = data_dir();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, next5, brain, ui_log, library, library_book, library_search, library_download, library_delete, library_requeue, library_upload, brain_feedback, feeds, feeds_find, wiki, model, model_download])
+        .invoke_handler(tauri::generate_handler![info, risk, decision, evaluation, advice, warrants, warrant_list, health, turning, stock_turning, chart_compare, live_review, next5, brain, ui_log, library, library_book, library_search, library_download, library_delete, library_requeue, library_upload, brain_feedback, feeds, feeds_find, wiki, model, model_download, think])
         .run(tauri::generate_context!())
         .expect("無法啟動 fincial");
 }

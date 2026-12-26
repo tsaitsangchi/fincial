@@ -349,6 +349,8 @@ enum Span {
     Grid { latest: bool },
     /// 只有一天（沒給就是最後一個交易日）、只有那天候選池和名單範圍裡的股票
     Day(Option<NaiveDate>),
+    /// 這幾天（由早到晚）、只有其中任何一天在候選池裡的，和最後一天名單範圍裡的股票
+    Days(Vec<NaiveDate>),
 }
 
 /// `day` 那天名單的範圍：成交金額前 300 名裡、進過候選池、資料齊的（`fincial universe` 每月算好存在資料庫；
@@ -374,6 +376,12 @@ pub fn build(db: &Path, threads: usize, latest: bool, log: &(impl Fn(&str) + Syn
 /// 百分位、同業都只看候選池，所以和整份資料裡那一天的列完全一樣（還沒有近鄰分數，見 [`Dataset::near_of`]）
 pub fn one_day(db: &Path, threads: usize, day: Option<NaiveDate>, day_trade: &RangeInclusive<usize>, check: &mut PanelCheck) -> Result<Dataset> {
     gather(db, threads, &Span::Day(day), day_trade, &|_: &str| {}, check)
+}
+
+/// 幾天一起建（`days` 由早到晚）：每一天候選池裡的，加上最後一天名單範圍裡的。每一列和 [`build`] 的那一天完全一樣
+/// （自己寫線索的那一層要看今天、4 週前、13 週前，見 crate::stockthink）
+pub fn some_days(db: &Path, threads: usize, days: &[NaiveDate], day_trade: &RangeInclusive<usize>) -> Result<Dataset> {
+    gather(db, threads, &Span::Days(days.to_vec()), day_trade, &|_: &str| {}, &mut PanelCheck::default())
 }
 
 fn gather(
@@ -402,16 +410,23 @@ fn gather(
         }
         Span::Day(None) => vec![calendar.len() - 1],
         Span::Day(Some(d)) => vec![calendar.binary_search(d).ok().with_context(|| format!("{d} 不是交易日"))?],
+        Span::Days(v) => {
+            ensure!(!v.is_empty() && v.is_sorted(), "日子要由早到晚");
+            v.iter().map(|d| calendar.binary_search(d).ok().with_context(|| format!("{d} 不是交易日"))).collect::<Result<_>>()?
+        }
     };
     let grid: HashSet<usize> = grid_list.iter().copied().collect();
     let members = store.universe()?;
     let pool = Pool::new(&members);
-    // 只建一天時，只要那天候選池裡的，和名單範圍裡的
+    // 只建一天（幾天）時，只要那天候選池裡的，和名單範圍裡的
     let only: Option<HashSet<String>> = match span {
         Span::Grid { .. } => None,
-        Span::Day(_) => {
-            let day = calendar[grid_list[0]];
-            Some(pool.on(day).context("那天還沒有候選池")?.keys().cloned().chain(listed_on(&store, day)?).collect())
+        Span::Day(_) | Span::Days(_) => {
+            let mut who = listed_on(&store, calendar[grid_list[grid_list.len() - 1]])?;
+            for c in &grid_list {
+                who.extend(pool.on(calendar[*c]).context("那天還沒有候選池")?.keys().cloned());
+            }
+            Some(who)
         }
     };
     let mut entry: BTreeMap<String, NaiveDate> = BTreeMap::new();
@@ -429,7 +444,7 @@ fn gather(
     let mut ready: HashSet<&str> = HashSet::new();
     if only.is_some() {
         for id in &ids {
-            if store.last_synced(DAY_TRADE_DATA, id)?.is_some_and(|d| d >= calendar[grid_list[0]]) {
+            if store.last_synced(DAY_TRADE_DATA, id)?.is_some_and(|d| d >= calendar[grid_list[grid_list.len() - 1]]) {
                 ready.insert(id);
             }
         }

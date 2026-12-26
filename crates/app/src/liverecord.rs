@@ -17,16 +17,20 @@ use flate2::{Compression, write::GzEncoder};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
+use crate::stockthink::store::DB_FILE;
+
 /// 資料庫旁的設定檔
 pub const CONFIG: &str = "live_backup.json";
 pub const PREFIX: &str = "fincial_live_record_";
 /// （表格, 篩選條件）：只存無法重做的部分
-pub const TABLES: [(&str, &str); 16] = [
+pub const TABLES: [(&str, &str); 18] = [
     ("prediction_log", ""),
     ("light_log", ""),
     ("turn_curve_log", ""),
     ("stock_rank_log", ""),
     ("stock_rank_shadow_log", ""),
+    ("stock_rank_think_log", ""),
+    ("stock_rank_core_log", ""),
     ("market_light_log", ""),
     ("live_review_snapshots", ""),
     ("paper_strategies", ""),
@@ -123,6 +127,16 @@ pub fn export(db: &Path, dest: &Path, keep: usize, today: NaiveDate) -> Result<R
         }
         con.execute_batch("COMMIT")?;
         con.execute_batch("DETACH DATABASE src")?;
+        // 核心 AI 自己寫的每一代公式、每一個決定（stock_think.db 裡其他的都能從市場資料重算）
+        let think = src.with_file_name(DB_FILE);
+        if think.exists() {
+            con.execute("ATTACH DATABASE ?1 AS think", [format!("file:{}?mode=ro", think.display())]).context("接不上自己寫公式的資料庫")?;
+            for (table, filter) in [("gens", ""), ("decisions", ""), ("nights", ""), ("meta", "WHERE key IN ('uses', 'clues', 'tried', 'learned')")] {
+                con.execute_batch(&format!("CREATE TABLE think_{table} AS SELECT * FROM think.{table} {filter}")).with_context(|| format!("複製不了 think_{table}"))?;
+                counts.push((format!("think_{table}"), con.query_row(&format!("SELECT COUNT(*) FROM main.think_{table}"), [], |r| r.get(0))?));
+            }
+            con.execute_batch("DETACH DATABASE think")?;
+        }
         con.execute_batch("VACUUM")?;
         let ok: String = con.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if ok != "ok" {
@@ -178,6 +192,17 @@ mod tests {
             )
             .unwrap();
         }
+        // 自己寫公式的資料庫：每一代、每個決定要存；線索的格子、想過的公式能重算，不存
+        Connection::open(base.join(DB_FILE))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE meta (key TEXT, value TEXT);
+                 INSERT INTO meta VALUES ('uses', '[]'), ('scratch', 'x');
+                 CREATE TABLE gens (n INTEGER); INSERT INTO gens VALUES (1), (2);
+                 CREATE TABLE decisions (d TEXT); CREATE TABLE nights (d TEXT);
+                 CREATE TABLE clues (x BLOB); INSERT INTO clues VALUES (x'00');",
+            )
+            .unwrap();
         let dest = base.join("backup");
         fs::create_dir_all(&dest).unwrap();
         for day in ["2026-12-10", "2026-12-11", "2026-12-12"] {
@@ -185,7 +210,8 @@ mod tests {
         }
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         let r = export(&db, &dest, 2, today).unwrap();
-        assert_eq!(r.counts, vec![("light_log".to_string(), 1), ("risk_predictions".to_string(), 2)]);
+        let want = [("light_log", 1), ("risk_predictions", 2), ("think_gens", 2), ("think_decisions", 0), ("think_nights", 0), ("think_meta", 1)];
+        assert_eq!(r.counts, want.map(|(t, n)| (t.to_string(), n)));
         assert_eq!(r.removed, 2);
         let mut left: Vec<String> = fs::read_dir(&dest).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
@@ -200,7 +226,7 @@ mod tests {
         let c = Connection::open(&back).unwrap();
         let mv: Vec<String> = c.prepare("SELECT model_version FROM risk_predictions ORDER BY rowid").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(mv, vec!["risk-v1", "ai-vol-v1"]);
-        let tables: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'daily_bars'", [], |r| r.get(0)).unwrap();
+        let tables: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('daily_bars', 'think_clues')", [], |r| r.get(0)).unwrap();
         assert_eq!(tables, 0);
         // 設定檔
         let cfg = base.join(CONFIG);

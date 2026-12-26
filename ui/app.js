@@ -771,6 +771,70 @@ async function loadEvaluation() {
   }));
 }
 
+// 核心 AI 每晚自己再進化（crates/app/src/stockthink，docs/preregistration/stock_think_live.md）：
+// 昨晚學了什麼、第幾代、主要在看什麼、和原來的名單差在哪裡、比原來準不準
+async function loadThink() {
+  const v = await invoke("think");
+  const card = $("think-card");
+  card.hidden = !v?.generation;
+  if (card.hidden) return;
+  const n = (x) => (x == null ? "—" : Number(x).toLocaleString());
+  const [g, u, t, l] = [v.generation, v.use, v.tonight, v.lists];
+  $("think-at").textContent = `第 ${g.number} 代・資料到 ${v.as_of}`;
+  $("think-take").textContent = u.on
+    ? `名單已經加上它自己寫的公式（${u.since} 之後的名單）。它每晚看最新的資料、想 ${n(v.a_night)} 個新公式、對答案；變差會自己換回原來的。`
+    : `它每晚看最新的資料、想 ${n(v.a_night)} 個新公式、對答案。現在先在旁邊一起排名，名單還是原來的；不比原來差才會自己換上。`;
+  const points = (x) => `${Math.abs(100 * x).toFixed(1)} 個百分點`;
+  const against = (x) => (x == null ? "" : x >= 0 ? `平均比原來準 ${points(x)}` : `平均比原來差 ${points(x)}`);
+  const wait = v.answers_in > 0 ? `還沒有答案：第一個還要等 ${v.answers_in} 個交易日` : "還沒有答案";
+  const last = !t.tried ? "剛寫好第一代；下一個交易日晚上的更新第一次對答案、想新公式" : [
+    t.answered?.length ? `對了 ${t.answered.map((d) => d.slice(5)).join("、")} 的答案` : "沒有新的答案（每 5 個交易日考一天，20 個交易日後知道）",
+    `想了 ${n(t.tried)} 個新公式，${n(t.good)} 個進了前 400 名`,
+    `用最新的答案重寫一代：${v.groups * v.each} 個公式裡 ${n(t.same)} 個和現在的一樣`,
+  ].join("；");
+  const swap = (rows, was) => {
+    const add = rows.filter((r) => r.core_rank == null || !was(r.core_rank)).map((r) => `${r.name || r.id}（原來第 ${r.core_rank ?? "—"} 名）`);
+    return add.length ? `${u.on ? "換進了" : "會換進"}：${add.join("、")}` : "一樣";
+  };
+  const years = v.exam.by_year;
+  const bad = years.filter(([, x]) => x < 0).map(([y]) => y);
+  const [gu, bu] = [v.exam.good_up, v.exam.bad_up];
+  const box = el("div", { className: "eval" }, dl([
+    ["現在用的", `第 ${g.number} 代：學到 ${g.through} 的答案（${n(g.days)} 個考試日），想過 ${n(g.tried)} 個公式，用最好的 ${v.groups * v.each} 個一起打分數`],
+    ["最近一晚做了什麼", last],
+    [u.on ? "和原來的名單比" : "如果現在就換上", `看好的 10 檔${swap(l.good, (k) => k <= 10)}；不看好的 10 檔${swap(l.bad, (k) => k > l.n - 10)}`],
+    ["比原來準不準", u.judged ? `對過 ${u.judged} 天的答案，${against(u.gain)}（看好的上漲比例減不看好的，取一半）` : wait],
+    ["什麼時候換上、換回來", u.on
+      ? "換上以後照樣兩邊都記：滿 50 天平均差 8 個百分點以上，或滿 100 天平均比原來差，就自己換回來"
+      : u.never ? "你說過不要用：照樣在旁邊排、照樣記，不會自己換上" : `對過 ${u.needed} 天的答案、平均不比原來差，就自己換上；換上以後變差會自己換回來`],
+    ["什麼時候換下一代", `看答案，不看日曆：有更好的、現在的變差、或做滿一年才換。${v.rivals.length ? `挑戰者 ${v.rivals.length} 個在旁邊比` : "還沒有挑戰者"}；再多 ${v.to_next} 個考試日的新答案就推出下一個`],
+    ["回頭考試", `照日期切、不偷看，${v.exam.from} 年以後 ${v.exam.days} 個考試日：看好的 10 檔一個月後上漲 ${pct(gu[0], 1)} → ${pct(gu[1], 1)}、下跌 ${(100 - 100 * gu[0]).toFixed(1)}% → ${(100 - 100 * gu[1]).toFixed(1)}%；不看好的 10 檔下跌 ${(100 - 100 * bu[0]).toFixed(1)}% → ${(100 - 100 * bu[1]).toFixed(1)}%、上漲 ${pct(bu[0], 1)} → ${pct(bu[1], 1)}。${years.length} 年裡 ${years.length - bad.length} 年排得比原來準，${bad.length} 年比較差（${bad.join("、")}）`],
+  ]));
+  // 主要在看什麼：低的、高的兩邊都說
+  const side = (x, low) => (Math.abs(x) < 0.3 ? "要看和什麼搭" : (x < 0) === low ? "比較看好" : "比較不看好");
+  const tone = (x, low) => (Math.abs(x) < 0.3 ? "" : (x < 0) === low ? "up" : "down");
+  const found = el("table", { className: "stocks think-found" },
+    el("thead", {}, el("tr", {}, ...["它自己找到的線索", "占的分量", "低的股票", "高的股票"].map((h, i) => el("th", { textContent: h, className: i === 1 ? "num" : "" })))),
+    el("tbody", {}, ...v.found.slice(0, 6).map((f) => el("tr", {}, cell(f.clue), cell(pct(f.share), "num"), cell(side(f.lean, true), tone(f.lean, true)), cell(side(f.lean, false), tone(f.lean, false))))));
+  const log = el("details", {}, el("summary", { textContent: "它做過的決定" }), el("ul", {}, ...v.decisions.map(([d, what]) => el("li", { textContent: `${d} ${what}` }))));
+  // 其他的模型多久自己更新一次（crates/cli/src/daily.rs）；實際日期看上面「系統健康」
+  const renew = el("details", {}, el("summary", { textContent: "每個模型多久用最新資料自己更新一次" }), el("table", { className: "stocks" },
+    el("thead", {}, el("tr", {}, el("th", { textContent: "模型" }), el("th", { textContent: "多久" }), el("th", { textContent: "變差怎麼辦" }))),
+    el("tbody", {}, ...[
+      ["核心 AI 自己寫的公式（這張卡）", "每晚學；換代看答案", "自己換回原來的"],
+      ["核心 AI 的個股排名", "一年兩次（1 月、7 月第一個交易日）；試過一年 1、2、4、12 次，差不多", "有寫好的換回規則"],
+      ["大盤 5 天漲、跌、大動，大盤 30 天燈號", "每晚用全部已知的答案重算", "準不準每晚對答案"],
+      ["大盤一個月的漲跌幅度", "每晚看最新的選擇權價格；每年 1 月用全部已知的答案重新學", "滿 120 天比原本差就自己換回來"],
+      ["個股線圖的灰色範圍", "每晚重新訓練", "改用風險模型"],
+      ["大漲、大跌預警，個股方向，短期反彈、漲多拉回，風險", "每月重新訓練、重新考試", "沒考過就不用"],
+      ["每一種機會的校正", "每晚照上線以後的結果", "沒有證據就不調"],
+      ["找書的核心 AI", "平日每晚，有新書或新回饋才跑", "沒有比較好就不換"],
+    ].map((r) => el("tr", {}, ...r.map((t) => cell(t)))))));
+  const parts = [box, found, log, renew, el("p", { className: "muted small", textContent: "公式只說明它看到什麼，不是漲跌的原因。這是機會，不是買賣建議。" })];
+  if (v.error) parts.unshift(el("p", { className: "warn", textContent: `${v.error.as_of} 那晚這一層出錯，名單不受影響：${v.error.why}` }));
+  fill($("think-body"), ...parts);
+}
+
 // 股市預測模型檔（crates/app/src/modelfile.rs）：裡面有什麼、考試成績、下載
 async function loadModel() {
   const m = await invoke("model");
@@ -4832,6 +4896,7 @@ function selectTab(name) {
   if (name === "eval") {
     loadEvaluation().catch(showError);
     loadModel().catch(showError);
+    loadThink().catch(showError);
   }
   if (name === "advice") loadAdvice().catch(showError);
   if (name === "warrants") loadWarrants().catch(showError);

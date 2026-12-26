@@ -9,6 +9,8 @@ use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike, Week
 use fincial_storage::{RiskStorage, SqliteStorage};
 use serde::Serialize;
 
+use crate::stockthink::night;
+
 pub const STATUS_FILE: &str = "daily_status.json";
 const MODEL_HISTORY_FILE: &str = "model_history.json";
 /// 一致性檢查（`ml/consistency_check.py` 每晚寫入）：同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳
@@ -144,6 +146,8 @@ fn trading_days_between(a: NaiveDate, b: NaiveDate, holidays: &HashSet<NaiveDate
     n
 }
 
+/// 每晚自己寫公式的那一層（出錯那晚日期不會往前，名單不受影響）；還沒開始用就不列
+const THINK: &str = "核心 AI 自己再進化";
 /// 照選擇權價格修正的大盤漲跌幅度（沒算出來的那天用風險模型原本的）；還沒開始用就不列
 const VOL: &str = "大盤一個月的漲跌幅度";
 /// 期交所的行情只留一天，漏掉就補不回來，所以也看有沒有收到
@@ -177,13 +181,15 @@ pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
         ("紙上交易與方向機率", json_date(dir, crate::ADVICE_FILE, "as_of")),
         ("個股燈號", json_date(dir, crate::STOCK_TURNING_FILE, "as_of")),
         ("核心 AI 的名單", json_date(dir, crate::stockrank::live::OUT, "as_of")),
+        (THINK, json_date(dir, night::OUT, "as_of")),
         ("權證報價", json_date(dir, crate::WARRANTS_FILE, "as_of")),
         ("實際結果檢討", json_date(dir, crate::LIVE_REVIEW_FILE, "as_of")),
         ("一致性檢查", json_date(dir, CONSISTENCY_FILE, "as_of")),
     ];
+    let started = dir.join(crate::stockthink::store::DB_FILE).exists();
     let data: Vec<DataAge> = items
         .into_iter()
-        .filter(|(name, date)| ![VOL, OPTIONS, FUTURES].contains(name) || date.is_some())
+        .filter(|(name, date)| (*name != THINK || started) && (![VOL, OPTIONS, FUTURES].contains(name) || date.is_some()))
         .map(|(name, date)| {
             let behind = date.map(|d| trading_days_between(d, expected, &holidays));
             DataAge { name: name.to_string(), date, behind, stale: behind.is_none_or(|b| b >= STALE_DAYS) }

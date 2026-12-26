@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, Months, NaiveDate};
-use fincial_app::stockrank::data::{Dataset, Pool, STEP, by_day, calendar, par, percentile};
+use crate::stockrank::data::{Dataset, Pool, STEP, by_day, calendar, par, percentile};
 use fincial_core::decimal;
 use fincial_core::tw::limit_ratio;
 use fincial_features::ops::{self, Col, mean, sum};
@@ -238,7 +238,7 @@ fn revenue(calendar: &[NaiveDate], market: &[Option<f64>], tr: &[Option<f64>], i
 }
 
 /// 每一檔的產業（和個股面板相同的挑法）
-fn industries(store: &SqliteStorage) -> Result<HashMap<String, String>> {
+pub fn industries(store: &SqliteStorage) -> Result<HashMap<String, String>> {
     let pick = |v: &[String]| v.iter().find(|i| !["電子工業", "Index", "ETF"].contains(&i.as_str())).or(v.first()).cloned();
     Ok(store.securities()?.into_iter().filter_map(|s| Some((s.stock_id.clone(), pick(&s.industries)?))).collect())
 }
@@ -250,7 +250,7 @@ fn median(mut v: Vec<f32>) -> f32 {
 }
 
 /// 最後兩欄換成「同產業的中位數 − 全部的中位數」（都只看候選池裡的）
-fn industry(data: &Dataset, of: &HashMap<String, String>, x: &mut [f32]) {
+pub fn industry(data: &Dataset, of: &HashMap<String, String>, x: &mut [f32]) {
     for d in by_day(&data.rows) {
         for c in INDUSTRY..N {
             let mut peers: HashMap<&str, Vec<f32>> = HashMap::new();

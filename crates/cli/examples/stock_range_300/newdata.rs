@@ -8,127 +8,26 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, NaiveDate};
 use fincial_app::extra::{self, Extra};
+use fincial_app::stockthink::official::columns;
+pub use fincial_app::stockthink::official::{CLUES, GROUPS, N};
 use fincial_app::stockdir_ai::{Rng, t_stat};
 use fincial_app::stockrank::data::{Dataset, by_day, calendar, par, rank_labels};
 use fincial_app::stockrank::lists::MIN_STOCKS;
 use fincial_app::stockrank::live::LAMBDA;
 use fincial_app::stockrank::model::{Ask, neutralize, rank_corr, standardize};
-use fincial_features::ops::{self, Col, mean, sum};
-use fincial_features::stock::{self, StockInputs};
 use serde_json::{Value, json};
 
-use super::fresh::{collect, over, percentiles, share, telling};
+use super::fresh::{collect, percentiles, telling};
 use super::{Marks, Model, load, marks, num, ones, parts, scores, verdict, wide_rank, widen, years};
 
-pub const GROUPS: [&str; 4] = ["借券賣出", "當沖", "個股期貨", "注意、處置"];
-pub const N: usize = 22;
-pub const CLUES: [(&str, usize); N] = [
-    ("借券餘額占股本", 0),
-    ("借券餘額 5 天變化", 0),
-    ("借券餘額 20 天變化", 0),
-    ("借券賣出占成交 20 天", 0),
-    ("借券餘額要幾天買回", 0),
-    ("當沖占成交 5 天", 1),
-    ("當沖占成交 20 天", 1),
-    ("當沖占成交 20 天減 250 天", 1),
-    ("當沖的人 20 天賺賠", 1),
-    ("期貨未平倉比均量", 2),
-    ("期貨未平倉 5 天變化", 2),
-    ("期貨未平倉 20 天變化", 2),
-    ("期貨成交占現貨 20 天", 2),
-    ("期貨比現貨貴多少", 2),
-    ("前十大淨部位", 2),
-    ("前十大淨部位 20 天變化", 2),
-    ("特定法人淨部位", 2),
-    ("特定法人淨部位 20 天變化", 2),
-    ("20 天內被注意幾天", 3),
-    ("因為漲被注意減因為跌", 3),
-    ("正在處置", 3),
-    ("處置剛結束", 3),
-];
 const OUT: &str = "data/stock_new_data.json";
 const FILE: &str = "newdata.bin";
-/// 期貨和現貨差這麼多的是契約調整，當作沒有
-const FAR: f64 = 0.05;
 /// 縮的力道：一個月的雜訊 0.1、一個線索事先相信最多值 0.01 → (0.1 ÷ 0.01)²
 const SHRINK: f64 = 100.0;
 /// 一個不重疊的 20 天有幾個例子的日子（每 5 天一個）
 const PER_MONTH: f64 = 4.0;
 const SPAN: Range<i32> = 2012..2027;
 const DRAWS: u64 = 20;
-const GAP_SHARES: i64 = 10;
-const GAP_DAILY: i64 = 10;
-
-/// 一檔股票的 22 個線索（對齊日曆）
-fn columns(calendar: &[NaiveDate], inp: &StockInputs, ex: &Extra) -> Vec<Col> {
-    let adj = stock::adjust(calendar, inp);
-    let volume = ops::zero_fill_after_start(&adj.volume);
-    let shares = {
-        let v: Vec<(NaiveDate, f64)> = inp.shareholding.iter().filter(|s| s.shares_issued > 0).map(|s| (s.date, s.shares_issued as f64)).collect();
-        ops::align_asof(calendar, &v, false, GAP_SHARES)
-    };
-    let usual = ops::map(&over(&volume, 20, mean), |v| if v > 0.0 { v } else { f64::NAN });
-    let by = |a: &Col, b: &Col| -> Col { ops::zip_with(a, b, |a, b| a / b).into_iter().map(|v| v.filter(|v| v.is_finite())).collect() };
-    let change = |a: &Col, n: usize| -> Col { (0..a.len()).map(|t| Some(a[t]? - a[t.checked_sub(n)?]?)).collect() };
-    let points = |name: &str| -> Vec<(NaiveDate, f64)> { inp.series.iter().filter(|p| p.series == name).map(|p| (p.available, p.value)).collect() };
-
-    let balance = ops::align_asof(calendar, &points("sbl:SBLShortSalesCurrentDayBalance"), false, GAP_DAILY);
-    let sold = ops::align_exact(calendar, &points("sbl:SBLShortSalesShortSales"));
-    let (day, buy, sell) = (ops::align_exact(calendar, &points("dt:Volume")), ops::align_exact(calendar, &points("dt:BuyAmount")), ops::align_exact(calendar, &points("dt:SellAmount")));
-    let day20 = share(&day, &volume, 20);
-
-    let fut = |f: &dyn Fn(&extra::FuturesDay) -> Option<f64>| ops::align_exact(calendar, &ex.futures.iter().filter_map(|(d, v)| Some((*d, f(v)?))).collect::<Vec<_>>());
-    let open = fut(&|v| Some(v.open_interest));
-    let net = |side: &dyn Fn(&extra::FuturesDay) -> Option<[f64; 4]>| fut(&|v| side(v).filter(|_| v.open_interest > 0.0).map(|h| (h[2] - h[3]) / v.open_interest));
-    let (all, house) = (net(&|v| v.all), net(&|v| v.institution));
-    let rich = ops::zip_with(&fut(&|v| v.near), &adj.close, |f, c| (f / c).ln()).into_iter().map(|v| v.filter(|v| v.abs() <= FAR)).collect::<Col>();
-
-    // 注意、處置：2010 年以前沒有資料
-    let start = NaiveDate::from_ymd_opt(2010, 2, 1).expect("日期");
-    let at = |d: NaiveDate| calendar.partition_point(|c| *c < d);
-    let mut told = vec![[0.0f64; 2]; calendar.len()];
-    for (d, _, up, down) in &ex.notices {
-        if let Ok(t) = calendar.binary_search(d) {
-            told[t] = [1.0, f64::from(u8::from(*up)) - f64::from(u8::from(*down))];
-        }
-    }
-    let lately = |k: usize, n: usize| -> Col { (0..calendar.len()).map(|t| (calendar[t] >= start).then(|| told[(t + 1).saturating_sub(n)..=t].iter().map(|v| v[k]).sum())).collect() };
-    let (mut now, mut after) = (vec![0.0f64; calendar.len()], vec![0.0f64; calendar.len()]);
-    for (known, _, to) in &ex.dispositions {
-        // 公布以後到處置結束那天；結束以後的 20 個交易日
-        let (a, b) = (at(*known), at(*to + chrono::Days::new(1)));
-        now[a.min(b)..b].iter_mut().for_each(|v| *v = 1.0);
-        let end = (b + 20).min(calendar.len());
-        after[b.max(a).min(end)..end].iter_mut().for_each(|v| *v = 1.0);
-    }
-    now.iter().zip(&mut after).filter(|(n, _)| **n > 0.0).for_each(|(_, a)| *a = 0.0);
-    let since = |v: Vec<f64>| -> Col { v.into_iter().zip(calendar).map(|(v, d)| (*d >= start).then_some(v)).collect() };
-
-    vec![
-        by(&balance, &shares),
-        by(&change(&balance, 5), &shares),
-        by(&change(&balance, 20), &shares),
-        share(&sold, &volume, 20),
-        by(&balance, &usual),
-        share(&day, &volume, 5),
-        day20.clone(),
-        ops::zip_with(&day20, &share(&day, &volume, 250), |a, b| a - b),
-        ops::zip_with(&over(&sell, 20, sum), &over(&buy, 20, sum), |s, b| s / b - 1.0).into_iter().map(|v| v.filter(|v| v.is_finite())).collect(),
-        by(&open, &usual),
-        by(&change(&open, 5), &usual),
-        by(&change(&open, 20), &usual),
-        share(&fut(&|v| Some(v.volume)), &volume, 20),
-        over(&rich, 5, mean),
-        all.clone(),
-        change(&all, 20),
-        house.clone(),
-        change(&house, 20),
-        lately(0, 20),
-        lately(1, 10),
-        since(now),
-        since(after),
-    ]
-}
 
 /// 建好 22 個線索、檢查有沒有偷看、缺值會不會洩漏後來的事，存起來（不看漲跌）
 pub fn clues(db: &Path, work: &Path, threads: usize) -> Result<()> {
@@ -341,12 +240,30 @@ fn gain(v: &[(NaiveDate, f64, f64)]) -> Vec<(NaiveDate, f64)> {
 }
 
 /// 每一檔的答案從頭到尾換成另一檔的
-fn swapped(data: &Dataset, seed: u64) -> Vec<f32> {
+pub fn swapped(data: &Dataset, seed: u64) -> Vec<f32> {
+    swap(data, seed, false)
+}
+
+/// 每一季重新配對：配到的那一檔「連續強」就不見了（stock_replay.md 18:51）
+pub fn swapped_often(data: &Dataset, seed: u64) -> Vec<f32> {
+    swap(data, seed, true)
+}
+
+fn swap(data: &Dataset, seed: u64, often: bool) -> Vec<f32> {
+    use chrono::Datelike;
     let mut rng = Rng(seed);
     let mut to: Vec<u32> = (0..data.sids.len() as u32).collect();
-    (1..to.len()).rev().for_each(|k| to.swap(k, rng.below(k + 1)));
+    let mut deal = |to: &mut Vec<u32>| (1..to.len()).rev().for_each(|k| to.swap(k, rng.below(k + 1)));
+    deal(&mut to);
     let mut out = vec![f32::NAN; data.rows.len()];
+    let mut now = None;
     for d in by_day(&data.rows) {
+        let date = data.days[data.rows[d.start].day as usize];
+        let quarter = (date.year(), date.month0() / 3);
+        if often && now.is_some_and(|q| q != quarter) {
+            deal(&mut to);
+        }
+        now = Some(quarter);
         let have: HashMap<u32, f32> = d.clone().map(|i| (data.rows[i].sid, data.rows[i].rel)).collect();
         for i in d {
             out[i] = have.get(&to[data.rows[i].sid as usize]).copied().unwrap_or(f32::NAN);

@@ -33,12 +33,14 @@
 
 mod again;
 mod evolve;
-mod fresh;
+mod more;
 mod newdata;
+mod raw;
 mod recurse;
 mod renew;
 mod repair;
-mod second;
+mod replay;
+mod think;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -50,6 +52,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Datelike, Days, Months, NaiveDate};
 use fincial_app::stockdir_ai::{boot_p, t_stat};
+use fincial_app::stockthink::{fresh, second};
 use fincial_app::stockrank::data::{Dataset, Fold, GROUPS, N_SHAPE, NEAR, Pool, WIDTH, by_day, group_of, new_year, par};
 use fincial_app::stockrank::forest::{FORESTS, Ground, TREE_SEEDS, WEIGHT, grow};
 use fincial_app::stockrank::lists::{Compared, Day, Item, ListGates, MIN_STOCKS, N, list_gates};
@@ -1356,6 +1359,21 @@ fn main() -> Result<()> {
         "newdata-sizes" => newdata::sizes(&work)?,
         "newdata-check" => newdata::placebo(&work, threads)?,
         "newdata" => newdata::exam(&work, threads)?,
+        // 時光機（docs/preregistration/stock_replay.md）；--part 是最多訓練幾個（先量時間用）
+        "replay-train" => replay::train(&work, threads, if part.is_empty() { usize::MAX } else { part.parse()? })?,
+        "replay-check" => replay::check(&work, threads)?,
+        "replay" => replay::exam(&work, threads)?,
+        "think-raw" => raw::build(&db, &work, threads)?,
+        "think-check" => think::check(&work, threads)?,
+        "think" => think::exam(&work, threads)?,
+        // 搬進每晚接著學用的資料庫（放在 --db 的資料夾裡）
+        "think-export" => think::export(&work, db.parent().context("--db 的資料夾")?)?,
+        // 每晚用的程式和考試的一不一樣（--work 是 stock_think.db 的資料夾）
+        "think-same" => think::same(&work, threads)?,
+        "think-same-days" => think::same_days(&db, &work, part.parse().unwrap_or(4), threads)?,
+        // 多了一種新資料（docs/preregistration/stock_more_data.md）；--part 是零股原始檔的資料夾、成績放哪裡
+        "odd-clues" => more::clues(&db, &work, Path::new(&part), threads)?,
+        "odd-first" => more::first(&work, Path::new(&part), threads)?,
         "repair" if part == "early" => repair::design(&work, threads)?,
         "repair" if part == "final" => repair::exam(&work)?,
         _ => bail!("看不懂 {step}"),
