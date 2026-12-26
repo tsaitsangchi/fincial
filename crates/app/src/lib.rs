@@ -32,6 +32,7 @@ pub mod wiki;
 pub mod trials;
 pub mod coder;
 pub mod consistency;
+pub mod cutoff;
 pub mod calendar;
 pub mod liverecord;
 pub mod livecal;

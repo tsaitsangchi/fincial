@@ -154,9 +154,9 @@ pub fn record(store: &mut SqliteStorage, r: &Next5) -> Result<usize> {
 }
 
 /// 存下今天說的整排燈號（第 5 天和第 6–30 天），30 個交易日後和實際比。下一個交易日開盤以後才算的不存：
-/// 那時已經看得到一部分的結果。回傳新存的格數。
-pub fn keep(store: &mut SqliteStorage, r: &Next5, now: NaiveDateTime) -> Result<usize> {
-    if r.ahead.is_empty() || !crate::stockrank::live::in_time(r.as_of, now) {
+/// 那時已經看得到一部分的結果。`dir`：放休市日那個檔的資料夾。回傳新存的格數。
+pub fn keep(store: &mut SqliteStorage, dir: &Path, r: &Next5, now: NaiveDateTime) -> Result<usize> {
+    if r.ahead.is_empty() || !crate::stockrank::live::in_time(dir, r.as_of, now) {
         return Ok(0);
     }
     let first = LightCell { day: HORIZON as i64, up: r.up, down: r.down, base_up: r.base_up, base_down: r.base_down, light: r.light.clone() };
@@ -300,11 +300,12 @@ mod tests {
         let mut store = SqliteStorage::open_in_memory().unwrap();
         let at = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
         let r = result("2026-12-22");
-        assert_eq!(keep(&mut store, &r, at("2026-12-23 09:30")).unwrap(), 0, "隔天開盤以後才算的不存");
-        assert_eq!(keep(&mut store, &r, at("2026-12-22 23:40")).unwrap(), 26);
+        let none = Path::new("沒有這個資料夾");
+        assert_eq!(keep(&mut store, none, &r, at("2026-12-23 09:30")).unwrap(), 0, "隔天開盤以後才算的不存");
+        assert_eq!(keep(&mut store, none, &r, at("2026-12-22 23:40")).unwrap(), 26);
         let mut later = result("2026-12-22");
         later.ahead = ahead_days(0.9, 0.0);
-        assert_eq!(keep(&mut store, &later, at("2026-12-23 01:00")).unwrap(), 0, "只留第一次說的");
+        assert_eq!(keep(&mut store, none, &later, at("2026-12-23 01:00")).unwrap(), 0, "只留第一次說的");
         let cells = store.recorded_light_cells(d("2026-12-22")).unwrap();
         assert_eq!((cells[0].day, cells[0].light.as_str(), cells[25].day, cells[25].up), (5, "灰", 30, 0.31));
 

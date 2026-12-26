@@ -35,6 +35,7 @@
 | **短期反彈、漲多拉回**（2026-12-24 換，漲多拉回是新的） | `fincial rebound`（`crates/app/src/stockturn/rebound.rs`）：寫 `data/free_turning.json` |
 | **個股方向模型**（2026-12-24 換） | `fincial stock-direction`（`crates/app/src/paper/dirtrain.rs`）：寫 `data/stock_direction_model.json` |
 | **股票期貨名單**（2026-12-24 換） | `fincial futures-list`（`crates/app/src/paper/futures.rs`） |
+| **有沒有偷看未來**（2026-12-24 新增） | `fincial cutoff-check`（`crates/app/src/cutoff.rs`）：每週一把日期切在過去、只給當時已公布的資料重算，和現在算的比對 |
 
 ### 形狀比對的圖庫怎麼換的（2026-12-14，有實測）
 

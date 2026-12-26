@@ -97,6 +97,16 @@ fn is_trading(d: NaiveDate, holidays: &HashSet<NaiveDate>) -> bool {
     is_weekday(d) && !holidays.contains(&d)
 }
 
+/// `day` 的下一個交易日什麼時候開盤（早上 9 點）：照公布的休市日，放假不算。臨時休市（颱風）的日子當作有開盤
+pub fn next_open(dir: &Path, day: NaiveDate) -> NaiveDateTime {
+    opening(day, &holidays(dir))
+}
+
+fn opening(day: NaiveDate, holidays: &HashSet<NaiveDate>) -> NaiveDateTime {
+    let next = day.iter_days().skip(1).find(|d| is_trading(*d, holidays)).expect("以後總有交易日");
+    next.and_hms_opt(9, 0, 0).expect("固定時間")
+}
+
 /// 每日更新的檔案鎖目前沒有人占用（`fincial daily` 執行中會一直持有）。
 fn lock_free(path: &Path) -> bool {
     match OpenOptions::new().write(true).open(path) {
@@ -301,5 +311,7 @@ mod tests {
         assert_eq!(missed_run(t("2026-12-26 09:00:00"), Some(t("2026-12-24 22:30:00")), false, &HashSet::new()), Some(d("2026-12-25")));
         // 12/24 到 12/28：中間只有 12/28 是交易日
         assert_eq!(trading_days_between(d("2026-12-24"), d("2026-12-28"), &h), 1);
+        assert_eq!(opening(d("2026-12-24"), &h), t("2026-12-28 09:00:00"));
+        assert_eq!(opening(d("2026-12-24"), &HashSet::new()), t("2026-12-25 09:00:00"), "不知道放假時當作有開盤");
     }
 }

@@ -1,7 +1,7 @@
 //! `fincial daily`：每日更新（取代 bash 的 scripts/daily.sh，Windows 也能用）。
 //!
 //! 同步資料 → 重算特徵 → （必要時）以 Rust 重新訓練 → 風險報告（補上漏掉的交易日）→ 決策建議
-//! →（週一）紙上交易評估 → 備份。全部在 Rust 完成，每月重訓的模型也是
+//! →（週一）紙上交易評估、切日期重算（有沒有偷看未來）→ 備份。全部在 Rust 完成，每月重訓的模型也是
 //! （2026-12-24 起不再需要 Python）。
 //!
 //! - 每一步以子程序執行本程式的其他指令：某一步失敗（例如額度用完）不會中斷，
@@ -261,6 +261,8 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     if today.weekday() == Weekday::Mon {
         let out = dir.join(format!("risk_evaluation_{today}.txt"));
         fincial(&mut log, "紙上交易評估", &["evaluate"], Some(&out));
+        // 隨機挑過去的日子，拿掉那天以後才知道的資料重算線索：有任何一個數字不一樣就算失敗（crates/app/src/cutoff.rs）
+        fincial(&mut log, "沒有偷看未來的檢查（每週）", &["cutoff-check"], None);
     }
 
     fincial(&mut log, "備份資料庫", &["backup"], None);

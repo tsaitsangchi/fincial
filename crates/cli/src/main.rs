@@ -334,6 +334,19 @@ enum Command {
         #[arg(long)]
         report: bool,
     },
+    /// 沒有偷看未來的檢查（crates/app/src/cutoff.rs）：隨機挑過去的日子，拿掉那天以後才知道的資料，重算那天的線索，
+    /// 和用全部資料算的逐個比；有任何一個數字不一樣就失敗。寫資料庫旁的 cutoff_check.json
+    CutoffCheck {
+        /// 大盤挑幾天
+        #[arg(long, default_value_t = 60)]
+        days: usize,
+        /// 個股挑幾個例子（一檔一天算一個）
+        #[arg(long, default_value_t = 600)]
+        examples: usize,
+        /// 同時用幾個執行緒
+        #[arg(long, default_value_t = 6)]
+        threads: usize,
+    },
     /// 股票期貨流動性名單（crates/app/src/paper/futures.rs）：每月換股日算一次哪些股票的期貨成交夠多，寫資料庫旁的
     /// stock_futures_check.json 給紙上交易用；不是換股日就立刻結束。資料是每晚收的期交所行情，不用再抓
     FuturesList {
@@ -833,6 +846,14 @@ async fn main() -> Result<()> {
                 Some(all) => [Side::Rebound, Side::Pullback].iter().for_each(|s| println!("{}", rebound::line(&all, *s))),
             }
         }
+        Command::CutoffCheck { days, examples, threads } => {
+            use fincial_app::cutoff;
+            let r = cutoff::run(&cli.db, taiwan_today(), days, examples, threads)?;
+            println!("{}", cutoff::say(&r));
+            r.examples.iter().for_each(|x| println!("  {x}"));
+            std::fs::write(daily::data_dir(&cli.db).join(cutoff::FILE), serde_json::to_vec_pretty(&r)?)?;
+            anyhow::ensure!(r.different == 0, "有線索會偷看未來");
+        }
         Command::FuturesList { force, as_of, days, out } => extra::futures_list(&daily::data_dir(&cli.db), &cli.db, force, as_of, days, out)?,
         Command::PaperTrade { report } => {
             let dir = daily::data_dir(&cli.db);
@@ -1094,7 +1115,7 @@ fn market_next5(store: &mut SqliteStorage, db: &std::path::Path, dry_run: bool, 
     next5::write(&dir, &r)?;
     let resolved = next5::resolve(store)?;
     let added = next5::record(store, &r)?;
-    let kept = next5::keep(store, &r, chrono::Local::now().naive_local())?;
+    let kept = next5::keep(store, &dir, &r, chrono::Local::now().naive_local())?;
     eprintln!("已寫入 {}；預測對帳新記 {added} 筆、補上結果 {resolved} 筆；存下整排燈號 {kept} 格", dir.join(next5::NEXT5_FILE).display());
     Ok(())
 }

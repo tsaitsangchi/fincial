@@ -887,9 +887,9 @@ pub fn has_log(con: &Connection, table: &str) -> Result<bool> {
     Ok(con.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get::<_, i64>(0))? > 0)
 }
 
-/// 下一個交易日開盤以後才排出來的不記：那時已經看得到一部分的結果
-pub fn in_time(as_of: NaiveDate, now: NaiveDateTime) -> bool {
-    as_of.succ_opt().and_then(|d| d.and_hms_opt(9, 0, 0)).is_some_and(|open| now < open)
+/// 下一個交易日開盤以後才排出來的不記：那時已經看得到一部分的結果。`dir`：放休市日那個檔的資料夾（週五晚上沒跑成、週六補跑，照樣記得到）
+pub fn in_time(dir: &Path, as_of: NaiveDate, now: NaiveDateTime) -> bool {
+    now < crate::health::next_open(dir, as_of)
 }
 
 /// 記下每一檔的名次（只新增：那天記過的不改）。回傳新增幾列
@@ -1052,7 +1052,7 @@ pub fn run(db: &Path, o: &Opts, say: &(impl Fn(&str) + Sync)) -> Result<Ranking>
     if !o.dry_run {
         r.write(&o.dir)?;
         SqliteStorage::open(db)?.upsert_risk_predictions(&vol)?;
-        if in_time(r.as_of, o.now) {
+        if in_time(&o.dir, r.as_of, o.now) {
             let con = Connection::open(db).with_context(|| format!("開不了 {}", db.display()))?;
             con.busy_timeout(Duration::from_secs(120))?;
             let n = log(&con, &r)?;
@@ -1230,8 +1230,11 @@ pub(crate) mod tests {
     #[test]
     fn logged_once_and_only_before_the_next_open() {
         let at = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
-        assert!(in_time(d("2026-12-21"), at("2026-12-21 23:10")) && in_time(d("2026-12-21"), at("2026-12-22 00:49")));
-        assert!(!in_time(d("2026-12-21"), at("2026-12-22 09:00")) && !in_time(d("2026-12-21"), at("2026-12-22 14:00")));
+        let early = |day: &str, now: &str| in_time(Path::new("沒有這個資料夾"), d(day), at(now));
+        assert!(early("2026-12-21", "2026-12-21 23:10") && early("2026-12-21", "2026-12-22 00:49"));
+        assert!(!early("2026-12-21", "2026-12-22 09:00") && !early("2026-12-21", "2026-12-22 14:00"));
+        // 週五的名單週六、週日補跑都還來得及，週一開盤就不行
+        assert!(early("2026-12-18", "2026-12-20 22:00") && !early("2026-12-18", "2026-12-21 09:00"));
         let con = Connection::open_in_memory().unwrap();
         assert_eq!(log(&con, &ranking(99)).unwrap(), 99);
         let mut other = ranking(80);
