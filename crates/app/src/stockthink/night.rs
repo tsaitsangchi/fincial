@@ -83,6 +83,7 @@ fn used(uses: &[Use], day: NaiveDate) -> Option<&Use> {
 }
 
 /// 補上還沒有的考試日（每 [`STEP`] 個交易日一天）。模型是那天以後才訓練的就不能用（會偷看），跳過
+#[allow(clippy::too_many_arguments)]
 fn catch_up(store: &Store, db: &Path, model: &Model, clues: &[Clue], calendar: &[NaiveDate], day: NaiveDate, made: &str, threads: usize, say: &(impl Fn(&str) + Sync)) -> Result<()> {
     let last = store.dates()?.last().context("還沒有考試日")?.0;
     let mut t = calendar.binary_search(&last).ok().with_context(|| format!("考試日 {last} 不是交易日"))? + STEP;
@@ -385,20 +386,30 @@ pub fn start(db: &Path, dir: &Path, model: &Model, now: &str, threads: usize, sa
 }
 
 /// 使用者說的：直接換上、不要用、照規則。從下一個交易日的名單開始
-pub fn choose(dir: &Path, day: NaiveDate, on: Option<bool>, now: &str) -> Result<Use> {
+pub fn choose(dir: &Path, day: NaiveDate, on: Option<bool>, words: Option<&str>, now: &str) -> Result<Use> {
     let store = Store::existing(dir)?.context("還沒開始")?;
     let mut uses: Vec<Use> = store.get(USES)?.unwrap_or_default();
     let last = uses.last().cloned().unwrap_or_else(|| Use::beside(day));
+    let why = |usual: &str| words.unwrap_or(usual).to_string();
     let u = match on {
-        Some(true) => Use { on: true, since: day, by: Who::User, never: false, why: "使用者說直接換上".into(), ..last },
-        Some(false) => Use { on: false, since: day, by: Who::User, never: true, why: "使用者說不要用".into(), ..last },
-        None => Use { since: day, by: Who::User, never: false, why: "使用者說照規則決定".into(), ..last },
+        Some(true) => Use { on: true, since: day, by: Who::User, never: false, why: why("使用者說直接換上"), ..last },
+        Some(false) => Use { on: false, since: day, by: Who::User, never: true, why: why("使用者說不要用"), ..last },
+        None => Use { since: day, by: Who::User, never: false, why: why("使用者說照規則決定"), ..last },
     };
-    uses.push(u.clone());
-    store.whole(|| {
-        store.set(USES, &uses)?;
-        store.decide(day, now, &u.why)
-    })?;
+    // 同樣的決定再說一次：不重複記，只把頁面更新
+    if uses.last() != Some(&u) {
+        uses.push(u.clone());
+        store.whole(|| {
+            store.set(USES, &uses)?;
+            store.decide(day, now, &u.why)
+        })?;
+    }
+    // 頁面馬上看得到（名單從下一個交易日才照新的決定）
+    if let Some(mut v) = shown(dir) {
+        v["use"] = in_use(&u, &[]);
+        v["decisions"] = json!(store.decisions(12)?);
+        write(dir, &v)?;
+    }
     Ok(u)
 }
 
@@ -456,6 +467,22 @@ fn exam() -> Value {
     })
 }
 
+/// 名單照哪一個決定、換上以後每天比原來多多少
+fn in_use(u: &Use, since: &[f64]) -> Value {
+    let gain = (!since.is_empty()).then(|| since.iter().sum::<f64>() / since.len() as f64);
+    json!({ "on": u.on, "since": u.since, "by": u.by, "never": u.never, "returned": u.returned, "why": u.why, "judged": since.len(), "gain": gain, "needed": if u.on { 0 } else { u.needed() }, "to_start": TO_START })
+}
+
+/// 名單用了自己寫的公式沒有：決定（`use.on`）從下一個交易日晚上才算數，最近一次的名單用了沒有看 `on`
+pub fn stage(v: &Value) -> &'static str {
+    match (v["use"]["on"] == true, v["on"] == true) {
+        (true, true) => "已經加上自己寫的公式",
+        (true, false) => "決定加上自己寫的公式，從下一個交易日晚上的名單開始；現在看到的名單還是原本的核心 AI 排的",
+        (false, true) => "決定換回原本的核心 AI，從下一個交易日晚上的名單開始",
+        (false, false) => "先在旁邊一起排，名單照原本的核心 AI",
+    }
+}
+
 /// 寫 [`OUT`]。`new`、`core`：兩種名次
 pub fn page(db: &Path, dir: &Path, t: &Tonight, l: &Learned, new: &[Ranked], core: &[Ranked], now: &str) -> Result<()> {
     let store = Store::existing(dir)?.context("沒有資料庫")?;
@@ -496,7 +523,7 @@ pub fn page(db: &Path, dir: &Path, t: &Tonight, l: &Learned, new: &[Ranked], cor
         "found": found(&t.day, &g.minds, &clues),
         "formulas": top.iter().take(6).map(|(b, f)| json!({ "text": f, "weight": b })).collect::<Vec<_>>(),
         "lists": lists(new, core),
-        "use": { "on": u.on, "since": u.since, "by": u.by, "never": u.never, "returned": u.returned, "why": u.why, "judged": since.len(), "gain": mean(&since), "needed": if u.on { 0 } else { u.needed() }, "to_start": TO_START },
+        "use": in_use(&u, &since),
         "logged": logged.len(), "first_logged": logged.first(), "answers_in": (H as i64 - passed).max(0),
         "exam": exam(),
         "decisions": store.decisions(12)?,
@@ -519,7 +546,7 @@ pub fn summary(v: &Value) -> Vec<String> {
     )];
     out.push(format!(
         "名單：{}（{}）。對過 {} 天的答案{}",
-        if u["on"] == true { "已經加上自己寫的公式" } else { "先在旁邊一起排，名單照原本的核心 AI" },
+        stage(v),
         u["why"].as_str().unwrap_or_default(),
         u["judged"],
         match u["gain"].as_f64() {
@@ -539,6 +566,11 @@ pub fn summary(v: &Value) -> Vec<String> {
     out
 }
 
+/// 現在頁面上的內容
+fn shown(dir: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(dir.join(OUT)).ok()?).ok()
+}
+
 fn write(dir: &Path, v: &Value) -> Result<()> {
     let p = dir.join(OUT);
     let tmp = p.with_extension("json.tmp");
@@ -548,8 +580,7 @@ fn write(dir: &Path, v: &Value) -> Result<()> {
 
 /// 今晚哪裡出錯：留著上一次的內容，加上錯在哪裡（系統健康、頁面會說）
 pub fn failed(dir: &Path, day: NaiveDate, why: &str) -> Result<()> {
-    let old = std::fs::read_to_string(dir.join(OUT)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    let mut v = old.unwrap_or_else(|| json!({}));
+    let mut v = shown(dir).unwrap_or_else(|| json!({}));
     v["error"] = json!({ "as_of": day, "why": why });
     write(dir, &v)
 }
@@ -590,6 +621,27 @@ mod tests {
         assert!(list[0]["clue"].as_str().unwrap().starts_with("去年下個月的營收基期") && list[0]["lean"].as_f64().unwrap() < -0.99, "{list:?}");
         assert!(list[1]["lean"].as_f64().unwrap() > 0.99 && list[0]["share"].as_f64().unwrap() > 0.8);
         assert_eq!(describe(&Formula { a: (0, 4), op: 6, b: (1, 1), cond: 2 }, &clues), "「今天的漲跌（比 4 週前）」高的時候才看「去年下個月的營收基期（只看高的一半）」（只在大盤波動小的時候）");
+    }
+
+    /// 使用者說換上：頁面馬上寫出來，也說清楚現在的名單還是原來的
+    #[test]
+    fn the_page_shows_a_decision_at_once() {
+        let dir = std::env::temp_dir().join(format!("fincial-think-use-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(Store::open(&dir).unwrap());
+        write(&dir, &json!({ "as_of": "2026-12-24", "on": false, "use": { "on": false }, "clues": 384 })).unwrap();
+        for _ in 0..2 {
+            choose(&dir, d("2026-12-24"), Some(true), Some("使用者：「自動再修正優化」"), "2026-12-26 13:25").unwrap();
+        }
+        let v = shown(&dir).unwrap();
+        assert_eq!(v["decisions"].as_array().unwrap().len(), 1, "同樣的決定不重複記");
+        assert_eq!((v["use"]["on"].as_bool(), v["on"].as_bool(), v["clues"].as_i64()), (Some(true), Some(false), Some(384)));
+        assert_eq!(v["decisions"][0][1].as_str(), Some("使用者：「自動再修正優化」"));
+        assert!(stage(&v).contains("從下一個交易日晚上的名單開始") && summary(&v)[1].contains("自動再修正優化"), "{:?}", summary(&v));
+        choose(&dir, d("2026-12-28"), Some(false), None, "2026-12-28 23:59").unwrap();
+        let v = shown(&dir).unwrap();
+        assert_eq!((v["use"]["never"].as_bool(), stage(&v)), (Some(true), "先在旁邊一起排，名單照原本的核心 AI"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

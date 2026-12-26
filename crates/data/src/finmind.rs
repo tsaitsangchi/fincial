@@ -71,7 +71,7 @@ impl FinMindClient {
 
     pub fn with_base_url(base_url: impl Into<String>, token: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder()
-            .user_agent(concat!("fincial/", env!("CARGO_PKG_VERSION")))
+            .user_agent(crate::UA)
             .timeout(std::time::Duration::from_secs(60))
             .build()?;
         Ok(Self { http, base_url: base_url.into(), token })

@@ -297,6 +297,16 @@ impl Book {
         v
     }
 
+    /// 選擇權的價格認為之後 20 天的年化波動（取對數）；沒有資料是 None
+    pub fn price(&self, i: usize) -> Option<f64> {
+        self.x[i].map(|x| x[1])
+    }
+
+    /// 之後 20 天實際的年化波動；還不知道的是 None
+    pub fn real(&self, i: usize) -> Option<f64> {
+        self.real[i]
+    }
+
     /// 之後 20 天的漲跌（取對數）；還不知道的是 None
     pub fn moved(&self, i: usize) -> Option<f64> {
         self.moved[i].map(f64::ln_1p)
@@ -377,6 +387,39 @@ impl Book {
     }
 }
 
+/// 選擇權的價格平常報得比後來實際大還是小（過去的比例，不是今天的預測；今天特別貴還是便宜，系統看不出來：
+/// docs/preregistration/options_price.md）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Premium {
+    pub from: i32,
+    pub days: usize,
+    /// 後來實際震得比價格認為的小的占幾成（其他的都比較大）
+    pub smaller: f64,
+}
+
+impl Premium {
+    /// 頁面和 AI 對話寫的同一句話。`price`、`said`：選擇權的價格、系統說的一年波動
+    pub fn text(&self, price: f64, said: f64) -> String {
+        let small = (100.0 * self.smaller).round();
+        format!(
+            "選擇權的價格認為一個月上下約 {:.0}%（系統說 {:.0}%）。{} 年起 {} 個交易日，後來實際震得比價格小的 {small}%（買選擇權的人多付了）、比價格大的 {}%（買的人划算）；這是過去的比例。今天特別貴還是特別便宜，系統檢查過、看不出來，所以不說",
+            100.0 * range::month(price),
+            100.0 * range::month(said),
+            self.from,
+            self.days,
+            100.0 - small
+        )
+    }
+}
+
+impl Book {
+    /// 有選擇權的價格、也知道後來實際怎樣的每一天，價格報得比實際大的占幾成
+    pub fn premium(&self) -> Option<Premium> {
+        let v: Vec<(i32, bool)> = (0..self.dates.len()).filter_map(|i| Some((self.dates[i].year(), self.real(i)?.ln() < self.price(i)?))).collect();
+        (v.len() >= FEWEST).then(|| Premium { from: v[0].0, days: v.len(), smaller: v.iter().filter(|x| x.1).count() as f64 / v.len() as f64 })
+    }
+}
+
 /// 上線以後對過的答案
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct Judged {
@@ -450,6 +493,8 @@ pub struct Tonight {
     pub exam: Exam,
     /// 頁面用的那個數字，過去有多常對
     pub seen: Seen,
+    /// 選擇權的價格平常報得比後來實際大還是小
+    pub premium: Option<Premium>,
 }
 
 /// 考試的成績（誤差少了幾成）
@@ -491,6 +536,7 @@ pub fn run(db: &Path, dir: &Path, made_at: &str, dry_run: bool) -> Result<Tonigh
         enough: ENOUGH,
         exam: EXAM,
         seen: book.seen(EXAM.first.0, on),
+        premium: book.premium(),
     };
     if !dry_run {
         SqliteStorage::open(db)?.upsert_risk_predictions(&[RiskPrediction {
@@ -517,6 +563,22 @@ pub fn seen_on(dir: &Path, day: NaiveDate) -> Option<Seen> {
     }
     let night: Night = serde_json::from_slice(&std::fs::read(dir.join(OUT)).ok()?).ok()?;
     (night.as_of == day && night.seen.days >= ENOUGH).then_some(night.seen)
+}
+
+/// 每晚寫的檔裡「選擇權的價格」那句話；不是那一天的、那天沒有行情、還沒有寫過的是 None
+pub fn options_on(dir: &Path, day: NaiveDate) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Night {
+        as_of: NaiveDate,
+        on: bool,
+        new: f64,
+        old: f64,
+        market: Option<[f64; 2]>,
+        premium: Option<Premium>,
+    }
+    let night: Night = serde_json::from_slice(&std::fs::read(dir.join(OUT)).ok()?).ok()?;
+    let (price, premium) = (night.market?[1], night.premium?);
+    (night.as_of == day).then(|| premium.text(price, if night.on { night.new } else { night.old }))
 }
 
 /// 頁面、AI 對話用的數字：那天有修正過的、而且正在用，就用它；沒有是 None（用風險模型原本的）
@@ -662,6 +724,35 @@ mod tests {
         assert_eq!((seen_on(&dir, day(3)), seen_on(&dir, day(4))), (Some(seen), None));
         std::fs::write(dir.join(OUT), serde_json::json!({ "as_of": day(3), "new": 0.3 }).to_string()).unwrap();
         assert_eq!(seen_on(&dir, day(3)), None, "舊的檔沒有這一項");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 選擇權的價格平常報得比實際大還是小：還不知道結果的、沒有行情的不算；頁面寫的那句兩邊加起來 100%
+    #[test]
+    fn says_how_often_option_prices_were_too_high() {
+        let (b, old) = book(700);
+        let close: Vec<f64> = (0..700).map(|i| 100.0 + f64::from(i % 2)).collect();  // 每天上下 1%：一年約 16%
+        let with = |iv: f64, days: usize| {
+            let iv: HashMap<NaiveDate, [f64; 2]> = b.dates[..days].iter().map(|d| (*d, [iv.ln(), iv.ln()])).collect();
+            Book::new(b.dates.clone(), &close, &old, &iv).premium()
+        };
+        assert_eq!(with(0.30, 700), Some(Premium { from: 2015, days: 700 - DAYS, smaller: 1.0 }));
+        assert_eq!(with(0.05, 600), Some(Premium { from: 2015, days: 600 + CARRY, smaller: 0.0 }), "沒有行情的沿用幾天，再久就不算");
+        assert_eq!(with(0.30, 300), None, "太少不說");
+        let dir = std::env::temp_dir().join(format!("fincial-premium-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(options_on(&dir, day(3)), None, "還沒有寫過");
+        let p = Premium { from: 2010, days: 4001, smaller: 0.716 };
+        let write = |market: Option<[f64; 2]>, on: bool| {
+            let v = serde_json::json!({ "as_of": day(3), "on": on, "new": 0.39, "old": 0.5, "market": market, "premium": p });
+            std::fs::write(dir.join(OUT), v.to_string()).unwrap();
+        };
+        write(Some([0.2, 0.43]), true);
+        assert_eq!((options_on(&dir, day(3)), options_on(&dir, day(4))), (Some(p.text(0.43, 0.39)), None));
+        write(Some([0.2, 0.43]), false);
+        assert_eq!(options_on(&dir, day(3)), Some(p.text(0.43, 0.5)), "換回原本的就寫原本的");
+        write(None, true);
+        assert_eq!(options_on(&dir, day(3)), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

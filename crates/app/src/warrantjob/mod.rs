@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -279,11 +279,11 @@ pub fn finish(
     let vol_of: HashMap<String, f64> = cand.range_vol.iter().chain(&cand.vol).cloned().collect();
     let mut today_vol: Vec<(String, f64)> = Vec::new();
     for r in &w {
-        if let Some(s) = &r.stock_id {
-            if !today_vol.iter().any(|(x, _)| x == s) {
-                let v = *vol_of.get(s).with_context(|| format!("{s} 沒有預測波動"))?;
-                today_vol.push((s.clone(), v));
-            }
+        if let Some(s) = &r.stock_id
+            && !today_vol.iter().any(|(x, _)| x == s)
+        {
+            let v = *vol_of.get(s).with_context(|| format!("{s} 沒有預測波動"))?;
+            today_vol.push((s.clone(), v));
         }
     }
     let dists = dist::build(conn, &today_vol)?;
@@ -305,12 +305,39 @@ pub fn finish(
     };
     let lights = score::read_lights(dir)?;
     let ranking = usable_ranking(conn, dir, lights.as_of.str().or(out.get("as_of").str()), lines);
-    out.set("directional", score::directional(&groups, &ctx, &lights, ranking.as_ref(), &list, lines));
+    let mut directional = score::directional(&groups, &ctx, &lights, ranking.as_ref(), &list, lines);
+    // 買不到認售權證的，寫出有沒有個股期貨；讀不到就不寫，名單不受影響
+    let day = lights.as_of.str().or(out.get("as_of").str()).and_then(|d| d.parse().ok());
+    match day.map(|d| crate::extra::open_read(dir).and_then(|c| crate::extra::traded_futures(&c, d))) {
+        Some(Ok((day, traded))) if !traded.is_empty() => note_futures(&mut directional, day, &traded),
+        Some(Err(e)) => lines.push(format!("  讀不到個股期貨（{e:#}），名單上不寫")),
+        _ => {}
+    }
+    out.set("directional", directional);
     out.set("reasons", reasons_json());
     let as_of = out.get("as_of").clone();
     let counts = lists::stock_lists(&list, &as_of, names, &lights.chart, off.and_then(|o| o.otc), &dir.join(LIST_OUT), lines)?;
     out.set("by_stock", counts);
     Ok(out)
+}
+
+/// 不看好名單上沒有合用認售權證的：在原因後面寫有沒有個股期貨、最近一天成交多少（`futures`：幾張股票的量，沒有是 null）。
+/// 只是資訊：2026-12-24 的 10 檔都沒有合用的認售權證，其中 4 檔有個股期貨（docs/SHORTCOMINGS.md）
+fn note_futures(directional: &mut J, day: NaiveDate, traded: &HashMap<String, f64>) {
+    for key in ["top", "kept"] {
+        let Some(J::Arr(v)) = directional.get_mut(key) else { continue };
+        for x in v.iter_mut().filter(|x| x.get("leg").is_null() && x.get("side").str() == Some("看空") && x.get("why").str().is_some()) {
+            let lots = traded.get(x.get("stock_id").str().unwrap_or("")).map(|v| v.round());
+            let more = match lots {
+                Some(n) if n >= 1.0 => format!("有個股期貨，{}/{} 成交的量等於 {} 張股票", day.month(), day.day(), commas(n as usize)),
+                Some(_) => format!("有個股期貨，但 {}/{} 沒有成交", day.month(), day.day()),
+                None => "也沒有個股期貨".into(),
+            };
+            let why = format!("{}；{more}", x.get("why").str().unwrap_or(""));
+            x.set("why", why);
+            x.set("futures", lots);
+        }
+    }
 }
 
 /// 核心 AI 今天的排名；沒有、讀不懂或太舊時是 None（名單照以前的挑法，不要因為這一步讓整個權證步驟失敗）
@@ -358,7 +385,7 @@ pub fn commas(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -385,6 +412,24 @@ mod tests {
         assert_eq!(back.k, 85.0);
         assert!(back.bid.is_nan() && back.close.is_nan());
         assert_eq!(back.last_day, w.last_day);
+    }
+
+    #[test]
+    fn stocks_without_puts_say_whether_futures_exist() {
+        let one = |id: &str, side: &str, leg: J| jo! {"stock_id" => id, "side" => side, "leg" => leg, "why" => "市場上沒有這檔的權證"};
+        let mut d = jo! {
+            "top" => J::Arr(vec![one("3529", "看空", J::Null), one("8033", "看空", J::Null), one("2347", "看空", J::Null), one("3189", "看多", J::Null), one("1519", "看空", jo! {"code" => "03"})]),
+            "kept" => J::Arr(vec![one("5269", "看空", J::Null)])
+        };
+        let traded: HashMap<String, f64> = [("3529", 1831.4), ("2347", 0.0), ("3189", 9.0), ("1519", 9.0), ("5269", 815.0)].map(|(k, v)| (k.to_string(), v)).into();
+        note_futures(&mut d, NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(), &traded);
+        let why = |k: &str, i: usize| d.get(k).arr()[i].get("why").str().unwrap().to_string();
+        assert_eq!(why("top", 0), "市場上沒有這檔的權證；有個股期貨，12/24 成交的量等於 1,831 張股票");
+        assert_eq!(why("top", 1), "市場上沒有這檔的權證；也沒有個股期貨");
+        assert_eq!(why("top", 2), "市場上沒有這檔的權證；有個股期貨，但 12/24 沒有成交");
+        assert_eq!((why("top", 3), why("top", 4)), ("市場上沒有這檔的權證".into(), "市場上沒有這檔的權證".into()), "看好的、有權證的不寫");
+        assert_eq!(why("kept", 0), "市場上沒有這檔的權證；有個股期貨，12/24 成交的量等於 815 張股票");
+        assert_eq!((d.get("top").arr()[0].get("futures").f64(), d.get("top").arr()[1].get("futures").is_null()), (Some(1831.0), true));
     }
 
     #[test]

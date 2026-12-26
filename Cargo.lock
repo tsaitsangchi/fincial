@@ -420,7 +420,6 @@ dependencies = [
  "fincial-nn",
  "fincial-storage",
  "flate2",
- "libc",
  "serde",
  "serde_json",
  "tiny_http",

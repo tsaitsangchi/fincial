@@ -39,8 +39,12 @@ const REC: usize = HEAD + DIM;
 /// 附在前面的書名、章節最多幾個字；內文最多幾個字
 const TITLE_CHARS: usize = 60;
 const TEXT_CHARS: usize = 1000;
-/// 一次給老師幾段
-const BATCH: usize = 32;
+/// 一次給老師幾段：網站問的問題要等這一批讀完。4 段只多等 1 秒，32 段要等 16 秒，讀書的速度只差一成
+/// （2026-12-26 量：2 / 4 / 8 / 32 段每秒讀 1.50 / 1.69 / 1.85 / 1.88 段，問一題等 0.6 / 1.1 / 3.0 / 15.7 秒）
+const BATCH: usize = 4;
+/// 老師最多用幾個執行緒（電腦還有別的事要做）：在 6 核心的 i5-10500 上，4 個比 6 個每段少用兩成 CPU，只慢兩成
+/// （2026-12-26 量：3 / 4 / 6 / 8 / 12 個每秒 1.60 / 1.85 / 2.26 / 2.55 / 1.27 段，每段 1.80 / 2.01 / 2.49 / 2.88 / 9.05 秒 CPU）
+const HANDS: usize = 4;
 /// 用意思多找幾段進來當候選
 pub const EXTRA: usize = 60;
 /// 開老師至少要剩多少記憶體；閒置多久就關
@@ -218,7 +222,9 @@ pub fn dismiss() {
 }
 
 fn embed(texts: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>> {
-    let v = coder::embed(MODEL, texts, "3m", timeout)?;
+    // 讀書和回答問題要用一樣多，不然模型會重新載入
+    let threads = HANDS.min(std::thread::available_parallelism().map_or(1, usize::from).div_ceil(2));
+    let v = coder::embed(MODEL, texts, "3m", threads, timeout)?;
     ensure!(v.len() == texts.len() && v.iter().all(|v| v.len() == DIM), "老師回答的格式不對");
     Ok(v)
 }
@@ -340,14 +346,16 @@ pub fn read(dir: &Path, books: &[Arc<Book>], share: f64, until: Instant, now: &s
             if Instant::now() >= until {
                 break;
             }
-            wake()?;
-            let v = embed(&part.iter().map(|x| x.2.clone()).collect::<Vec<_>>(), Duration::from_secs(900))?;
+            let texts: Vec<String> = part.iter().map(|x| x.2.clone()).collect();
+            let one = || wake().and_then(|()| embed(&texts, Duration::from_secs(900)));
+            // 網站開的老師閒置三分鐘會被網站關掉：再開一次接著讀
+            let v = one().or_else(|_| one())?;
             for ((p, h, _), v) in part.iter().zip(&v) {
                 ink.put(id, *p, *h, &bytes_of(&small(v)))?;
                 have.insert((id, *p), *h);
                 got.now += 1;
             }
-            if got.now % (BATCH * 40) == 0 {
+            if got.now % 1280 == 0 {
                 say(&format!("讀了 {} 段", got.now));
             }
         }
@@ -375,15 +383,15 @@ pub fn hold(dir: &Path) -> Result<Option<File>> {
 }
 
 /// 每晚更新以後（`fincial library mind`）：老師接著讀還沒讀過的段落，再從讀過的投資書出幾題白話題（第 20 節第 7 條），
-/// 做完就把自己開的關掉。沒裝老師、記憶體不夠、別人在讀，都只是今晚不讀。回傳一句話
-pub fn night(dir: &Path, books: &[Arc<Book>], reading: Duration, asking: Duration, now: &str, mut say: impl FnMut(&str)) -> Result<String> {
-    let Some(_door) = hold(dir)? else { return Ok("老師正在讀，這次不用再開".into()) };
+/// 做完就把自己開的關掉。沒裝老師、記憶體不夠、別人在讀，都只是今晚不讀。回傳這次讀了幾段、一句話
+pub fn night(dir: &Path, books: &[Arc<Book>], reading: Duration, asking: Duration, now: &str, mut say: impl FnMut(&str)) -> Result<(usize, String)> {
+    let Some(_door) = hold(dir)? else { return Ok((0, "老師正在讀，這次不用再開".into())) };
     if let Err(e) = wake() {
-        return Ok(format!("老師開不起來，今晚不讀（{e:#}）"));
+        return Ok((0, format!("老師開不起來，今晚不讀（{e:#}）")));
     }
     if !coder::has_model(MODEL)? {
         dismiss();
-        return Ok(format!("沒有安裝老師（{MODEL}），不讀"));
+        return Ok((0, format!("沒有安裝老師（{MODEL}），不讀")));
     }
     let got = read(dir, books, 0.0, Instant::now() + reading, now, &mut say);
     let mut text = match &got {
@@ -399,7 +407,7 @@ pub fn night(dir: &Path, books: &[Arc<Book>], reading: Duration, asking: Duratio
         }
     }
     dismiss();
-    got.map(|_| text)
+    got.map(|p| (p.now, text))
 }
 
 /// 出白話題的小模型；一本書最多出幾段

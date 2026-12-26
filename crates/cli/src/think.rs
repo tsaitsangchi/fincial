@@ -21,6 +21,9 @@ pub enum ThinkCommand {
     Use {
         #[arg(value_enum)]
         how: How,
+        /// 使用者原本怎麼說的（記在決定裡、頁面看得到；不寫就用固定的一句）
+        #[arg(long)]
+        why: Option<String>,
     },
 }
 
@@ -52,14 +55,14 @@ pub fn run(db: &Path, dir: &Path, cmd: ThinkCommand) -> Result<()> {
             let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).with_context(|| format!("還沒有 {}", p.display()))?)?;
             night::summary(&v).iter().for_each(|l| println!("{l}"));
         }
-        ThinkCommand::Use { how } => {
+        ThinkCommand::Use { how, why } => {
             let day: NaiveDate = SqliteStorage::open(db)?.daily_bars("TAIEX", None, None)?.last().context("沒有交易日")?.date;
             let on = match how {
                 How::On => Some(true),
                 How::Off => Some(false),
                 How::Rule => None,
             };
-            let u = night::choose(dir, day, on, &now)?;
+            let u = night::choose(dir, day, on, why.as_deref(), &now)?;
             println!("{}：從下一個交易日（{day} 之後）的名單開始，{}", u.why, if u.on { "加上自己寫的公式" } else { "照原本的核心 AI" });
         }
     }

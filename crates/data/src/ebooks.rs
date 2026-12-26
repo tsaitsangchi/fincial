@@ -16,8 +16,6 @@ use reqwest::Url;
 use serde::Serialize;
 use serde_json::Value;
 
-/// 送給這些網站的 User-Agent（不放任何個人資料）
-pub const UA: &str = concat!("fincial/", env!("CARGO_PKG_VERSION"), " (personal ebook search)");
 
 /// 每個網站最多列幾本
 const PER_SOURCE: usize = 20;
@@ -117,7 +115,7 @@ pub fn allowed_url(url: &str) -> bool {
 
 fn api_client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent(UA)
+        .user_agent(crate::UA)
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
@@ -426,7 +424,7 @@ pub async fn fetch(url: &str, to: &Path, max_bytes: u64) -> Result<Fetched, Stri
         }
     });
     let client = reqwest::Client::builder()
-        .user_agent(UA)
+        .user_agent(crate::UA)
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(30 * 60))
         .redirect(policy)

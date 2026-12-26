@@ -194,11 +194,11 @@ fn authorized(header: Option<&str>, password: &str) -> bool {
 /// 不用參數、只讀取的資料：也可以用 GET 取得，瀏覽器會記住內容和版本標記，下次資料沒變只回「沒變」（304），不重傳。
 const GET_API: &[&str] = &["info", "risk", "evaluation", "advice", "health", "turning", "stock_turning", "live_review", "chart_compare", "warrants", "next5", "library", "feeds", "wiki", "model", "think"];
 /// 要帶參數（或會記錄）的功能只能用 POST。
-const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain", "library_book", "library_search", "feeds_find", "library_delete", "library_requeue", "brain_feedback", "web_books", "library_fetch", "coder", "code_check"];
+const POST_API: &[&str] = &["decision", "warrant_list", "ui_log", "brain", "library_book", "library_search", "feeds_find", "feeds_drop", "library_delete", "library_requeue", "brain_feedback", "web_books", "library_fetch", "coder", "code_check"];
 /// 會改資料的功能：要帶這個標頭（值是 1）。跨網站的請求帶自訂標頭要先問伺服器，這裡不答應，所以別的網頁送不出來。
 const WRITE_HEADER: &str = "X-Fincial-Write";
 /// 寫程式（coder）也要：會開本機模型、用很多 CPU
-const WRITE_API: &[&str] = &["library_upload", "library_delete", "library_requeue", "brain_feedback", "library_fetch", "coder", "code_check"];
+const WRITE_API: &[&str] = &["library_upload", "library_delete", "feeds_drop", "library_requeue", "brain_feedback", "library_fetch", "coder", "code_check"];
 
 /// 處理一個請求（不含網路傳輸）。
 pub fn route(cfg: &Config, method: &str, path: &str, auth: Option<&str>, body: &[u8]) -> Reply {
@@ -287,6 +287,11 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
             let args: FeedArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
             let names = fincial_app::feeds::Names::load(&cfg.db).map_err(|e| format!("{e:#}"))?;
             fincial_app::feeds::find(dir, &names, &args.q, args.kind.trim()).map(|v| Reply::json(&v)).map_err(|e| format!("{e:#}"))
+        }
+        // 不要讀核心 AI 自己找到的某個網站
+        "feeds_drop" => {
+            let args: IdArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
+            fincial_app::feeds::drop_found(dir, args.id.trim(), crate::taiwan_today()).map(|ok| Reply::json(&serde_json::json!({"ok": ok}))).map_err(|e| format!("{e:#}"))
         }
         // 書庫（上傳在 respond() 處理：檔案太大，不能先讀進記憶體）
         "library" => Ok(Reply::json(&fincial_app::library::catalog_value(dir))),
@@ -1052,6 +1057,8 @@ mod tests {
         assert_eq!((r.status, String::from_utf8(r.body).unwrap()), (200, r#"{"books":0,"topics":[]}"#.to_string()));
         let r = route(&open, "POST", "/api/feeds_find", None, r#"{"q":"2330","kind":"公告"}"#.as_bytes());
         assert_eq!((r.status, String::from_utf8(r.body).unwrap()), (200, r#"{"items":[]}"#.to_string()));
+        let r = route(&open, "POST", "/api/feeds_drop", None, br#"{"id":"xgood"}"#);
+        assert_eq!((r.status, String::from_utf8(r.body).unwrap()), (200, r#"{"ok":false}"#.to_string()), "沒有這個網站");
         assert!(!dir.join(fincial_app::feeds::DB_FILE).exists(), "只看不讀的時候不會建立檔案");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,11 +1,15 @@
 //! `fincial evaluate`：紙上交易評估的排版（計算在 `fincial_app::evaluate`）。
 
+use std::path::Path;
+
 use anyhow::Result;
-use fincial_app::evaluate::{VersionEvaluation, evaluate};
+use fincial_app::evaluate::{VersionEvaluation, evaluate, save};
 use fincial_storage::SqliteStorage;
 
-pub fn report(store: &SqliteStorage, json: bool) -> Result<()> {
+/// 算好也存起來，網頁打開不用等
+pub fn report(store: &SqliteStorage, dir: &Path, json: bool) -> Result<()> {
     let all = evaluate(store)?;
+    save(dir, store, &all)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&all)?);
     } else {

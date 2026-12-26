@@ -104,6 +104,20 @@ main { max-width: 1120px; margin: 0 auto; padding: 16px 20px 8px; }
 .badge.Extreme { background: var(--bad-soft); color: var(--bad); }
 .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr)); gap: 12px; }
 .metrics > div { display: flex; flex-direction: column; padding: 10px 12px; border-radius: 8px; background: var(--bg); }
+/* 今日風險：寬畫面一排三個，漲、跌兩格才會並排（兩週後漲超過 3%／跌超過 3%、大漲預警／大跌預警） */
+@media (min-width: 640px) { .metrics.by3 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+/* 今日重點最上面的小方塊：兩邊的字（漲、跌）小一點，數字才好讀；手機一排兩個 */
+.metrics.today { grid-template-columns: repeat(auto-fit, minmax(min(150px, 46%), 1fr)); gap: 10px; margin: 8px 0 10px; }
+.metrics.today .value { font-size: 21px; white-space: nowrap; }
+.metrics.today .value small { font-size: 12.5px; font-weight: 500; color: var(--muted); }
+.today-line { font-size: 16px; font-weight: 600; margin: 6px 0; }
+.today-go { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 2px; }
+.today-go button { padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--accent); font: inherit; font-size: 13.5px; cursor: pointer; }
+.today-go button:hover { background: var(--accent-soft); }
+/* 收起來的細節 */
+.fold { margin: 6px 0; }
+.fold > summary { cursor: pointer; padding: 5px 0; font-size: 14px; color: var(--muted); }
+.fold > summary:hover, .fold[open] > summary { color: var(--text); }
 .label { font-size: 12.5px; color: var(--muted); }
 .value { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .hint { font-size: 12px; color: var(--muted); }

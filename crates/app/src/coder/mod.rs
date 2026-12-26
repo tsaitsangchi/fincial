@@ -378,8 +378,7 @@ fn http(method: &str, path: &str, body: Option<&str>, timeout: Duration) -> Resu
 /// HTTP 的分段傳送（chunked）接回來
 fn dechunk(mut raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    loop {
-        let Some(nl) = raw.windows(2).position(|w| w == b"\r\n") else { break };
+    while let Some(nl) = raw.windows(2).position(|w| w == b"\r\n") {
         let size_txt = String::from_utf8_lossy(&raw[..nl]);
         let Ok(size) = usize::from_str_radix(size_txt.split(';').next().unwrap_or("").trim(), 16) else { break };
         if size == 0 {
@@ -507,8 +506,8 @@ pub fn chat(model: &str, messages: &[Value], timeout: Duration) -> Result<Reply>
 }
 
 /// 語意模型把每段文字換成一串數字（意思像的，數字也像）；`keep`：用完以後模型留在記憶體多久
-pub fn embed(model: &str, texts: &[String], keep: &str, timeout: Duration) -> Result<Vec<Vec<f32>>> {
-    let body = json!({ "model": model, "input": texts, "keep_alive": keep });
+pub fn embed(model: &str, texts: &[String], keep: &str, threads: usize, timeout: Duration) -> Result<Vec<Vec<f32>>> {
+    let body = json!({ "model": model, "input": texts, "keep_alive": keep, "options": { "num_thread": threads } });
     let v: Value = serde_json::from_str(&http("POST", "/api/embed", Some(&body.to_string()), timeout)?)?;
     let rows = v["embeddings"].as_array().ok_or_else(|| anyhow!("語意模型沒有回答：{}", v["error"].as_str().unwrap_or("")))?;
     Ok(rows.iter().map(|r| r.as_array().map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect()).unwrap_or_default()).collect())

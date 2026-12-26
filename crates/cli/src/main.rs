@@ -250,7 +250,7 @@ enum Command {
     /// 維基百科：把投資、股市預測、AI 的條目讀進書庫（read）、列出讀到哪裡（list）
     #[command(subcommand)]
     Wiki(WikiCommand),
-    /// 每晚自動讀可能讓個股預測更準的官方資料（個股期貨、大額交易人、注意股、處置股、庫藏股、集保）
+    /// 每晚自動讀可能讓個股預測更準的官方資料（個股期貨、大額交易人、注意股、處置股、集保）
     #[command(subcommand)]
     Extra(extra::ExtraCommand),
     /// 股市預測模型檔：包成一個檔（make）、看裡面有什麼（show）、用它預測（run）
@@ -450,6 +450,14 @@ enum FeedsCommand {
     },
     /// 列出每個來源讀的情形
     List,
+    /// 從讀過的文章裡找大家推薦的網站，合格的加進每晚讀的清單（每小時的排程會看，一週找一次）
+    Scout {
+        /// 還沒滿一週也找
+        #[arg(long)]
+        force: bool,
+    },
+    /// 不要讀自己找到的某一個網站（給代號；`feeds list` 看得到）
+    Drop { key: String },
 }
 
 #[derive(Subcommand)]
@@ -491,6 +499,9 @@ enum LibraryCommand {
         /// 最多花幾分鐘出題
         #[arg(long, default_value_t = 10)]
         questions: u64,
+        /// 不開盤的日子才讀，一直讀到下一個開盤日之前（每小時的排程用；有開盤、已經在讀、全部讀完都馬上結束）
+        #[arg(long)]
+        weekend: bool,
     },
     /// 列出書庫
     List,
@@ -573,22 +584,13 @@ enum SyncCommand {
         /// 額度用完時等待後自動繼續，而不是停止
         #[arg(long)]
         wait: bool,
-        /// 不用證交所、櫃買中心的全市場資料，全部向 FinMind 逐檔抓（2026-12-21 以前的做法）
+        /// 不用證交所、櫃買中心的全市場表格，全部向 FinMind 逐檔抓（2026-12-21 以前的做法）
         #[arg(long)]
         finmind_only: bool,
     },
-    /// 把某幾天存過的成交量、法人買賣、當沖改成官方定稿的數字（當天太早同步，會存到還沒定稿的）。不加 --write 只試算
-    FinalNumbers {
-        /// 哪一天，可多個，例如 2026-11-26 2026-11-30
-        #[arg(required = true)]
-        days: Vec<NaiveDate>,
-        /// 只看一種：price（日 K）、institutional（法人）、day-trading（當沖）
-        #[arg(long)]
-        only: Option<String>,
-        /// 真的改資料庫；舊數字先存到資料庫旁的 repairs/
-        #[arg(long)]
-        write: bool,
-    },
+    /// 傍晚先向 FinMind 拿官方沒有授權全市場表格的每日資料（借券成交、上市的法人／外資持股／借券賣出餘額、當沖），晚上的更新不用等額度。
+    /// 每小時的排程叫（scripts/daily.sh）；不是交易日、還沒到時間、都拿完了，馬上結束
+    Evening,
 }
 
 /// 形狀比對的圖庫（`fincial shape-library`）
@@ -616,6 +618,9 @@ fn market_vol(db: &std::path::Path, dry_run: bool, walk: Option<&[i32]>) -> Resu
     }
     println!("  修正用 {} 年以前的 {} 天學（到 {}）；上線後對過 {} 天的答案{}", t.year, t.learned, t.through, t.judged.days, if t.on { "" } else { "，比原本差，已換回原本的" });
     println!("  {}", t.seen.text());
+    if let (Some([_, price]), Some(p)) = (t.market, t.premium) {
+        println!("  {}", p.text(price, if t.on { t.new } else { t.old }));
+    }
     Ok(())
 }
 
@@ -699,13 +704,13 @@ fn shape_library(
     use fincial_app::shape;
     let dir = out.unwrap_or_else(|| db.parent().map_or_else(|| PathBuf::from("."), PathBuf::from));
     let today = taiwan_today();
-    if !force {
-        if let Some(b) = shape::library_built(&dir) {
-            let age = (today - b).num_days();
-            if age <= shape::LIB_MAX_AGE {
-                println!("形狀比對圖庫還新（{b} 建的，{age} 天前），不重建");
-                return Ok(());
-            }
+    if !force
+        && let Some(b) = shape::library_built(&dir)
+    {
+        let age = (today - b).num_days();
+        if age <= shape::LIB_MAX_AGE {
+            println!("形狀比對圖庫還新（{b} 建的，{age} 天前），不重建");
+            return Ok(());
         }
     }
     let t0 = std::time::Instant::now();
@@ -734,7 +739,7 @@ fn shape_library(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    restore_sigpipe();
+    quiet_when_output_is_cut();
     // 書庫載入、建索引後空出來的記憶體要還給系統（2026-12-16，見 library::tune_memory）
     fincial_app::library::tune_memory();
     let cli = Cli::parse();
@@ -768,9 +773,9 @@ async fn main() -> Result<()> {
                 SyncCommand::AllPrices { start, wait } => {
                     stocks::sync_all_prices(&client, &mut store, start, taiwan_today(), wait).await?
                 }
-                SyncCommand::FinalNumbers { days, only, write } => {
-                    let dir = daily::data_dir(&cli.db);
-                    stocks::final_numbers(&mut store, &days, only.as_deref(), taiwan_today(), write, &dir).await?
+                SyncCommand::Evening => {
+                    let start = stocks::DEFAULT_START.parse().expect("固定的日期");
+                    stocks::sync_evening(&client, &mut store, start, &daily::data_dir(&cli.db)).await?
                 }
                 SyncCommand::Universe { current, only, start, wait, finmind_only } => {
                     let dir = daily::data_dir(&cli.db);
@@ -894,6 +899,8 @@ async fn main() -> Result<()> {
             match cmd {
                 FeedsCommand::Read { hourly } => feeds::read(&dir, &cli.db, hourly).await?,
                 FeedsCommand::List => feeds::list(&dir, &cli.db)?,
+                FeedsCommand::Scout { force } => feeds::find_sites(&dir, force).await?,
+                FeedsCommand::Drop { key } => feeds::drop_site(&dir, &key)?,
             }
         }
         Command::Extra(cmd) => extra::run(cmd, &daily::data_dir(&cli.db), &cli.db).await?,
@@ -936,7 +943,7 @@ async fn main() -> Result<()> {
             }
         },
         Command::Serve { bind, password } => serve::run(serve::Config { db: cli.db.clone(), password }, &bind)?,
-        Command::Evaluate { json } => evaluate::report(&store, json)?,
+        Command::Evaluate { json } => evaluate::report(&store, &daily::data_dir(&cli.db), json)?,
         Command::Train { dry_run, out } => train::run(&mut store, dry_run, out.as_deref())?,
         Command::Daily { holdings, target_vol, skip_sync, catch_up, check } => {
             let missed = if catch_up { fincial_app::missed_daily(&daily::data_dir(&cli.db)) } else { None };
@@ -988,15 +995,15 @@ async fn sync_market(
             }
         }
     }
-    // FinMind 沒有成交量的日子（舊的有三個月整個月都沒有）用證交所的補；沒補到不影響別的，下次再試
+    // FinMind 的日 K 沒有成交量的日子（舊的有三個月整個月都沒有）：這個月的用證交所的補，更早的用 FinMind 的盤中累計；沒補到不影響別的，下次再試
     let filled = match official::Official::new() {
-        Ok(web) => official::fill_market_volume(&web, store, "TAIEX").await.map_err(|e| e.to_string()),
+        Ok(web) => official::fill_market_volume(&web, client, store, "TAIEX").await.map_err(|e| e.to_string()),
         Err(e) => Err(e),
     };
     match filled {
         Ok((days, notes)) => {
             if let (Some(a), Some(b)) = (days.first(), days.last()) {
-                println!("大盤的成交量：用證交所的補了 {} 天（{a}～{b}）", days.len());
+                println!("大盤的成交量：補了 {} 天（{a}～{b}）", days.len());
             }
             notes.iter().for_each(|n| eprintln!("大盤的成交量：{n}"));
         }
@@ -1196,14 +1203,22 @@ fn market_features(
     Ok(())
 }
 
-/// 輸出被管線截斷（例如 `| head`）時直接結束，而不是 panic。
-/// 所有資料庫寫入都在印出之前完成，所以提早結束不會留下不完整的資料。
-fn restore_sigpipe() {
-    #[cfg(unix)]
-    // SAFETY：程式啟動時、尚未建立其他執行緒前設定訊號處理方式。
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+/// 輸出被管線截斷（例如 `| head`）時安靜結束，不印出 panic。所有資料庫寫入都在印出之前完成，提早結束不會留下不完整的資料。
+///
+/// 不能為了這個把 SIGPIPE 設成「直接結束程式」：網站先掛斷的時候也會收到，整個程式會無聲無息消失（2026-12-26 改掉）。
+fn quiet_when_output_is_cut() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.payload().downcast_ref::<String>().is_some_and(|m| output_was_cut(m)) {
+            std::process::exit(141);
+        }
+        usual(info);
+    }));
+}
+
+/// `println!` 寫不出去時的訊息
+fn output_was_cut(message: &str) -> bool {
+    message.starts_with("failed printing to stdout") && message.contains("os error 32")
 }
 
 /// 台指選擇權加總的預設起始日。
@@ -1259,6 +1274,26 @@ fn brain(store: &SqliteStorage, db: &std::path::Path, cmd: BrainCommand) -> Resu
                 println!("可以接著問：{}", r.suggestions.join("、"));
             }
         }
+    }
+    Ok(())
+}
+
+/// 不開盤的日子（`scripts/daily.sh` 每小時叫一次）：老師一直讀到下一個開盤日之前，每兩小時存一次，網站就用得到新讀的。
+/// 有開盤、別人正在讀、全部讀完了，都馬上結束、什麼都不印
+fn mind_weekend(dir: &std::path::Path) -> Result<()> {
+    use fincial_app::{health, library as lib};
+    use std::time::{Duration, Instant};
+    lib::lower_priority();
+    let now = || chrono::Local::now().naive_local();
+    while let Some(until) = health::closed_until(dir, now()) {
+        let (t, left) = (Instant::now(), (until - now()).to_std().unwrap_or_default());
+        // 每次重新載入：這兩小時裡加進來的新書也讀得到
+        let books = lib::Library::load(dir).books;
+        let (read, text) = lib::mind::night(dir, &books, left.min(Duration::from_secs(2 * 3600)), Duration::ZERO, &lib::now_text(), |_| {})?;
+        if read == 0 {
+            break;
+        }
+        println!("{} 懂意思：{text}（{:.0} 分鐘）", lib::now_text(), t.elapsed().as_secs_f64() / 60.0);
     }
     Ok(())
 }
@@ -1348,12 +1383,13 @@ fn library(store: &SqliteStorage, db: &std::path::Path, cmd: LibraryCommand) -> 
                 println!("  {l}");
             }
         }
-        LibraryCommand::Mind { minutes, questions } => {
+        LibraryCommand::Mind { weekend: true, .. } => mind_weekend(&dir)?,
+        LibraryCommand::Mind { minutes, questions, .. } => {
             lib::lower_priority();
             let t = std::time::Instant::now();
             let books = lib::Library::load(&dir).books;
             let min = |m: u64| std::time::Duration::from_secs(60 * m);
-            let text = lib::mind::night(&dir, &books, min(minutes), min(questions), &lib::now_text(), |s| println!("  {s}"))?;
+            let (_, text) = lib::mind::night(&dir, &books, min(minutes), min(questions), &lib::now_text(), |s| println!("  {s}"))?;
             println!("懂意思：{text}（{:.0} 分鐘）", t.elapsed().as_secs_f64() / 60.0);
         }
         LibraryCommand::List => {
@@ -1383,7 +1419,7 @@ fn backup(store: &SqliteStorage, data: &std::path::Path, dir: &std::path::Path, 
     anyhow::ensure!(keep >= 1, "--keep 至少為 1");
     std::fs::create_dir_all(dir).with_context(|| format!("無法建立備份目錄 {}", dir.display()))?;
     let tw = FixedOffset::east_opt(8 * 3600).expect("固定時區");
-    let name = format!("fincial_{}.db", Utc::now().with_timezone(&tw).format("%Y%m%d_%H%M%S"));
+    let name = format!("fincial_{}.db.gz", Utc::now().with_timezone(&tw).format("%Y%m%d_%H%M%S"));
     let tmp = dir.join(format!("{name}.tmp"));
     let target = dir.join(&name);
     let _ = std::fs::remove_file(&tmp); // 上次中斷留下的暫存檔
@@ -1394,53 +1430,53 @@ fn backup(store: &SqliteStorage, data: &std::path::Path, dir: &std::path::Path, 
         let _ = std::fs::remove_file(&tmp);
         anyhow::bail!("備份檔完整性檢查失敗：{check}");
     }
-    std::fs::rename(&tmp, &target)?;
-    let size = std::fs::metadata(&target)?.len() as f64 / 1e9;
-    println!("已備份到 {}（{size:.2} GB，{:.0} 秒，完整性檢查 ok）", target.display(), started.elapsed().as_secs_f64());
+    // 壓縮起來只剩三成（2026-12-26：3.2 GB → 0.9 GB；原本三份不壓縮占 9.5 GB）
+    let whole = std::fs::metadata(&tmp)?.len() as f64 / 1e9;
+    let packed = fincial_app::liverecord::gzip(&tmp, &target, 1);
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", tmp.display()));
+    }
+    let small = packed? as f64 / 1e9;
+    println!("已備份到 {}（{whole:.2} GB 壓縮成 {small:.2} GB，{:.0} 秒，完整性檢查 ok）", target.display(), started.elapsed().as_secs_f64());
 
     // 讀到的 RSS：來源只留最近的內容，丟了就抓不回來（不在主資料庫裡，另外一個小檔）
     let feeds = dir.join(name.replacen("fincial_", "feeds_", 1));
-    if fincial_app::feeds::backup(data, &feeds).context("RSS 備份失敗")? {
-        println!("已備份到 {}（{:.1} MB）", feeds.display(), std::fs::metadata(&feeds)?.len() as f64 / 1e6);
+    if fincial_app::feeds::backup(data, &tmp).context("RSS 備份失敗")? {
+        let packed = fincial_app::liverecord::gzip(&tmp, &feeds, 6);
+        let _ = std::fs::remove_file(&tmp);
+        println!("已備份到 {}（{:.1} MB）", feeds.display(), packed? as f64 / 1e6);
     }
 
     for prefix in ["fincial_", "feeds_"] {
         let mut old: Vec<PathBuf> = std::fs::read_dir(dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix) && n.ends_with(".db")))
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix) && (n.ends_with(".db") || n.ends_with(".db.gz"))))
             .collect();
         old.sort(); // 檔名含時間，字典序即時間順序
         let excess = old.len().saturating_sub(keep);
         for p in &old[..excess] {
             std::fs::remove_file(p)?;
+            for end in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{end}", p.display()));
+            }
             println!("刪除舊備份 {}", p.display());
         }
     }
     Ok(())
 }
 
-/// 休市日（ml/market_calendar.py 的 Rust 版）：證交所今年、明年的表＋加權指數沒有日 K 的平日
+/// 休市日（ml/market_calendar.py 的 Rust 版）：證交所公布的表＋加權指數沒有日 K 的平日
 async fn market_calendar(store: &SqliteStorage, db: &std::path::Path, out: Option<PathBuf>) -> Result<()> {
-    use chrono::Datelike;
     use fincial_app::calendar as cal;
     let out = out.unwrap_or_else(|| daily::data_dir(db).join(cal::FILE));
     let prev = cal::read_prev_scheduled(&out)?;
     let today = taiwan_today();
     let twse = fincial_data::twse::Twse::new().map_err(anyhow::Error::msg)?;
-    let mut fetched = Vec::new();
-    for year in [today.year(), today.year() + 1] {
-        let got = match twse.holiday_schedule(year).await {
-            Ok(v) => cal::parse_schedule(&v, year),
-            Err(e) => Err(e),
-        };
-        fetched.push((year, got));
-    }
+    let fetched = twse.holiday_schedule().await.and_then(|v| cal::parse_schedule(&v));
     let traded: std::collections::BTreeSet<String> =
         store.daily_bars("TAIEX", Some(cal::past_from()), None)?.iter().map(|b| b.date.to_string()).collect();
-    let b = cal::build(prev, &fetched, &traded, today)?;
-    for l in &b.lines {
-        println!("{l}");
-    }
+    let b = cal::build(prev, fetched, &traded, today)?;
+    println!("{}", b.line);
     cal::write(&out, &b.holidays)?;
     println!("已寫入 {}：過去 {} 天、之後 {} 天；接下來：{}", out.display(), b.past, b.future, b.upcoming.join("、"));
     Ok(())
@@ -1482,6 +1518,10 @@ fn export_live_record(db: &std::path::Path, dir: Option<PathBuf>, keep: Option<u
     let counts: Vec<String> =
         r.counts.iter().map(|(t, n)| format!("{t} {}", fincial_app::warrantjob::commas(usize::try_from(*n).unwrap_or(0)))).collect();
     println!("{}", counts.join("、"));
+    if !r.months.is_empty() {
+        let m: Vec<String> = r.months.iter().map(|(m, b)| format!("{m} {:.1} MB", *b as f64 / 1e6)).collect();
+        println!("官方只公布最新一天的表：{}", m.join("、"));
+    }
     Ok(())
 }
 
@@ -1546,4 +1586,17 @@ fn show(store: &SqliteStorage, stock_id: &str, last: usize) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::output_was_cut;
+
+    #[test]
+    fn only_a_cut_output_ends_quietly() {
+        let e = |n| std::io::Error::from_raw_os_error(n);
+        assert!(output_was_cut(&format!("failed printing to stdout: {}", e(32))), "輸出接到 head，head 先結束了");
+        assert!(!output_was_cut(&format!("failed printing to stdout: {}", e(28))), "硬碟滿了要說");
+        assert!(!output_was_cut(&format!("連不上網站：{}", e(32))));
+    }
 }

@@ -1,7 +1,8 @@
 //! 個股資料同步與選股範圍。
 //!
-//! 每晚的每日資料先用證交所、櫃買中心的全市場資料補（一天 15 個請求，`official_first`，2026-12-22 起），
-//! 其他的和沒補到的才向 FinMind 逐檔抓。FinMind 免費版每小時 600 次請求、每次只能抓一檔，所以同步設計成：
+//! 每晚的每日資料先用證交所、櫃買中心授權的全市場表格補（一天 9 個請求，`official_first`），
+//! 其他的和沒補到的才向 FinMind 逐檔抓：沒有授權表格的五種傍晚一公布就先分批拿好（`sync_evening`），晚上不用等額度。
+//! FinMind 免費版每小時 600 次請求、每次只能抓一檔，所以同步設計成：
 //! - 每個（資料集, 股票）各自記錄進度，中斷後重跑會接續；
 //! - 額度用完時，`--wait` 會每 10 分鐘重試，否則停止並提示稍後再執行；
 //! - 暫時性的網路錯誤重試幾次，單一股票失敗不影響其他股票。
@@ -12,10 +13,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::{Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use fincial_data::official::{self, Kind};
+use fincial_data::official;
 use fincial_data::stock::is_common_stock_id;
 use fincial_data::sync::{self, StockDataset};
-use fincial_data::{FinMindClient, FinMindError, SyncError, SyncReport};
+use fincial_data::{FinMindClient, FinMindError, SyncError, SyncReport, stock_series};
 use fincial_features::universe::{self, UniverseBuilder};
 use fincial_storage::{SqliteStorage, StockStorage, Storage};
 
@@ -100,6 +101,8 @@ async fn sync_one(
 const OFFICIAL_READY: NaiveTime = NaiveTime::from_hms_opt(21, 30, 0).expect("固定的時間");
 /// 每晚抽幾檔向 FinMind 比對
 const SAMPLE: usize = 3;
+/// 範圍以外的股票少了日子（電腦關著一整天以上）時，成交最多的這麼多檔向 FinMind 補：每月換範圍看最近 60 天的成交金額
+const MAX_HOLES: usize = 200;
 /// 沒有日 K 的上市櫃股票在這個數以內，當作新上市櫃、順便補；更多代表還沒跑過 sync all-prices
 const MAX_FRESH: usize = 30;
 /// 官方來源這次補了什麼、抽查的結果（資料庫旁的檔名；一致性檢查和「系統健康」用）
@@ -131,7 +134,7 @@ fn sample_of(stocks: &[String], day: NaiveDate) -> Vec<String> {
     ids.into_iter().cloned().collect()
 }
 
-/// 先用證交所、櫃買中心的全市場資料補每日資料（crates/data/src/official.rs）。抓不到、還沒公布、接不上的不動，後面照舊向 FinMind 抓。
+/// 先用證交所、櫃買中心授權的全市場表格補每日資料（crates/data/src/official.rs）。抓不到、還沒公布、接不上的不動，後面照舊向 FinMind 抓。
 /// `others`：範圍以外的上市櫃股票，順便存日 K（每月換選股範圍要看它們最近的成交金額；離開範圍的股票，之前記下的預測到期時要看股價）。
 /// 回傳：今天休市時，最後一個交易日（每日資料已經到這天的不用再問 FinMind）
 async fn official_first(client: &FinMindClient, store: &mut SqliteStorage, stocks: &[String], others: &[String], today: NaiveDate, dir: &Path) -> Result<Option<NaiveDate>> {
@@ -145,29 +148,28 @@ async fn official_first(client: &FinMindClient, store: &mut SqliteStorage, stock
     };
     let rep = official::sync(&web, store, stocks, others, through).await?;
     let written = rep.written.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join("、");
-    let days = rep.days.iter().map(ToString::to_string).collect::<Vec<_>>().join("、");
-    match (&rep.closed_since, rep.days.is_empty()) {
-        (Some(open), _) => println!("官方全市場資料（證交所、櫃買中心）：{through} 沒有交易，最後一個交易日是 {open}"),
-        (None, true) => println!("官方全市場資料（證交所、櫃買中心）：沒有要補的"),
-        (None, false) => println!("官方全市場資料（證交所、櫃買中心，{} 個請求）：{days} 寫入 {written}（檔）", rep.requests),
+    if let Some(open) = &rep.closed_since {
+        println!("官方全市場資料（證交所、櫃買中心）：{through} 沒有交易，最後一個交易日是 {open}");
+    }
+    match rep.day {
+        None if rep.closed_since.is_none() => println!("官方全市場資料（證交所、櫃買中心）：沒有要補的"),
+        None => {}
+        Some(day) => println!("官方全市場資料（證交所、櫃買中心，{} 個請求）：{day} 寫入 {written}（檔）", rep.requests),
     }
     if rep.others > 0 {
-        println!("  選股範圍以外的上市櫃股票也存了日 K：{} 筆（每月換範圍時用）", rep.others);
+        let holes = if rep.holes > 0 { format!("；{} 檔中間少了日子", rep.holes) } else { String::new() };
+        println!("  選股範圍以外的上市櫃股票也存了日 K：{} 檔（每月換範圍時用）{holes}", rep.others);
     }
     for n in &rep.notes {
         println!("  沒有用官方資料，改由 FinMind 逐檔抓：{n}");
     }
-    for (d, n) in &rep.settled {
-        println!("  當沖 {d} 已經定稿：{}", if *n > 0 { format!("{n} 檔和當天公布的不同，改好了") } else { "和存的一樣".into() });
-    }
-    if let Some(e) = &rep.unsettled {
-        println!("  當沖還沒改成定稿，下次再試：{e}");
-    }
-    // 每晚抽 3 檔和 FinMind 比對，照日期輪流
+    // 每晚抽 3 檔和 FinMind 比對（只比這一晚從官方寫的），照日期輪流
     let mut sample = None;
-    if let (Some(&day), false) = (rep.days.last(), stocks.is_empty()) {
-        let ids = sample_of(stocks, day);
-        let s = official::compare_with_finmind(client, store, &ids, day).await?;
+    if let Some(day) = rep.day {
+        let wrote: Vec<String> = stocks.iter().filter(|s| rep.wrote.contains_key(*s)).cloned().collect();
+        let ids = sample_of(&wrote, day);
+        let picks: Vec<_> = ids.iter().map(|s| (s.clone(), rep.wrote[s].clone())).collect();
+        let s = official::compare_with_finmind(client, store, &picks, day).await?;
         let missing = if s.missing > 0 { format!("、FinMind 沒有 {} 項", s.missing) } else { String::new() };
         let stopped = s.stopped.as_ref().map(|e| format!("；沒比完：{e}")).unwrap_or_default();
         println!("  抽 {} 檔和 FinMind 比對（{}）：一樣 {} 項、不一樣 {} 項{missing}{stopped}", ids.len(), ids.join("、"), s.same, s.different.len());
@@ -180,71 +182,173 @@ async fn official_first(client: &FinMindClient, store: &mut SqliteStorage, stock
         "run_at": taipei_now().format("%F %T").to_string(),
         "through": through.to_string(),
         "closed_since": rep.closed_since.map(|d| d.to_string()),
-        "days": rep.days.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "day": rep.day.map(|d| d.to_string()),
         "requests": rep.requests,
         "written": rep.written,
         "others": rep.others,
-        "settled": rep.settled.iter().map(|(d, n)| serde_json::json!({"day": d.to_string(), "changed": n})).collect::<Vec<_>>(),
         "notes": rep.notes,
+        "evening": Evening::read(dir, through).done,
         "sample": sample,
     });
     std::fs::write(dir.join(OFFICIAL_FILE), serde_json::to_vec_pretty(&v)?)?;
     Ok(rep.closed_since)
 }
 
-/// 把存過的成交量、法人買賣、當沖改成官方定稿的數字（[`official::final_numbers`]；`only` 只看其中一種）。不加 `write` 只列出要改幾筆。
-/// 每一天都看過、都拿得到官方資料才開始寫；寫之前先把舊數字存到 `dir`/repairs/，要改回來時用
-pub async fn final_numbers(store: &mut SqliteStorage, days: &[NaiveDate], only: Option<&str>, today: NaiveDate, write: bool, dir: &Path) -> Result<()> {
-    let through = daily_through(today);
-    let kinds: Vec<Kind> = official::FINAL_KINDS.into_iter().filter(|k| only.is_none_or(|o| o == k.dataset().key())).collect();
-    if kinds.is_empty() {
-        bail!("只能是 {}", official::FINAL_KINDS.map(|k| k.dataset().key()).join("、"));
+/// 傍晚先拿的五種：官方沒有授權的全市場表格，只能向 FinMind 一檔一檔拿（哪一種、哪個市場的、幾點以後 FinMind 才有當天的）。
+/// 上櫃的法人、外資持股、借券賣出餘額有授權的表格，晚上一起補
+const EVENING: [(StockDataset, bool, NaiveTime); 5] = [
+    (StockDataset::Series(&stock_series::LENDING), true, at(17, 0)),
+    (StockDataset::Institutional, false, at(20, 10)),
+    (StockDataset::Shareholding, false, at(21, 10)),
+    (StockDataset::Series(&stock_series::SBL_BALANCE), false, at(21, 10)),
+    (StockDataset::Series(&stock_series::DAY_TRADING), true, at(21, 35)),
+];
+/// 晚上的更新 22:30 開始：這個時間以前要做完
+const EVENING_END: NaiveTime = at(22, 25);
+/// 下一種還要等超過這麼久才有，這一次就先結束（每小時會再來）
+const EVENING_WAIT: chrono::TimeDelta = chrono::TimeDelta::minutes(35);
+/// 先問成交最大的這麼多檔：都沒有當天的，就是 FinMind 還沒有；隔多久再問
+const EVENING_PROBE: usize = 3;
+const EVENING_AGAIN: Duration = Duration::from_secs(300);
+/// 額度用到上限時，這麼久以內就會空出來的才等
+const EVENING_FREE: chrono::TimeDelta = chrono::TimeDelta::minutes(8);
+/// 一小時（往回算 60 分鐘）最多問幾次：額度 600 次，留一點給別的
+const EVENING_HOUR: usize = 560;
+/// 21:30 以後問的，22:30 還算在額度裡：最多這麼多，剩下的留給晚上的更新開頭要用的
+const EVENING_LATE: (NaiveTime, usize) = (at(21, 30), 450);
+/// 傍晚拿到哪裡了（資料庫旁的檔名）
+const EVENING_FILE: &str = "evening_sync.json";
+
+const fn at(h: u32, m: u32) -> NaiveTime {
+    NaiveTime::from_hms_opt(h, m, 0).expect("固定的時間")
+}
+
+/// 傍晚先拿的進度：當天哪幾種拿完了、什麼時候問了幾次
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Evening {
+    day: Option<NaiveDate>,
+    done: Vec<String>,
+    asked: Vec<(NaiveDateTime, usize)>,
+}
+
+impl Evening {
+    /// `day` 那天的進度（別天的不算）
+    fn read(dir: &Path, day: NaiveDate) -> Self {
+        let old: Option<Self> = std::fs::read(dir.join(EVENING_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        old.filter(|e| e.day == Some(day)).unwrap_or(Self { day: Some(day), ..Self::default() })
     }
-    if let Some(d) = days.iter().find(|d| **d > through) {
-        bail!("{d} 的資料還沒公布完，現在最多到 {through}");
+
+    fn write(&self, dir: &Path) -> Result<()> {
+        Ok(std::fs::write(dir.join(EVENING_FILE), serde_json::to_vec_pretty(self)?)?)
     }
-    let web = official::Official::new().map_err(anyhow::Error::msg)?;
-    let mut ids: BTreeSet<String> = candidates(store)?.into_iter().map(|t| t.stock_id).collect();
-    ids.extend(store.watchlist()?);
-    let ids: Vec<String> = ids.into_iter().collect();
-    let mut found = Vec::new();
-    for &day in days {
-        let r = official::final_numbers(&web, store, &ids, day, &kinds).await.map_err(anyhow::Error::msg)?;
-        let day_trades: BTreeSet<&String> = r.points.iter().map(|p| &p.stock_id).collect();
-        println!(
-            "{day}：比了日 K {} 檔、法人 {} 檔、當沖 {} 檔；和官方不同的日 K {} 檔、法人 {} 筆、當沖 {} 檔",
-            r.compared.0,
-            r.compared.1,
-            r.compared.2,
-            r.bars.len(),
-            r.flows.len(),
-            day_trades.len()
-        );
-        let less = r.changes.iter().filter(|c| c.new < c.old).count();
-        if less > 0 {
-            println!("  其中 {less} 個數字，官方比資料庫少");
-        }
-        for x in &r.refused {
-            println!("  !!! 開高低收也對不上，不改：{x}");
-        }
-        found.push((day, r));
+
+    /// 最早什麼時候會空出一些額度（一小時前問的不算了）
+    fn frees_at(&self, now: NaiveDateTime) -> Option<NaiveDateTime> {
+        let hour = chrono::TimeDelta::minutes(60);
+        self.asked.iter().map(|x| x.0 + hour + chrono::TimeDelta::seconds(5)).filter(|t| *t > now).min()
     }
-    if !write {
-        println!("只是試算，沒有改資料庫；要改請加 --write");
+
+    /// 現在還可以問幾次
+    fn left(&self, now: NaiveDateTime) -> usize {
+        let since = |from: NaiveDateTime| self.asked.iter().filter(|(t, _)| *t >= from).map(|x| x.1).sum::<usize>();
+        let hour = EVENING_HOUR.saturating_sub(since(now - chrono::TimeDelta::minutes(60)));
+        let (from, most) = EVENING_LATE;
+        if now.time() < from { hour } else { hour.min(most.saturating_sub(since(now.date().and_time(from)))) }
+    }
+}
+
+/// 傍晚先向 FinMind 拿 [`EVENING`] 這五種（每小時的排程叫，交易日 17:00 以後才做）：一公布就拿，直接存進資料庫，
+/// 晚上的更新看到已經是最新的就不用再抓。沒拿完（額度、還沒公布、電腦沒開）的，晚上照舊逐檔補，只是要等額度
+pub async fn sync_evening(client: &FinMindClient, store: &mut SqliteStorage, start: NaiveDate, dir: &Path) -> Result<()> {
+    let today = taipei_now().date();
+    if !fincial_app::health::opens(dir, today) || taipei_now().time() < EVENING[0].2 {
         return Ok(());
     }
-    let keep = dir.join("repairs");
-    let run = taipei_now().format("%Y%m%d_%H%M%S");
-    for (day, r) in found.iter().filter(|(_, r)| !r.changes.is_empty()) {
-        std::fs::create_dir_all(&keep)?;
-        let file = keep.join(format!("official_{day}_{run}.json"));
-        let changes: Vec<_> = r.changes.iter().map(|c| serde_json::json!({"stock_id": c.stock_id, "what": c.what, "old": c.old, "new": c.new})).collect();
-        let v = serde_json::json!({"day": day.to_string(), "source": "證交所、櫃買中心", "changed_at": taipei_now().format("%F %T").to_string(), "changes": changes});
-        std::fs::write(&file, serde_json::to_vec_pretty(&v)?).with_context(|| format!("舊數字存不了，沒有改資料庫：{}", file.display()))?;
-        store.upsert_daily_bars(&r.bars)?;
-        store.upsert_stock_institutional(&r.flows)?;
-        store.upsert_stock_series(&r.points)?;
-        println!("{day}：改好了，舊數字存在 {}", file.display());
+    let mut state = Evening::read(dir, today);
+    let left: Vec<_> = EVENING.into_iter().filter(|(ds, ..)| !state.done.iter().any(|d| d == ds.key())).collect();
+    if left.is_empty() {
+        return Ok(());
+    }
+    // 上一個小時的還沒做完（在等 FinMind 公布）：這次不用再開一個
+    let door = std::fs::File::create(dir.join(".evening.lock"))?;
+    if door.try_lock().is_err() {
+        return Ok(());
+    }
+    let (_, pool, wider) = members(store, true)?;
+    let listed: BTreeSet<String> = store.securities()?.into_iter().filter(|s| s.market.as_str() == "twse").map(|s| s.stock_id).collect();
+    let say = |s: String| println!("{} {s}", taipei_now().format("%F %T"));
+    let began = tokio::time::Instant::now();
+    for (ds, both, ready) in left {
+        let (now, ready) = (taipei_now(), today.and_time(ready));
+        if ready - now > EVENING_WAIT || now.time() >= EVENING_END {
+            break;
+        }
+        if let Ok(wait) = (ready - now).to_std() {
+            tokio::time::sleep(wait).await;
+        }
+        // 照成交金額排。已經有別檔拿到今天的，就是公布了（上一次沒拿完）
+        let (mut todo, mut out) = (Vec::new(), false);
+        for t in pool.iter().chain(&wider).filter(|t| t.delisted_on.is_none() && (both || listed.contains(&t.stock_id))) {
+            if store.last_synced(ds.dataset(), &t.stock_id)?.is_some_and(|l| l >= today) {
+                out = true;
+            } else {
+                todo.push(t);
+            }
+        }
+        let (mut i, mut got, mut none, mut asked, mut failed) = (0, 0, Vec::new(), 0, 0);
+        let stop = loop {
+            let Some(t) = todo.get(i) else { break None };
+            let now = taipei_now();
+            if now.time() >= EVENING_END {
+                break Some("時間到了".to_string());
+            }
+            if asked >= state.left(now) {
+                match state.frees_at(now).filter(|t| *t - now <= EVENING_FREE).and_then(|t| (t - now).to_std().ok()) {
+                    Some(wait) => {
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    None => break Some("這個小時的額度先用到這裡".to_string()),
+                }
+            }
+            asked += 1;
+            match sync::sync_stock_dataset(client, store, ds, &t.stock_id, start, today, None).await {
+                Ok(r) if r.last_date == Some(today) => got += 1,
+                Ok(_) => none.push(*t),
+                Err(SyncError::Source(FinMindError::QuotaExceeded)) => break Some("額度用完了".to_string()),
+                Err(SyncError::Storage(e)) => return Err(e.into()),
+                Err(e) => {
+                    failed += 1;
+                    if failed >= MAX_CONSECUTIVE_API_ERRORS {
+                        break Some(format!("失敗太多次：{e}"));
+                    }
+                }
+            }
+            i += 1;
+            if !out && got == 0 && i == EVENING_PROBE {
+                if began.elapsed() + EVENING_AGAIN > EVENING_WAIT.to_std()? {
+                    break Some("FinMind 還沒有今天的".to_string());
+                }
+                tokio::time::sleep(EVENING_AGAIN).await;
+                (i, none) = (0, Vec::new());
+            }
+        };
+        state.asked.push((taipei_now(), asked));
+        // 借券成交不是每檔每天都有：別檔有今天的，這幾檔就是今天沒有，晚上不用再問
+        if (out || got > 0) && ds == StockDataset::Series(&stock_series::LENDING) {
+            for t in &none {
+                sync::mark_checked(store, ds, &t.stock_id, today)?;
+            }
+        }
+        if stop.is_none() {
+            state.done.push(ds.key().to_string());
+        }
+        state.write(dir)?;
+        let rest = stop.as_ref().map_or(String::new(), |s| format!("；{s}，剩下的下個小時或晚上再補"));
+        say(format!("{}：{} 檔要拿，拿到今天的 {got} 檔、今天沒有的 {} 檔、失敗 {failed} 檔，問了 {asked} 次{rest}", ds.label(), todo.len(), none.len()));
+        if stop.is_some() {
+            break;
+        }
     }
     Ok(())
 }
@@ -349,19 +453,9 @@ pub async fn sync_watchlist(client: &FinMindClient, store: &mut SqliteStorage, s
     Ok(())
 }
 
-/// `official`：最新一期（`current`）的每日資料先用證交所、櫃買中心的全市場資料補；結果寫到 `dir`
-#[allow(clippy::too_many_arguments)]
-pub async fn sync_universe(
-    client: &FinMindClient,
-    store: &mut SqliteStorage,
-    current: bool,
-    only: Option<&str>,
-    start: NaiveDate,
-    today: NaiveDate,
-    wait: bool,
-    official: bool,
-    dir: &Path,
-) -> Result<()> {
+/// 候選池的股票（`current` 只要最新一期，不然是歷史上進過的全部）和名單範圍裡、候選池以外的股票，都照成交金額排。
+/// 回傳（最新一期是哪一天, 候選池, 其他）
+fn members(store: &SqliteStorage, current: bool) -> Result<(NaiveDate, Vec<Target>, Vec<Target>)> {
     let universe = store.universe()?;
     let Some(latest) = universe.last().map(|m| m.rebalance_date) else {
         bail!("還沒有選股範圍，請先執行：fincial sync all-prices，再執行 fincial universe");
@@ -386,7 +480,23 @@ pub async fn sync_universe(
     // 名單的範圍裡、候選池以外的：核心 AI 要用的資料也要每天補（2026-12-23 起，名單從這個範圍挑）
     let wider: Vec<Target> = if current { list_only(store, &ids)?.into_iter().map(&target).collect() } else { Vec::new() };
     let targets: Vec<Target> = ids.into_iter().map(target).collect();
+    Ok((latest, targets, wider))
+}
 
+/// `official`：最新一期（`current`）的每日資料先用證交所、櫃買中心的全市場資料補；結果寫到 `dir`
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_universe(
+    client: &FinMindClient,
+    store: &mut SqliteStorage,
+    current: bool,
+    only: Option<&str>,
+    start: NaiveDate,
+    today: NaiveDate,
+    wait: bool,
+    official: bool,
+    dir: &Path,
+) -> Result<()> {
+    let (latest, targets, wider) = members(store, current)?;
     let datasets = match only {
         Some(key) => vec![StockDataset::from_key(key).with_context(|| format!("未知的資料種類 {key}"))?],
         None if current => std::iter::once(StockDataset::Price).chain(StockDataset::DETAIL).collect(),
@@ -411,6 +521,7 @@ pub async fn sync_universe(
             }
         }
         let others: Vec<String> = candidates(store)?.into_iter().filter(|t| t.delisted_on.is_none()).map(|t| t.stock_id).collect();
+        fill_holes(client, store, &others, &stocks, start, today, wait).await?;
         closed_since = official_first(client, store, &stocks, &others, today, dir).await?;
         around = Some((others, stocks));
     }
@@ -438,6 +549,31 @@ fn list_only(store: &SqliteStorage, pool: &[String]) -> Result<Vec<String>> {
     let range = store.list_range()?;
     let latest = range.last().map(|m| m.rebalance_date);
     Ok(range.into_iter().filter(|m| Some(m.rebalance_date) == latest && !pool.contains(&m.stock_id)).map(|m| m.stock_id).collect())
+}
+
+/// 範圍以外的股票少了日子的（電腦關著一整天以上；官方的表格只有最新一天）：成交最多的 [`MAX_HOLES`] 檔向 FinMind 補日 K，
+/// 一檔一個請求就有一整段。要在官方資料之前做——官方的寫了最新一天、進度往後推，就看不出中間少了哪幾天
+async fn fill_holes(client: &FinMindClient, store: &mut SqliteStorage, others: &[String], stocks: &[String], start: NaiveDate, today: NaiveDate, wait: bool) -> Result<()> {
+    let through = daily_through(today);
+    let from = through - chrono::Days::new(90);
+    let open: Vec<NaiveDate> = store.daily_bars("TAIEX", Some(from), Some(through))?.iter().map(|b| b.date).collect();
+    let Some(&before) = open.len().checked_sub(2).and_then(|i| open.get(i)) else { return Ok(()) };
+    let mut behind: Vec<(i64, Target)> = Vec::new();
+    for id in others.iter().filter(|id| !stocks.contains(id)) {
+        // 停在很久以前的是早就下市的，再問也沒有
+        if store.last_synced(StockDataset::Price.dataset(), id)?.is_some_and(|l| l >= from && l < before) {
+            let traded = store.daily_bars(id, Some(from), None)?.iter().map(|b| b.turnover).sum();
+            behind.push((traded, Target { stock_id: id.clone(), delisted_on: None }));
+        }
+    }
+    if behind.is_empty() {
+        return Ok(());
+    }
+    behind.sort_by_key(|x| std::cmp::Reverse(x.0));
+    println!("選股範圍以外有 {} 檔少了日子的日 K，成交最多的 {} 檔向 FinMind 補", behind.len(), behind.len().min(MAX_HOLES));
+    let list: Vec<Target> = behind.into_iter().take(MAX_HOLES).map(|x| x.1).collect();
+    run(client, store, &list, &[StockDataset::Price], start, today, wait, None).await?;
+    Ok(())
 }
 
 /// 選股範圍以外、還要向 FinMind 補的一點點：
@@ -713,6 +849,39 @@ pub fn build_stock_panel(store: &mut SqliteStorage) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_evening_leaves_enough_quota_for_the_night() {
+        let t = |s: &str| NaiveDateTime::parse_from_str(&format!("2026-12-28 {s}"), "%Y-%m-%d %H:%M").unwrap();
+        let mut e = Evening { day: Some(t("20:15").date()), ..Evening::default() };
+        assert_eq!((e.left(t("20:15")), e.frees_at(t("20:15"))), (EVENING_HOUR, None));
+        e.asked = vec![(t("20:18"), 206), (t("21:17"), 203), (t("21:19"), 203)];
+        assert_eq!(e.left(t("21:19")), EVENING_HOUR - 406, "20:18 的滿一小時了");
+        assert_eq!(e.left(t("21:36")), EVENING_HOUR - 406);
+        e.asked.push((t("21:38"), 154));
+        assert_eq!(e.left(t("22:16")), 0);
+        let free = e.frees_at(t("22:16")).unwrap();
+        assert!(free > t("22:17") && free - t("22:16") < EVENING_FREE);
+        assert_eq!(e.left(t("22:18")), 203, "空出 203 次");
+        e.asked = vec![(t("21:40"), 440)];
+        assert_eq!(e.left(t("22:20")), 10, "晚上的更新開頭要留 150 次");
+        // 五種資料照 FinMind 公布的時間排，晚上的更新開始前都輪得到
+        assert!(EVENING.windows(2).all(|w| w[0].2 <= w[1].2) && EVENING.iter().all(|x| x.2 < EVENING_END && x.0.daily()));
+    }
+
+    #[test]
+    fn evening_progress_only_counts_for_its_day() {
+        let dir = std::env::temp_dir().join(format!("fincial_evening_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let day: NaiveDate = "2026-12-28".parse().unwrap();
+        assert!(Evening::read(&dir, day).done.is_empty());
+        let mut e = Evening::read(&dir, day);
+        e.done.push("lending".into());
+        e.write(&dir).unwrap();
+        assert_eq!(Evening::read(&dir, day).done, ["lending"]);
+        assert!(Evening::read(&dir, day.succ_opt().unwrap()).done.is_empty(), "隔天重新開始");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn todays_official_tables_only_count_in_the_evening() {

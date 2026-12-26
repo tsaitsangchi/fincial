@@ -5,6 +5,7 @@
 //!
 //! **沒過考試以前不拿來預測**（docs/preregistration/stock_new_data.md）。
 
+pub mod catalog;
 pub mod intraday;
 pub mod parse;
 pub mod snaps;
@@ -86,6 +87,7 @@ pub fn open(dir: &Path) -> Result<Connection> {
     con.execute_batch(SCHEMA)?;
     con.execute_batch(intraday::SCHEMA)?;
     con.execute_batch(snaps::SCHEMA)?;
+    con.execute_batch(catalog::SCHEMA)?;
     Ok(con)
 }
 
@@ -209,6 +211,18 @@ pub fn save_holders(con: &mut Connection, csv: &str) -> Result<(NaiveDate, usize
     Ok((d, by.len()))
 }
 
+/// 股權分散一週一次：隔九天以內算接得上（遇到放假會早一兩天公布）
+const A_WEEK: i64 = 9;
+
+/// 記下股權分散有哪一段：從最近一週往回數，數到中間缺了一週為止
+pub fn mark_weeks(con: &Connection, at: &str, note: &str) -> Result<()> {
+    let weeks: Vec<i64> = con.prepare("SELECT DISTINCT day FROM holders ORDER BY day DESC")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let last = *weeks.first().context("還沒有股權分散")?;
+    let first = weeks.windows(2).take_while(|w| w[0] - w[1] <= A_WEEK).last().map_or(last, |w| w[1]);
+    con.execute("INSERT OR REPLACE INTO done VALUES (?1,?2,?3,?4,?5)", params![HOLDERS, first, last, at, note])?;
+    Ok(())
+}
+
 /// 記下一個來源讀好的一段日子；和已經有的接得上就接起來，接不上（中間有缺）就從這一段重新算
 pub fn mark(con: &Connection, source: &str, first: NaiveDate, last: NaiveDate, at: &str, note: &str) -> Result<()> {
     let (mut a, mut b) = (day(first), day(last));
@@ -291,12 +305,36 @@ pub fn open_read(dir: &Path) -> Result<Connection> {
     Ok(con)
 }
 
+/// 現在有個股期貨的股票：代號 → 最近一天的成交量（換算成幾張股票），和那是哪一天。最近一天比 `as_of` 早 10 天以上就當作不知道（空的）；
+/// 以前有過、已經下市的期貨不算
+pub fn traded_futures(con: &Connection, as_of: NaiveDate) -> Result<(NaiveDate, HashMap<String, f64>)> {
+    let day: Option<i32> = con.query_row("SELECT MAX(day) FROM futures WHERE day <= ?1", [as_of.num_days_from_ce()], |r| r.get(0))?;
+    let Some(day) = day.filter(|d| as_of.num_days_from_ce() - d < 10) else { return Ok((as_of, HashMap::new())) };
+    let mut st = con.prepare("SELECT stock, vol FROM futures WHERE day = ?1")?;
+    let of = st.query_map([day], |r| Ok((r.get::<_, i64>(0)?.to_string(), r.get::<_, f64>(1)? / 1000.0)))?.collect::<rusqlite::Result<_>>()?;
+    Ok((NaiveDate::from_num_days_from_ce_opt(day).context("日期")?, of))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn d(s: &str) -> NaiveDate {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn only_futures_that_still_trade_count() {
+        let dir = folder("traded");
+        let con = open(&dir).unwrap();
+        for (stock, day, vol) in [(3149, "2016-03-31", 44_000.0), (3529, "2026-12-23", 1_000.0), (3529, "2026-12-24", 831_400.0), (2347, "2026-12-24", 0.0)] {
+            con.execute("INSERT INTO futures (stock, day, oi, vol) VALUES (?1, ?2, 0, ?3)", params![stock, d(day).num_days_from_ce(), vol]).unwrap();
+        }
+        let (day, of) = traded_futures(&con, d("2026-12-28")).unwrap();
+        assert_eq!((day, of.len(), of["3529"], of["2347"]), (d("2026-12-24"), 2, 831.4, 0.0), "下市的期貨（3149）不算");
+        assert_eq!(traded_futures(&con, d("2026-12-23")).unwrap().1["3529"], 1.0, "只看得到那天以前的");
+        assert!(traded_futures(&con, d("2027-02-01")).unwrap().1.is_empty(), "太久沒有更新：當作不知道");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn folder(name: &str) -> std::path::PathBuf {
@@ -349,6 +387,7 @@ mod tests {
     fn weekly_holders() {
         let dir = folder("holders");
         let mut con = open(&dir).unwrap();
+        assert!(mark_weeks(&con, "", "").is_err(), "一週都還沒有");
         let mut csv = "資料日期,證券代號,持股分級,人數,股數,占集保庫存數比例%\n".to_string();
         for id in 1000..2600 {
             for (level, people, pct) in [(1, 10, 1.0), (3, 5, 2.0), (8, 5, 10.0), (12, 2, 7.0), (15, 1, 80.0), (16, 0, 0.0), (17, 23, 100.0)] {
@@ -360,6 +399,15 @@ mod tests {
         let v: (i64, f64, f64, f64) = con.query_row("SELECT people, big, huge, small FROM holders WHERE stock = 1001", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
         assert_eq!(v, (23, 87.0, 80.0, 3.0));
         assert!(save_holders(&mut con, "x\n20261218,1101,17,1,1,100.00\n").is_err(), "不完整的不收");
+        // 補舊的週：中間缺一週就只算缺口以後的，補上了就整段接起來
+        let mut have = |w: &str, from: &str| {
+            save_holders(&mut con, &csv.replace("20261218", w)).unwrap();
+            mark_weeks(&con, "", "").unwrap();
+            assert_eq!(span(&con, HOLDERS).unwrap(), Some((d(from), d("2026-12-24"))), "{w}");
+        };
+        have("20261224", "2026-12-18");
+        have("20261204", "2026-12-18");
+        have("20261211", "2026-12-04");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

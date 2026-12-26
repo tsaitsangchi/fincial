@@ -1,21 +1,26 @@
 //! `fincial extra`：每晚自動讀可能讓個股預測更準的官方資料，和把抓好的歷史檔放進來。
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Datelike, Days, FixedOffset, NaiveDate, NaiveDateTime, Timelike, Utc};
-use fincial_app::extra::{self as store, Connection, BUYBACKS, DISPOSITIONS, FUTURES, HOLDERS, LARGE, NOTICES, intraday, parse, snaps};
+use fincial_app::extra::{self as store, Connection, BUYBACKS, DISPOSITIONS, FUTURES, HOLDERS, LARGE, NOTICES, catalog, parse, snaps};
 use fincial_app::marketvol::{self, options};
-use fincial_data::extra::{self as web, Client, MAX_DAYS, Request};
+use fincial_data::extra::{self as web, Client};
 use fincial_data::finmind::{FinMindClient, OptionDaily, SYNC_UNTIL_ENV};
 
 #[derive(clap::Subcommand)]
 pub enum ExtraCommand {
-    /// 讀到今天（從上次讀到的地方往前多讀幾天，補更正和漏掉的）
+    /// 收最新一天的（公開的檔都只有最新一天，所以每晚收一份）
     Read,
     /// 把抓好的歷史檔放進來：資料夾裡有 csv、taifex、twse、tpex、mops、tdcc
     Import {
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// 把存好的集保股權分散放進來（資料夾裡一週一個 `holders_日期.csv`，官方的原檔）
+    Holders {
         #[arg(long)]
         from: PathBuf,
     },
@@ -24,19 +29,10 @@ pub enum ExtraCommand {
         #[arg(required = true)]
         from: Vec<PathBuf>,
     },
-    /// 補盤中指數和委託的歷史：從最近的往回，一次一個請求，到時間就停（下次接著補）
-    Intraday {
-        /// 補到哪一天為止
-        #[arg(long, default_value = "2005-01-03")]
-        since: NaiveDate,
-        #[arg(long, default_value_t = 30)]
-        minutes: u64,
-        /// 只補指數，不補委託
-        #[arg(long)]
-        index_only: bool,
-    },
     /// 只公布最新一天的官方表（董監持股、可借券賣出的股數、選擇權 Delta……）現在就收一份
     Snaps,
+    /// 現在就看一次官方資料的目錄，有沒有新開放的（每晚的 `read` 每週會看一次）
+    Catalog,
     /// 當天的臺指選擇權先向 FinMind 拿一份（已經有了就馬上結束；每晚的 `read` 已經會做）
     Tonight,
     /// 期交所當天的行情隔天早上（約 6:36）才公布：還沒收到前一個交易日的就收一份，收到了馬上結束、不連網（每小時的排程會叫）
@@ -47,20 +43,20 @@ pub enum ExtraCommand {
     List,
 }
 
-/// 每次往前多讀幾天：更正、晚公布的，和認期貨代碼要比幾天的價錢
+/// 認期貨代碼要比幾天的價錢
 const AGAIN: u64 = 12;
-/// 第一次讀（沒有匯入歷史）從幾天前開始
+/// 期貨行情晚幾天才收到的也算（補跑）
 const FIRST: u64 = 27;
 /// 選擇權行情往前多算幾天（行情公布以後不會改）
 const OPTIONS_AGAIN: u64 = 4;
 /// 名單至少要有幾個交易日的期貨行情才算
 const FEWEST_DAYS: usize = 15;
-/// 庫藏股照決議日查，往回查久一點（一次請求）
-const BUYBACK_BACK: u64 = 70;
 
 /// 期交所的公開介面早上幾點以後才會有前一個交易日的表；晚上幾點以後 FinMind 有當天的選擇權
 const OUT_BY: u32 = 7;
 const TONIGHT: u32 = 17;
+/// 當天的注意股晚上幾點以後才算公布完
+const NOTICED: u32 = 20;
 
 fn clock() -> NaiveDateTime {
     Utc::now().with_timezone(&FixedOffset::east_opt(8 * 3600).expect("固定時區")).naive_local()
@@ -116,6 +112,21 @@ fn import_options(dir: &Path, db: &Path, from: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// 股權分散的原檔 → `extra.db`；檔名的日期要和內容一樣
+fn import_holders(con: &mut Connection, from: &Path, at: &str) -> Result<()> {
+    let list = files(from, "holders_")?;
+    for p in &list {
+        let text = std::fs::read(p).with_context(|| format!("讀不到 {}", p.display()))?;
+        let (d, n) = store::save_holders(con, &String::from_utf8_lossy(&text)).with_context(|| p.display().to_string())?;
+        ensure!(p.to_string_lossy().contains(&d.format("%Y%m%d").to_string()), "{} 裡是 {d} 的資料", p.display());
+        store::mark_weeks(con, at, &format!("{n} 檔"))?;
+    }
+    if let Some((a, b)) = store::span(con, HOLDERS)? {
+        println!("{HOLDERS}：放進 {} 週，{a}～{b} 沒有缺", list.len());
+    }
+    Ok(())
+}
+
 fn import(dir: &Path, db: &Path, from: &Path) -> Result<()> {
     let mut con = store::open(dir)?;
     let at = now().1;
@@ -164,112 +175,81 @@ fn import(dir: &Path, db: &Path, from: &Path) -> Result<()> {
             store::mark(&con, BUYBACKS[k], first, last, &at, "匯入")?;
         }
     }
-    for p in files(&from.join("tdcc"), "holders_")? {
-        let (d, n) = store::save_holders(&mut con, &String::from_utf8_lossy(&read(&p)?))?;
-        store::mark(&con, HOLDERS, d, d, &at, &format!("{n} 檔"))?;
-        println!("{HOLDERS}：{d}，{n} 檔");
-    }
+    import_holders(&mut con, &from.join("tdcc"), &at)?;
     con.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
     Ok(())
 }
 
-/// 每晚：每個來源各自從上次讀到的地方讀到今天；一個沒讀到不影響別的
+/// 注意股、處置股：這一份是哪一天的。處置股的檔列出最近公布的，永遠算到最近一個交易日；注意股的檔只有當天的——
+/// 上櫃的寫了日期（最近一個交易日），上市的是「今天」的，當天沒有開盤、或還沒公布完就是空的，不能當成「沒有人被注意」
+fn covers(twse_notice: bool, now: NaiveDateTime, last: NaiveDate) -> Option<NaiveDate> {
+    (!twse_notice || (now.date() == last && now.hour() >= NOTICED)).then_some(last)
+}
+
+/// 每晚：每個來源各收最新的一份；一個沒讀到不影響別的
 async fn read(dir: &Path, db: &Path) -> Result<()> {
     let mut con = store::open(dir)?;
     let (today, at) = now();
     let web = Client::new().map_err(|e| anyhow::anyhow!(e))?;
     let mut failed: Vec<String> = Vec::new();
     let mut ok = 0;
-    // 從哪天開始：上次讀到的前幾天；漏太久的，一次最多讀四週（下一晚接著讀）
-    let window = |con: &Connection, source: &str| -> Result<(NaiveDate, NaiveDate)> {
-        let from = match store::span(con, source)? {
-            Some((_, last)) => (last - Days::new(AGAIN)).min(today - Days::new(AGAIN)),
-            None => today - Days::new(FIRST),
-        };
-        Ok((from, today.min(from + Days::new(MAX_DAYS - 1))))
-    };
-    let mut get = HashMap::new();
-    for (site, list) in [
-        ("證交所", sources(&con, 0, &window)?),
-        ("櫃買中心", sources(&con, 1, &window)?),
-        ("公開資訊觀測站", {
-            let from = today - Days::new(BUYBACK_BACK);
-            BUYBACKS.into_iter().zip(web::buybacks(from, today)).map(|(s, r)| (s, from, today, r)).collect()
-        }),
-        ("集保結算所", vec![(HOLDERS, today, today, web::holders())]),
-    ] {
-        for (k, (source, from, to, request)) in list.into_iter().enumerate() {
-            if k > 0 {
-                tokio::time::sleep(web::GAP).await;
-            }
-            match web.fetch(&request).await {
-                Ok(b) => {
-                    get.insert(source, (from, to, b));
-                }
-                Err(e) => failed.push(format!("{site}的{source}：{e}")),
-            }
-        }
-    }
+    let closed = marketvol::closed_days(dir);
+    let last = session(today, &closed);
+    let (n, p) = (web::notices(), web::dispositions());
+    let texts = |b: Vec<u8>| String::from_utf8(b).map_err(|_| "不是 UTF-8".to_string());
     for k in 0..2 {
-        for (source, notice) in [(NOTICES[k], true), (DISPOSITIONS[k], false)] {
-            let Some((from, to, b)) = get.get(source) else { continue };
-            let v = serde_json::from_slice(b).map_err(|_| "看不懂回來的內容".to_string());
-            let n = v.and_then(|v: serde_json::Value| if notice { parse::attention(&v).map(|n| (n, Vec::new())) } else { parse::disposition(&v).map(|s| (Vec::new(), s)) });
-            match n {
-                Ok((n, s)) => {
-                    store::save_notices(&mut con, &n)?;
-                    store::save_dispositions(&mut con, &s)?;
-                    store::mark(&con, source, *from, *to, &at, "")?;
-                    println!("{source}：{from}～{to}，{} 筆", n.len() + s.len());
-                    ok += 1;
+        for (source, request, notice) in [(NOTICES[k], &n[k], true), (DISPOSITIONS[k], &p[k], false)] {
+            let got = web.small(request).await.and_then(texts).and_then(|t| if notice { parse::attention_csv(&t).map(|n| (n, Vec::new())) } else { parse::disposition_csv(&t).map(|s| (Vec::new(), s)) });
+            tokio::time::sleep(web::GAP).await;
+            let (n, s) = match got {
+                Ok(x) => x,
+                Err(e) => {
+                    failed.push(format!("{source}：{e}"));
+                    continue;
                 }
-                Err(e) => failed.push(format!("{source}：{e}")),
-            }
-        }
-        if let Some((from, to, b)) = get.get(BUYBACKS[k]) {
-            let v = parse::buyback(&String::from_utf8_lossy(b));
-            // 兩個多月裡一定有公司買回；一筆都沒有多半是網頁改了
-            if v.is_empty() {
-                failed.push(format!("{}：{from}～{to} 一筆都沒有，網頁可能改了", BUYBACKS[k]));
-            } else {
-                store::save_buybacks(&mut con, &v)?;
-                store::mark(&con, BUYBACKS[k], *from, *to, &at, "")?;
-                println!("{}：{} 次", BUYBACKS[k], v.len());
-                ok += 1;
-            }
+            };
+            store::save_notices(&mut con, &n)?;
+            store::save_dispositions(&mut con, &s)?;
+            // 上櫃注意股的檔寫了日期：照它的
+            let day = n.iter().map(|x| x.date).max().or_else(|| covers(notice && k == 0, clock(), last));
+            let Some(day) = day else {
+                println!("{source}：今天沒有開盤或還沒公布完，不算");
+                continue;
+            };
+            // 和前一個交易日接得上才算沒有缺
+            let from = store::span(&con, source)?.map_or(day, |(_, l)| if l >= session(day - Days::new(1), &closed) { l.min(day) } else { day });
+            store::mark(&con, source, from, day, &at, "")?;
+            println!("{source}：到 {day}，{} 筆", n.len() + s.len());
+            ok += 1;
         }
     }
-    if let Some((_, _, b)) = get.get(HOLDERS) {
-        match store::save_holders(&mut con, &String::from_utf8_lossy(b)) {
+    let holders = web.fetch(&web::holders()).await;
+    match holders {
+        Err(e) => failed.push(format!("集保結算所的{HOLDERS}：{e}")),
+        Ok(b) => match store::save_holders(&mut con, &String::from_utf8_lossy(&b)) {
             Ok((d, n)) => {
-                // 一週一次：和上一週接得上才算沒有缺
-                let from = store::span(&con, HOLDERS)?.map_or(d, |(_, last)| if d - last <= chrono::TimeDelta::days(9) { last } else { d });
-                store::mark(&con, HOLDERS, from, d, &at, &format!("{n} 檔"))?;
+                store::mark_weeks(&con, &at, &format!("{n} 檔"))?;
                 println!("{HOLDERS}：{d} 那一週，{n} 檔");
                 ok += 1;
             }
             Err(e) => failed.push(format!("{HOLDERS}：{e}")),
-        }
+        },
     }
     let (new, same, bad) = read_snaps(&con, &web, today).await;
     println!("只公布當天的官方表：新的 {new} 份、和上次一樣的 {same} 份");
     ok += usize::from(new + same > 0);
     failed.extend(bad);
+    if catalog::due(&con, today)? {
+        failed.extend(look_for_new(&mut con, &web, today, &at).await?);
+    }
     if let Err(e) = taifex(&mut con, dir, db, today, &at) {
         failed.push(format!("期交所的行情：{e:#}"));
     }
     if let Err(e) = options_tonight(&mut con, dir, db).await {
         failed.push(format!("當天的{}：{e:#}", marketvol::SOURCE));
     }
-    // 盤中指數和委託：最近十二天還沒有的（休市的那幾天網站會說沒有資料）
-    let days: Vec<NaiveDate> = (today - Days::new(AGAIN)).iter_days().take_while(|d| *d <= today).filter(|d| d.weekday().number_from_monday() <= 5).collect();
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
-    let (n, bad) = intraday_days(&mut con, &web, &days, false, web::GAP, until).await?;
-    println!("盤中指數和委託：新的 {n} 張");
-    ok += usize::from(n > 0);
-    failed.extend(bad.into_iter().map(|e| format!("盤中指數和委託：{e}")));
     for f in &failed {
-        println!("這次沒讀到——{f}（下次會補）");
+        println!("這次沒讀到——{f}");
     }
     if ok == 0 {
         bail!("每一種都沒讀到（多半是網路不通）");
@@ -354,7 +334,7 @@ async fn late(dir: &Path, db: &Path) -> Result<()> {
     let web = Client::new().map_err(|e| anyhow::anyhow!(e))?;
     for (k, name) in [web::FUTURES_DAY, web::LARGE_DAY, web::OPTIONS_DAY].into_iter().enumerate() {
         if k > 0 {
-            tokio::time::sleep(web::HISTORY_GAP).await;
+            tokio::time::sleep(web::SNAP_GAP).await;
         }
         let url = web::SNAPS.iter().find(|s| s.1 == name).context("沒有這張表")?.2;
         let body = web.small(&web::snap(url)).await.map_err(|e| anyhow::anyhow!("{at} {name}：{e}"))?;
@@ -369,82 +349,77 @@ async fn late(dir: &Path, db: &Path) -> Result<()> {
     taifex(&mut con, dir, db, t.date(), &at)
 }
 
-/// 只公布最新一天的表各收一份：三個網站同時，同一個網站一個一個來。回傳（新的幾份、和上次一樣的幾份、沒讀到的）
-async fn read_snaps(con: &Connection, web: &Client, today: NaiveDate) -> (usize, usize, Vec<String>) {
-    let site = |name: &'static str| async move {
-        let mut got = Vec::new();
-        for (k, (_, table, url)) in web::SNAPS.iter().filter(|s| s.0 == name).enumerate() {
-            if k > 0 {
-                tokio::time::sleep(web::HISTORY_GAP).await;
+/// 自己發現的新表存檔用的名字
+fn found_name(i: &catalog::Item) -> String {
+    format!("{}：{}", i.site, i.name)
+}
+
+/// 看一次官方資料的目錄（`fincial_app::extra::catalog`）：新開放的表是一檔股票一列的，從今天起每晚收一份。回傳沒讀到的
+async fn look_for_new(con: &mut Connection, web: &Client, today: NaiveDate, at: &str) -> Result<Vec<String>> {
+    let (mut failed, mut new, mut total) = (Vec::new(), Vec::new(), 0);
+    for (site, url, base) in web::CATALOGS {
+        let got = web.small(&web::snap(url)).await.map_err(|e| anyhow::anyhow!(e)).and_then(|b| if base.is_empty() { catalog::datasets(site, &b) } else { catalog::tables(site, base, &b) });
+        match got {
+            Ok(v) => {
+                total += v.len();
+                new.extend(catalog::news(con, &v, today)?);
             }
-            got.push((*table, web.small(&web::snap(url)).await));
+            Err(e) => failed.push(format!("{site}的目錄：{e}")),
         }
-        got
+    }
+    let names: Vec<String> = new.iter().map(found_name).collect();
+    println!("官方資料的目錄：{total} 種，{}", if names.is_empty() { "沒有新開放的".into() } else { format!("新開放的 {} 種：{}", names.len(), names.join("、")) });
+    for i in catalog::undecided(con, today)? {
+        tokio::time::sleep(web::SNAP_GAP).await;
+        match web.small(&web::snap(&i.url)).await {
+            Ok(b) if catalog::per_stock(&b) => {
+                snaps::save(con, &found_name(&i), today, &b)?;
+                catalog::keep(con, &i)?;
+                println!("  從今天起每晚收一份：{}", found_name(&i));
+            }
+            Ok(_) => println!("  不是一檔股票一列的（或今天是空的），先不收：{}", found_name(&i)),
+            Err(e) => failed.push(format!("{}：{e}", found_name(&i))),
+        }
+    }
+    if total > 0 {
+        catalog::looked(con, today, at)?;
+    }
+    Ok(failed)
+}
+
+/// 只公布最新一天的表各收一份：四個網站同時，同一個網站一個一個來。回傳（新的幾份、和上次一樣的幾份、沒讀到的）
+async fn read_snaps(con: &Connection, web: &Client, today: NaiveDate) -> (usize, usize, Vec<String>) {
+    let mut failed = Vec::new();
+    let found = catalog::kept(con).unwrap_or_else(|e| {
+        failed.push(format!("自己發現的新表：{e}"));
+        Vec::new()
+    });
+    let site = |name: &'static str| {
+        let own = web::SNAPS.iter().filter(move |s| s.0 == name).map(|s| (s.1.to_string(), s.2.to_string()));
+        let list: Vec<(String, String)> = own.chain(found.iter().filter(|i| i.site == name).map(|i| (found_name(i), i.url.clone()))).collect();
+        async move {
+            let mut got = Vec::new();
+            for (k, (table, url)) in list.into_iter().enumerate() {
+                if k > 0 {
+                    tokio::time::sleep(web::SNAP_GAP).await;
+                }
+                got.push((table, web.small(&web::snap(&url)).await));
+            }
+            got
+        }
     };
-    let (a, b, c) = tokio::join!(site("證交所"), site("櫃買中心"), site("期交所"));
-    let (mut new, mut same, mut failed) = (0, 0, Vec::new());
-    for (table, r) in a.into_iter().chain(b).chain(c) {
-        match r.map_err(|e| anyhow::anyhow!(e)).and_then(|b| snaps::save(con, table, today, &b)) {
+    let (a, b, c, d) = tokio::join!(site("證交所"), site("櫃買中心"), site("期交所"), site(web::DEPOSITORY));
+    let (mut new, mut same) = (0, 0);
+    let json = a.into_iter().chain(b).chain(c).map(|x| (x, false));
+    for ((table, r), csv) in json.chain(d.into_iter().map(|x| (x, true))) {
+        let keep = if csv { snaps::save_csv } else { snaps::save };
+        match r.map_err(|e| anyhow::anyhow!(e)).and_then(|b| keep(con, &table, today, &b)) {
             Ok(true) => new += 1,
             Ok(false) => same += 1,
             Err(e) => failed.push(format!("{table}：{e}")),
         }
     }
     (new, same, failed)
-}
-
-/// 盤中指數和委託：這些日子裡還沒有的，照順序一個一個讀，兩個請求開始的時間至少隔 `gap`；
-/// 回傳（讀到幾張表、沒讀到的原因）。連續四次沒讀到就停
-async fn intraday_days(con: &mut Connection, web: &Client, days: &[NaiveDate], index_only: bool, gap: std::time::Duration, until: std::time::Instant) -> Result<(usize, Vec<String>)> {
-    let (mut ok, mut bad, mut failed) = (0, 0, Vec::new());
-    let mut next = tokio::time::Instant::now() + gap;
-    for d in days {
-        let requests = web::intraday(*d);
-        for (k, r) in requests.iter().enumerate().take(if index_only { 1 } else { 2 }) {
-            if intraday::has(con, *d, k == 1)? {
-                continue;
-            }
-            if std::time::Instant::now() >= until || bad >= 4 {
-                return Ok((ok, failed));
-            }
-            tokio::time::sleep_until(next).await;
-            next = tokio::time::Instant::now() + gap;
-            let t = web.fetch(r).await.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|_| "看不懂回來的內容".to_string())).and_then(|v| intraday::parse(&v));
-            match t {
-                Ok(Some(t)) if t.date == *d => {
-                    intraday::save(con, &t)?;
-                    (ok, bad) = (ok + 1, 0);
-                }
-                // 休市
-                Ok(None) => break,
-                Ok(Some(t)) => failed.push(format!("{d} 回的是 {} 的", t.date)),
-                Err(e) => {
-                    bad += 1;
-                    failed.push(format!("{d}：{e}"));
-                }
-            }
-        }
-    }
-    Ok((ok, failed))
-}
-
-/// 補歷史
-async fn intraday_history(dir: &Path, db: &Path, since: NaiveDate, minutes: u64, index_only: bool) -> Result<()> {
-    let mut days = store::trading_days(db, since)?;
-    days.reverse();
-    let mut con = store::open(dir)?;
-    let web = Client::new().map_err(|e| anyhow::anyhow!(e))?;
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60 * minutes);
-    for part in days.chunks(100) {
-        let (ok, failed) = intraday_days(&mut con, &web, part, index_only, web::HISTORY_GAP, until).await?;
-        if ok > 0 || !failed.is_empty() {
-            println!("{} 到 {}（{ok} 張）{}", now().1, part[part.len() - 1], if failed.is_empty() { String::new() } else { format!("；沒讀到：{}", failed.join("、")) });
-        }
-        if std::time::Instant::now() >= until || failed.len() >= 4 {
-            break;
-        }
-    }
-    Ok(())
 }
 
 /// 每月換股日的股票期貨流動性名單（fincial_app::paper::futures）
@@ -474,16 +449,6 @@ pub fn futures_list(dir: &Path, db: &Path, force: bool, as_of: Option<NaiveDate>
     Ok(())
 }
 
-type Job = (&'static str, NaiveDate, NaiveDate, Request);
-
-/// 上市（0）或上櫃（1）的注意股、處置股
-fn sources(con: &Connection, k: usize, window: &impl Fn(&Connection, &str) -> Result<(NaiveDate, NaiveDate)>) -> Result<Vec<Job>> {
-    let (a, b) = window(con, NOTICES[k])?;
-    let (c, d) = window(con, DISPOSITIONS[k])?;
-    let [n, s] = [web::notices(a, b), web::dispositions(c, d)].map(|r| r[k].clone());
-    Ok(vec![(NOTICES[k], a, b, n), (DISPOSITIONS[k], c, d, s)])
-}
-
 fn list(dir: &Path) -> Result<()> {
     let con = store::open_read(dir)?;
     for source in [FUTURES, LARGE].into_iter().chain(NOTICES).chain(DISPOSITIONS).chain(BUYBACKS).chain([HOLDERS, marketvol::SOURCE]) {
@@ -506,13 +471,19 @@ pub async fn run(cmd: ExtraCommand, dir: &Path, db: &Path) -> Result<()> {
     match cmd {
         ExtraCommand::Read => read(dir, db).await,
         ExtraCommand::Import { from } => import(dir, db, &from),
+        ExtraCommand::Holders { from } => import_holders(&mut store::open(dir)?, &from, &now().1),
         ExtraCommand::Options { from } => import_options(dir, db, &from),
-        ExtraCommand::Intraday { since, minutes, index_only } => intraday_history(dir, db, since, minutes, index_only).await,
         ExtraCommand::Snaps => {
             let web = Client::new().map_err(|e| anyhow::anyhow!(e))?;
             let (new, same, failed) = read_snaps(&store::open(dir)?, &web, now().0).await;
             println!("只公布當天的官方表：新的 {new} 份、和上次一樣的 {same} 份");
             failed.iter().for_each(|f| println!("這次沒讀到——{f}"));
+            Ok(())
+        }
+        ExtraCommand::Catalog => {
+            let web = Client::new().map_err(|e| anyhow::anyhow!(e))?;
+            let (today, at) = now();
+            look_for_new(&mut store::open(dir)?, &web, today, &at).await?.iter().for_each(|f| println!("這次沒讀到——{f}"));
             Ok(())
         }
         ExtraCommand::Tonight => options_tonight(&mut store::open(dir)?, dir, db).await,
@@ -533,6 +504,15 @@ mod tests {
         assert_eq!(session(d("2026-12-27"), &closed), d("2026-12-24"));
         assert_eq!(session(d("2026-12-28"), &closed), d("2026-12-28"));
         assert_eq!(session(d("2026-12-25"), &HashSet::new()), d("2026-12-25"), "不知道放假就當作有開");
+    }
+
+    #[test]
+    fn an_empty_notice_file_only_counts_on_a_trading_evening() {
+        let (d, t) = (|s: &str| s.parse::<NaiveDate>().unwrap(), |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap());
+        assert_eq!(covers(true, t("2026-12-24 22:31"), d("2026-12-24")), Some(d("2026-12-24")));
+        assert_eq!(covers(true, t("2026-12-24 15:00"), d("2026-12-24")), None, "還沒公布完");
+        assert_eq!(covers(true, t("2026-12-26 22:31"), d("2026-12-24")), None, "放假");
+        assert_eq!(covers(false, t("2026-12-26 08:00"), d("2026-12-24")), Some(d("2026-12-24")));
     }
 
     #[test]

@@ -80,7 +80,7 @@ pub fn chart_rows(day: &str, stocks: &[Item], charts: &J, ck: &super::probs::Che
         }
         for s in charts.get(sid).get("scenarios").arr() {
             let name = s.get("name").str().unwrap_or("");
-            rows.push(LedgerRow::new(day, &kind_scen(name), sid, SCEN_H, s.get("p").f64().unwrap_or(f64::NAN), sb.get(name), s.get("p_raw")));
+            rows.push(LedgerRow::new(day, &kind_scen(name), sid, SCEN_H, s.get("p").f64().unwrap_or(f64::NAN), sb.get(name), s.get("live_raw")));
         }
     }
     rows
@@ -310,6 +310,13 @@ mod tests {
         assert_eq!((get(&rows, UP20), get(&rows, UP30)), (Some((0.59, Some(0.53), 20)), Some((0.552, Some(0.54), 30))));
         assert_eq!(rows.len(), 5, "還有一個月內轉向的那一筆");
         assert!(chart_kinds().iter().any(|k| k == airank::UP20) && chart_kinds().iter().any(|k| k == airank::UP30), "到期要會對答案");
+        // 四種走勢：比較圖校正之前的比例（p_raw）不是「照上線結果調整之前」，有調整過（live_raw）才記
+        let chart = |live: J| jo! {"4979" => jo! {"scenarios" => J::Arr(vec![jo! {"name" => "一路漲", "p" => 0.3, "p_raw" => 0.2, "live_raw" => live}])}};
+        let kept = |live: J| {
+            let x = item(jo! {"up" => 0.5, "turn" => 0.3, "turn_shape" => 0.3, "turn_label" => "有歷史驗證"});
+            chart_rows("2026-12-28", &[x], &chart(live), &ck).into_iter().find(|r| r.kind == kind_scen("一路漲")).map(|r| (r.p, r.p_raw))
+        };
+        assert_eq!((kept(J::Null), kept(J::Num(0.28))), (Some((0.3, None)), Some((0.3, Some(0.28)))));
         // 換燈號以前的日子重跑：只有線圖比對的
         let ranked = item(jo! {"up" => 0.476, "up30" => 0.467, "up_by" => airank::BY, "up_chart" => 0.59, "up_chart_raw" => 0.6, "up30_chart" => 0.552, "up30_chart_raw" => 0.56, "turn_shape" => 0.3});
         let rows = chart_rows("2026-12-21", &[ranked], &jo! {}, &ck);

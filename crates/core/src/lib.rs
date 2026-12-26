@@ -6,6 +6,7 @@ use std::str::FromStr;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
+pub mod csv;
 pub mod decimal;
 pub mod portfolio;
 pub mod tw;

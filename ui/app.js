@@ -17,7 +17,7 @@ async function readJson(res) {
 // 網頁版不用參數的資料用 GET：瀏覽器會記住，資料沒變時伺服器只回「沒變」，不重新下載。
 // 會改資料的功能（書庫、回饋）帶寫入標頭：別的網站帶不了自訂標頭，伺服器不收沒有標頭的
 // 寫程式（coder）也帶：會開本機模型、用很多 CPU，不讓別的網站叫得動
-const WRITE_CMDS = new Set(["library_delete", "library_requeue", "brain_feedback", "library_fetch", "coder", "code_check"]);
+const WRITE_CMDS = new Set(["library_delete", "feeds_drop", "library_requeue", "brain_feedback", "library_fetch", "coder", "code_check"]);
 const postHeaders = (cmd) => ({ "Content-Type": "application/json", ...(WRITE_CMDS.has(cmd) ? { "X-Fincial-Write": "1" } : {}) });
 const invoke = window.__TAURI__
   ? (cmd, args) => window.__TAURI__.core.invoke(cmd, args)
@@ -374,6 +374,11 @@ function keepText(d, up = null) {
 }
 // 名單上沒有符合條件權證的股票，各自是為什麼（權證步驟從全部權證查出來的；使用者 2026-12-15 問過「為什麼没有對應的認售權証?」）
 const noLegText = (items) => items.filter((c) => !c.leg).map((c) => `${c.stock_id} ${c.stock_name}${c.why ? `（${c.why}）` : ""}`).join("、");
+// 不看好名單上有寫個股期貨時附的一句（和大腦 brain.rs 的 FUTURES_NOTE 相同）
+const FUTURES_NOTE = "寫著有個股期貨的只是告訴你有這種商品，不是建議：放空期貨，股價漲多少就賠多少，賠的沒有上限，而且要準備保證金；買權證最多賠掉買權證的錢。";
+const futuresNote = (items) => (items.some((c) => !c.leg && c.futures != null) ? FUTURES_NOTE : "");
+// 沒有合用的權證時，表格裡寫什麼
+const noLegCell = (c) => (c.futures > 0 ? "沒有符合條件的；有個股期貨" : "沒有符合條件的");
 // 名單和燈號、旁邊的機會是什麼關係
 const aiVsLight = (lights) => ([...(lights?.values() ?? [])].some(aiLight)
   ? "旁邊的機會和燈號也是照這個排名換算的：看好的是紅色系、不看好的是綠色系。"
@@ -551,6 +556,9 @@ async function loadRisk() {
   // 2026-12-26 起照選擇權的價格修正（docs/preregistration/market_intraday_vol.md 問題 B 考過；r.model_vol 是風險模型原本的數字）。那天沒有行情就是原本的
   $("m-past").textContent = (r.model_vol != null ? `照選擇權的價格修正過（原本的算法說 ${monthly(r.model_vol)}；考試時誤差少 17–24%）；` : "")
     + `最近一個月實際約上下 ${monthly(m.past_vol)}；平常約上下 4–6%；${r.market_seen ?? US_RANGE_NOTE}`;
+  // 選擇權的價格認為會震多大、平常報得比實際大還是小（docs/preregistration/options_price.md；和 AI 對話同一句）
+  $("m-options").hidden = !r.market_options;
+  $("m-options").textContent = r.market_options ? `${r.market_options}。` : "";
   // 兩週後漲超過 3%：和今日重點、操作建議同一個數字（照上線結果自動校正過的話是調整後的）；日期不同或讀不到時用風險模型的紀錄
   const bu = adv?.direction?.big_up;
   $("m-up").textContent = pct(bu?.p != null && bu.date === r.market_date ? bu.p : m.p_up);
@@ -741,16 +749,27 @@ function dl(pairs) {
   return d;
 }
 
+// 模型版本的白話名稱（代號放在標題的提示裡）
+const evalName = (id) => {
+  const made = /-(\d{4})(\d{2})(\d{2})$/.exec(id)?.slice(1).join("-");
+  if (id.endsWith("-walkforward")) return "回頭考試：每一年都只用以前的資料訓練";
+  if (id.startsWith("ai-vol")) return "核心 AI 算的個股漲跌幅度";
+  return made ? `風險模型（${made} 訓練的）` : "風險模型（最早的一版）";
+};
+
 let evalLoaded = false;
 async function loadEvaluation() {
   if (evalLoaded) return;
   const list = await invoke("evaluation");
   evalLoaded = true;
-  $("eval-list").replaceChildren(...list.map((v) => {
+  // 有成績的排前面；還不能對答案的收起來
+  const done = [], waiting = [];
+  for (const v of list) {
     const div = document.createElement("div");
     div.className = "eval";
     const h = document.createElement("h3");
-    h.textContent = `${v.model_version}（${v.first} ~ ${v.last}）`;
+    h.textContent = `${evalName(v.model_version)}（${v.first} ~ ${v.last}）`;
+    h.title = v.model_version;
     div.append(h);
     const pairs = [];
     if (v.market) {
@@ -765,10 +784,12 @@ async function loadEvaluation() {
       if (s.rank_corr) pairs.push(["誰比較會漲跌，排得準不準", `模型 ${num(s.rank_corr[0], 3, true)}；直接拿最近三個月的漲跌排 ${num(s.rank_corr[1], 3, true)}（越接近 1 越準）`]);
       if (s.extreme_bss != null) pairs.push(["暴漲暴跌機會準不準", `${num(s.extreme_bss, 3, true)}（大於 0 代表比只看平常的比例準）`]);
     }
-    if (!pairs.some(([k]) => k !== "大盤" && k !== "個股")) pairs.push(["", "還不能對答案（大盤要 10 個交易日、個股要 20 個交易日之後）"]);
+    const scored = pairs.some(([k]) => k !== "大盤" && k !== "個股");
     div.append(dl(pairs));
-    return div;
-  }));
+    (scored ? done : waiting).push(div);
+  }
+  $("eval-list").replaceChildren(...done, ...(waiting.length
+    ? [fold(`還在等答案的紀錄（${waiting.length} 份：大盤要 10 個交易日、個股要 20 個交易日之後，而且答案要夠多）`, ...waiting)] : []));
 }
 
 // 核心 AI 每晚自己再進化（crates/app/src/stockthink，docs/preregistration/stock_think_live.md）：
@@ -781,8 +802,9 @@ async function loadThink() {
   const n = (x) => (x == null ? "—" : Number(x).toLocaleString());
   const [g, u, t, l] = [v.generation, v.use, v.tonight, v.lists];
   $("think-at").textContent = `第 ${g.number} 代・資料到 ${v.as_of}`;
+  // 決定從下一個交易日晚上才算數：v.on 是最近一次的名單用了沒有（和 AI 對話的說法一樣）
   $("think-take").textContent = u.on
-    ? `名單已經加上它自己寫的公式（${u.since} 之後的名單）。它每晚看最新的資料、想 ${n(v.a_night)} 個新公式、對答案；變差會自己換回原來的。`
+    ? `${v.on ? "名單已經加上它自己寫的公式" : "從下一個交易日晚上的名單開始，加上它自己寫的公式（現在看到的名單還是原來的）"}。它每晚看最新的資料、想 ${n(v.a_night)} 個新公式、對答案；變差會自己換回原來的。`
     : `它每晚看最新的資料、想 ${n(v.a_night)} 個新公式、對答案。現在先在旁邊一起排名，名單還是原來的；不比原來差才會自己換上。`;
   const points = (x) => `${Math.abs(100 * x).toFixed(1)} 個百分點`;
   const against = (x) => (x == null ? "" : x >= 0 ? `平均比原來準 ${points(x)}` : `平均比原來差 ${points(x)}`);
@@ -794,7 +816,7 @@ async function loadThink() {
   ].join("；");
   const swap = (rows, was) => {
     const add = rows.filter((r) => r.core_rank == null || !was(r.core_rank)).map((r) => `${r.name || r.id}（原來第 ${r.core_rank ?? "—"} 名）`);
-    return add.length ? `${u.on ? "換進了" : "會換進"}：${add.join("、")}` : "一樣";
+    return add.length ? `${v.on ? "換進了" : "會換進"}：${add.join("、")}` : "一樣";
   };
   const years = v.exam.by_year;
   const bad = years.filter(([, x]) => x < 0).map(([y]) => y);
@@ -802,7 +824,7 @@ async function loadThink() {
   const box = el("div", { className: "eval" }, dl([
     ["現在用的", `第 ${g.number} 代：學到 ${g.through} 的答案（${n(g.days)} 個考試日），想過 ${n(g.tried)} 個公式，用最好的 ${v.groups * v.each} 個一起打分數`],
     ["最近一晚做了什麼", last],
-    [u.on ? "和原來的名單比" : "如果現在就換上", `看好的 10 檔${swap(l.good, (k) => k <= 10)}；不看好的 10 檔${swap(l.bad, (k) => k > l.n - 10)}`],
+    [v.on ? "和原來的名單比" : "如果現在就換上", `看好的 10 檔${swap(l.good, (k) => k <= 10)}；不看好的 10 檔${swap(l.bad, (k) => k > l.n - 10)}`],
     ["比原來準不準", u.judged ? `對過 ${u.judged} 天的答案，${against(u.gain)}（看好的上漲比例減不看好的，取一半）` : wait],
     ["什麼時候換上、換回來", u.on
       ? "換上以後照樣兩邊都記：滿 50 天平均差 8 個百分點以上，或滿 100 天平均比原來差，就自己換回來"
@@ -1136,7 +1158,7 @@ function directionTable(title, rows, up, lights, beatName, base, src = null, cc 
       legTable(legs.map((r) => ({ ...r.w, stock_id: r.w.stock_id ?? r.id })), lights),
       Object.assign(document.createElement("p"), {
         className: "muted small",
-        textContent: (noLeg ? `${noLeg} 檔沒有符合條件的${kind}權證，照樣留在名單上（名單是挑股票，權證另外看）：${noLegText(legs.map((r) => r.w))}。` : "")
+        textContent: (noLeg ? `${noLeg} 檔沒有符合條件的${kind}權證，照樣留在名單上（名單是挑股票，權證另外看）：${noLegText(legs.map((r) => r.w))}。${futuresNote(legs.map((r) => r.w))}` : "")
           + `每檔列的是同一邊${kind}權證裡可行機率最高的一檔（和權證分頁的方向型名單相同）。買進價是那天收盤的最佳委賣價（一單位，一張是 1,000 單位）；`
           + `可行機率只看權證本身貴不貴，不押方向，只供參考。每檔可行機率最高的 5 檔在「個股燈號」線圖下方，全部的權證在「權證」分頁的「查權證」。不是投資建議。`,
       }));
@@ -1229,17 +1251,10 @@ function directionCard(d, lights, uni = null, w = null, n5 = null, stl = null, c
   card.className = "card advice";
   const h = document.createElement("h2");
   h.textContent = `漲跌方向的機率（資料到 ${d.date}）`;
-  // 每一項都漲、跌兩邊寫（使用者 2026-12-24：「所有的說明都需要有漲跌對照」）：會跌 = 100% − 會漲，平常的比例也是
-  const pairs = Object.entries(d.market).flatMap(([days, m]) => {
-    // 和平常的比例比：差 3 個百分點以內算差不多（大盤上漲的天數本來就比較多，所以不和 50% 比）
-    const gap = m.base == null ? null : Math.round((m.up - m.base) * 100);
-    const tilt = (k) => (gap == null ? "" : Math.abs(gap) < 3 ? "：和平常差不多" : `：比平常${gap * k > 0 ? "高" : "低"} ${Math.abs(gap)} 個百分點`);
-    const f = m.feasibility;
-    const sure = Math.max(...f) < 0.5 ? `照這個機率進出，過去賺錢的可行機率只有 ${pct(f[0])}–${pct(f[1])}，方向沒有把握。`
-      : `照這個機率進出的可行機率 ${pct(f[0])}–${pct(f[1])}。`;
-    return [[`大盤 ${days} 個交易日後會漲`, `機會 ${pct(m.up)}${m.base == null ? "" : `（平常 ${pct(m.base)}）`}${tilt(1)}。`],
-      [`大盤 ${days} 個交易日後會跌`, `機會 ${pctRest(m.up)}${m.base == null ? "" : `（平常 ${pctRest(m.base)}）`}${tilt(-1)}。${sure}`]];
-  });
+  // 每一項都漲、跌兩邊寫（使用者 2026-12-24：「所有的說明都需要有漲跌對照」）：會跌 = 100% − 會漲
+  const pairs = Object.entries(d.market).flatMap(([days, m]) => [
+    [`大盤 ${days} 個交易日後會漲`, `算不準${m.base == null ? "" : `（平常 ${pct(m.base)}）`}。`],
+    [`大盤 ${days} 個交易日後會跌`, `算不準${m.base == null ? "" : `（平常 ${pctRest(m.base)}）`}。${MARKET_WAY_WHY}`]]);
   if (d.big_up) {
     const b = d.big_up;
     const f = b.feasibility == null ? "" : `；可靠度 ${pct(b.feasibility)}（比只看平常的比例準的機率）`;
@@ -1644,7 +1659,7 @@ function directionalCard(d, paper, horizon, lights = new Map()) {
     "這些可行機率是推算的數字，紙上交易會驗證。",
     ai ? goneText(d, true) + goneText(d, false) : "",
     ai && all.some((c) => rankWhy(lights.get(c.stock_id))) ? "每檔為什麼看好、不看好，寫在「操作建議」分頁的做多、做空名單上。" : "",
-    ai && all.some((c) => !c.leg) ? `沒有符合條件權證的股票照樣留在名單上，原因：${noLegText(all)}。` : "",
+    ai && all.some((c) => !c.leg) ? `沒有符合條件權證的股票照樣留在名單上，原因：${noLegText(all)}。${futuresNote(all)}` : "",
     ai && all.length > d.top.length ? "紙上交易只記前 10 名、最後 10 名，不記續看的。" : "",
     ai && !paper?.first_signal ? "核心 AI 挑的名單，紙上交易從下一次每日更新開始記；檢驗看的是股票，權證賺不賺還沒有結果。" : "",
   ];
@@ -1756,15 +1771,25 @@ async function loadWarrants() {
 
 // ---------------------------------------------------------------- 今日重點
 
-function summaryCard(title, children) {
+// 收起來的細節：標題先說裡面是什麼，點開才看（2026-12-26 起首頁先看重點；內容一個字都沒有少，只是先收著）
+const fold = (title, ...kids) => el("details", { className: "fold" }, el("summary", { textContent: title }), ...kids);
+
+function summaryCard(title, children, id = "") {
   const card = document.createElement("div");
   card.className = "card";
+  if (id) card.id = id;
   const h = document.createElement("h2");
   h.textContent = title;
   card.append(h, ...children);
   return card;
 }
 
+// 大盤燈號的重點：往哪邊的機會比平常高（marketLight 和今日重點最上面用同一句）
+function marketLead(l, c) {
+  const s = LIGHT_SIDE[l];
+  return s > 0 ? `往上的機會比平常${LIGHT_DEGREE[l]}` : s < 0 ? `往下的機會比平常${LIGHT_DEGREE[l]}`
+    : `${c.base_up == null || c.base_down == null ? "漲跌的機會和平常差不多" : evenText(c.up, c.down, c.base_up, c.base_down)}，方向沒有把握`;
+}
 // 大盤燈號（2026-12-08 起只說未來的機會；docs/preregistration/future_lights.md）：之後 5 個交易日漲、跌超過 2% 的機會
 // 和平常比（有歷史驗證），由 Rust 每晚算（market_next5.json），ml/turning_points.py 照抄。和大腦的大盤回答相同（brain.rs market_light_line）
 function marketLight(t, n) {
@@ -1772,9 +1797,7 @@ function marketLight(t, n) {
   if (!l) return "今天沒有燈號：之後 5 個交易日的機會沒有算出來（要等每日更新）。";
   const c = t.light_chances ?? n ?? {};
   const both = (p, b) => (p == null ? "—" : `${pct(p)}${b == null ? "" : `（平常 ${pct(b)}）`}`);
-  const s = LIGHT_SIDE[l];
-  const lead = s > 0 ? `往上的機會比平常${LIGHT_DEGREE[l]}` : s < 0 ? `往下的機會比平常${LIGHT_DEGREE[l]}` 
-    : `${c.base_up == null || c.base_down == null ? "漲跌的機會和平常差不多" : evenText(c.up, c.down, c.base_up, c.base_down)}，方向沒有把握`;
+  const lead = marketLead(l, c);
   const when = t.light_as_of && t.light_as_of !== t.as_of ? `（${t.light_as_of} 收盤後的機會）` : "";
   return `${l}：之後 5 個交易日${lead}${when}——漲超過 2% 的機會 ${both(c.up, c.base_up)}、跌超過 2% ${both(c.down, c.base_down)}（有歷史驗證）。`
     + "紅色系是漲的機會比平常多出的比跌的多，綠色系相反，灰是差不多；深淺是差多少。"
@@ -1818,6 +1841,9 @@ function directionHeadline(t, n) {
 // 兩週（10 個交易日）後跌超過 3%：和漲超過 3% 同一個門檻（使用者 2026-12-08「應該都以 3% 來比較」），但模型檢驗沒有通過
 // （docs/preregistration/market_3way_10d.md），只寫平常的比例（market_next5.json 的 two_week）。和大腦的方向機率相同
 const twoWeekDown3 = (n) => `算不準${n?.two_week?.down == null ? "" : `（平常 ${pct(n.two_week.down)}）`}`;
+// 大盤 10、20 個交易日後會漲還是會跌：方向模型的機率比平常的比例更不準（data/feasibility.json：2010 年以來的誤差多 10%、22%），
+// 2026-12-26 起不寫成機會；每晚照算，只記在實際紀錄裡對答案。AI 對話 2026-12-08 起就不列
+const MARKET_WAY_WHY = "會漲還是會跌，試過的方法都沒有比只看平常的比例準（2010 年起），所以只寫平常的比例。";
 const TWO_WEEK_DOWN3_WHY = "模型 2026-12-08 檢驗沒有通過（2023 年起沒有比只看平常的比例準），所以只寫平常的比例。";
 // 之後 5 個交易日：漲超過 2%、盤整、跌超過 2% 的機會（有歷史驗證；docs/preregistration/market_3way_5d.md，
 // Rust 每晚算的 market_next5.json）。和大腦的 next5_parts 相同：先四捨五入到整數，盤整 = 100 − 漲 − 跌。
@@ -1839,9 +1865,8 @@ function next5Line(t, n) {
     if (n.down_top != null && n.down > n.down_top) notes.push("跌的機會比 2023 年起 95% 的日子都高，這麼高的數字很少見，驗證的依據比較少。");
     if (n.carried?.length) notes.push(`今天有 ${n.carried.length} 項資料還沒更新，用最近一天的值算。`);
     const when = n.as_of && n.as_of !== t.as_of ? `${n.as_of} 收盤後：` : "";
-    // 大動包含漲、跌超過 2%：不會比兩邊加起來小
     const s = sizeOf(n);
-    return `${when}大動的機會 ${Math.max(up + down, Math.round(s.p * 100))}%${base(s.base)}（有歷史驗證）。${BIG_WHAT}`
+    return `${when}大動的機會 ${bigPercent(n)}%${base(s.base)}（有歷史驗證）。${BIG_WHAT}`
       + `5 個交易日後漲超過 2% ${up}%${base(n.base_up)}、跌超過 2% ${down}%${base(n.base_down)}、在 ±2% 以內（盤整）${flat}%${base(n.base_flat)}（有歷史驗證）。`
       + "做多看漲的機會，做空看跌的機會，空手看盤整的機會。"
       + notes.join("") + "看得準的是「會不會大動」；往哪邊看不太準，只問 5 天後比今天高還是低，過去只比丟銅板好一點。";
@@ -1957,6 +1982,7 @@ function turningCard(t, risk, dir, n5) {
     ["之後 5 個交易日", next5Line(t, n5)],
     ["做多／做空（接下來）", longShort(t, dir, n5)],
     ...(normal ? [["接下來一個月正常的漲跌幅度", normal]] : []),
+    ...(risk?.market_options ? [["選擇權現在的價格", `${risk.market_options}。`]] : []),
     ["現在的位置", where + (sw["一個月內確認反轉的機率"] != null && prev
       ? `一個月內確認${prev["型別"] === "高點" ? "轉成上漲" : "轉成下跌"}的機會約 ${pct(sw["一個月內確認反轉的機率"])}`
         + (String(sw["機率的驗證"] ?? "").startsWith("有歷史驗證") ? "（有歷史驗證）。" : "（僅供參考：這個算法用在大盤，過去沒有通過驗證）。")
@@ -1969,8 +1995,59 @@ function turningCard(t, risk, dir, n5) {
   ];
   // 先說結論（一句話、之後 5 個交易日），再放過去和未來 30 天的圖
   const months = marketMonths(n5);
-  card.append(h, ...(months ? [dl(pairs.slice(0, 2)), months, dl(pairs.slice(2))] : [dl(pairs)]));
+  card.id = "summary-market";
+  card.append(h, ...(months ? [dl(pairs.slice(0, 1)), months,
+    fold("更多：5 個交易日後漲、跌、盤整各多少機會，做多／做空，現在的位置，燈號怎麼看", dl(pairs.slice(1)))] : [dl(pairs)]));
   return card;
+}
+
+// 今日重點最上面（2026-12-26 起）：一眼看完的幾件事，漲、跌（會、不會）兩邊都寫。數字和下面的卡片同一份，要細看再按按鈕
+function todayTop(t, n, risk, stl, w) {
+  const go = (id, text) => el("button", { type: "button", textContent: text, onclick: () => jumpTo(document.getElementById(id)) });
+  const box = [], tiles = [];
+  const two = (a, x, b, y) => [el("small", { textContent: a }), `${x} `, el("small", { textContent: b }), y];
+  const tile = (label, value, hint) => tiles.push(el("div", {}, el("span", { className: "label", textContent: label }), el("span", { className: "value" }, ...value), el("span", { className: "hint", textContent: hint })));
+  const said = n?.up != null && n?.down != null;
+  if (t?.light && said) {
+    const c = t.light_chances ?? n, size = sizeOf(n);
+    const span = n.ahead_dates?.length >= 5 ? `（${mdDate(n.ahead_dates[0])}–${mdDate(n.ahead_dates[4])}）` : "";
+    const move = size.says > 0 ? "比平常容易大動" : size.says < 0 ? "比平常平靜" : "會不會大動和平常差不多";
+    const side = LIGHT_SIDE[t.light] ? marketLead(t.light, c) : "往漲、往跌看不出哪一邊";
+    box.push(el("p", { className: "today-line" }, `大盤之後 5 個交易日${span}：${move}，${side}。`));
+    tile("大盤燈號", [lightEl({ light: t.light })], marketLead(t.light, c));
+    const big = bigPercent(n);
+    tile("5 天內大動", two("會 ", `${big}%`, "不會 ", `${100 - big}%`), size.base == null ? "" : `平常 ${pct(size.base)}、${pctRest(size.base)}`);
+    tile("5 天後漲、跌超過 2%", two("漲 ", pct(n.up), "跌 ", pct(n.down)), n.base_up == null ? "" : `平常 ${pct(n.base_up)}、${pct(n.base_down)}`);
+  }
+  const [up, down] = [t?.today?.["轉多預警"], t?.today?.["轉空預警"]];
+  if (up != null && down != null) {
+    tile("一個月內漲、跌超過 8%", two("漲 ", pct(up), "跌 ", pct(down)), t.bases ? `平常 ${pct(t.bases["轉多預警"])}、${pct(t.bases["轉空預警"])}` : "");
+  }
+  const vol = risk?.market?.pred_vol, level = t?.swing?.["最新"];
+  if (vol != null) tile("接下來一個月大約上下", [monthly(vol)], `${level ? `約 ${money(level * vol * Math.sqrt(20 / 252))} 點，` : ""}漲、跌都算`);
+  if (tiles.length) box.push(el("div", { className: "metrics today" }, ...tiles));
+
+  const facts = [];
+  const list = byAi(w?.directional) ? w.directional : null;
+  for (const [name, side] of list ? [["看好的前 5 檔", "看多"], ["不看好的前 5 檔", "看空"]] : []) {
+    const xs = list.top.filter((c) => c.side === side).slice(0, 5);
+    if (!xs.length) continue;
+    // 兩邊的機會：名單上寫的是那一邊的，另一邊用 100% 減
+    const of = (up) => xs.map((c) => Math.round(((side === "看多") === up ? c.chance : 1 - c.chance) * 100)).filter((v) => !Number.isNaN(v));
+    const span = (v) => (Math.min(...v) === Math.max(...v) ? `${v[0]}%` : `${Math.min(...v)}–${Math.max(...v)}%`);
+    const chance = xs.every((c) => c.chance != null) ? `（一個月後上漲的機會 ${span(of(true))}、下跌 ${span(of(false))}）` : "";
+    facts.push([name, `${xs.map((c) => `${c.stock_id} ${c.stock_name}`).join("、")}${chance}`]);
+  }
+  const near = nearTurn(stl?.stocks);
+  if (near.length) facts.push(["一週內可能轉向", `${dirCount(near.map((v) => v.x.position))}（機會 ${pct(TURN_P)} 以上的；這和看好、不看好是兩件事）`]);
+  const blocks = marketBlocks(n), sum = blocksTally(blocks);
+  if (sum) facts.push([`過去 ${n.history.length} 天說得準嗎`, `每 5 天一段：${sum}。`]);
+  if (facts.length) box.push(el("div", { className: "advice" }, dl(facts)));
+  if (box.length) {
+    box.push(el("p", { className: "today-go" }, ...[t?.as_of && ["summary-market", "大盤細節、過去 60 天比對"], list && ["summary-lists", "看好、不看好名單"], near.length && ["summary-turn", "可能轉向的股票"]]
+      .filter(Boolean).map(([id, text]) => go(id, text))));
+  }
+  return box;
 }
 
 async function loadSummary() {
@@ -1979,6 +2056,7 @@ async function loadSummary() {
   const key = changed("summary", [a, w, tp, stl, rv, n5, risk]);
   if (!key) return;
   $("summary-asof").textContent = a.as_of ? `資料到 ${a.as_of}${w.as_of ? `；權證報價 ${w.as_of}` : ""}` : "";
+  $("summary-top").replaceChildren(...todayTop(tp, n5, risk, stl, w));
   const cards = [];
   const lights = lightMap(stl);
   const mine = myHoldingsCard(stl);
@@ -1987,9 +2065,8 @@ async function loadSummary() {
   if (stl?.counts) {
     const c = stl.counts;
     const total = Object.values(c).reduce((s, x) => s + x, 0);
-    cards.push(summaryCard(`個股燈號（${stl.as_of}，${total} 檔）`, [countsTable(c), Object.assign(document.createElement("p"), {
-      className: "muted small", textContent: countsNote(stl),
-    })]));
+    cards.push(summaryCard(`個股燈號（${stl.as_of}，${total} 檔）`, [countsTable(c),
+      fold("燈號怎麼算、以前多準、今天的機會範圍", el("p", { className: "muted small", textContent: countsNote(stl) }))]));
     const near = nearTurn(stl.stocks);
     if (near.length) {
       cards.push(summaryCard(`一週內可能確認轉向的股票（機會 ${pct(TURN_P)} 以上：可能${dirCount(near.map((v) => v.x.position))}）`, [
@@ -1998,18 +2075,16 @@ async function loadSummary() {
           near.slice(0, 5).map(({ x, gap }) => [[`${x.stock_id} ${x.name}`], [comingDir(x.position)], [rankCell(x, w), "num"], [probCell(x.prob.turn5, x.prob.turn5_label), "num"],
             [probCell(x.prob.turn, x.prob.turn_label), "num"],
             [upCell(x), "num"], [downCell(x), "num"], [beatCell(x.prob.beat), "num"], [priceFmt(x.position.latest)], [nearTarget(x.position)], [pct(gap, 1), "num"]])),
-        Object.assign(document.createElement("p"), {
-          className: "muted small",
-          textContent: `${near.length > 5 ? `只列機會最高的 5 檔，` : ""}完整清單在「個股燈號」分頁。${RANK_NOTE}${nearNote(stl)}`,
-        }),
-      ]));
+        el("p", { className: "muted small", textContent: `${near.length > 5 ? `只列機會最高的 5 檔，` : ""}完整清單在「個股燈號」分頁。${RANK_NOTE}` }),
+        fold("轉折的機會怎麼算、以前多準", el("p", { className: "muted small", textContent: nearNote(stl) })),
+      ], "summary-turn"));
     }
   }
   const d = a.direction;
   if (d) {
-    // 漲、跌各一列（使用者 2026-12-24）：會跌 = 100% − 會漲，可行機率說的是照這個機率進出，兩列相同
+    // 漲、跌各一列（使用者 2026-12-24）：會跌 = 100% − 會漲；模型沒有通過檢驗，只寫平常的比例（和下面的兩週後跌超過 3% 相同）
     const rows = Object.entries(d.market).flatMap(([days, m]) => [["會漲", pct], ["會跌", pctRest]].map(([word, f]) => [[`${days} 個交易日後${word}`],
-      [f(m.up), "num"], [f(m.base), "num"], [`${pct(m.feasibility[0])}–${pct(m.feasibility[1])}`, "num"]]));
+      ["算不準", "num"], [f(m.base), "num"], ["沒有通過檢驗", "num"]]));
     if (d.big_up) {
       rows.push([["兩週後漲超過 3%"], [pct(d.big_up.p), "num"], [pct(d.big_up.base), "num"], [pct(d.big_up.feasibility), "num"]]);
       rows.push([["兩週後跌超過 3%"], ["算不準", "num"], [pct(n5?.two_week?.down), "num"], ["沒有通過檢驗", "num"]]);
@@ -2045,14 +2120,11 @@ async function loadSummary() {
       }) : [];
       cards.push(summaryCard(`看好、不看好的股票（核心 AI 挑的；${w.directional.rank_as_of} 收盤的資料，共排 ${w.directional.rank_n} 檔）`, [grid,
         ...moves.map((t) => Object.assign(document.createElement("p"), { className: "small", textContent: t })),
-        Object.assign(document.createElement("p"), {
-          className: "muted small",
-          textContent: aiTested(w.directional, true) + aiTested(w.directional, false) + aiVsLight(lights)
-            + ([...five("看多"), ...five("看空")].some((c) => rankWhy(lights.get(c.stock_id))) ? WHY_NOTE : "")
-            + arrowNote([...five("看多"), ...five("看空")].map((c) => c.stock_id), lights)
-            + (moves.length ? `「續看」是進過名單、還在前 ${w.directional.keep} 名（不看好是最後 ${w.directional.keep} 名）的，先不用換；掉出去才離開。` : "")
-            + "各 10 檔和對應的權證在「操作建議」分頁。",
-        })]));
+        el("p", { className: "muted small", textContent: arrowNote([...five("看多"), ...five("看空")].map((c) => c.stock_id), lights)
+          + (moves.length ? `「續看」是進過名單、還在前 ${w.directional.keep} 名（不看好是最後 ${w.directional.keep} 名）的，先不用換；掉出去才離開。` : "")
+          + "各 10 檔和對應的權證在「操作建議」分頁。" }),
+        fold("以前多準、怎麼挑的", el("p", { className: "muted small", textContent: aiTested(w.directional, true) + aiTested(w.directional, false) + aiVsLight(lights)
+          + ([...five("看多"), ...five("看空")].some((c) => rankWhy(lights.get(c.stock_id))) ? WHY_NOTE : "") }))], "summary-lists"));
     } else if (d.model_long?.length) {
       const tx = d.stock_relative_name?.includes("加權指數");
       const list = (xs, down) => simpleTable([["代號"], ["名稱"], [`跑贏／跑輸${tx ? "加權指數" : "大盤"}的機會`, "num"], [MONTH_TH, "num"]],
@@ -2083,7 +2155,7 @@ async function loadSummary() {
     const ok = (c) => !lowF(c);
     const dirRows = (side, label) => dir.filter((c) => c.side === side).slice(0, nDir).map((c) => [[`方向型・${label}`],
       [`${c.stock_id} ${c.stock_name}`], [lightText(lights.get(c.stock_id), byAi(w.directional) ? null : c.side, !byAi(w.directional))],
-      [dirChance(lights, c), "num"], [c.leg ? `${c.leg.code} ${c.leg.name}` : "沒有符合條件的"],
+      [dirChance(lights, c), "num"], [c.leg ? `${c.leg.code} ${c.leg.name}` : noLegCell(c)],
       [c.feasibility == null ? "—" : pct(c.feasibility), "num"], [c.mean == null ? "—" : signedPct(c.mean), "num"]]);
     const rows = [
       ...dirRows("看多", "看好"),
@@ -2096,11 +2168,15 @@ async function loadSummary() {
     const gone = (noDir.length ? `今天${noDir.join("、")}沒有符合條件的權證。` : "")
       + (has("跨式") ? "" : "今天跨式沒有可行機率 50% 以上的（跨式不押方向，只看貴不貴，不建議的不列）。")
       + (putRefs(w.directional)?.length ? `名次也在後面、買得到認售權證的 ${putRefs(w.directional).length} 檔，另外列在「操作建議」的做空名單下面當參考。` : "");
-    cards.push(summaryCard(`權證（放 ${w.horizon ?? 15} 個交易日；跨式不列不建議的；方向型只看方向，權證貴不貴不影響）`, [
-      rows.length ? simpleTable([["類型"], ["股票"], ["燈號"], [`${MONTH_TH}（有歷史驗證）`, "num"], ["權證"],
-        ["可行機率", "num"], ["平均報酬", "num"]], rows)
-        : Object.assign(document.createElement("p"), { className: "muted", textContent: "今天沒有符合條件的權證。" }),
-      Object.assign(document.createElement("p"), { className: "muted small", textContent: gone + lightAgree(dir, lights, w.directional) })]));
+    // 先說兩邊各有幾檔買得到，表格收起來（和「操作建議」的做多、做空名單同一份）
+    const got = [["看多", "看好", "認購"], ["看空", "不看好", "認售"]].map(([side, name, kind]) => [dir.filter((c) => c.side === side), name, kind])
+      .filter(([xs]) => xs.length).map(([xs, name, kind]) => `${name}的 ${xs.length} 檔裡，${xs.filter((c) => c.leg).length} 檔有合用的${kind}權證`).join("；");
+    cards.push(summaryCard(`權證（放 ${w.horizon ?? 15} 個交易日）`, [
+      el("p", { className: "small", textContent: `${got ? `${got}。` : ""}${gone}` }),
+      ...(rows.length ? [fold("每一檔對應的權證", simpleTable([["類型"], ["股票"], ["燈號"], [`${MONTH_TH}（有歷史驗證）`, "num"], ["權證"],
+        ["可行機率", "num"], ["平均報酬", "num"]], rows),
+      el("p", { className: "muted small", textContent: `跨式不列不建議的；方向型只看方向，權證貴不貴不影響。${lightAgree(dir, lights, w.directional)}` }))]
+        : [el("p", { className: "muted", textContent: "今天沒有符合條件的權證。" })])]));
   }
   if (rv?.items?.length) {
     const counts = {};
@@ -2256,6 +2332,30 @@ function toFuture(svg) {
   return box;
 }
 
+// 橫線（高度 y）旁邊的字放哪裡才不會壓到股價線：從左到右、先線上再線下，第一個離股價線 6 以上的位置；都沒有就用離最遠的。
+// xs、ys 是股價線每一點的位置，w 是字大約多寬（字高 12）；回傳字的左邊和上緣
+function clearSpot(xs, ys, area, w, y) {
+  const room = (x, top) => {
+    let least = Infinity;
+    for (let i = 1; i < xs.length; i++) {
+      if (xs[i] < x - 4 || xs[i - 1] > x + w + 4) continue;
+      const hi = Math.min(ys[i - 1], ys[i]), lo = Math.max(ys[i - 1], ys[i]);
+      least = Math.min(least, hi > top + 12 ? hi - top - 12 : lo < top ? top - lo : 0);
+    }
+    return least;
+  };
+  let best = { x: area.from, top: y - 15, room: -1 };
+  for (let x = area.from; x + w <= area.to; x += 6) {
+    for (const top of [y - 15, y + 3]) {
+      if (top < area.top || top + 12 > area.bottom) continue;
+      const spot = { x, top, room: room(x, top) };
+      if (spot.room >= 6) return spot;
+      if (spot.room > best.room) best = spot;
+    }
+  }
+  return best;
+}
+
 function compareSvg(c, id, x) {
   const W = 760, H = 330, L = 58, R = 128, T = 22, B = 30;
   const sx = (d) => L + ((d + 60) / 90) * (W - L - R);
@@ -2293,8 +2393,10 @@ function compareSvg(c, id, x) {
     ...days(0, 30).reverse().map((d) => [d, c.band[b][d]])].map(([d, v]) => `${sx(d).toFixed(1)},${sy(v).toFixed(1)}`).join(" ") });
   svg.append(area("q90", "q10", "band80"), area("q75", "q25", "band50"));
   if (showConfirm) {
-    svg.append(svgEl("line", { x1: L, x2: W - R, y1: sy(c.confirm), y2: sy(c.confirm), class: "confirm" }),
-      svgEl("text", { x: L + 4, y: sy(c.confirm) - 4, class: "confirm-label" }, `確認${c.from_high ? "轉成上漲" : "轉成下跌"} ${priceFmt(c.confirm)}`));
+    const text = `確認${c.from_high ? "轉成上漲" : "轉成下跌"} ${priceFmt(c.confirm)}`, y = sy(c.confirm);
+    const spot = clearSpot(days(-60, 0).map(sx), c.close.map(sy), { from: L + 4, to: sx(0) - 4, top: T, bottom: H - B }, [...text].length * 8.5 + 12, y);
+    svg.append(svgEl("line", { x1: L, x2: W - R, y1: y, y2: y, class: "confirm" }),
+      svgEl("text", { x: spot.x, y: spot.top + 11, class: "confirm-label" }, text));
   }
   svg.append(line(days(-60, 0), c.close, "now"));
   // 虛線走勢（2026-12-15 起）：照最像的 200 張之後 30 天的走勢畫，粗細和數字是一個月後上漲、下跌的機會（和其他分頁相同）
@@ -2470,6 +2572,8 @@ function sizeOf(d) {
   const [p, base] = d.big ? [d.big.p, d.big.base] : [d.up + d.down, d.base_up == null || d.base_down == null ? null : d.base_up + d.base_down];
   return { p, base, says: base == null ? 0 : sizeSays(p - base) };
 }
+// 大動的機會寫成整數百分比。大動包含漲、跌超過 2%：不會比兩邊加起來小
+const bigPercent = (n) => Math.max(Math.round(n.up * 100) + Math.round(n.down * 100), Math.round(sizeOf(n).p * 100));
 // 後來這 5 天中間最多漲過、跌過多少（各要 3% 以上才算一段）、有沒有大動、要不要把中間那一段寫出來。和大腦的 swung_of、moved_big、mid_text 相同
 const swungOf = (d) => (d.swung ?? []).map((v) => (v >= 0.03 ? v : null));
 const movedBig = (d, ret) => Math.abs(ret) >= 0.02 || swungOf(d).some((v) => v != null);
@@ -2625,6 +2729,28 @@ function zoneChart({ close, date, ahead, walk = [], dates = [], label }) {
   return svg;
 }
 
+// 過去這段日子每 5 個交易日一段：系統前一晚說的（會不會大動、往哪邊）和這 5 天實際的
+function marketBlocks(n) {
+  const past = n?.history ?? [];
+  if (!past.length) return [];
+  const days = past.map((d) => d.date);
+  const before = n.before ?? (n.look?.from && n.look.actual?.[0]?.date === days[0] ? n.look.from : null);
+  const told = (i) => {
+    const d = i < 0 ? before : past[i];
+    return d && { date: d.date, light: d.light, recon: !d.logged, say: bigMoves(d.up, d.base_up, d.down, d.base_down, "2%"), ret: d.ret, swung: d.swung,
+      size: { ...sizeOf(d), logged: d.big_logged } };
+  };
+  return saidBlocks(days, past.map((d) => d.moved), 5, told, 0.02);
+}
+// 兩件事各說對幾段
+function blocksTally(blocks) {
+  const sized = blocks.filter((b) => b.size.says), sided = blocks.filter((b) => LIGHT_SIDE[b.light]);
+  const ans = (a) => sided.filter((b) => b.answer === a).length;
+  return [
+    sized.length ? `會不會大動，有說的 ${sized.length} 段對 ${sized.filter((b) => b.moved.startsWith("✓")).length} 段` : "",
+    sided.length ? `往哪邊，有說的 ${sided.length} 段，同一邊 ${ans("same")} 段、相反 ${ans("against")} 段、持平 ${ans("flat")} 段` : "",
+  ].filter(Boolean).join("；");
+}
 function marketMonths(n) {
   const past = n?.history ?? [];
   if (!past.length || !n.ahead?.length) return null;
@@ -2636,13 +2762,7 @@ function marketMonths(n) {
 
   // 過去：每 5 個交易日一塊，系統前一晚說的和這 5 天實際的
   const days = past.map((d) => d.date);
-  const before = n.before ?? (n.look?.from && n.look.actual?.[0]?.date === days[0] ? n.look.from : null);
-  const say = (d) => bigMoves(d.up, d.base_up, d.down, d.base_down, "2%");
-  const told = (i) => {
-    const d = i < 0 ? before : past[i];
-    return d && { date: d.date, light: d.light, recon: !d.logged, say: say(d), ret: d.ret, swung: d.swung, size: { ...sizeOf(d), logged: d.big_logged } };
-  };
-  const blocks = saidBlocks(days, past.map((d) => d.moved), 5, told, 0.02);
+  const blocks = marketBlocks(n);
   // 從第 from 天到第 to 天（不含）畫成一張圖
   const strip = (from, to) => {
     const part = past.slice(from, to), on = part.map((d) => d.date), grid = rows();
@@ -2667,17 +2787,12 @@ function marketMonths(n) {
   }
   const logged = past.find((d) => d.logged)?.date;
   // 先說結論：兩件事各說對幾段
-  const sized = blocks.filter((b) => b.size.says), sided = blocks.filter((b) => LIGHT_SIDE[b.light]);
-  const ans = (a) => sided.filter((b) => b.answer === a).length;
-  const sum = !blocks.length ? "" : [
-    sized.length ? `會不會大動，有說的 ${sized.length} 段對 ${sized.filter((b) => b.moved.startsWith("✓")).length} 段` : "",
-    sided.length ? `往哪邊，有說的 ${sided.length} 段，同一邊 ${ans("same")} 段、相反 ${ans("against")} 段、持平 ${ans("flat")} 段` : "",
-  ].filter(Boolean).join("；");
+  const sum = blocksTally(blocks);
   const seen = sizeSeenText(n);
   box.append(p("small lh-title", `過去 ${past.length} 個交易日：系統事先說的，和實際比對`), ...(sum ? [p("small", `每 5 天一段，共 ${blocks.length} 段：${sum}。`)] : []), ...daily,
-    ...(seen ? [p("small", seen)] : []),
-    p("small", "同一欄講的都是同一段日子：系統在前一晚先說之後 5 天會怎樣，下面是這 5 天實際的漲跌（紅＝漲、綠＝跌，越長越多）。" + BIG_WHAT
-      + (blocks.some((b) => b.recon) ? `寫著「重算」的：${logged ? `${mdDate(logged)} 以前` : "那時"}沒有每天的記錄，只用那天以前的資料照同樣的算法算。` : "")
+    p("small", "同一欄講的都是同一段日子：系統在前一晚先說之後 5 天會怎樣，下面是這 5 天實際的漲跌（紅＝漲、綠＝跌，越長越多）。"));
+  const how = fold("怎麼算「大動」、以前到底多準", ...(seen ? [p("small", seen)] : []),
+    p("small", BIG_WHAT + (blocks.some((b) => b.recon) ? `寫著「重算」的：${logged ? `${mdDate(logged)} 以前` : "那時"}沒有每天的記錄，只用那天以前的資料照同樣的算法算。` : "")
       + (blocks.some((b) => !b.size.logged) ? "會大動的機會 12/24 換了定義、那天起才有每天的記錄，更早的都是重算的。" : "")));
   // 每天晚上都說一次：說的那天、講的是哪 5 天、那 5 天實際怎樣。當天的漲跌不放在旁邊（那是說之前就發生的）
   const cal = [...days, ...(n.ahead_dates ?? [])];
@@ -2694,8 +2809,9 @@ function marketMonths(n) {
   const newest = past.map((_, i) => i).reverse();
   const older = document.createElement("details");
   older.append(Object.assign(document.createElement("summary"), { className: "small", textContent: `更早的 ${past.length - 10} 次` }), dayTable(newest.slice(10)));
-  box.append(p("small", `其實每天晚上都會說一次，講的都是之後 5 個交易日。${tallyText(n)}次數不多、時間又重疊，不能單靠這段判斷準不準。`),
-    dayTable(newest.slice(0, 10)), p("small muted", "✓ 和燈號同一邊，✕ 和燈號相反，− 漲跌不到 2% 或灰燈沒有說哪一邊。"), older);
+  box.append(fold(`每天晚上說的，一天一天和實際比（${past.length} 次）`,
+    p("small", `其實每天晚上都會說一次，講的都是之後 5 個交易日。${tallyText(n)}次數不多、時間又重疊，不能單靠這段判斷準不準。`),
+    dayTable(newest.slice(0, 10)), p("small muted", "✓ 和燈號同一邊，✕ 和燈號相反，− 漲跌不到 2% 或灰燈沒有說哪一邊。"), older));
 
   // 過去：30 個交易日前說的接下來 30 天，和後來實際走的（和下面的未來 30 天是同一種圖）
   const k = n.look;
@@ -2708,16 +2824,16 @@ function marketMonths(n) {
     const end = walk[29];
     const last = k.ahead[k.ahead.length - 1];
     const moved = (hi, lo, th) => (hi >= th && lo <= -th ? "大漲區、大跌區都進去過" : hi >= th ? "進了大漲區" : lo <= -th ? "進了大跌區" : "兩邊都沒有進去");
-    box.append(p("small lh-title mm-next", `30 個交易日前（${from}）說的，和後來實際走的`));
+    const old = fold(`30 個交易日前（${from}）說的，和後來實際走的：最後${upDown(end)}`);
     if (k.from.close != null) {
-      box.append(zoneChart({ close: k.from.close, date: k.from.date, ahead: k.ahead, walk, dates: k.actual.map((w) => w.date),
+      old.append(zoneChart({ close: k.from.close, date: k.from.date, ahead: k.ahead, walk, dates: k.actual.map((w) => w.date),
         label: `${from} 之後 30 個交易日大盤實際走的線：最低 ${say(walk[lowAt], lowAt)}，最高 ${say(walk[highAt], highAt)}，最後${say(end, 29)}` }));
     }
-    box.append(p("small", `那天說：30 個交易日裡，曾經${bigMoves(last.up, last.base_up, last.down, last.base_down, pct(last.threshold, 1))}。`
+    old.append(p("small", `那天說：30 個交易日裡，曾經${bigMoves(last.up, last.base_up, last.down, last.base_down, pct(last.threshold, 1))}。`
       + `實際：最低是 ${say(walk[lowAt], lowAt)}，最高是 ${say(walk[highAt], highAt)}，最後 ${say(end, 29)}。`),
     p("small muted", "線的顏色是當天的漲跌（紅漲、綠跌）。進過大跌區以後就算漲回來，「曾經跌超過」還是算有發生，所以要看線有沒有進去，不是看最後幾天漲或跌。"));
     const hit = (d, s) => Math.max(...walk.slice(0, d).map((r) => s * r));
-    box.append(sayTable([["到哪一天"], ["系統預測"], ["實際"]], [5, ...AHEAD_CHECKS].map((d) => {
+    old.append(sayTable([["到哪一天"], ["系統預測"], ["實際"]], [5, ...AHEAD_CHECKS].map((d) => {
       const a = k.ahead.find((x) => x.day === d);
       const day = mdDate(k.actual[d - 1].date);
       return a ? [[`${day}（第 ${d} 天為止）`], [`${a.light}：曾經${bigMoves(a.up, a.base_up, a.down, a.base_down, pct(a.threshold, 1))}`],
@@ -2726,7 +2842,10 @@ function marketMonths(n) {
           [`${upDown(walk[d - 1])}${Math.abs(walk[d - 1]) < 0.02 ? "（沒有超過 2%）" : ""}`]];
     })), p("small muted", (k.logged ? `這是 ${from} 晚上真的說過的。` : `這些機會是只用 ${from} 以前的資料重算的（那時還沒有這個功能；12/22 起每晚存下來，之後就直接拿當天說的來比）。`)
       + "一次的結果只是一個例子。"));
+    box.append(old);
   }
+
+  box.append(how);
 
   // 未來：到那一天為止的機會
   const on = (d) => (n.ahead_dates?.[d - 1] ? mdDate(n.ahead_dates[d - 1]) : null);
@@ -2755,9 +2874,9 @@ function marketMonths(n) {
   const later = (key, name) => `算出${name}的日子，20 個交易日後收盤比那天高的比例，`
     + n.ahead_later.map((x) => `${x.from}${x.to ? `–${x.to} 年` : " 年起"} ${pct(x[key])}（全部的日子 ${pct(x.all)}）`).join("、");
   const colored = n.ahead_later?.length ? [[-1, "green", "綠色系"], [1, "red", "紅色系"]].filter(([s]) => lights.some((l) => LIGHT_SIDE[l] === s)) : [];
-  box.append(p("small muted", "有歷史驗證：第 10、20、30 天（框起來的）用 2012–2022 年和 2023 年起的資料各檢驗過，中間的日子沒有單獨檢驗，差一級是正常的誤差。"
+  box.append(fold("這張圖檢驗過什麼", p("small muted", "有歷史驗證：第 10、20、30 天（框起來的）用 2012–2022 年和 2023 年起的資料各檢驗過，中間的日子沒有單獨檢驗，差一級是正常的誤差。"
     + "燈號說的是大漲、大跌的機會比平常高多少，不是一定會漲或跌"
-    + (colored.length ? `：${colored.map(([, key, name]) => later(key, name)).join("；")}。` : "。") + "每晚重算。"));
+    + (colored.length ? `：${colored.map(([, key, name]) => later(key, name)).join("；")}。` : "。") + "每晚重算。")));
   return box;
 }
 
@@ -3584,10 +3703,15 @@ async function loadHealth() {
   if (dropped.length) text += `｜這次重新評估沒過、先不用：${dropped.map((m) => m.name).join("、")}`;
   const bad = (h.consistency?.checks ?? []).filter((x) => x.status === "不一致");
   if (bad.length) text += `｜數字不一致：${bad.map((x) => x.name).join("、")}`;
+  if (h.disk?.low) text += `｜硬碟快滿了：${h.disk.name}只剩 ${h.disk.free_gb} GB，滿了每晚的更新會失敗`;
   $("health-summary").textContent = text;
   box.classList.toggle("warn", h.warning);
   const rows = h.data.map((x) => [[x.name], [x.date ?? "—"], [x.behind == null ? "—" : x.behind === 0 ? "最新" : `落後 ${x.behind} 個交易日`, x.stale ? "neg" : ""]]);
   const detail = [simpleTable([["資料"], ["日期"], [`應該更新到 ${h.expected}`]], rows)];
+  if (h.disk) {
+    detail.push(simpleTable([["硬碟空間"], ["還剩"], ["夠不夠"]],
+      [[[h.disk.name], [`${h.disk.free_gb} GB（一共 ${h.disk.total_gb} GB）`], [h.disk.low ? "快滿了，要清出空間" : "夠用", h.disk.low ? "neg" : ""]]]));
+  }
   if (h.consistency?.checks?.length) detail.push(consistencyTable(h.consistency));
   if (h.models?.length) {
     detail.push(simpleTable([["模型（每月重訓）"], ["最近訓練"], ["最近驗證"]],
@@ -4074,11 +4198,11 @@ function renderFeeds() {
   const n = (k) => sources.filter((s) => s.kind === k).reduce((a, s) => a + s.today, 0);
   const bad = read.filter((s) => s.last.error);
   $("rss-take").textContent = !read.length
-    ? "還沒讀過。每晚 22:30 的更新會開始讀，公告和新聞每小時也會讀一次。"
-    : `今天有 ${sources.reduce((a, s) => a + s.today, 0)} 則：${RSS_KINDS.map((k) => `${k} ${n(k)}`).join("、")}。`
+    ? "還沒讀過。每晚 22:30 的更新會開始讀，新聞每小時也會讀一次，公告每天早上讀前一天的。"
+    : `今天讀到 ${sources.reduce((a, s) => a + s.today, 0)} 則：${RSS_KINDS.map((k) => `${k} ${n(k)}`).join("、")}。`
       + (bad.length ? `有 ${bad.length} 個網站這次沒讀到（${bad.slice(0, 3).map((s) => s.name).join("、")}${bad.length > 3 ? "…" : ""}），下次會再試。` : "");
   const many = stocks.filter((s) => s.notices + s.news > 1).slice(0, 10);
-  $("rss-stocks").replaceChildren(...(many.length ? [el("span", { className: "muted small", textContent: "今天最多則的股票：" })] : []),
+  $("rss-stocks").replaceChildren(...(many.length ? [el("span", { className: "muted small", textContent: "今天讀到最多則的股票：" })] : []),
     ...many.map((s) => rssStock({ id: s.id, label: `${s.id} ${s.name ?? ""} ${[s.notices ? `公告 ${s.notices}` : "", s.news ? `新聞 ${s.news}` : ""].filter(Boolean).join("、")}` })));
   $("rss-kinds").replaceChildren(...["", ...RSS_KINDS].map((k) => {
     const b = el("button", { type: "button", textContent: k || "公告和新聞", onclick: () => {
@@ -4089,7 +4213,7 @@ function renderFeeds() {
     b.setAttribute("aria-pressed", String(k === rss.kind));
     return b;
   }));
-  const often = (s) => (s.hourly ? "每小時" : "每晚");
+  const often = (s) => (s.kind === "公告" ? "每天早上" : s.hourly ? "每小時" : "每晚");
   const state = (s) => (!s.last ? "還沒讀過" : s.last.error ? `${s.last.at} 沒讀到：${s.last.error}` : `${s.last.at}${s.last.gap ? "（中間可能漏了幾則）" : ""}`);
   $("rss-count").textContent = `${sources.length} 個網站讀的情形`;
   // 一種一段，點開才列出來；沒讀到的排前面
@@ -4098,12 +4222,43 @@ function renderFeeds() {
     return el("details", { className: "rss-kind" },
       el("summary", { className: "small", textContent: `${k}：${v.length} 個，一共 ${v.reduce((a, s) => a + s.total, 0).toLocaleString()} 則${failed ? `，${failed} 個這次沒讀到` : ""}` }),
       el("div", { className: "table-wrap" }, el("table", {},
-        el("thead", {}, el("tr", {}, ...["網站", "讀什麼", "多久讀一次", "最近一次", "今天的", "一共存了"].map((t, i) => el("th", { textContent: t, className: i > 3 ? "num" : "" })))),
+        el("thead", {}, el("tr", {}, ...["網站", "讀什麼", "多久讀一次", "最近一次", "今天讀到", "一共存了"].map((t, i) => el("th", { textContent: t, className: i > 3 ? "num" : "" })))),
         el("tbody", {}, ...[...v].sort((a, b) => !!b.last?.error - !!a.last?.error).map((s) => el("tr", {},
-          el("td", {}, el("a", { href: s.url, target: "_blank", rel: "noopener noreferrer", textContent: s.name })), el("td", { textContent: s.about }),
+          el("td", {}, el("a", { href: s.url, target: "_blank", rel: "noopener noreferrer", textContent: s.name })),
+          el("td", {}, s.found ? `核心 AI 自己找到的：${s.about} ` : s.about, s.found ? el("button", { type: "button", className: "linkish small", textContent: "不要讀", onclick: () => dropFeed(s) }) : ""),
           el("td", { textContent: often(s) }), el("td", { textContent: state(s) }),
           el("td", { className: "num", textContent: s.today }), el("td", { className: "num", textContent: s.total })))))));
-  }));
+  }), feedScout(rss.data.scout), newOfficial(rss.data.official));
+}
+
+// 核心 AI 每週自己找新網站來讀（crates/app/src/feeds/scout.rs）
+function feedScout(v) {
+  if (!v) return "";
+  const state = { "讀": "加進來讀", "不讀": "不讀", "再試": "下次再看", "停了": "不再讀了", "使用者不要": "你說不要讀" };
+  return el("details", { className: "rss-kind" },
+    el("summary", { className: "small", textContent: `核心 AI 自己找的網站：${v.last ? `在讀 ${v.reading} 個，一共看過 ${v.looked} 個（上次找是 ${v.last}）` : "還沒開始找"}` }),
+    el("p", { className: "muted small", textContent: `每週找一次：從讀過的文章裡，看哪些網站被好幾個來源推薦（還有 ${v.waiting} 個沒看）。網站說不准程式或 AI 讀的一律不讀；要有 RSS、題目是投資或 AI、讀得到正文才加，一週最多各加 1 個。` }),
+    v.rows.length ? el("div", { className: "table-wrap" }, el("table", {},
+      el("thead", {}, el("tr", {}, ...["網站", "結果", "為什麼", "哪天"].map((t) => el("th", { textContent: t })))),
+      el("tbody", {}, ...v.rows.map((r) => el("tr", {}, el("td", { textContent: r.name ? `${r.name}（${r.host}）` : r.host }), el("td", { textContent: state[r.state] ?? r.state }),
+        el("td", { textContent: r.why }), el("td", { textContent: r.at })))))) : "");
+}
+
+function newOfficial(v) {
+  if (!v?.last) return "";
+  return el("details", { className: "rss-kind" },
+    el("summary", { className: "small", textContent: `官方新開放的資料：${v.new.length ? `這半年多了 ${v.new.length} 種` : "還沒有新的"}（上次看是 ${v.last}）` }),
+    el("p", { className: "muted small", textContent: `每週看一次證交所、櫃買中心、期交所和 FinMind 的目錄（一共 ${v.total} 種）。官方的表多半只有最新一天，所以新的表只要是一檔股票一列，當天就開始每晚收一份；累積夠了、考過了，才會拿來預測。` }),
+    v.new.length ? el("div", { className: "table-wrap" }, el("table", {},
+      el("thead", {}, el("tr", {}, ...["資料", "哪裡的", "哪天發現", "怎麼處理"].map((t) => el("th", { textContent: t })))),
+      el("tbody", {}, ...v.new.map((r) => el("tr", {}, el("td", { textContent: r.name }), el("td", { textContent: r.site }), el("td", { textContent: r.first }),
+        el("td", { textContent: r.kept ? "每晚收一份" : r.site === "FinMind" ? "有歷史，要用時再抓" : "不是一檔股票一列，先記著" })))))) : "");
+}
+
+async function dropFeed(s) {
+  if (!window.confirm(`不要再讀「${s.name}」？已經收進來的文章會留著，以後也不會自己加回來。`)) return;
+  await invoke("feeds_drop", { id: s.key }).catch(showError);
+  await loadFeeds().catch(showError);
 }
 
 async function findFeeds() {

@@ -69,8 +69,10 @@ fincial stock-features              # 個股面板
 fincial feeds read                  # 讀 RSS、AI 研究、GitHub、Hugging Face（docs/LIBRARY.md「每晚自動讀」）
 fincial wiki read --minutes 60      # 讀維基百科的投資、預測、AI 條目；wiki books 放進書庫
 fincial extra read                  # 個股期貨、臺指選擇權、注意股、處置股、庫藏股、集保（docs/DATA_SOURCES.md）
+fincial extra catalog               # 看官方資料的目錄有沒有新開放的（每週自動看一次，新的表當天就開始收）
 fincial extra late                  # 早上收期交所前一個交易日的行情（每小時的排程會跑，收到了就不再連網）
 fincial extra market                # 不連網：用收好的期交所行情，把個股期貨、選擇權的數字重算一次
+fincial extra holders --from 資料夾 # 補以前的股權分散（每週一檔 holders_日期.csv；官方只給最新一週）
 fincial model make                  # 把每晚的模型包成一個檔（docs/MODEL_FILE.md）
 fincial train                       # 訓練風險模型，寫入 risk_models
 fincial risk                        # 第一次風險報告
@@ -121,7 +123,8 @@ fincial backup                                 # 寫到資料庫所在目錄的 
 fincial backup --dir /mnt/d/fincial-backups --keep 5
 ```
 
-`fincial daily` 最後會自動備份（預設在資料庫所在目錄的 `backups`）。備份用 `VACUUM INTO` 取一致的快照（同步進行中也可以執行），通過 `quick_check` 才保留。
+`fincial daily` 最後會自動備份（預設在資料庫所在目錄的 `backups`）。備份用 `VACUUM INTO` 取一致的快照（同步進行中也可以執行），通過 `quick_check` 才保留，
+再壓縮成 `.db.gz`（約剩三成）；還原時先解壓縮：`gunzip -k fincial_….db.gz`。
 預設目錄與資料庫在同一顆硬碟，只能防誤刪或檔案損壞；要防硬碟故障，請設定 `FINCIAL_BACKUP_DIR` 到另一顆硬碟或雲端同步資料夾。
 
 ### 訓練與一致性

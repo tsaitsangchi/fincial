@@ -110,6 +110,9 @@ pub struct MarketVol {
     /// 這個範圍過去有多常對
     #[serde(default)]
     pub seen: Option<String>,
+    /// 選擇權的價格（和頁面同一句）
+    #[serde(default)]
+    pub options: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -264,7 +267,7 @@ pub fn learn(store: &SqliteStorage, dir: &Path, docs: Option<&Path>) -> Result<K
     }
 
     // 6b. 風險模型預估的大盤漲跌幅度（沒有模型或資料時略過）
-    k.market_vol = crate::risk::latest_risk(store).ok().map(|r| MarketVol { date: r.market_date.to_string(), pred_vol: r.market.pred_vol, model: r.model_vol, seen: r.market_seen });
+    k.market_vol = crate::risk::latest_risk(store).ok().map(|r| MarketVol { date: r.market_date.to_string(), pred_vol: r.market.pred_vol, model: r.model_vol, seen: r.market_seen, options: r.market_options });
 
     // 7. 讀書筆記
     if let Some(text) = docs.and_then(|d| std::fs::read_to_string(d.join("BOOKS.md")).ok()) {
@@ -862,7 +865,7 @@ impl Brain {
         // （要在「學了什麼」「你會什麼」之前）
         if has_any(q, BOOK_WORDS) {
             if !has_any(q, BOOK_META_WORDS)
-                && let Some(r) = self.from_library(q)
+                && let Some(r) = self.library_reply(q)
             {
                 return r;
             }
@@ -952,7 +955,7 @@ impl Brain {
                 .suggest(&["2330", "大盤現在怎樣", "你會回答什麼"]);
         }
         // 上面都不是：從書庫的書裡找（找不到夠相關的段落就照實說不會）
-        if let Some(r) = self.from_library(q) {
+        if let Some(r) = self.library_reply(q) {
             return r;
         }
         self.unknown(q)
@@ -1736,6 +1739,9 @@ impl Brain {
             if let Some(s) = &mv.seen {
                 normal = normal.line(format!("過去有多常對：{s}。"));
             }
+            if let Some(s) = &mv.options {
+                normal = normal.line(format!("{s}。"));
+            }
         }
         // 燈號（2026-12-08 起只說接下來的機會，和頁面的 marketLight 相同）；0050、00631L 的燈號跟著它，00632R 反過來
         let light = Section::new("燈號")
@@ -2001,7 +2007,7 @@ impl Brain {
         // 檢驗的數字（權證步驟從核心 AI 的排名檔抄過來的）
         let (all_years, recent) = (&d["tested"], &d["tested_recent"]);
         let share = |t: &Value, k: &str| num(&t[k]).map_or("—".into(), pct);
-        let fell = |t: &Value, k: &str| num(&t[k]).map_or("—".into(), |v| pct_rest(v));
+        let fell = |t: &Value, k: &str| num(&t[k]).map_or("—".into(), pct_rest);
         let gain = |t: &Value, k: &str| num(&t[k]).map_or("—".into(), |v| format!("{:+.1}%", v * 100.0));
         let year = |t: &Value, k: &str| t[k].as_i64().map_or("—".into(), |y| y.to_string());
         let section = |s: &str| {
@@ -2034,6 +2040,9 @@ impl Brain {
             }
             if !lights.is_empty() {
                 sec = sec.line(format!("名單照核心 AI 的名次挑；這 {} 檔裡{lt}的有 {} 檔。", all.len(), rows.len()));
+            }
+            if rows.iter().take(limit).chain(&kept).any(|c| c["futures"].as_f64().is_some()) {
+                sec = sec.line(FUTURES_NOTE);
             }
             // 名單上只寫接下來一個月的燈號；頁面上畫成轉折燈（箭頭）的另外說明，免得「不看好」和「由下轉上」看起來互相矛盾
             if !kept.is_empty() {
@@ -2196,7 +2205,11 @@ impl Brain {
         }
         let mut r = self.lists(side, q);
         if has_any(q, &["賣權", "買權", "選擇權"]) || contains_word(q, "PUT") || contains_word(q, "CALL") {
-            r.sections.insert(0, Section::new("").line(OPTION_NOTE));
+            let mut sec = Section::new("").line(OPTION_NOTE);
+            if let Some(s) = self.k.market_vol.as_ref().and_then(|m| m.options.as_ref()) {
+                sec = sec.line(format!("臺指選擇權現在的價格：{s}。"));
+            }
+            r.sections.insert(0, sec);
         }
         r
     }
@@ -2723,10 +2736,10 @@ impl Brain {
         if v["generation"].is_null() {
             return BrainReply::new("think", "股市預測自己再進化：還沒開始，下一個交易日晚上的更新會第一次跑。");
         }
-        let head = if v["use"]["on"] == true {
-            "名單已經加上核心 AI 自己寫的公式；它每晚看最新的資料繼續想、繼續對答案，變差會自己換回原來的。"
-        } else {
-            "核心 AI 每晚看最新的資料、自己寫新公式、自己對答案；現在先在旁邊一起排名，名單還是原來的，不比原來差才會自己換上。"
+        let head = match (v["use"]["on"] == true, v["on"] == true) {
+            (true, true) => "名單已經加上核心 AI 自己寫的公式；它每晚看最新的資料繼續想、繼續對答案，變差會自己換回原來的。",
+            (true, false) => "核心 AI 自己寫的公式，從下一個交易日晚上的名單開始用；它每晚看最新的資料繼續想、繼續對答案，變差會自己換回原來的。",
+            _ => "核心 AI 每晚看最新的資料、自己寫新公式、自己對答案；現在先在旁邊一起排名，名單還是原來的，不比原來差才會自己換上。",
         };
         let two = |k: &str| {
             let (a, b) = (v["exam"][k][0].as_f64().unwrap_or(f64::NAN), v["exam"][k][1].as_f64().unwrap_or(f64::NAN));
@@ -2813,7 +2826,7 @@ impl Brain {
     }
 
     /// 從書庫的書找答案：「X 是什麼」先找名詞解釋；再找最相關的段落。問題的詞在段落裡不到 6 成就回 None（不硬湊）。
-    fn from_library(&self, q: &str) -> Option<BrainReply> {
+    fn library_reply(&self, q: &str) -> Option<BrainReply> {
         use crate::library::{self, text::clip};
         let dir = self.dir.as_ref()?;
         let lib = library::library(dir);
@@ -3390,6 +3403,9 @@ fn light_side(lights: &[&str]) -> Option<&'static str> {
 fn asks_warrant(q: &str) -> bool {
     has_any(q, WARRANT_WORDS) || contains_word(q, "PUT") || contains_word(q, "CALL")
 }
+
+/// 不看好名單上有寫個股期貨時附的一句（頁面 ui/app.js 的 FUTURES_NOTE 相同）
+const FUTURES_NOTE: &str = "寫著有個股期貨的只是告訴你有這種商品，不是建議：放空期貨，股價漲多少就賠多少，賠的沒有上限，而且要準備保證金；買權證最多賠掉買權證的錢。";
 
 /// 名單上一檔的權證：名稱、代號、履約價、到期、賣價、可行機率；沒有符合條件的寫為什麼
 fn list_warrant(c: &Value, kind: &str) -> String {
@@ -4942,7 +4958,7 @@ mod tests {
             }
         };
         let (a, b) = ([T.top_up, T.all_up, T.bottom_up].map(pct), [R.top_up, R.all_up, R.bottom_up].map(pct));
-        let (c, e) = ([T.top_up, T.all_up, T.bottom_up].map(|v| pct_rest(v)), [R.top_up, R.all_up, R.bottom_up].map(|v| pct_rest(v)));
+        let (c, e) = ([T.top_up, T.all_up, T.bottom_up].map(pct_rest), [R.top_up, R.all_up, R.bottom_up].map(pct_rest));
         has("看好、不看好名單", &[
             format!(
                 "檢驗 {}–{} 年：看好的 10 檔一個月後 {} 上漲、{} 下跌，全部股票 {}、{}，不看好的 {}、{}；{} 年以後上漲的是 {}、{}、{}，下跌的是 {}、{}、{}。",
@@ -5293,6 +5309,15 @@ mod tests {
         let r = b.ask("大盤現在怎樣", &BrainCtx::default());
         let sec = r.sections.iter().find(|s| s.title == "接下來一個月正常的漲跌幅度").expect("正常的漲跌幅度");
         assert!(sec.lines.iter().any(|l| l.contains("落在範圍裡 55%、漲超過範圍 31%、跌超過範圍 14%")), "{:?}", sec.lines);
+        // 選擇權的價格：大盤、選擇權的問題都寫同一句，兩邊的比例加起來 100%
+        assert!(!sec.lines.iter().any(|l| l.contains("選擇權的價格認為")));
+        let options = crate::marketvol::Premium { from: 2010, days: 4001, smaller: 0.716 }.text(0.43, 0.39);
+        b.k.market_vol = Some(MarketVol { date: "2026-12-03".into(), pred_vol: 0.39, options: Some(options), ..Default::default() });
+        for q in ["大盤現在怎樣", "選擇權現在貴不貴"] {
+            let said: Vec<String> = b.ask(q, &BrainCtx::default()).sections.into_iter().flat_map(|s| s.lines).collect();
+            let line = said.iter().find(|l| l.contains("選擇權的價格認為")).unwrap_or_else(|| panic!("{q}：{said:?}"));
+            assert!(line.contains("上下約 12%（系統說 11%）") && line.contains("比價格小的 72%") && line.contains("比價格大的 28%"), "{line}");
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! 每日更新的健康狀態：最近一次 `fincial daily` 各步驟是否成功（`daily_status.json`），以及各項資料的日期是否過期。
+//! 每日更新的健康狀態：最近一次 `fincial daily` 各步驟是否成功（`daily_status.json`）、各項資料的日期是否過期、硬碟還剩多少。
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -21,6 +21,8 @@ pub const HOLIDAYS_FILE: &str = "market_holidays.json";
 const DAILY_DONE_HOUR: u32 = 23;
 /// 落後這麼多個交易日以上才視為過期（容許颱風假等事先不知道的休市）
 const STALE_DAYS: i64 = 2;
+/// 硬碟剩不到這麼多就提醒（GB）：每晚編譯、備份大約要 8 GB，留兩倍
+const LOW_GB: u64 = 15;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DataAge {
@@ -44,6 +46,16 @@ pub struct ModelStatus {
     pub just_failed: bool,
 }
 
+/// 硬碟還剩多少。只留整數 GB：頁面沒變就不用重送
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Disk {
+    pub name: &'static str,
+    pub free_gb: u64,
+    pub total_gb: u64,
+    /// 剩不到 [`LOW_GB`]：寫滿了每晚的更新會失敗
+    pub low: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Health {
     /// 預期資料應該更新到的交易日（以平日估計，不含國定假日）
@@ -57,7 +69,9 @@ pub struct Health {
     pub missed: Option<NaiveDate>,
     /// 一致性檢查的結果（data/consistency.json 原樣：counts、checks）
     pub consistency: Option<serde_json::Value>,
-    /// 有失敗的步驟、過期的資料、漏跑，或一致性檢查有「不一致」
+    /// 最快會滿的那一顆硬碟（量不到的系統沒有）
+    pub disk: Option<Disk>,
+    /// 有失敗的步驟、過期的資料、漏跑、硬碟快滿了，或一致性檢查有「不一致」
     pub warning: bool,
 }
 
@@ -95,6 +109,11 @@ fn holidays(dir: &Path) -> HashSet<NaiveDate> {
         .unwrap_or_default()
 }
 
+/// 這天股市有沒有開（照休市日的表）
+pub fn opens(dir: &Path, day: NaiveDate) -> bool {
+    is_trading(day, &holidays(dir))
+}
+
 fn is_trading(d: NaiveDate, holidays: &HashSet<NaiveDate>) -> bool {
     is_weekday(d) && !holidays.contains(&d)
 }
@@ -102,6 +121,15 @@ fn is_trading(d: NaiveDate, holidays: &HashSet<NaiveDate>) -> bool {
 /// `day` 的下一個交易日什麼時候開盤（早上 9 點）：照公布的休市日，放假不算。臨時休市（颱風）的日子當作有開盤
 pub fn next_open(dir: &Path, day: NaiveDate) -> NaiveDateTime {
     opening(day, &holidays(dir))
+}
+
+/// 今天不開盤（週末、放假）：下一個開盤日從什麼時候開始（那天的 0 點）；今天有開盤是 None
+pub fn closed_until(dir: &Path, now: NaiveDateTime) -> Option<NaiveDateTime> {
+    closed(now, &holidays(dir))
+}
+
+fn closed(now: NaiveDateTime, holidays: &HashSet<NaiveDate>) -> Option<NaiveDateTime> {
+    (!is_trading(now.date(), holidays)).then(|| opening(now.date(), holidays).date().and_time(chrono::NaiveTime::MIN))
 }
 
 fn opening(day: NaiveDate, holidays: &HashSet<NaiveDate>) -> NaiveDateTime {
@@ -200,8 +228,39 @@ pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
     let missed = missed_daily(dir);
     let consistency = std::fs::read_to_string(dir.join(CONSISTENCY_FILE)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     let inconsistent = consistency.as_ref().is_some_and(has_inconsistency);
-    let warning = failed || missed.is_some() || data.iter().any(|d| d.stale) || models.iter().any(|m| m.warning) || inconsistent;
-    Ok(Health { expected, models, daily, data, missed, consistency, warning })
+    let disk = tightest(dir);
+    let warning = failed || missed.is_some() || data.iter().any(|d| d.stale) || models.iter().any(|m| m.warning) || inconsistent || disk.as_ref().is_some_and(|d| d.low);
+    Ok(Health { expected, models, daily, data, missed, consistency, disk, warning })
+}
+
+/// 這個資料夾所在的硬碟（剩下, 全部）幾個位元組
+#[cfg(unix)]
+fn space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `c` 是 0 結尾的路徑，`s` 夠大；回傳 0（成功）時整個 `s` 都填好了
+    let s = unsafe { (libc::statvfs(c.as_ptr(), s.as_mut_ptr()) == 0).then(|| s.assume_init())? };
+    let unit = s.f_frsize as u64;
+    Some((s.f_bavail as u64 * unit, s.f_blocks as u64 * unit))
+}
+
+#[cfg(not(unix))]
+fn space(_: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// 最快會滿的那一顆。WSL 的 Linux 硬碟其實是 Windows C 槽裡的一個大檔，寫多少長多大：Linux 裡看到的剩餘空間不算數，
+/// C 槽滿了就寫不進去
+fn tightest(dir: &Path) -> Option<Disk> {
+    let wsl = std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|v| v.to_ascii_lowercase().contains("microsoft"));
+    let windows = if wsl { space(Path::new("/mnt/c")) } else { None };
+    pick([("資料所在的硬碟", space(dir)), ("Windows 的 C 槽", windows)])
+}
+
+fn pick(all: [(&'static str, Option<(u64, u64)>); 2]) -> Option<Disk> {
+    let gb = |(name, s): (&'static str, Option<(u64, u64)>)| s.map(|(free, total)| Disk { name, free_gb: free >> 30, total_gb: total >> 30, low: free >> 30 < LOW_GB });
+    all.into_iter().filter_map(gb).min_by_key(|d| d.free_gb)
 }
 
 /// 一致性檢查有「不一致」的項目（同一件事兩個數字，或資料出錯）；「提醒」不算。
@@ -299,6 +358,20 @@ mod tests {
     }
 
     #[test]
+    fn the_disk_that_fills_up_first_is_shown() {
+        let gb = |free: u64, total: u64| Some((free << 30, total << 30));
+        let d = pick([("甲", gb(479, 1007)), ("乙", gb(41, 931))]).unwrap();
+        assert_eq!((d.name, d.free_gb, d.total_gb, d.low), ("乙", 41, 931, false));
+        assert!(pick([("甲", gb(14, 1007)), ("乙", None)]).unwrap().low && !pick([("甲", gb(15, 1007)), ("乙", None)]).unwrap().low);
+        assert_eq!(pick([("甲", None), ("乙", None)]), None, "量不到就不說");
+        #[cfg(unix)]
+        {
+            let (free, total) = space(Path::new("/")).unwrap();
+            assert!(free <= total && total > 0 && space(Path::new("/沒有這個地方")).is_none());
+        }
+    }
+
+    #[test]
     fn only_inconsistent_checks_raise_a_warning() {
         let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
         assert!(has_inconsistency(&v(r#"{"counts": {"一致": 5, "提醒": 1, "不一致": 3}}"#)));
@@ -319,5 +392,10 @@ mod tests {
         assert_eq!(trading_days_between(d("2026-12-24"), d("2026-12-28"), &h), 1);
         assert_eq!(opening(d("2026-12-24"), &h), t("2026-12-28 09:00:00"));
         assert_eq!(opening(d("2026-12-24"), &HashSet::new()), t("2026-12-25 09:00:00"), "不知道放假時當作有開盤");
+        // 不開盤的日子：到下一個開盤日的 0 點
+        assert_eq!(closed(t("2026-12-24 23:59:00"), &h), None);
+        assert_eq!(closed(t("2026-12-25 00:00:00"), &h), Some(t("2026-12-28 00:00:00")));
+        assert_eq!(closed(t("2026-12-27 23:00:00"), &h), Some(t("2026-12-28 00:00:00")));
+        assert_eq!(closed(t("2026-12-28 00:00:00"), &h), None);
     }
 }

@@ -280,12 +280,18 @@ const BUYBACK_DELAY: Days = Days::new(2);
 
 /// 民國日期：`99/03/30`、`115.12.23`
 fn roc(s: &str) -> Option<NaiveDate> {
-    let mut p = s.trim().split(['/', '.']).map(str::parse::<u32>);
-    let (y, m, d) = (p.next()?.ok()?, p.next()?.ok()?, p.next()?.ok()?);
+    let s = s.trim();
+    let (y, m, d) = if matches!(s.len(), 6 | 7) && s.bytes().all(|b| b.is_ascii_digit()) {
+        let n: u32 = s.parse().ok()?;
+        (n / 10_000, n / 100 % 100, n % 100)
+    } else {
+        let mut p = s.split(['/', '.']).map(str::parse::<u32>);
+        (p.next()?.ok()?, p.next()?.ok()?, p.next()?.ok()?)
+    };
     NaiveDate::from_ymd_opt(i32::try_from(y).ok()? + 1911, m, d)
 }
 
-/// `115/11/25～115/12/01`、`115/12/24~115/12/31`
+/// `115/11/25～115/12/01`、`1151224~1151231`
 fn period(s: &str) -> Option<(NaiveDate, NaiveDate)> {
     let mut p = s.split(|c: char| !(c.is_ascii_digit() || c == '/')).filter(|x| !x.is_empty()).map(roc);
     Some((p.next()??, p.next()??))
@@ -310,6 +316,14 @@ fn table(v: &Value, columns: &[&[&str]]) -> Result<Vec<Vec<String>>, String> {
     Ok(t.get("data").and_then(Value::as_array).map(|rows| rows.iter().map(|r| at.iter().map(|&i| cell(r, i)).collect()).collect()).unwrap_or_default())
 }
 
+/// 授權給政府資料開放平臺的 CSV：同樣的表，欄位照名稱找
+fn table_csv(text: &str, columns: &[&[&str]]) -> Result<Vec<Vec<String>>, String> {
+    let mut rows = fincial_core::csv::rows(text).into_iter();
+    let head = rows.next().ok_or("網站回了空的內容")?;
+    let at: Vec<usize> = columns.iter().map(|names| head.iter().position(|f| names.contains(&f.trim())).ok_or_else(|| format!("沒有「{}」", names[0]))).collect::<Result<_, _>>()?;
+    Ok(rows.map(|r| at.iter().map(|&i| r.get(i).cloned().unwrap_or_default()).collect()).collect())
+}
+
 /// 一檔一天的注意股公告
 #[derive(Debug, Clone, PartialEq)]
 pub struct Notice {
@@ -321,16 +335,28 @@ pub struct Notice {
     pub down: bool,
 }
 
+const NOTICE: &[&[&str]] = &[&["證券代號"], &["日期", "公告日期"], &["注意交易資訊"]];
+
+/// 歷史檔（JSON）
 pub fn attention(v: &Value) -> Result<Vec<Notice>, String> {
+    Ok(notices(&table(v, NOTICE)?))
+}
+
+/// 每晚抓的（CSV）。當天沒有公布任何一檔時只有一列空的，結果是空的
+pub fn attention_csv(text: &str) -> Result<Vec<Notice>, String> {
+    Ok(notices(&table_csv(text, NOTICE)?))
+}
+
+fn notices(rows: &[Vec<String>]) -> Vec<Notice> {
     let mut by: BTreeMap<(String, NaiveDate), Notice> = BTreeMap::new();
-    for r in table(v, &[&["證券代號"], &["日期", "公告日期"], &["注意交易資訊"]])? {
+    for r in rows {
         let (Some(id), Some(date)) = (stock_id(&r[0]), roc(&r[1])) else { continue };
         let e = by.entry((id.to_string(), date)).or_insert_with(|| Notice { stock_id: id.to_string(), date, count: 0, up: false, down: false });
         e.count += 1;
         e.up |= r[2].contains("漲幅");
         e.down |= r[2].contains("跌幅");
     }
-    Ok(by.into_values().collect())
+    by.into_values().collect()
 }
 
 /// 處置股、庫藏股：公布那天（庫藏股是可以知道的那天）、從哪天到哪天；庫藏股另外有預定買回幾股
@@ -357,12 +383,23 @@ fn merge(v: impl Iterator<Item = Spell>) -> Vec<Spell> {
     by.into_values().collect()
 }
 
+const PUNISH: &[&[&str]] = &[&["證券代號"], &["公布日期"], &["處置起迄時間", "處置起訖時間"]];
+
+/// 歷史檔（JSON）
 pub fn disposition(v: &Value) -> Result<Vec<Spell>, String> {
-    let rows = table(v, &[&["證券代號"], &["公布日期"], &["處置起迄時間", "處置起訖時間"]])?;
-    Ok(merge(rows.iter().filter_map(|r| {
+    Ok(punished(&table(v, PUNISH)?))
+}
+
+/// 每晚抓的（CSV）
+pub fn disposition_csv(text: &str) -> Result<Vec<Spell>, String> {
+    Ok(punished(&table_csv(text, PUNISH)?))
+}
+
+fn punished(rows: &[Vec<String>]) -> Vec<Spell> {
+    merge(rows.iter().filter_map(|r| {
         let (from, to) = period(&r[2])?;
         Some(Spell { stock_id: stock_id(&r[0])?.to_string(), known: roc(&r[1])?, from, to, shares: 0.0 })
-    })))
+    }))
 }
 
 /// 庫藏股（公開資訊觀測站的彙總表）：只收決議時就知道的（預定買回幾股、預定期間）；買了多少、有沒有買完是後來才知道的，不收
@@ -486,5 +523,20 @@ mod tests {
         let html = "<table><tr><th>序號</th></tr><tr class='odd'><td>1</td><td>1432</td><td>丁</td><td>115/07/03</td><td>1</td><td align=right>296,364,564</td><td>&nbsp;2,000,000</td><td>10.64</td><td>24.85</td><td>115/07/06</td><td>115/09/02</td><td>Y</td></tr></table>";
         let v = buyback(html);
         assert_eq!(v, [Spell { stock_id: "1432".into(), known: d("2026-07-05"), from: d("2026-07-06"), to: d("2026-09-02"), shares: 2_000_000.0 }]);
+    }
+
+    /// 授權給政府資料開放平臺的檔（2026-12-24、12-26 的格式）
+    #[test]
+    fn open_data_notices_and_dispositions() {
+        let otc = "\u{feff}公告日期,證券代號,證券名稱,注意交易資訊,收盤價,本益比\r\n\"1151224\",\"3259\",\"甲\",\"最近六個營業日(含當日)累積之最後成交價漲幅達59.32%(第一款)\",\"12.15\",\"N/A\"\r\n\"1151224\",\"70123U\",\"權證\",\"跌幅\",\"1\",\"\"\r\n";
+        assert_eq!(attention_csv(otc).unwrap(), [Notice { stock_id: "3259".into(), date: d("2026-12-24"), count: 1, up: true, down: false }]);
+        let none = "\u{feff}編號,證券代號,證券名稱,累計次數,注意交易資訊,日期,收盤價,本益比\r\n\"0\",\"\",\"\",\"0\",\"\",\"\",\"0\",\"0\"\r\n";
+        assert_eq!(attention_csv(none).unwrap(), [], "當天沒有公布");
+        let twse = "編號,公布日期,證券代號,證券名稱,累計,處置條件,處置起迄時間,處置措施,處置內容,備註\r\n\"2\",\"1151218\",\"6614\",\"乙\",\"1\",\"連續三次\",\"115/12/21～115/12/30\",\"第一次處置\",\"第一行\n第二行\",\"\"\r\n";
+        let tpex = "公布日期,證券代號,證券名稱,處置起訖時間,處置原因,處置內容\r\n\"1151223\",\"3259\",\"甲\",\"1151224~1151231\",\"連續3個營業日\",\"說明\"\r\n";
+        let spell = |id: &str, known: &str, from: &str, to: &str| Spell { stock_id: id.into(), known: d(known), from: d(from), to: d(to), shares: 0.0 };
+        assert_eq!(disposition_csv(twse).unwrap(), [spell("6614", "2026-12-18", "2026-12-21", "2026-12-30")]);
+        assert_eq!(disposition_csv(tpex).unwrap(), [spell("3259", "2026-12-23", "2026-12-24", "2026-12-31")]);
+        assert!(attention_csv("<html>維護中</html>").is_err() && disposition_csv("").is_err());
     }
 }

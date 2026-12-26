@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-const UA: &str = "fincial/0.1";
+use crate::official::Page;
+
 /// 權證基本資料：上市（證交所）與上櫃（櫃買中心），欄位相同
 pub const BASIC_TSE: &str = "https://openapi.twse.com.tw/v1/opendata/t187ap37_L";
 pub const BASIC_OTC: &str = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap37_O";
@@ -16,12 +17,10 @@ const MIS: &str = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?json=1&del
 const MI_INDEX: &str = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX";
 /// 上櫃權證發行基本資料（標的代號）
 pub const TPEX_ISSUE: &str = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_issue";
-/// 上櫃權證收盤行情日報表（成交量、收盤價；沒有買賣價）
-pub const TPEX_DAILY: &str = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_daily_quts";
-/// 上櫃收盤行情（全部上櫃證券，含權證）：上櫃權證的最後買價、賣價，上櫃股票的收盤價
-pub const TPEX_CLOSE: &str = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes";
+/// 上櫃權證收盤行情（授權給政府資料開放平臺的 CSV）：成交量、收市價；最後買價、賣價在上櫃收盤行情（[`crate::official::url`]）
+pub const TPEX_WARRANTS: &str = "https://www.tpex.org.tw/web/extend/warrant/dailyQ/wntQuts_result.php?l=zh-tw&t=D&o=data";
 /// 證交所開休市日期（一年一份；休市日 `fincial market-calendar` 用）
-const HOLIDAY: &str = "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule";
+const HOLIDAY: &str = "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule";
 
 pub struct Twse {
     client: reqwest::Client,
@@ -30,7 +29,7 @@ pub struct Twse {
 impl Twse {
     pub fn new() -> Result<Self, String> {
         let client = reqwest::Client::builder()
-            .user_agent(UA)
+            .user_agent(crate::UA)
             .connect_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("無法建立連線：{e}"))?;
@@ -62,6 +61,35 @@ impl Twse {
         Err(format!("{host}：{last}"))
     }
 
+    /// 抓一張公開的表格（CSV，UTF-8）和它的檔名：最多試 3 次，間隔 5 秒
+    pub async fn get_page(&self, url: &str, timeout_secs: u64) -> Result<Page, String> {
+        let mut last = String::new();
+        for attempt in 0..3 {
+            match self.page(url, Duration::from_secs(timeout_secs)).await {
+                Ok(v) => return Ok(v),
+                Err(e) => last = e,
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+        let host = url.split('/').nth(2).unwrap_or(url);
+        Err(format!("{host}：{last}"))
+    }
+
+    async fn page(&self, url: &str, timeout: Duration) -> Result<Page, String> {
+        let resp = self.client.get(url).timeout(timeout).send().await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("回應 {status}"));
+        }
+        // 「attachment; filename="MI_MARGN_ALL_20261224.csv"」
+        let head = resp.headers().get(reqwest::header::CONTENT_DISPOSITION).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default();
+        let file = head.split("filename=").nth(1).unwrap_or_default().split(';').next().unwrap_or_default().trim().trim_matches('"').to_string();
+        let body = resp.bytes().await.map_err(|_| "抓到一半中斷".to_string())?;
+        Ok(Page { file, body: String::from_utf8(body.to_vec()).map_err(|_| "不是 UTF-8".to_string())? })
+    }
+
     /// JSON 清單（不是清單的當成抓不到）
     pub async fn get_list(&self, url: &str, timeout_secs: u64) -> Result<Vec<Value>, String> {
         match self.get_json(url, timeout_secs).await? {
@@ -70,9 +98,9 @@ impl Twse {
         }
     }
 
-    /// 證交所公布的 year 年開休市日期（還沒公布的年份會回傳別年的表）
-    pub async fn holiday_schedule(&self, year: i32) -> Result<Value, String> {
-        self.get_json(&format!("{HOLIDAY}?date={year}0101&response=json"), 30).await
+    /// 證交所的開（休）市日期（公開介面，只有最新公布的那一年）
+    pub async fn holiday_schedule(&self) -> Result<Vec<Value>, String> {
+        self.get_list(HOLIDAY, 30).await
     }
 
     /// 證交所每日收盤行情（date：YYYY-MM-DD；kind：0999、0999P、ALLBUT0999）

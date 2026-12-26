@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use chrono::{Datelike, NaiveDate};
 use fincial_features::train;
 use fincial_storage::{RiskStorage, SqliteStorage};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// 大漲 > +3%、大跌 < −5% 的歷史頻率（2010 起），作為 BSS 的基準。
 pub const UP_BASE: f64 = 0.215;
@@ -26,7 +26,7 @@ const MIN_MARKET_DAYS: usize = 20;
 /// 至少要有這麼多已實現的日期才計算個股指標。
 const MIN_STOCK_DATES: usize = 5;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarketEvaluation {
     pub days: usize,
     pub vol_realized_days: usize,
@@ -37,7 +37,7 @@ pub struct MarketEvaluation {
     pub tail_bss: Option<(f64, f64)>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StockEvaluation {
     pub rows: usize,
     pub realized_rows: usize,
@@ -48,7 +48,7 @@ pub struct StockEvaluation {
     pub extreme_bss: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VersionEvaluation {
     pub model_version: String,
     pub first: NaiveDate,
@@ -135,8 +135,32 @@ fn db_stamp(db: &Path) -> [Option<(SystemTime, u64)>; 2] {
     [stamp(db), stamp(Path::new(&wal))]
 }
 
+/// 每晚算好的成績單（`fincial evaluate` 寫的）
+pub const EVALUATION_FILE: &str = "evaluation.json";
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    /// 算的時候的資料（[`SqliteStorage::evaluation_stamp`]）
+    data: Vec<String>,
+    result: Vec<VersionEvaluation>,
+}
+
+/// 把算好的成績單存起來，網頁打開就有（2026-12-26 量到每天第一次開要等 16 秒、多佔約 200 MB 記憶體）
+pub fn save(dir: &Path, store: &SqliteStorage, result: &[VersionEvaluation]) -> Result<()> {
+    let file = dir.join(EVALUATION_FILE);
+    let new = file.with_extension("json.new");
+    std::fs::write(&new, serde_json::to_string(&Saved { data: store.evaluation_stamp(), result: result.to_vec() })?)?;
+    std::fs::rename(&new, &file).with_context(|| format!("寫不進 {}", file.display()))
+}
+
+/// 存好的成績單；資料變了（例如每晚更新跑到一半）就不用
+fn saved(db: &Path, store: &SqliteStorage) -> Option<Vec<VersionEvaluation>> {
+    let s: Saved = serde_json::from_str(&std::fs::read_to_string(db.parent()?.join(EVALUATION_FILE)).ok()?).ok()?;
+    (s.data == store.evaluation_stamp()).then_some(s.result)
+}
+
 /// 開啟資料庫檔案做評估（網頁版、桌面版用）。評估要讀 2012 年起的整個個股面板，一次約 2～4 秒
-/// （資料庫不在記憶體裡時十幾秒），資料卻一天才更新一次：資料庫檔案沒變就沿用上次的結果。
+/// （資料庫不在記憶體裡時十幾秒），資料卻一天才更新一次：先用每晚存好的，沒有才算；資料庫檔案沒變就沿用上次的結果。
 pub fn evaluate_db(db: &Path) -> Result<Vec<VersionEvaluation>> {
     type Last = Option<(PathBuf, [Option<(SystemTime, u64)>; 2], Vec<VersionEvaluation>)>;
     static LAST: Mutex<Last> = Mutex::new(None);
@@ -148,7 +172,15 @@ pub fn evaluate_db(db: &Path) -> Result<Vec<VersionEvaluation>> {
     {
         return Ok(result.clone());
     }
-    let result = evaluate(&SqliteStorage::open(db).with_context(|| format!("無法開啟資料庫 {}", db.display()))?)?;
+    let store = SqliteStorage::open(db).with_context(|| format!("無法開啟資料庫 {}", db.display()))?;
+    let result = match saved(db, &store) {
+        Some(r) => r,
+        None => {
+            let r = evaluate(&store)?;
+            crate::library::release_free_memory();
+            r
+        }
+    };
     // 算的時候資料庫被改了（例如每晚更新正在寫入）就不記，下次重算
     if before[0].is_some() && db_stamp(db) == before {
         *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some((db.to_path_buf(), before, result.clone()));
@@ -294,6 +326,23 @@ mod tests {
         assert_ne!(with_wal, only_main);
         std::fs::write(dir.join("x.db-wal"), b"more new rows").unwrap();
         assert_ne!(db_stamp(&db), with_wal);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_result_is_used_until_the_data_changes() {
+        let dir = std::env::temp_dir().join(format!("fincial_eval_saved_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("x.db");
+        let mut store = SqliteStorage::open(&db).unwrap();
+        assert!(evaluate_db(&db).is_err(), "還沒有預測");
+        let day = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let one = VersionEvaluation { model_version: "測試".into(), first: day, last: day, market: None, stock: None };
+        save(&dir, &store, std::slice::from_ref(&one)).unwrap();
+        assert_eq!(evaluate_db(&db).unwrap(), [one], "打開就有，不用重算");
+        store.upsert_risk_predictions(&[fincial_core::RiskPrediction { date: day, scope: "market".into(), id: "TAIEX".into(), metric: "pred_vol_20".into(), value: 0.2, model_version: "新的".into() }]).unwrap();
+        assert!(saved(&db, &store).is_none(), "資料變了");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

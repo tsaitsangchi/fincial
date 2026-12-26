@@ -6,9 +6,11 @@
 # Windows 請用工作排程器直接執行：fincial.exe daily
 #
 # 用法：scripts/daily.sh              # 平日 22:30 的排程
-#       scripts/daily.sh --catch-up   # 每小時：讀一次公告和新聞的 RSS、早上收期交所前一天的行情，再看有沒有漏跑要補（見 scripts/install_cron.sh）：
+#       scripts/daily.sh --catch-up   # 每小時：讀一次公告和新聞的 RSS、早上收期交所前一天的行情、交易日傍晚起先向 FinMind 拿當天的籌碼資料，
+#                                     # 再看有沒有漏跑要補（見 scripts/install_cron.sh）：
 #                                     # 最近一個平日 22:30 的更新沒有開始或中途中斷時才執行，同步只抓到那一天；
 #                                     # 不用補跑時，接著讀維基百科（最多 8 分鐘，沒有該讀的就馬上結束）
+#                                     # 每週一次自己找新網站來讀；週末、國定假日再讓老師把還沒讀過的書接著讀完
 #
 # - 有其他長時間同步（例如首次下載）在跑時先等待（最多 8 小時），避免搶用額度；補跑時不等，下一個小時再檢查
 # - FINCIAL_HOLDINGS（例如 2330,2454,2317）、FINCIAL_TARGET_VOL、FINCIAL_BACKUP_DIR 可在環境中設定
@@ -27,7 +29,14 @@ if [[ "${1:-}" == "--catch-up" ]]; then
   timeout 300 target/release/fincial extra late >> data/logs/extra.log 2>&1
   # 先用現有的程式判斷是否漏跑；不需要就直接結束（不編譯、不重啟網頁）
   if ! target/release/fincial daily --catch-up --check > /dev/null 2>&1; then
+    # 官方沒有授權全市場表格的每日資料（借券成交、上市的法人／外資持股／借券賣出餘額、當沖）：交易日 17 點起，FinMind 一公布就先拿好，
+    # 晚上的更新不用等額度。不是交易日、還沒到時間、都拿完了，馬上結束（子程序裡才載入 token）
+    ( [[ -f ~/.bashrc ]] && source ~/.bashrc; timeout 4200 target/release/fincial sync evening >> data/logs/evening.log 2>&1 )
     timeout 720 target/release/fincial wiki read --minutes 8 > /dev/null 2>&1
+    # 每週一次：從讀過的文章裡找大家推薦的網站，合格的加進每晚讀的清單（沒滿一週馬上結束）
+    timeout 1200 target/release/fincial feeds scout >> data/logs/scout.log 2>&1
+    # 週末、國定假日：老師接著讀還沒讀過的書，讀到下一個交易日的前一晚 12 點（別的時候、已經有人在讀，馬上結束）
+    nice -n 15 target/release/fincial library mind --weekend >> data/logs/mind.log 2>&1
     exit 0
   fi
   pgrep -f "fincial sync universe --only" > /dev/null && exit 0

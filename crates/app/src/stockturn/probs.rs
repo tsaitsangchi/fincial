@@ -195,8 +195,9 @@ fn live_calibrate(cal: &Calibration, x: &mut Item, chart: Option<&mut J>) {
         let kinds: Vec<String> = sc.iter().map(|s| kind_scen(s.get("name").str().unwrap_or(""))).collect();
         if let Some(new) = cal.renorm(&ps, &kinds) {
             for (s, v) in sc.iter_mut().zip(new) {
+                // p_raw 是比較圖校正之前的比例，不是「照上線結果調整之前」：另外記，對帳才不會記錯
                 let old = s.get("p").clone();
-                s.set("p_raw", old);
+                s.set("live_raw", old);
                 s.set("p", v);
             }
         }
@@ -613,13 +614,13 @@ pub fn future_probs(
             continue;
         }
         let u = base.and_then(|b| items.iter().rposition(|y| y.sid() == b)).map(|k| items[k].clone());
-        if let Some(u) = &u {
-            if items[i].j.get("light_from").str() == Some(u.sid()) {
-                let keys = ["turn", "turn_walk", "turn_shape", "turn_label", "turn5", "turn5_walk", "turn5_shape", "turn5_label"];
-                let mut up = J::Obj(keys.iter().map(|k| ((*k).to_string(), u.j.at(&["prob", k]).clone())).collect());
-                up.set("turn_from", u.sid());
-                items[i].prob().update(up);
-            }
+        if let Some(u) = &u
+            && items[i].j.get("light_from").str() == Some(u.sid())
+        {
+            let keys = ["turn", "turn_walk", "turn_shape", "turn_label", "turn5", "turn5_walk", "turn5_shape", "turn5_label"];
+            let mut up = J::Obj(keys.iter().map(|k| ((*k).to_string(), u.j.at(&["prob", k]).clone())).collect());
+            up.set("turn_from", u.sid());
+            items[i].prob().update(up);
         }
         let ok = u.as_ref().is_some_and(|u| !u.j.at(&["prob", "up_raw"]).is_null() && charts.has(u.sid())) && charts.has(&sid);
         if !ok {

@@ -7,8 +7,6 @@ use std::time::Duration;
 
 use reqwest::Url;
 
-/// 送給這些網站的 User-Agent（不放任何個人資料）
-pub const UA: &str = concat!("fincial/", env!("CARGO_PKG_VERSION"), " (personal RSS reader)");
 /// 一個來源最多抓多大（2026-12-24 量：最大的中央銀行 3.4 MB）
 pub const MAX_BYTES: usize = 30 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(40);
@@ -21,7 +19,7 @@ pub fn allowed(url: &Url, hosts: &[&str]) -> bool {
 }
 
 /// 抓一個來源的內容；失敗（連不上、逾時、網站說忙）等幾秒再試一次
-pub async fn get(url: &str, hosts: &'static [&'static str]) -> Result<Vec<u8>, String> {
+pub async fn get(url: &str, hosts: &[&str]) -> Result<Vec<u8>, String> {
     match once(url, hosts).await {
         Err((_, true)) => {
             tokio::time::sleep(RETRY_AFTER).await;
@@ -32,22 +30,24 @@ pub async fn get(url: &str, hosts: &'static [&'static str]) -> Result<Vec<u8>, S
 }
 
 /// 抓一次；錯誤附上「再試一次有沒有用」
-async fn once(url: &str, hosts: &'static [&'static str]) -> Result<Vec<u8>, (String, bool)> {
+async fn once(url: &str, hosts: &[&str]) -> Result<Vec<u8>, (String, bool)> {
     let url = Url::parse(url).map_err(|e| (format!("網址不對：{e}"), false))?;
     if !allowed(&url, hosts) {
         return Err(("網址不在名單上，沒有抓".into(), false));
     }
+    let list: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
     let policy = reqwest::redirect::Policy::custom(move |a| {
+        let hosts: Vec<&str> = list.iter().map(String::as_str).collect();
         if a.previous().len() >= 5 {
             a.error("轉址太多次")
-        } else if allowed(a.url(), hosts) {
+        } else if allowed(a.url(), &hosts) {
             a.follow()
         } else {
             a.stop()
         }
     });
     let client = reqwest::Client::builder()
-        .user_agent(UA)
+        .user_agent(crate::UA)
         .connect_timeout(Duration::from_secs(15))
         .timeout(TIMEOUT)
         .redirect(policy)

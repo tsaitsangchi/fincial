@@ -1,12 +1,13 @@
-//! 只公布最新一天的官方表（董監持股、內部人轉讓、可借券賣出股數、選擇權 Delta……）：每晚收一份，存在 extra.db。
+//! 只公布最新一天的官方表（董監持股、內部人轉讓、可借券賣出股數、設質、選擇權 Delta……）：每晚收一份，存在 extra.db。
 //!
 //! 官方不給歷史，所以從 2026-12-24 起自己累積。記的是「哪一天看到的」，以後要拿來考預測時照這個日期切，不會偷看未來。
 //! 沒過考試以前不拿來預測。
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
+use fincial_core::csv;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{date, day};
@@ -29,6 +30,22 @@ pub fn save(con: &Connection, name: &str, on: NaiveDate, body: &[u8]) -> Result<
     if v.as_array().context("不是一張表")?.is_empty() {
         return Ok(false);
     }
+    put(con, name, on, body)
+}
+
+/// 同上，內容是 CSV（集保結算所）：第一列是欄位名稱，要有代號
+pub fn save_csv(con: &Connection, name: &str, on: NaiveDate, body: &[u8]) -> Result<bool> {
+    let t = csv::rows(std::str::from_utf8(body).context("看不懂回來的內容")?);
+    let head = t.first().context("是空的")?;
+    let code = head.iter().position(|h| h.contains("代號")).context("不是一張表")?;
+    ensure!(t.iter().all(|r| r.len() == head.len()), "有幾列的欄位數不對");
+    if t[1..].iter().all(|r| r[code].trim().parse::<u32>().is_err()) {
+        return Ok(false);
+    }
+    put(con, name, on, body)
+}
+
+fn put(con: &Connection, name: &str, on: NaiveDate, body: &[u8]) -> Result<bool> {
     let h = hash(body);
     let last: Option<i64> = con.query_row("SELECT hash FROM snaps WHERE name = ?1 AND day <= ?2 ORDER BY day DESC LIMIT 1", params![name, day(on)], |r| r.get(0)).optional()?;
     if last == Some(h) {
@@ -88,6 +105,14 @@ mod tests {
         assert!(save(&con, "x", d("2026-12-24"), b"{}").is_err() && save(&con, "x", d("2026-12-24"), b"<html>").is_err());
         assert!(!save(&con, "x", d("2026-12-24"), b"[]").unwrap(), "那天一筆都沒有");
         assert_eq!(list(&con).unwrap()[0].3, 2);
+        // 集保的是 CSV
+        let t = "\u{feff}資料日期,股票代號,股票名稱,本週餘額\r\n1151218,2330,台積電,160041245\r\n";
+        assert!(save_csv(&con, "設質", d("2026-12-24"), t.as_bytes()).unwrap() && !save_csv(&con, "設質", d("2026-12-25"), t.as_bytes()).unwrap());
+        assert_eq!(as_of(&con, "設質", d("2026-12-28")).unwrap().unwrap(), (d("2026-12-24"), t.as_bytes().to_vec()));
+        assert!(!save_csv(&con, "收購", d("2026-12-24"), "資料日期,證券代號,收購價格\n20261225,因目前無相關資訊故無資料,\n".as_bytes()).unwrap(), "那天一筆都沒有");
+        for bad in ["", "<html><title>404</title></html>", "資料日期,股票代號\n1151218\n"] {
+            assert!(save_csv(&con, "y", d("2026-12-24"), bad.as_bytes()).is_err(), "{bad}");
+        }
         // 同一天的行情收過兩次：用後來的；範圍外的不算
         for (on, body) in [("2026-12-24", r#"["24甲","24乙"]"#), ("2026-12-25", r#"["24丙"]"#), ("2026-12-28", r#"["28丁"]"#), ("2026-12-29", r#"["29戊"]"#)] {
             assert!(save(&con, "行情", d(on), body.as_bytes()).unwrap());

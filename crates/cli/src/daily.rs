@@ -137,8 +137,8 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         fincial(&mut log, "讀 RSS", &["feeds", "read"], None);
         // 維基百科由每小時的排程慢慢讀（scripts/daily.sh），這裡只把新讀到的放進書庫
         fincial(&mut log, "維基百科放進書庫", &["wiki", "books"], None);
-        // 讓預測更準的新資料（docs/DATA_SOURCES.md「每晚自動讀的新資料」）：個股期貨、大額交易人、注意股、處置股、庫藏股、集保，
-        // 期交所、證交所、櫃買中心、公開資訊觀測站、集保結算所，9 個請求；少抓的日子隔天會補
+        // 讓預測更準的新資料（docs/DATA_SOURCES.md「每晚自動讀的新資料」）：個股期貨、大額交易人、注意股、處置股、集保，
+        // 和只公布最新一天的官方表；只讀期交所、證交所、櫃買中心、集保結算所給程式用的公開介面和授權的檔
         fincial(&mut log, "讀個股期貨、注意股、處置股、集保", &["extra", "read"], None);
         learning = Early::start(&mut log, LEARN, command(&["library", "learn", "--hold"]), logs.join("library_learn.part"));
         fincial(&mut log, "同步大盤", &["sync", "market"], None);

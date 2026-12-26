@@ -107,25 +107,22 @@ pub fn official_close(
     }
     let roc = roc_str(date);
     let mut otc: HashSet<String> = HashSet::new();
-    match tpex_daily {
-        Some(rows) => {
-            for x in rows {
-                if py_strip(&py_str(x.get("Date"), "")) != roc {
-                    continue;
-                }
-                let vol = price(x.get("TradeVol."));
-                let code = py_strip(&py_str(x.get("Code"), "")).to_string();
-                let o = out.entry(code.clone()).or_default();
-                o.volume = Some(vol.map_or(0.0, |v| v / 1000.0));
-                o.close = price(x.get("Close"));
-                otc.insert(code);
+    // 抓不到的說明由抓的地方寫（有錯誤訊息）
+    if let Some(rows) = tpex_daily {
+        for x in rows {
+            if py_strip(&py_str(x.get("Date"), "")) != roc {
+                continue;
             }
-            if otc.is_empty() {
-                lines.push(format!("  櫃買中心的權證收盤行情不是 {date} 的，上櫃權證的清單沒有收盤資料"));
-            }
+            let vol = price(x.get("TradeVol."));
+            let code = py_strip(&py_str(x.get("Code"), "")).to_string();
+            let o = out.entry(code.clone()).or_default();
+            o.volume = Some(vol.map_or(0.0, |v| v / 1000.0));
+            o.close = price(x.get("Close"));
+            otc.insert(code);
         }
-        // 抓不到的說明由抓的地方寫（有錯誤訊息）
-        None => {}
+        if otc.is_empty() {
+            lines.push(format!("  櫃買中心的權證收盤行情不是 {date} 的，上櫃權證的清單沒有收盤資料"));
+        }
     }
     let mut n = 0;
     for x in tpex_close {
@@ -155,19 +152,19 @@ pub fn under_close(date: &str, all_tables: Option<&[Value]>, tpex_close: &[Value
         let (Some(i), Some(k)) = (f.iter().position(|x| x == "證券代號"), f.iter().position(|x| x == "收盤價")) else { continue };
         for r in data(tb) {
             let Some(r) = r.as_array() else { continue };
-            if r.len() > i.max(k) {
-                if let Some(p) = price(Some(&r[k])) {
-                    out.insert(py_strip(&py_str(Some(&r[i]), "")).to_string(), p);
-                }
+            if r.len() > i.max(k)
+                && let Some(p) = price(Some(&r[k]))
+            {
+                out.insert(py_strip(&py_str(Some(&r[i]), "")).to_string(), p);
             }
         }
     }
     let roc = roc_str(date);
     for x in tpex_close {
-        if py_strip(&py_str(x.get("Date"), "")) == roc {
-            if let Some(p) = price(x.get("Close")) {
-                out.entry(py_strip(&py_str(x.get("SecuritiesCompanyCode"), "")).to_string()).or_insert(p);
-            }
+        if py_strip(&py_str(x.get("Date"), "")) == roc
+            && let Some(p) = price(x.get("Close"))
+        {
+            out.entry(py_strip(&py_str(x.get("SecuritiesCompanyCode"), "")).to_string()).or_insert(p);
         }
     }
     if let Some(p) = taiex.filter(|p| *p != 0.0 && !p.is_nan()) {

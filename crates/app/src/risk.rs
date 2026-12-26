@@ -50,6 +50,9 @@ pub struct RiskReport {
     /// 大盤一個月的範圍過去有多常對（落在裡面、漲超過、跌超過）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub market_seen: Option<String>,
+    /// 選擇權的價格認為會震多大、平常報得比實際大還是小
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_options: Option<String>,
 }
 
 impl RiskReport {
@@ -109,6 +112,7 @@ pub fn risk_report(store: &mut SqliteStorage, version: Option<&str>, date: Optio
         caught_up,
         model_vol: None,
         market_seen: None,
+        market_options: None,
     })
 }
 
@@ -136,6 +140,7 @@ pub fn latest_risk(store: &SqliteStorage) -> Result<RiskReport> {
         caught_up: Vec::new(),
         model_vol,
         market_seen: store.dir().and_then(|dir| crate::marketvol::seen_on(&dir, market_date)).map(|s| s.text()),
+        market_options: store.dir().and_then(|dir| crate::marketvol::options_on(&dir, market_date)),
     })
 }
 

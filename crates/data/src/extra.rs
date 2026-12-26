@@ -1,63 +1,40 @@
-//! 抓「可能讓個股預測更準」的免費官方資料（每晚一次，十幾個請求）：期交所、證交所、櫃買中心、公開資訊觀測站、集保結算所。
-//! 只負責抓；認內容和存檔在 `fincial_app::extra`。不用帳號，送出去的只有日期。
+//! 抓「可能讓個股預測更準」的免費官方資料（每晚一次）：期交所、證交所、櫃買中心、集保結算所。只讀給程式用的公開介面，
+//! 和授權給政府資料開放平臺（data.gov.tw）的檔——網站上其他的網頁，使用條款不准用程式下載。
+//! 只負責抓；認內容和存檔在 `fincial_app::extra`。不用帳號，不送出任何資料。
 //!
 //! 期交所的網頁從 2026-12-25 起多了「確認你是真人」的關卡，程式不該繞過；改讀它給程式用的公開介面
 //! （openapi.taifex.com.tw）：同樣的行情，只給最新一天，所以每晚收一份、自己累積（[`SNAPS`]）。
 
 use std::time::Duration;
 
-use chrono::{Datelike, NaiveDate};
-
-const UA: &str = "fincial/0.1";
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// 同一個網站兩次請求至少隔這麼久
 pub const GAP: Duration = Duration::from_secs(5);
-/// 補歷史時同一個網站兩次請求開始的時間隔多久（一次只問一個）
-pub const HISTORY_GAP: Duration = Duration::from_millis(2300);
-/// 一次最多問幾天
-pub const MAX_DAYS: u64 = 28;
+/// 公開介面的小表，同一個網站兩次請求隔多久（一次只問一個）
+pub const SNAP_GAP: Duration = Duration::from_millis(2300);
 
-/// 一個請求：網址，和要送出的表單（沒有就是一般的讀取）
+/// 一個請求
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub url: String,
-    pub form: Option<String>,
 }
 
 fn get(url: String) -> Request {
-    Request { url, form: None }
+    Request { url }
 }
 
-fn slash(d: NaiveDate) -> String {
-    d.format("%Y/%m/%d").to_string()
+/// 注意股：上市、上櫃當天公布的（授權給政府資料開放平臺的 CSV，只有最新一天）
+pub fn notices() -> [Request; 2] {
+    ["https://www.twse.com.tw/announcement/notice?response=open_data", "https://www.tpex.org.tw/www/zh-tw/bulletin/attention?response=data"].map(|u| get(u.into()))
 }
 
-fn roc(d: NaiveDate) -> String {
-    format!("{}{:02}{:02}", d.year() - 1911, d.month(), d.day())
-}
-
-/// 注意股：上市、上櫃（JSON）
-pub fn notices(from: NaiveDate, to: NaiveDate) -> [Request; 2] {
+/// 處置股：上市、上櫃最近公布的（授權給政府資料開放平臺的 CSV）
+pub fn dispositions() -> [Request; 2] {
     [
-        get(format!("https://www.twse.com.tw/rwd/zh/announcement/notice?startDate={}&endDate={}&response=json", from.format("%Y%m%d"), to.format("%Y%m%d"))),
-        get(format!("https://www.tpex.org.tw/www/zh-tw/bulletin/attention?startDate={}&endDate={}&response=json", slash(from), slash(to))),
+        "https://www.twse.com.tw/announcement/punish?response=open_data",
+        "https://www.tpex.org.tw/web/bulletin/disposal_information/disposal_information_result.php?l=zh-tw&o=data",
     ]
-}
-
-/// 處置股：上市、上櫃（JSON）
-pub fn dispositions(from: NaiveDate, to: NaiveDate) -> [Request; 2] {
-    [
-        get(format!("https://www.twse.com.tw/rwd/zh/announcement/punish?startDate={}&endDate={}&response=json", from.format("%Y%m%d"), to.format("%Y%m%d"))),
-        get(format!("https://www.tpex.org.tw/www/zh-tw/bulletin/disposal?startDate={}&endDate={}&response=json", slash(from), slash(to))),
-    ]
-}
-
-/// 庫藏股：董事會決議日在這段日子裡的，上市、上櫃（HTML）
-pub fn buybacks(from: NaiveDate, to: NaiveDate) -> [Request; 2] {
-    ["sii", "otc"].map(|t| Request {
-        url: "https://mopsov.twse.com.tw/mops/web/ajax_t35sc09".into(),
-        form: Some(format!("encodeURIComponent=1&step=1&firstin=1&off=1&TYPEK={t}&d1={}&d2={}&RD=1", roc(from), roc(to))),
-    })
+    .map(|u| get(u.into()))
 }
 
 /// 集保戶股權分散表：只有最新一週（CSV）
@@ -65,18 +42,16 @@ pub fn holders() -> Request {
     get("https://opendata.tdcc.com.tw/getOD.ashx?id=1-5".into())
 }
 
-/// 證交所盤中：大盤和各產業指數、全市場的委託和成交（每 5 秒一列的 JSON，2005 年起）
-pub fn intraday(d: NaiveDate) -> [Request; 2] {
-    ["TAIEX/MI_5MINS_INDEX", "afterTrading/MI_5MINS"].map(|p| get(format!("https://www.twse.com.tw/rwd/zh/{p}?date={}&response=json", d.format("%Y%m%d"))))
-}
-
 /// 期交所當天的行情（[`SNAPS`] 裡的名字）：期貨、期貨大額交易人、選擇權
 pub const FUTURES_DAY: &str = "期貨每日行情";
 pub const LARGE_DAY: &str = "期貨大額交易人部位";
 pub const OPTIONS_DAY: &str = "選擇權每日行情";
 
-/// 官方開放資料裡只有最新一天、對個股可能有用的表：（哪個網站, 名字, 網址）。官方不給歷史，每晚收一份自己累積
-pub const SNAPS: [(&str, &str, &str); 30] = [
+/// 集保結算所：表是 CSV，沒有給程式看的目錄
+pub const DEPOSITORY: &str = "集保";
+
+/// 官方開放資料裡只有最新一天（一週）、對個股可能有用的表：（哪個網站, 名字, 網址）。官方不給歷史，每晚收一份自己累積
+pub const SNAPS: [(&str, &str, &str); 34] = [
     ("證交所", "上市：董監事持股和設質", "https://openapi.twse.com.tw/v1/opendata/t187ap11_L"),
     ("證交所", "上市：內部人申報要賣", "https://openapi.twse.com.tw/v1/opendata/t187ap12_L"),
     ("證交所", "上市：內部人申報後沒賣", "https://openapi.twse.com.tw/v1/opendata/t187ap13_L"),
@@ -107,6 +82,18 @@ pub const SNAPS: [(&str, &str, &str); 30] = [
     ("期交所", FUTURES_DAY, "https://openapi.taifex.com.tw/v1/DailyMarketReportFut"),
     ("期交所", LARGE_DAY, "https://openapi.taifex.com.tw/v1/OpenInterestOfLargeTradersFutures"),
     ("期交所", OPTIONS_DAY, "https://openapi.taifex.com.tw/v1/DailyMarketReportOpt"),
+    (DEPOSITORY, "集保：股票拿去設質的股數（每週）", "https://opendata.tdcc.com.tw/getOD.ashx?id=2-29"),
+    (DEPOSITORY, "集保：董監事強制集保的股數", "https://opendata.tdcc.com.tw/getOD.ashx?id=1-4"),
+    (DEPOSITORY, "集保：私募的股數", "https://opendata.tdcc.com.tw/getOD.ashx?id=1-9"),
+    (DEPOSITORY, "集保：可轉債的轉換價格", "https://opendata.tdcc.com.tw/getOD.ashx?id=1-13"),
+];
+
+/// 官方開放資料的目錄，每週看一次有沒有新的：（哪個網站, 目錄的網址, 表的網址開頭）；FinMind 的目錄只有資料名稱
+pub const CATALOGS: [(&str, &str, &str); 4] = [
+    ("證交所", "https://openapi.twse.com.tw/v1/swagger.json", "https://openapi.twse.com.tw/v1"),
+    ("櫃買中心", "https://www.tpex.org.tw/openapi/swagger.json", "https://www.tpex.org.tw/openapi/v1"),
+    ("期交所", "https://openapi.taifex.com.tw/swagger.json", "https://openapi.taifex.com.tw/v1"),
+    ("FinMind", "https://api.finmindtrade.com/openapi.json", ""),
 ];
 
 pub fn snap(url: &str) -> Request {
@@ -117,16 +104,12 @@ pub struct Client(reqwest::Client);
 
 impl Client {
     pub fn new() -> Result<Self, String> {
-        let c = reqwest::Client::builder().user_agent(UA).connect_timeout(Duration::from_secs(30)).timeout(TIMEOUT).build().map_err(|e| format!("無法建立連線：{e}"))?;
+        let c = reqwest::Client::builder().user_agent(crate::UA).connect_timeout(Duration::from_secs(30)).timeout(TIMEOUT).build().map_err(|e| format!("無法建立連線：{e}"))?;
         Ok(Self(c))
     }
 
     async fn once(&self, r: &Request) -> Result<Vec<u8>, String> {
-        let q = match &r.form {
-            Some(f) => self.0.post(&r.url).header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(f.clone()),
-            None => self.0.get(&r.url),
-        };
-        let resp = q.send().await.map_err(|e| if e.is_timeout() { "太久沒有回應".to_string() } else { "連不上".to_string() })?;
+        let resp = self.0.get(&r.url).send().await.map_err(|e| if e.is_timeout() { "太久沒有回應".to_string() } else { "連不上".to_string() })?;
         if !resp.status().is_success() {
             return Err(format!("回應 {}", resp.status()));
         }
@@ -165,16 +148,21 @@ impl Client {
 mod tests {
     use super::*;
 
+    /// 只讀公開介面和授權給政府資料開放平臺的檔；期交所的網頁有真人檢查，也不從那裡抓
     #[test]
-    fn requests_carry_only_the_dates() {
-        let (a, b): (NaiveDate, NaiveDate) = ("2026-12-01".parse().unwrap(), "2026-12-24".parse().unwrap());
-        assert_eq!(notices(a, b)[0].url, "https://www.twse.com.tw/rwd/zh/announcement/notice?startDate=20261201&endDate=20261224&response=json");
-        assert_eq!(buybacks(a, b)[1].form.as_deref(), Some("encodeURIComponent=1&step=1&firstin=1&off=1&TYPEK=otc&d1=1151201&d2=1151224&RD=1"));
-        assert!(holders().url.starts_with("https://"));
-        // 期交所只讀公開介面；網頁有真人檢查，不從那裡抓
-        assert!(SNAPS.iter().filter(|s| s.0 == "期交所").all(|s| s.2.starts_with("https://openapi.taifex.com.tw/")));
+    fn only_open_data_is_read() {
+        let open = |u: &str| {
+            ["https://openapi.twse.com.tw/", "https://www.tpex.org.tw/openapi/", "https://openapi.taifex.com.tw/", "https://opendata.tdcc.com.tw/"].iter().any(|h| u.starts_with(h))
+                || (u.starts_with("https://www.twse.com.tw/") && u.ends_with("?response=open_data"))
+                || (u.starts_with("https://www.tpex.org.tw/") && (u.ends_with("?response=data") || u.ends_with("&o=data")))
+        };
+        for r in notices().into_iter().chain(dispositions()).chain([holders()]).chain(SNAPS.iter().map(|s| snap(s.2))) {
+            assert!(open(&r.url), "{}", r.url);
+        }
+        assert!(CATALOGS.iter().all(|c| c.2.is_empty() || (open(c.1) && open(&format!("{}/x", c.2)) && c.1.starts_with("https://"))));
+        let tdcc = |s: &(&str, &str, &str)| s.0 == DEPOSITORY && s.2.starts_with("https://opendata.tdcc.com.tw/getOD.ashx?id=");
+        assert!(SNAPS.iter().all(|s| tdcc(s) || CATALOGS.iter().any(|c| c.0 == s.0 && s.2.starts_with(c.2))), "除了集保，每張表的網站都有目錄可以看");
         assert!([FUTURES_DAY, LARGE_DAY, OPTIONS_DAY].iter().all(|n| SNAPS.iter().any(|s| s.1 == *n)));
-        assert!(SNAPS.iter().all(|s| s.2.starts_with("https://") && !s.2.contains('?')) && SNAPS.iter().enumerate().all(|(k, s)| SNAPS[..k].iter().all(|t| t.1 != s.1 && t.2 != s.2)));
-        assert_eq!(intraday(b)[0].url, "https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_INDEX?date=20261224&response=json");
+        assert!(SNAPS.iter().enumerate().all(|(k, s)| (tdcc(s) || !s.2.contains('?')) && SNAPS[..k].iter().all(|t| t.1 != s.1 && t.2 != s.2)));
     }
 }

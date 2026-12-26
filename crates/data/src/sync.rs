@@ -50,21 +50,22 @@ pub async fn sync_securities(
 
 /// 決定增量請求的起始日：已同步過就從下一天開始，否則從 `default_start`。
 /// 回傳 `None` 表示已同步到 `today`，不需要請求。
-/// 一週查一次的資料集裡的小資料集（季報三種、股利政策、暫停融券、當沖）。
-/// 當沖 2026-12-22 起每晚先用官方的全市場表格補（[`crate::official`]），只有官方抓不到的時候才照這個向 FinMind 補
-const WEEKLY_SERIES: [&str; 6] = [
+/// 一週查一次的資料集裡的小資料集（季報三種、股利政策、暫停融券）。
+/// 當沖 2026-12-26 起每天向 FinMind 拿（核心 AI 自己寫的公式要看；官方沒有授權的全市場表格）
+const WEEKLY_SERIES: [&str; 5] = [
     stock_series::FINANCIALS.key,
     stock_series::BALANCE_SHEET.key,
     stock_series::CASH_FLOW.key,
     stock_series::DIVIDEND_POLICY.key,
     stock_series::SHORT_SUSPENSION.key,
-    stock_series::DAY_TRADING.key,
 ];
 /// 一週查一次的資料：上次查是哪一天（sync_log 的資料集名稱後面加這個）
 pub const CHECKED_SUFFIX: &str = "#checked";
 /// 日 K 看到參考價對不上的最後一天（除權息、減資）
 pub const PRICE_EVENT: &str = "TaiwanStockPrice#event";
 pub const WEEK_DAYS: i64 = 7;
+/// 每天的籌碼資料每次多要這麼多天以前的（同一個請求）：法人、當沖當天公布的常常不是定稿，FinMind 之後會改成定稿的數字
+const AGAIN_DAYS: u64 = 7;
 
 /// 這一檔每週哪一天查（0–6），照股票代號分散
 pub fn weekly_phase(stock_id: &str) -> i64 {
@@ -240,7 +241,7 @@ impl StockDataset {
     ];
 
     /// 只在名單範圍、不在候選池的股票需要的（日 K 另外處理）：核心 AI 沒有用到的（股利政策、暫停融券）不抓。
-    /// 當沖、借券賣出餘額是核心 AI 自己寫的公式要看的（`fincial_app::stockthink`）；每晚用的全市場表格本來就有這些股票，不用多問
+    /// 當沖、借券賣出餘額是核心 AI 自己寫的公式要看的（`fincial_app::stockthink`）
     pub const LIST: [StockDataset; 13] = [
         StockDataset::Dividend,
         StockDataset::Institutional,
@@ -295,9 +296,14 @@ impl StockDataset {
         }
     }
 
-    /// 每個交易日都有一筆的：每晚先用證交所、櫃買中心的全市場資料補（[`crate::official`]），當天的要等公布完
+    /// 每天都有新的：官方有授權全市場表格的先用官方的補（[`crate::official`]），其他的向 FinMind 逐檔拿；當天的要等公布完
     pub fn daily(self) -> bool {
-        !self.weekly() || self == StockDataset::Series(&stock_series::DAY_TRADING)
+        !self.weekly()
+    }
+
+    /// 每天的籌碼資料（法人、外資持股、借券、當沖）：每次多要前幾天的，當天公布後才改的數字跟著改
+    fn again(self) -> bool {
+        self.daily() && !matches!(self, StockDataset::Price | StockDataset::Margin | StockDataset::Valuation)
     }
 
     /// 日 K 看到參考價對不上（除權息、減資那天）時馬上補查的：價格還原不會晚
@@ -378,6 +384,11 @@ pub async fn sync_stock_dataset(
     let Some((start, end)) = next_range(last, default_start, end) else {
         return Ok(SyncReport::up_to_date(dataset, stock_id, last));
     };
+    // 借券成交不是每檔每天都有：傍晚已經問過、確定這一天公布了的（[`mark_checked`]）不用再問
+    if ds.daily() && store.last_synced(&checked_key, stock_id)?.is_some_and(|c| c >= end) {
+        return Ok(SyncReport::up_to_date(dataset, stock_id, last));
+    }
+    let start = if ds.again() && last.is_some() { start.checked_sub_days(Days::new(AGAIN_DAYS)).unwrap_or(start) } else { start };
 
     let (written, last_date) = match ds {
         StockDataset::Price => {
@@ -430,6 +441,8 @@ pub async fn sync_stock_dataset(
         }
     };
 
+    // 多要了前幾天的時候，進度不往回退
+    let last_date = last_date.max(last);
     // 下市股票：記錄到下市日為止，之後不再請求
     let mark = match (last_date, delisted_on) {
         (_, Some(d)) => Some(last_date.map_or(d, |x| x.max(d))),
@@ -447,8 +460,13 @@ pub async fn sync_stock_dataset(
         key: stock_id.to_string(),
         requested: Some((start, end)),
         written,
-        last_date: last_date.or(last),
+        last_date,
     })
+}
+
+/// 記下這一檔的這種每日資料 `day` 已經問過、沒有就是當天沒有（要先確定那天已經公布，見 [`sync_stock_dataset`]）
+pub fn mark_checked(store: &mut impl StockStorage, ds: StockDataset, stock_id: &str, day: NaiveDate) -> Result<()> {
+    Ok(store.set_last_synced(&format!("{}{CHECKED_SUFFIX}", ds.dataset()), stock_id, day)?)
 }
 
 /// 全市場分割與變更面額（各一次抓完，全量覆蓋）。
@@ -516,10 +534,12 @@ mod tests {
 
     #[test]
     fn rarely_changing_data_is_checked_once_a_week_spread_over_the_days() {
-        // 每晚都抓的：日 K、法人、融資融券、本益比、外資持股、借券成交、借券賣出餘額
+        // 每晚都抓的：日 K、法人、融資融券、本益比、外資持股、當沖、借券成交、借券賣出餘額
         let daily: Vec<&str> = [StockDataset::Price].into_iter().chain(StockDataset::DETAIL).filter(|d| !d.weekly()).map(|d| d.key()).collect();
-        assert_eq!(daily.len(), 7, "{daily:?}");
-        assert!(StockDataset::Series(&stock_series::DAY_TRADING).weekly() && StockDataset::Series(&stock_series::SHORT_SUSPENSION).weekly());
+        assert_eq!(daily.len(), 8, "{daily:?}");
+        assert!(StockDataset::Series(&stock_series::SHORT_SUSPENSION).weekly());
+        let again: Vec<&str> = StockDataset::DETAIL.into_iter().filter(|d| d.again()).map(|d| d.key()).collect();
+        assert_eq!(again, ["institutional", "shareholding", "day-trading", "lending", "sbl-balance"], "會改成定稿的多要前幾天的");
         assert!(!StockDataset::Series(&stock_series::LENDING).weekly() && !StockDataset::Price.weekly());
         assert!(StockDataset::Dividend.follows_price_events() && StockDataset::CapitalReduction.follows_price_events() && !StockDataset::Revenue.follows_price_events());
         let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();

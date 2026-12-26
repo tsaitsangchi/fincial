@@ -6,12 +6,12 @@ use super::{Item, Kind, Source};
 
 /// 每晚讀一次的來源
 const fn night(kind: Kind, key: &'static str, name: &'static str, url: &'static str, hosts: &'static [&'static str], about: &'static str) -> Source {
-    Source { key, name, url, hosts, kind, hourly: false, about }
+    Source { key, name, url, hosts, kind, hourly: false, about, pages: false, found: false }
 }
 
-/// 只留最近半天的來源：每小時也讀一次
+/// 只留最近半天（公告是一天）的來源：每小時也看一次
 const fn hour(kind: Kind, key: &'static str, name: &'static str, url: &'static str, hosts: &'static [&'static str], about: &'static str) -> Source {
-    Source { key, name, url, hosts, kind, hourly: true, about }
+    Source { key, name, url, hosts, kind, hourly: true, about, pages: false, found: false }
 }
 
 use Kind::{Ai, Article, News, Notice, Policy};
@@ -19,7 +19,8 @@ use Kind::{Ai, Article, News, Notice, Policy};
 #[rustfmt::skip]
 pub const SOURCES: &[Source] = &[
     // ---- 台股的公告、新聞、政策
-    hour(Notice, "mops", "公開資訊觀測站", "https://mopsov.twse.com.tw/nas/rss/mopsrss201001.xml", &["mopsov.twse.com.tw"], "上市櫃公司的重大訊息（官方）"),
+    hour(Notice, "mops", "上市公司重大訊息", "https://openapi.twse.com.tw/v1/opendata/t187ap04_L", &["openapi.twse.com.tw"], "證交所的公開資料，每天早上給前一天的"),
+    hour(Notice, "mopsotc", "上櫃公司重大訊息", "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O", &["www.tpex.org.tw"], "櫃買中心的公開資料，每天早上給前一天的"),
     hour(News, "yahoo", "Yahoo股市", "https://tw.stock.yahoo.com/rss?category=tw-market", &["tw.stock.yahoo.com"], "台股動態"),
     hour(News, "cna", "中央社", "https://feeds.feedburner.com/rsscna/finance", &["feeds.feedburner.com"], "產經證券"),
     hour(News, "ltn", "自由財經", "https://news.ltn.com.tw/rss/business.xml", &["news.ltn.com.tw"], "財經新聞"),
@@ -198,10 +199,15 @@ pub const SITEMAPS: &[(&str, &[&str])] = &[
 ];
 
 /// RSS 裡只有標題或幾句簡介的來源：再到原網頁讀全文
-pub const FULL_PAGES: &[&str] = &[
+const FULL_PAGES: &[&str] = &[
     "robotwealth", "feds", "circuits", "deepmind", "googleresearch", "nvidia", "ibm", "mistral", "allenai", "eleuther", "huggingface", "together", "vllm",
     "epoch", "distill", "ailabs", "lilian", "eugeneyan", "fastai", "infoq", "towardsds", "alvarez", "mrmarket", "bridgeway", "cfm", "capitalmind",
 ];
+
+/// 這個來源的 RSS 沒有全文，要再到原網頁讀
+pub fn full_pages(src: &Source) -> bool {
+    src.pages || FULL_PAGES.contains(&src.key)
+}
 
 /// 要一篇一篇抓網頁的來源，一個來源一晚最多幾篇（剩下的隔天接著讀）
 pub const PAGES_A_NIGHT: usize = 8;
@@ -243,14 +249,33 @@ fn on_topic(it: &Item) -> bool {
     AI_WORDS.iter().any(|w| text.contains(w))
 }
 
-/// 這一則要不要收
+/// 是不是在講 AI（至少三個相關的詞）
+pub fn about_ai(t: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "language model", "llm", "neural", "machine learning", "deep learning", "artificial intelligence", "transformer", "reinforcement learning", "fine-tun", "training", "inference",
+        "agent", "openai", "anthropic", "claude", "gpt", "benchmark", "dataset", "diffusion", "embedding", " ai ", "人工智慧", "人工智能", "機器學習", "机器学习", "深度學習", "深度学习",
+        "語言模型", "语言模型", "神經網路", "神经网络", "大模型", "訓練", "训练", "推理", "智能體", "智能体",
+    ];
+    let low = t.to_lowercase();
+    let mut n = 0;
+    WORDS.iter().any(|w| {
+        n += low.matches(w).take(3 - n).count();
+        n >= 3
+    })
+}
+
+/// 這一則要不要收。核心 AI 自己找到的網站什麼都可能寫，只收講投資的，或和系統目標有關的 AI 文章
 pub fn wanted(src: &Source, it: &Item) -> bool {
-    !MIXED.contains(&src.key) || on_topic(it)
+    match (src.found, src.kind) {
+        (true, Kind::Ai) => on_topic(it),
+        (true, _) => crate::library::mind::about_investing(&format!("{} {} {}", it.title, it.summary, it.body.chars().take(3000).collect::<String>())),
+        _ => !MIXED.contains(&src.key) || on_topic(it),
+    }
 }
 
 /// 清單上的每一則都會存：這樣「上次讀到的都不在清單上」才代表中間漏了。一篇一篇讀網頁的、只挑題目的看不出來
 pub fn keeps_all(src: &Source) -> bool {
-    !MIXED.contains(&src.key) && !FULL_PAGES.contains(&src.key) && !SITEMAPS.iter().any(|x| x.0 == src.key)
+    !src.found && !MIXED.contains(&src.key) && !FULL_PAGES.contains(&src.key) && !SITEMAPS.iter().any(|x| x.0 == src.key)
 }
 
 /// 值不值得抓原網頁：簡介夠長（200 個字以上）卻看不出有關的不用抓

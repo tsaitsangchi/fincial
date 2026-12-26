@@ -63,6 +63,15 @@ pub const KINDS: [(&str, Option<i64>); 22] = [
 /// （docs/preregistration/market_light_30d.md）
 const SINCE: [(&str, &str); 2] = [("大盤 20 日內漲 ≥ 8%", "2026-12-22"), ("大盤 20 日內跌 ≥ 8%", "2026-12-22")];
 
+/// 四種走勢在這一天以前的紀錄，「調整前」（p_raw）記錯了欄位：記成比較圖校正之前的比例（2026-12-26 修正）。紀錄不改；
+/// 這幾種最快 2028 年初才可能照上線結果調整，所以那時頁面上的數字就是調整前的數字
+const SCEN_FIXED: &str = "2026-12-28";
+
+/// 這一筆記下的「調整前」不能用（見 [`SCEN_FIXED`]），要用頁面上的數字
+pub fn wrong_raw(date: &str, kind: &str) -> bool {
+    date < SCEN_FIXED && kind.starts_with("個股 30 日走勢：")
+}
+
 /// 預測對帳的一筆（outcome 是 None：還沒到期）
 #[derive(Debug, Clone)]
 pub struct Row {
@@ -255,12 +264,14 @@ pub fn load(db: &Path) -> Result<(Vec<Row>, Vec<String>)> {
     if has {
         let cols: Vec<String> =
             con.prepare("PRAGMA table_info(prediction_log)")?.query_map([], |r| r.get(1))?.collect::<rusqlite::Result<_>>()?;
-        let raw = if cols.iter().any(|c| c == "p_raw") { "COALESCE(p_raw, p)" } else { "p" };
+        let raw = if cols.iter().any(|c| c == "p_raw") { "p_raw" } else { "NULL" };
         let marks = vec!["?"; KINDS.len()].join(",");
-        let sql = format!("SELECT date, kind, horizon, {raw} AS p_raw, outcome FROM prediction_log WHERE kind IN ({marks}) ORDER BY date, kind, id");
+        let sql = format!("SELECT date, kind, horizon, p, {raw}, outcome FROM prediction_log WHERE kind IN ({marks}) ORDER BY date, kind, id");
         let mut st = con.prepare(&sql)?;
         let it = st.query_map(rusqlite::params_from_iter(KINDS.iter().map(|(k, _)| *k)), |r| {
-            Ok(Row { date: r.get(0)?, kind: r.get(1)?, horizon: r.get(2)?, p_raw: r.get(3)?, outcome: r.get(4)? })
+            let (date, kind, p, raw): (String, String, f64, Option<f64>) = (r.get(0)?, r.get(1)?, r.get(3)?, r.get(4)?);
+            let p_raw = raw.filter(|_| !wrong_raw(&date, &kind)).unwrap_or(p);
+            Ok(Row { date, kind, horizon: r.get(2)?, p_raw, outcome: r.get(5)? })
         })?;
         for r in it {
             rows.push(r?);
@@ -318,6 +329,30 @@ mod tests {
             }
         }
         rows
+    }
+
+    /// 四種走勢的舊紀錄「調整前」記錯了欄位：用頁面上的數字；修正以後記的、其他種類的照用
+    #[test]
+    fn old_path_rows_use_the_page_number() {
+        let dir = std::env::temp_dir().join(format!("fincial-livecal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        let _ = std::fs::remove_file(&db);
+        let path = "個股 30 日走勢：一路漲（線圖比對，全部股票）";
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE prediction_log (date TEXT, kind TEXT, id TEXT, horizon INTEGER, p REAL, base REAL, outcome REAL, resolved TEXT, p_raw REAL);
+             CREATE TABLE daily_bars (stock_id TEXT, date TEXT); INSERT INTO daily_bars VALUES ('TAIEX', '2026-12-24');",
+        )
+        .unwrap();
+        for (day, kind, raw) in [("2026-12-24", path, Some(0.2)), ("2026-12-28", path, Some(0.25)), ("2026-12-29", path, None), ("2026-12-24", "大盤 10 日上漲", Some(0.6))] {
+            c.execute("INSERT INTO prediction_log VALUES (?1, ?2, '1', 30, 0.3, NULL, NULL, NULL, ?3)", rusqlite::params![day, kind, raw]).unwrap();
+        }
+        drop(c);
+        let (rows, _) = load(&db).unwrap();
+        let of = |day: &str, kind: &str| rows.iter().find(|r| r.date == day && r.kind == kind).unwrap().p_raw;
+        assert_eq!([of("2026-12-24", path), of("2026-12-28", path), of("2026-12-29", path), of("2026-12-24", "大盤 10 日上漲")], [0.3, 0.25, 0.3, 0.6]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -10,8 +10,6 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::time::Instant;
 
-/// 送給維基百科的 User-Agent（不放任何個人資料）
-pub const UA: &str = concat!("fincial/", env!("CARGO_PKG_VERSION"), " (personal library reader)");
 /// 兩次請求至少隔這麼久（一分鐘不到 10 次）
 const GAP: Duration = Duration::from_millis(6500);
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -66,7 +64,7 @@ pub struct Wiki {
 impl Wiki {
     pub fn new() -> Result<Self, String> {
         let client = reqwest::Client::builder()
-            .user_agent(UA)
+            .user_agent(crate::UA)
             .connect_timeout(Duration::from_secs(15))
             .timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())

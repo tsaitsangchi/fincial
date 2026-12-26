@@ -492,7 +492,9 @@ fn ledger(con: &Connection, st: &J, cc: &J, pt: &J, n5: &J, ck: &Checks) -> Resu
     Ok(result(name, OK, format!("要對帳的 {} 個機會都記下了，數字和頁面的資料相同。", exp.len()), vec![]))
 }
 
-/// 照上線結果自動校正：產生頁面機率時用的是當天的結果；預測對帳記下的調整前（p_raw）、調整後（p）差距在規則允許的範圍內
+/// 照上線結果自動校正：產生頁面機率時用的是當天的結果；預測對帳記下的調整前（p_raw）、調整後（p）差距在規則允許的範圍內。
+/// 只看自動校正管的種類（大盤 5 天的 p_raw 是兩邊加起來超過 100% 時縮小之前的數字，不是調整前），
+/// 也不看記錯欄位的舊紀錄（[`crate::livecal::wrong_raw`]）
 fn calibration(con: &Connection, st: &J, cal: &J) -> Result<J> {
     let name = "照上線結果自動校正";
     if !cal.truthy() {
@@ -533,6 +535,7 @@ fn calibration(con: &Connection, st: &J, cal: &J) -> Result<J> {
         for row in q.query_map([day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? {
             rows.push(row?);
         }
+        rows.retain(|(k, ..)| !kinds.get(k).is_null() && !crate::livecal::wrong_raw(day, k));
     }
     let bad: Vec<String> = rows
         .iter()
@@ -1397,6 +1400,8 @@ fn linked(st: &J, cc: &J, pt: &J, tpj: &J) -> J {
             } else if sign < 0 {
                 let g = charts.get(sid).get("mirror_of").get("gap");
                 let gap = if g.truthy() { num(g).unwrap_or(0.0) } else { 0.0 };
+                // 沒有數字（NaN）時算 0.01，和 clamp 不一樣
+                #[allow(clippy::manual_clamp)]
                 let expect = (1.0 - uu - gap).max(0.01).min(0.99);
                 if (ux - expect).abs() > 0.02 || (ux > 0.5 && uu > 0.5) {
                     f.flag(
@@ -1617,7 +1622,8 @@ fn ai_band(con: &Connection, st: &J, cc: &J, risk_date: Option<&str>) -> Result<
     Ok(result(name, OK, format!("{} 檔一般股票的灰色範圍都照 AI 核心的波動畫（{rd}），和資料庫一致。", used.len()), vec![]))
 }
 
-/// 每日資料的來源（2026-12-22 起先用證交所、櫃買中心的全市場資料）：有沒有補到最新、每晚抽 3 檔和 FinMind 比對的結果。
+/// 每日資料的來源（2026-12-22 起先用證交所、櫃買中心的全市場表格，12-26 起只用授權給政府資料開放平臺的）：有沒有補到最新、
+/// 每晚抽 3 檔和 FinMind 比對的結果、沒有授權表格的那幾種傍晚有沒有先拿好。
 /// 沒有這個檔（還沒用過官方來源）就沒有這一項
 fn official_source(o: &J, as_of: Option<&str>) -> Option<J> {
     let name = "每日資料來源（證交所、櫃買中心）";
@@ -1643,7 +1649,12 @@ fn official_source(o: &J, as_of: Option<&str>) -> Option<J> {
         J::Int(n) => format!("抽 {} 檔和 FinMind 比對，{n} 項都一樣。", sample.get("stocks").arr().len()),
         _ => "這次沒有要補的，所以沒有抽查。".to_string(),
     };
-    Some(result(name, OK, format!("每日資料（日 K、法人、融資融券、本益比、外資持股、借券）用官方的全市場資料，補到 {through}；{checked}"), vec![]))
+    let early = match o.get("evening").arr().len() {
+        0 => String::new(),
+        n => format!("，其中 {n} 種傍晚就先拿好了"),
+    };
+    let what = "日 K、融資融券、本益比，和上櫃的法人、外資持股、借券賣出餘額";
+    Some(result(name, OK, format!("{what}用官方授權的全市場表格，補到 {through}；其他的向 FinMind 拿{early}。{checked}"), vec![]))
 }
 
 // ---------------------------------------------------------------- 主程式
@@ -1812,6 +1823,8 @@ mod tests {
         assert_eq!(status(check(good, "2026-12-23")).unwrap().0, NOTE, "隔天沒有再用官方來源");
         let slow = good.replace(r#""notes": []"#, r#""notes": ["2026-12-22 融資融券（證交所）：回應 503"]"#);
         assert_eq!(status(check(&slow, "2026-12-22")).unwrap().0, NOTE);
+        let early = good.replace(r#""notes": []"#, r#""notes": [], "evening": ["lending", "institutional"]"#);
+        assert!(status(check(&early, "2026-12-22")).unwrap().1.contains("其中 2 種傍晚就先拿好了"));
         let wrong = good.replace(r#""different": []"#, r#""different": ["2330 本益比"]"#);
         assert_eq!(status(check(&wrong, "2026-12-22")).unwrap().0, BAD);
         let nothing = r#"{"run_at": "2026-12-22 22:31:02", "through": "2026-12-22", "notes": [], "sample": null}"#;

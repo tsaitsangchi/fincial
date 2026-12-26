@@ -24,9 +24,10 @@ use serde_json::{Value, json};
 use crate::library::{self, TextBook, extract, index, text};
 
 pub mod cards;
+pub mod scout;
 mod sites;
 
-pub use sites::{FULL_PAGES, PAGES_A_NIGHT, SITEMAPS, SOURCES, pages_a_night};
+pub use sites::{PAGES_A_NIGHT, SITEMAPS, SOURCES, full_pages, pages_a_night};
 use sites::wanted;
 
 /// 存在資料庫旁的檔名
@@ -66,13 +67,22 @@ pub struct Source {
     /// 只能從這些網站抓（轉址也是）
     pub hosts: &'static [&'static str],
     pub kind: Kind,
-    /// 只留最近半天的來源：每小時也讀一次，不然白天的會漏掉
+    /// 只留最近半天（公告是一天）的來源：每小時也讀一次，不然白天的會漏掉；公告當天的讀過了就不再讀（[`had_today`]）
     pub hourly: bool,
     pub about: &'static str,
+    /// RSS 沒有全文，要再到原網頁讀（寫死的名單另外列在 `sites`，這裡只給自己找到的用）
+    pub pages: bool,
+    /// 核心 AI 自己找到的（[`scout`]）
+    pub found: bool,
 }
 
 pub fn source(key: &str) -> Option<&'static Source> {
-    SOURCES.iter().find(|s| s.key == key)
+    SOURCES.iter().find(|s| s.key == key).or_else(|| scout::kept(key))
+}
+
+/// 每晚讀的全部來源：寫死的名單，加上核心 AI 自己找到、還在讀的
+pub fn all(con: &Connection) -> Result<Vec<&'static Source>> {
+    Ok(SOURCES.iter().chain(scout::load(con, true)?).collect())
 }
 
 /// 台灣的今天
@@ -183,7 +193,7 @@ fn attr(tag: &str, key: &str) -> Option<String> {
 fn field(toks: &mut Toks, item: &str) -> (String, bool) {
     let mut out = String::new();
     let mut depth = 0usize;
-    while let Some(t) = toks.next() {
+    for t in toks.by_ref() {
         match t {
             Tok::Text(t) => out.push_str(&extract::decode_entities(t)),
             Tok::Cdata(t) => out.push_str(t),
@@ -563,6 +573,8 @@ pub fn open(dir: &Path) -> Result<Connection> {
     let mut con = Connection::open(dir.join(DB_FILE)).context("無法開啟 feeds.db")?;
     con.busy_timeout(Duration::from_secs(30))?;
     con.execute_batch(SCHEMA)?;
+    con.execute_batch(scout::SCHEMA)?;
+    scout::load(&con, false)?;
     merge_notices(&mut con)?;
     Ok(con)
 }
@@ -575,8 +587,23 @@ fn open_read(dir: &Path) -> Result<Option<Connection>> {
     }
     let con = Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     con.busy_timeout(Duration::from_secs(10))?;
-    let ready: Option<i64> = con.query_row("SELECT 1 FROM sqlite_master WHERE name = 'reads'", [], |r| r.get(0)).optional()?;
-    Ok(ready.map(|_| con))
+    let ready: i64 = con.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('reads', 'scouts')", [], |r| r.get(0))?;
+    match ready {
+        0 => return Ok(None),
+        // 以前的檔還沒有「自己找網站」的表：開一次補上
+        1 => std::mem::drop(open(dir)?),
+        _ => {}
+    }
+    scout::load(&con, false)?;
+    Ok(Some(con))
+}
+
+/// 使用者不要讀自己找到的某個網站；還沒讀過任何網站、沒有這個代號是 false
+pub fn drop_found(dir: &Path, key: &str, today: NaiveDate) -> Result<bool> {
+    if !dir.join(DB_FILE).exists() {
+        return Ok(false);
+    }
+    scout::drop(&open(dir)?, key, today)
 }
 
 /// 讀一個來源的結果
@@ -587,7 +614,56 @@ pub struct Saved {
     pub gap: bool,
 }
 
-/// 公開資訊觀測站的標題是「(2330)台積電-重大訊息」，主旨在摘要：換成「台積電（2330）：主旨」。回傳（代號, 標題）
+/// 主旨照畫面的寬度換行：中文字中間的換行直接接起來，和英文、數字之間留一個空白
+fn joined(s: &str) -> String {
+    let mut out = String::new();
+    for w in s.split_whitespace() {
+        if out.chars().last().zip(w.chars().next()).is_some_and(|(a, b)| a.is_ascii() || b.is_ascii()) {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    out
+}
+
+/// 證交所、櫃買中心公開介面的重大訊息（JSON）：一份是前一天全部的，早上換一次。
+/// 2026-12-26 以前讀公開資訊觀測站的 RSS；那個網站的 robots.txt 不讓程式讀
+pub fn notices(bytes: &[u8]) -> Result<Vec<Item>, String> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|_| "網站回的不是重大訊息（可能是錯誤頁）")?;
+    let rows = v.as_array().ok_or("網站回的不是重大訊息")?;
+    // 上市的欄位是中文、有的後面多一個空白，上櫃的一半是英文
+    let get = |r: &Value, names: [&str; 2]| -> Option<String> {
+        let (_, v) = r.as_object()?.iter().find(|(k, _)| names.contains(&k.trim()))?;
+        Some(joined(v.as_str()?))
+    };
+    rows.iter()
+        .map(|r| {
+            let of = |names: [&str; 2]| get(r, names).ok_or_else(|| format!("重大訊息的欄位變了：找不到「{}」", names[0]));
+            let (code, name, subject) = (of(["公司代號", "SecuritiesCompanyCode"])?, of(["公司名稱", "CompanyName"])?, of(["主旨", "主旨"])?);
+            let (day, time) = (of(["發言日期", "發言日期"])?, of(["發言時間", "發言時間"])?);
+            let (d, t) = (day.parse::<u32>().unwrap_or(0) + 19_110_000, time.parse::<u32>().unwrap_or(0));
+            let at = NaiveDate::from_ymd_opt((d / 10_000) as i32, d / 100 % 100, d % 100).ok_or_else(|| format!("重大訊息的日期看不懂：{day}"))?;
+            Ok(Item {
+                guid: format!("{code}|{d}|{time}|{:016x}", index::fnv(&subject)),
+                title: format!("({code}){name}-重大訊息"),
+                published: format!("{at} {:02}:{:02}", t / 10_000, t / 100 % 100),
+                summary: subject,
+                body: text::clip(&get(r, ["說明", "說明"]).unwrap_or_default(), SUMMARY_CHARS),
+                ..Item::default()
+            })
+        })
+        .collect()
+}
+
+/// 公告：今天早上換過的那一份已經讀過了（存過昨天以後的，而且是今天才讀到的）
+pub fn had_today(con: &Connection, src: &Source, at: &str) -> Result<bool> {
+    let Some(today) = at.get(..10).and_then(|d| d.parse::<NaiveDate>().ok()) else { return Ok(false) };
+    let yesterday = today - chrono::Days::new(1);
+    let q = "SELECT 1 FROM items WHERE source = ?1 AND day >= ?2 AND first_seen >= ?3 LIMIT 1";
+    Ok(src.kind == Kind::Notice && con.query_row(q, params![src.key, yesterday.to_string(), today.to_string()], |_| Ok(())).optional()?.is_some())
+}
+
+/// 重大訊息的標題是「(2330)台積電-重大訊息」，主旨在摘要：換成「台積電（2330）：主旨」。回傳（代號, 標題）
 fn notice(it: &Item) -> Option<(String, String)> {
     let rest = it.title.strip_prefix('(')?;
     let (code, name) = rest.split_once(')')?;
@@ -596,7 +672,7 @@ fn notice(it: &Item) -> Option<(String, String)> {
     (code.len() >= 4 && code.chars().all(|c| c.is_ascii_alphanumeric())).then(|| (code.to_string(), format!("{name}（{code}）：{subject}")))
 }
 
-/// 重大訊息的代號：公司、日期、幾點幾分幾秒、主旨。網站給的代號（連結）裡有「清單上第幾則」（`i=34&h340=…&h341=…`），
+/// 以前從 RSS 讀的重大訊息的代號：公司、日期、幾點幾分幾秒、主旨。網站給的代號（連結）裡有「清單上第幾則」（`i=34&h340=…&h341=…`），
 /// 清單一變就全部不同，2026-12-24 上線後每小時把同一則又存一次
 fn notice_guid(link: &str) -> Option<String> {
     let q: Vec<(&str, &str)> = link.split_once('?')?.1.split('&').filter_map(|p| p.split_once('=')).collect();
@@ -651,7 +727,7 @@ pub fn save(con: &mut Connection, src: &Source, items: &[Item], names: &Names, a
     for it in order {
         let own = (src.kind == Kind::Notice).then(|| notice(it)).flatten();
         let (title, summary) = match &own {
-            Some((_, t)) => (t.as_str(), ""),
+            Some((_, t)) => (t.as_str(), it.body.as_str()),
             None => (it.title.as_str(), it.summary.as_str()),
         };
         // 同一篇論文，arXiv、Hugging Face、NEP 的幾份清單都有時只留先讀到的
@@ -664,6 +740,14 @@ pub fn save(con: &mut Connection, src: &Source, items: &[Item], names: &Names, a
         }
         let day = if it.published.is_empty() { &at[..10] } else { &it.published[..10] };
         let guid = own.as_ref().and_then(|_| notice_guid(&it.link)).unwrap_or_else(|| it.guid.clone());
+        // 以前從 RSS 存過的同一則公告（那時主旨的編碼不同，上櫃的也算在 mops 裡）
+        if let Some((head, _)) = own.as_ref().and_then(|_| guid.rsplit_once('|')) {
+            let q = "SELECT 1 FROM items WHERE source = 'mops' AND replace(title, ' ', '') = ?1 AND substr(guid, 1, ?2) = ?3 LIMIT 1";
+            let old = tx.query_row(q, params![title.replace(' ', ""), head.chars().count() as i64, head], |_| Ok(()));
+            if old.optional()?.is_some() {
+                continue;
+            }
+        }
         let new = tx.execute(
             "INSERT OR IGNORE INTO items (source, guid, published, day, title, summary, link, first_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![src.key, guid, it.published, day, title, summary, full_link(src, &it.link), at],
@@ -689,7 +773,14 @@ pub fn save(con: &mut Connection, src: &Source, items: &[Item], names: &Names, a
             )?;
         }
     }
-    let gap = sites::keeps_all(src) && known > 0 && !items.is_empty() && added == items.len();
+    let gap = if src.kind == Kind::Notice {
+        // 一天一份：昨天沒有讀到過，就少了一份
+        let last: Option<String> = tx.query_row("SELECT max(at) FROM reads WHERE source = ?1 AND error = ''", [src.key], |r| r.get(0))?;
+        let (last, now) = (last.and_then(|a| a.get(..10)?.parse::<NaiveDate>().ok()), at[..10].parse::<NaiveDate>()?);
+        last.is_some_and(|l| (now - l).num_days() > 1)
+    } else {
+        sites::keeps_all(src) && known > 0 && !items.is_empty() && added == items.len()
+    };
     tx.execute("INSERT INTO reads VALUES (?1, ?2, ?3, ?4, ?5, '')", params![src.key, at, items.len() as i64, added as i64, gap])?;
     tx.commit()?;
     Ok(Saved { items: items.len(), added, gap })
@@ -1040,7 +1131,7 @@ pub fn page(dir: &Path, names: &Names, today: NaiveDate) -> Result<Value> {
     let con = open_read(dir)?;
     let today = today.to_string();
     let mut sources = Vec::new();
-    for s in SOURCES {
+    for s in con.as_ref().map_or_else(|| Ok(SOURCES.iter().collect()), all)? {
         let (mut last, mut total, mut fresh) = (Value::Null, 0i64, 0i64);
         if let Some(con) = &con {
             last = con
@@ -1050,19 +1141,21 @@ pub fn page(dir: &Path, names: &Names, today: NaiveDate) -> Result<Value> {
                 .optional()?
                 .unwrap_or(Value::Null);
             total = con.query_row("SELECT count(*) FROM items WHERE source = ?1", [s.key], |r| r.get(0))?;
-            fresh = con.query_row("SELECT count(*) FROM items WHERE source = ?1 AND day = ?2", [s.key, &today], |r| r.get(0))?;
+            fresh = con.query_row("SELECT count(*) FROM items WHERE source = ?1 AND substr(first_seen, 1, 10) = ?2", [s.key, &today], |r| r.get(0))?;
         }
         sources.push(json!({
-            "key": s.key, "name": s.name, "kind": s.kind.name(), "about": s.about, "url": s.url, "hourly": s.hourly,
+            "key": s.key, "name": s.name, "kind": s.kind.name(), "about": s.about, "url": s.url, "hourly": s.hourly, "found": s.found,
             "last": last, "total": total, "today": fresh,
         }));
     }
     let Some(con) = con else {
         return Ok(json!({"sources": sources, "items": [], "stocks": [], "today": today}));
     };
+    // 官方新開放的資料（還沒看過目錄的，頁面不顯示）
+    let official = crate::extra::open_read(dir).and_then(|c| crate::extra::catalog::page(&c, today.parse()?)).unwrap_or_default();
     let mut q = con.prepare(
-        "SELECT s.stock_id, sum(i.source = 'mops'), sum(i.source <> 'mops') FROM item_stocks s JOIN items i ON i.id = s.item
-         WHERE i.day = ?1 GROUP BY s.stock_id ORDER BY count(*) DESC, s.stock_id LIMIT 30",
+        "SELECT s.stock_id, sum(i.source IN ('mops', 'mopsotc')), sum(i.source NOT IN ('mops', 'mopsotc')) FROM item_stocks s JOIN items i ON i.id = s.item
+         WHERE substr(i.first_seen, 1, 10) = ?1 GROUP BY s.stock_id ORDER BY count(*) DESC, s.stock_id LIMIT 30",
     )?;
     let stocks: Vec<Value> = q
         .query_map([&today], |r| {
@@ -1070,16 +1163,16 @@ pub fn page(dir: &Path, names: &Names, today: NaiveDate) -> Result<Value> {
             Ok(json!({"id": id, "name": names.label.get(&id), "notices": r.get::<_, i64>(1)?, "news": r.get::<_, i64>(2)?}))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    Ok(json!({"sources": sources, "items": item_rows(&con, &first_look(), &[], &names.label)?, "stocks": stocks, "today": today}))
+    Ok(json!({"sources": sources, "items": item_rows(&con, &first_look(), &[], &names.label)?, "stocks": stocks, "today": today, "scout": scout::page(&con, today.parse()?)?, "official": official}))
 }
 
 /// 沒有指定種類、也沒有要找的字時列的：台股的公告、新聞、政策（研究文章一多，會把它們蓋住）
 fn first_look() -> String {
-    among(|s| matches!(s.kind, Kind::Notice | Kind::News | Kind::Policy))
+    among(SOURCES.iter(), |s| matches!(s.kind, Kind::Notice | Kind::News | Kind::Policy))
 }
 
-fn among(keep: impl Fn(&Source) -> bool) -> String {
-    format!("i.source IN ({})", SOURCES.iter().filter(|s| keep(s)).map(|s| format!("'{}'", s.key)).collect::<Vec<_>>().join(","))
+fn among<'a>(from: impl Iterator<Item = &'a Source>, keep: impl Fn(&Source) -> bool) -> String {
+    format!("i.source IN ({})", from.filter(|s| keep(s)).map(|s| format!("'{}'", s.key)).collect::<Vec<_>>().join(","))
 }
 
 /// 找一檔股票（代號或名稱）、一個關鍵字，或一種來源（公告、新聞、政策、文章）的最新幾則
@@ -1088,7 +1181,7 @@ pub fn find(dir: &Path, names: &Names, q: &str, kind: &str) -> Result<Value> {
         return Ok(json!({"items": []}));
     };
     let q = q.trim();
-    let within = if kind.is_empty() && q.is_empty() { first_look() } else { among(|s| kind.is_empty() || s.kind.name() == kind) };
+    let within = if kind.is_empty() && q.is_empty() { first_look() } else { among(SOURCES.iter().chain(scout::load(&con, false)?), |s| kind.is_empty() || s.kind.name() == kind) };
     if q.is_empty() {
         return Ok(json!({"items": item_rows(&con, &within, &[], &names.label)?}));
     }
@@ -1124,7 +1217,7 @@ mod tests {
     #[test]
     fn sources_are_https_and_unique() {
         let keys: HashSet<&str> = SOURCES.iter().map(|s| s.key).collect();
-        assert_eq!(keys.len(), 131);
+        assert_eq!(keys.len(), 132);
         assert!(SITEMAPS.iter().all(|(k, _)| source(k).is_some_and(|s| matches!(s.kind, Kind::Ai | Kind::Article))), "一篇一篇讀的都放進書庫");
         for (k, urls) in cards::LISTS {
             let s = source(k).expect("清單要有來源");
@@ -1192,7 +1285,7 @@ mod tests {
         let page = |inner: &str| format!("<html><head><title>頁面標題</title></head><body><nav>選單<nav>子選單</nav>還是選單</nav>{inner}<footer>版權</footer></body></html>");
         // 好幾個 <article>：拿最長的；script 裡的 < 和引號不會切錯
         let v = main_text(&page(&format!("<script>if (a<b) x = \"'<article>\";</script><article><p>{text}</p></article><article>相關文章</article>")));
-        assert_eq!(v, [text.clone()]);
+        assert_eq!(v, std::slice::from_ref(&text));
         // <main>；沒有標的整頁拿，選單、頁首、頁尾不要
         assert_eq!(main_text(&page(&format!("<main><h1>大標</h1><p>{text}</p><aside>訂閱</aside></main>"))), ["大標".to_string(), text.clone()]);
         assert_eq!(main_text(&page(&format!("<header>網站名稱</header><p>{text}</p><button>按我</button>"))), std::slice::from_ref(&text));
@@ -1294,11 +1387,14 @@ mod tests {
         let src = source("mops").unwrap();
         let a = Item { summary: "公告董事會決議".into(), ..item("1", "(2330)台積電-重大訊息", "2026-12-24 08:00") };
         let b = Item { summary: "澄清媒體報導".into(), ..item("2", "(5269)祥碩-重大訊息", "2026-12-24 09:00") };
-        assert_eq!(save(&mut con, src, &[a.clone()], &n, "2026-12-24 08:15").unwrap(), Saved { items: 1, added: 1, gap: false }, "第一次讀不算漏");
+        assert_eq!(save(&mut con, src, std::slice::from_ref(&a), &n, "2026-12-24 08:15").unwrap(), Saved { items: 1, added: 1, gap: false }, "第一次讀不算漏");
         assert_eq!(save(&mut con, src, &[b.clone(), a.clone()], &n, "2026-12-24 09:15").unwrap(), Saved { items: 2, added: 1, gap: false });
         assert_eq!(save(&mut con, src, &[b, a], &n, "2026-12-24 10:15").unwrap(), Saved { items: 2, added: 0, gap: false });
         let c = item("3", "(8227)巨有科技-重大訊息", "2026-12-24 23:00");
-        assert!(save(&mut con, src, &[c], &n, "2026-12-24 23:15").unwrap().gap, "上次讀到的都不在清單上了：中間可能有漏");
+        assert!(!save(&mut con, src, &[c], &n, "2026-12-24 23:15").unwrap().gap, "公告一天一份，內容全部不同是正常的");
+        let cna = source("cna").unwrap();
+        save(&mut con, cna, &[item("n1", "大盤收高", "2026-12-23 08:00")], &n, "2026-12-23 08:15").unwrap();
+        assert!(save(&mut con, cna, &[item("n2", "美股收黑", "2026-12-23 23:00")], &n, "2026-12-23 23:15").unwrap().gap, "上次讀到的都不在清單上了：中間可能有漏");
         save_error(&con, source("cna").unwrap(), "連不上網站", "2026-12-24 10:15").unwrap();
 
         let today = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
@@ -1314,11 +1410,11 @@ mod tests {
         let copy = dir.join("copy.db");
         assert!(backup(&dir, &copy).unwrap());
         let n_copy: i64 = Connection::open(&copy).unwrap().query_row("SELECT count(*) FROM items", [], |r| r.get(0)).unwrap();
-        assert_eq!(n_copy, 3);
+        assert_eq!(n_copy, 5);
 
         let hits = |q: &str, k: &str| find(&dir, &n, q, k).unwrap()["items"].as_array().unwrap().len();
         assert_eq!((hits("2330", ""), hits("台積電", ""), hits("媒體", ""), hits("%", "")), (1, 1, 1, 0));
-        assert_eq!((hits("", "公告"), hits("", "新聞"), hits("2330", "新聞")), (3, 0, 0));
+        assert_eq!((hits("", "公告"), hits("", "新聞"), hits("2330", "新聞")), (3, 2, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1345,6 +1441,32 @@ mod tests {
         let n = |q: &str| con.query_row(q, [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!((n("SELECT count(*) FROM items"), n("SELECT count(*) FROM item_stocks WHERE stock_id = '2303'")), (2, 1));
         assert_eq!(merge_notices(&mut con).unwrap(), 0, "做過就沒有要做的");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_day_of_notices_from_the_open_interface() {
+        let twse = r#"[{"出表日期":"1151226","發言日期":"1151225","發言時間":"91108","公司代號":"2330","公司名稱":"台積電","主旨 ":"公告董事會決議\r\n取得設備","符合條款":"第20款","事實發生日":"1151224","說明":"1.標的:\r\n機器"}]"#;
+        let tpex = r#"[{"Date":"1151226","發言日期":"1151225","發言時間":"161319","SecuritiesCompanyCode":"5269","CompanyName":"祥碩","主旨":"澄清報導","符合條款":"","事實發生日":"","說明":""}]"#;
+        let (a, b) = (notices(twse.as_bytes()).unwrap(), notices(tpex.as_bytes()).unwrap());
+        assert_eq!((a[0].published.as_str(), a[0].summary.as_str(), a[0].body.as_str()), ("2026-12-25 09:11", "公告董事會決議取得設備", "1.標的: 機器"));
+        assert!(notices(b"[]").unwrap().is_empty() && notices(b"<html>").is_err() && notices(br#"[{"x":"1"}]"#).unwrap_err().contains("欄位變了"));
+        let d = folder("open_notices");
+        let (listed, otc, names) = (source("mops").unwrap(), source("mopsotc").unwrap(), names());
+        let mut con = open(&d).unwrap();
+        // 換來源以前從 RSS 存過的同一則不再存一次（上櫃的那時也算在 mops 裡）
+        for (guid, title) in [("2330|20261225|91108|00", "台積電（2330）：公告董事會決議 取得設備"), ("5269|20261225|161319|00", "祥碩（5269）：澄清報導")] {
+            con.execute("INSERT INTO items (source, guid, published, day, title, summary, link, first_seen) VALUES ('mops', ?1, '', '2026-12-25', ?2, '', '', '2026-12-25 18:15')", [guid, title]).unwrap();
+        }
+        assert!(!had_today(&con, listed, "2026-12-26 08:15").unwrap());
+        assert_eq!(save(&mut con, listed, &a, &names, "2026-12-26 08:15").unwrap().added, 0);
+        let more = Item { guid: "2330|20261225|101500|01".into(), published: "2026-12-25 10:15".into(), summary: "另一件事".into(), ..a[0].clone() };
+        assert_eq!(save(&mut con, listed, &[a[0].clone(), more], &names, "2026-12-26 09:15").unwrap(), Saved { items: 2, added: 1, gap: false });
+        assert_eq!(save(&mut con, otc, &b, &names, "2026-12-26 09:15").unwrap().added, 0);
+        assert!(had_today(&con, listed, "2026-12-26 10:15").unwrap() && !had_today(&con, listed, "2026-12-27 08:15").unwrap());
+        assert!(save(&mut con, listed, &[], &names, "2026-12-28 08:15").unwrap().gap, "12-27 沒有讀：少了 12-26 的");
+        let v = find(&d, &names, "2330", "公告").unwrap();
+        assert_eq!((v["items"][0]["title"].as_str(), v["items"][0]["summary"].as_str()), (Some("台積電（2330）：另一件事"), Some("1.標的: 機器")));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1378,7 +1500,7 @@ mod tests {
 
         assert!(update_books(&dir, &con, "2026-12-25 22:30").unwrap().is_empty(), "沒有新文章就不動");
         let c = Item { body: "加權指數是把所有上市股票照市值加權算出來的指數。".into(), ..item("3", "加權指數是什麼", "2026-12-25 10:00") };
-        save(&mut con, src, &[c.clone()], &n, "2026-12-25 22:30").unwrap();
+        save(&mut con, src, std::slice::from_ref(&c), &n, "2026-12-25 22:30").unwrap();
         assert_eq!(update_books(&dir, &con, "2026-12-25 22:30").unwrap().len(), 1);
         assert_eq!(library::load_book(&dir, "rssstockfeel2026").unwrap().chapters.len(), 3, "新文章接在後面");
         assert_eq!(library::load_catalog(&dir).books.len(), 1, "還是同一本");

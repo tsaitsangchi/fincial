@@ -3,17 +3,21 @@
 //! 資料庫的完整備份（`fincial backup`）和資料庫放在同一顆 WSL 虛擬硬碟，WSL 壞掉時會一起不見。市場資料可以重新從
 //! FinMind 下載，但上線後每天記下的東西無法重做（事後重算等於看過答案），所以另外存一份：預測對帳、燈號、紙上交易、
 //! 權證報價與權證紙上交易、實際結果檢討的存檔、風險模型每天的預測（不含可以重算的回測）與模型規格。
+//! 2026-12-26 起多存兩種：考試的帳本、白話題、讀書的核心 AI（[`FILES`]）；官方只公布最新一天、過了就抓不回來的表（一個月一個檔，
+//! 只存一份、不刪，見 [`MONTHLY`]）。
 //!
 //! 設定（不放進 git）：資料庫旁的 `live_backup.json`，例如 `{"dir": "/mnt/c/Users/<帳號>/Documents/fincial-backup", "keep": 7}`。
 //! 輸出：`<dir>/fincial_live_record_YYYY-MM-DD.db.gz`（SQLite，gzip 壓縮），保留最近 keep 份；另寫一份 讀我.txt。
+//! 這個資料夾如果和 WSL 在同一顆硬碟，只防 WSL 壞掉，不防硬碟壞掉。
 
-use std::fs;
-use std::io;
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
-use chrono::NaiveDate;
-use flate2::{Compression, write::GzEncoder};
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{Datelike, NaiveDate};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
@@ -43,8 +47,13 @@ pub const TABLES: [(&str, &str); 18] = [
     ("risk_predictions", "WHERE model_version != 'risk-v1-walkforward'"),
     ("risk_models", ""),
 ];
-/// 讀我.txt（和 Python 版一字不差；{today}、{keep} 會換掉）
-const README: &str = "這個資料夾是 fincial 每晚自動存的「實際紀錄」備份（{today} 更新）。\n\n裡面是每天記下、事後無法重做的資料：預測對帳、大盤與個股燈號、每檔接下來 30 天每一天的轉向機會、紙上交易、權證報價與權證紙上交易、\n實際結果檢討的存檔、風險模型每天的預測。市場資料不在這裡（可以重新從 FinMind 下載）。\n\n每個檔案是一天的完整快照（SQLite 資料庫，用 gzip 壓縮），只保留最近 {keep} 份；用最新的一份就好。\n還原：解壓縮後，把裡面的表格放回 fincial 的資料庫（data/fincial.db），需要時請 Claude 協助。\n";
+/// 不在資料庫裡、重做不出來的小檔：考試的帳本、一般人說法的題目、讀書的核心 AI 和它的第二層
+pub const FILES: [&str; 4] = ["trials.jsonl", "library_people.json", "library_loop.json", "library_mind/mind.json"];
+/// 官方只公布最新一天的表（extra.db）：`<dir>/fincial_one_day_tables_YYYY-MM.db.gz`
+pub const MONTHLY: &str = "fincial_one_day_tables_";
+const ONE_DAY: [&str; 2] = ["snaps", "holders"];
+/// 讀我.txt（{today}、{keep} 會換掉）
+const README: &str = "這個資料夾是 fincial 每晚自動存的「實際紀錄」備份（{today} 更新）。\n\n裡面是每天記下、事後無法重做的資料：預測對帳、大盤與個股燈號、每檔接下來 30 天每一天的轉向機會、紙上交易、權證報價與權證紙上交易、\n實際結果檢討的存檔、風險模型每天的預測、考試的帳本、白話題、讀書的核心 AI。市場資料不在這裡（可以重新從 FinMind 下載）。\n\n每個檔案是一天的完整快照（SQLite 資料庫，用 gzip 壓縮），只保留最近 {keep} 份；用最新的一份就好。\nfincial_one_day_tables_年-月.db.gz 是官方只公布最新一天、過了就抓不回來的表，一個月一個檔，不會刪。\n還原：解壓縮後，把裡面的表格放回 fincial 的資料庫（data/fincial.db），需要時請 Claude 協助。\n";
 
 /// 讀我.txt 的內容
 pub fn readme(today: NaiveDate, keep: usize) -> String {
@@ -85,6 +94,29 @@ pub struct Report {
     pub removed: usize,
     /// 每個表存了幾列（照 TABLES 的順序；資料庫沒有的表不列）
     pub counts: Vec<(String, i64)>,
+    /// 這次寫的「只公布最新一天的表」：哪個月、幾個位元組
+    pub months: Vec<(String, u64)>,
+}
+
+/// 整個檔壓縮成 `to`（gzip）。先寫暫存檔、讀回來長度和檢查碼都對才改名，寫到一半斷掉不會留下壞掉的備份；回傳壓縮後幾個位元組
+pub fn gzip(from: &Path, to: &Path, level: u32) -> Result<u64> {
+    let mut part = to.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let work = || -> Result<()> {
+        let mut enc = GzEncoder::new(BufWriter::new(File::create(&part).with_context(|| format!("寫不進 {}", part.display()))?), Compression::new(level));
+        let size = io::copy(&mut BufReader::with_capacity(1 << 20, File::open(from)?), &mut enc)?;
+        enc.finish()?.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
+        let back = io::copy(&mut GzDecoder::new(BufReader::with_capacity(1 << 20, File::open(&part)?)), &mut io::sink()).context("壓縮檔讀不回來")?;
+        ensure!(back == size, "壓縮檔讀回來少了：{back} / {size}");
+        fs::rename(&part, to).with_context(|| format!("改不了名 {}", to.display()))
+    };
+    let done = work();
+    if done.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    done?;
+    Ok(fs::metadata(to)?.len())
 }
 
 /// 暫存資料夾：用完（或出錯）就刪
@@ -137,23 +169,23 @@ pub fn export(db: &Path, dest: &Path, keep: usize, today: NaiveDate) -> Result<R
             }
             con.execute_batch("DETACH DATABASE think")?;
         }
+        let kept: Vec<(&str, Vec<u8>)> = FILES.iter().filter_map(|n| Some((*n, fs::read(src.with_file_name(n)).ok()?))).collect();
+        if !kept.is_empty() {
+            con.execute_batch("CREATE TABLE files (name TEXT PRIMARY KEY, body BLOB NOT NULL)")?;
+            for (name, body) in &kept {
+                con.execute("INSERT INTO files VALUES (?1, ?2)", rusqlite::params![name, body])?;
+            }
+            counts.push(("files".into(), i64::try_from(kept.len())?));
+        }
         con.execute_batch("VACUUM")?;
         let ok: String = con.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if ok != "ok" {
             bail!("匯出的資料庫檢查失敗：{ok}");
         }
     }
-    // 先寫到暫存檔再改名：寫到一半斷掉也不會留下壞掉的備份
     let out = dest.join(format!("{PREFIX}{today}.db.gz"));
-    let part = dest.join(format!("{PREFIX}{today}.db.gz.part"));
-    {
-        let mut f = fs::File::open(&file)?;
-        let g = fs::File::create(&part).with_context(|| format!("寫不進 {}", part.display()))?;
-        let mut enc = GzEncoder::new(g, Compression::new(6));
-        io::copy(&mut f, &mut enc)?;
-        enc.finish()?.sync_all()?;
-    }
-    fs::rename(&part, &out).with_context(|| format!("改不了名 {}", out.display()))?;
+    let bytes = gzip(&file, &out, 6)?;
+    let months = one_day_tables(&src.with_file_name(crate::extra::DB_FILE), &tmp.0, dest, today)?;
     // 照檔名（日期）排序，留最後 keep 份；keep 是 0 時和 Python 的 [:-0] 一樣不刪
     let mut old: Vec<PathBuf> = fs::read_dir(dest)?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -165,8 +197,52 @@ pub fn export(db: &Path, dest: &Path, keep: usize, today: NaiveDate) -> Result<R
         fs::remove_file(p).with_context(|| format!("刪不了 {}", p.display()))?;
     }
     fs::write(dest.join("讀我.txt"), readme(today, keep)).context("寫不進 讀我.txt")?;
-    let bytes = fs::metadata(&out)?.len();
-    Ok(Report { out, bytes, removed: n_old, counts })
+    Ok(Report { out, bytes, removed: n_old, counts, months })
+}
+
+/// 官方只公布最新一天的表，一個月存一個檔：這個月和上個月的每晚重寫（還會多出幾天），更早的存過就不動
+fn one_day_tables(extra: &Path, tmp: &Path, dest: &Path, today: NaiveDate) -> Result<Vec<(String, u64)>> {
+    if !extra.exists() {
+        return Ok(Vec::new());
+    }
+    let first = |d: NaiveDate| d.with_day(1).expect("每個月都有 1 號");
+    let this = first(today);
+    let last = first(this.pred_opt().context("日期")?);
+    let con = Connection::open(tmp.join("one_day.db"))?;
+    con.execute("ATTACH DATABASE ?1 AS x", [format!("file:{}?mode=ro", extra.display())]).context("接不上只公布最新一天的表")?;
+    let have = |t: &str| con.query_row("SELECT COUNT(*) FROM x.sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get::<_, i64>(0)).map(|n| n > 0);
+    let mut tables = Vec::new();
+    for t in ONE_DAY {
+        if have(t)? {
+            tables.push(t);
+        }
+    }
+    let mut months: BTreeSet<NaiveDate> = BTreeSet::new();
+    for t in &tables {
+        for day in con.prepare(&format!("SELECT DISTINCT day FROM x.{t}"))?.query_map([], |r| r.get::<_, i32>(0))? {
+            months.extend(NaiveDate::from_num_days_from_ce_opt(day?).map(first));
+        }
+    }
+    let mut out = Vec::new();
+    for m in months {
+        let name = m.format("%Y-%m").to_string();
+        let to = dest.join(format!("{MONTHLY}{name}.db.gz"));
+        if to.exists() && m < last {
+            continue;
+        }
+        let (a, b) = (m.num_days_from_ce(), (m + chrono::Months::new(1)).num_days_from_ce());
+        let one = tmp.join(format!("{name}.db"));
+        {
+            let c = Connection::open(&one)?;
+            c.execute("ATTACH DATABASE ?1 AS x", [format!("file:{}?mode=ro", extra.display())])?;
+            for t in &tables {
+                c.execute_batch(&format!("CREATE TABLE {t} AS SELECT * FROM x.{t} WHERE day >= {a} AND day < {b}"))?;
+            }
+        }
+        out.push((name, gzip(&one, &to, 6)?));
+        fs::remove_file(&one)?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -212,7 +288,7 @@ mod tests {
         let r = export(&db, &dest, 2, today).unwrap();
         let want = [("light_log", 1), ("risk_predictions", 2), ("think_gens", 2), ("think_decisions", 0), ("think_nights", 0), ("think_meta", 1)];
         assert_eq!(r.counts, want.map(|(t, n)| (t.to_string(), n)));
-        assert_eq!(r.removed, 2);
+        assert_eq!((r.removed, r.months.len()), (2, 0), "沒有只公布最新一天的表就不寫");
         let mut left: Vec<String> = fs::read_dir(&dest).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, vec!["fincial_live_record_2026-12-12.db.gz", "fincial_live_record_2026-12-17.db.gz", "讀我.txt"]);
@@ -228,6 +304,38 @@ mod tests {
         assert_eq!(mv, vec!["risk-v1", "ai-vol-v1"]);
         let tables: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('daily_bars', 'think_clues')", [], |r| r.get(0)).unwrap();
         assert_eq!(tables, 0);
+        // 不在資料庫裡的小檔也存進去；沒有的不列
+        fs::write(base.join("trials.jsonl"), b"{}\n").unwrap();
+        fs::create_dir_all(base.join("library_mind")).unwrap();
+        fs::write(base.join("library_mind/mind.json"), b"{\"generation\": 1}").unwrap();
+        // 只公布最新一天的表：一個月一個檔。更早的月份存過就不動，這個月和上個月的重寫
+        let day = |s: &str| s.parse::<NaiveDate>().unwrap().num_days_from_ce();
+        let extra = Connection::open(base.join(crate::extra::DB_FILE)).unwrap();
+        extra.execute_batch("CREATE TABLE snaps (name TEXT, day INTEGER, body BLOB); CREATE TABLE holders (stock INTEGER, day INTEGER)").unwrap();
+        for d in ["2026-10-30", "2026-11-30", "2026-12-01", "2026-12-17"] {
+            extra.execute("INSERT INTO snaps VALUES ('甲', ?1, x'01')", [day(d)]).unwrap();
+        }
+        extra.execute("INSERT INTO holders VALUES (2330, ?1)", [day("2026-12-11")]).unwrap();
+        drop(extra);
+        let r = export(&db, &dest, 2, today).unwrap();
+        assert_eq!(r.counts.last(), Some(&("files".to_string(), 2)));
+        assert_eq!(r.months.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["2026-10", "2026-11", "2026-12"]);
+        let r = export(&db, &dest, 2, today).unwrap();
+        assert_eq!(r.months.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["2026-11", "2026-12"]);
+        let open = |name: &str| {
+            let mut raw = Vec::new();
+            GzDecoder::new(File::open(dest.join(name)).unwrap()).read_to_end(&mut raw).unwrap();
+            fs::write(&back, raw).unwrap();
+            Connection::open(&back).unwrap()
+        };
+        drop(c);
+        let c = open("fincial_one_day_tables_2026-12.db.gz");
+        let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((n("SELECT COUNT(*) FROM snaps"), n("SELECT COUNT(*) FROM holders")), (2, 1), "只有 12 月的");
+        let c = open("fincial_live_record_2026-12-17.db.gz");
+        let body: Vec<u8> = c.query_row("SELECT body FROM files WHERE name = 'trials.jsonl'", [], |r| r.get(0)).unwrap();
+        assert_eq!(body, b"{}\n");
+        assert!(!fs::read_dir(&dest).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|x| x == "part")), "暫存檔都收掉了");
         // 設定檔
         let cfg = base.join(CONFIG);
         assert_eq!(read_config(&cfg).unwrap(), None);

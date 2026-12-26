@@ -7,6 +7,20 @@ use rusqlite::{OptionalExtension, params, types::ValueRef};
 use super::{SqliteStorage, backend, date_str, parse_date};
 use crate::{Result, RiskStorage, StorageError};
 
+impl SqliteStorage {
+    /// 成績單用到的資料有沒有變：預測記到哪天、一共幾筆，大盤和個股面板到哪天
+    pub fn evaluation_stamp(&self) -> Vec<String> {
+        // 新的資料庫還沒有個股面板：當作空的
+        let one = |sql: &str| self.conn.query_row(sql, [], |r| r.get::<_, Option<String>>(0)).ok().flatten().unwrap_or_default();
+        vec![
+            one("SELECT max(date) FROM risk_predictions"),
+            one("SELECT CAST(count(*) AS TEXT) FROM risk_predictions"),
+            one("SELECT max(date) FROM daily_bars WHERE stock_id = 'TAIEX'"),
+            one("SELECT max(date) FROM stock_panel"),
+        ]
+    }
+}
+
 impl RiskStorage for SqliteStorage {
     fn risk_models(&self, version: Option<&str>) -> Result<Vec<RiskModelRow>> {
         let version = match version {
