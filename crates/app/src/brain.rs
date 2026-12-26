@@ -4,7 +4,7 @@
 //! - [`learn`]「重讀資料並學習」：掃過資料庫每個資料表、資料目錄裡每個 JSON 檔、實驗紀錄（docs/EXPERIMENTS.md），
 //!   學會所有證券的名稱、每個實驗的結果、每個模型的訓練狀態和上線對帳，存進 [`BRAIN_FILE`]。
 //!   每晚 `fincial daily` 最後執行；也可以手動 `fincial brain learn`。
-//! - 預測模型的訓練不在這裡：風險模型、個股方向、大跌、短期反彈模型照原本驗證過的規則，每 30 天用全部歷史重訓
+//! - 預測模型的訓練不在這裡：風險模型、個股方向、大漲大跌、短期反彈和漲多拉回模型照原本驗證過的規則，每 30 天用全部歷史重訓
 //!   （`fincial daily`）。大腦記下它們什麼時候訓練、資料到哪天、檢查有沒有通過；沒有驗證過的模型不能放上頁面，
 //!   所以大腦不自己另外訓練預測模型。
 //! - [`Brain::load`]＋[`Brain::ask`]：回答問題（網頁 POST /api/brain、桌面版 `brain` 指令、`fincial brain ask`）。
@@ -377,7 +377,7 @@ fn report(k: &Knowledge) -> Vec<String> {
             trained_text(m),
             match m.passed {
                 Some(true) => "，檢查通過",
-                Some(false) => "，檢查沒有通過",
+                Some(false) => "，檢查沒有通過，頁面不用它",
                 None => "",
             },
             m.next.as_deref().map(|d| format!("；約 {d} 再用全部資料重訓")).unwrap_or_default()
@@ -2596,7 +2596,7 @@ impl Brain {
                     trained_text(m),
                     match m.passed {
                         Some(true) => "，檢查通過",
-                        Some(false) => "，檢查沒通過",
+                        Some(false) => "，檢查沒通過，頁面不用它",
                         None => "",
                     },
                     m.next.as_deref().map(|d| format!("；約 {d} 重訓")).unwrap_or_default()

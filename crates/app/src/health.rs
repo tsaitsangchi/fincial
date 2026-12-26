@@ -36,8 +36,10 @@ pub struct ModelStatus {
     pub trained: Option<NaiveDate>,
     /// 最近一次驗證是否達到事先設定的條件（沒達到時頁面自動改用原本的做法）
     pub passed: Option<bool>,
-    /// 超過 45 天沒有重訓，或最近一次驗證沒通過
+    /// 超過 45 天沒有重訓（要處理）。沒通過不算：規則就是自動不用它，不是系統有問題
     pub warning: bool,
+    /// 一週內重新評估，本來通過、這次沒通過：頁面說一聲
+    pub just_failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -197,16 +199,29 @@ fn model_status(dir: &Path) -> Vec<ModelStatus> {
     else {
         return Vec::new();
     };
-    let today = Local::now().date_naive();
+    status_of(&h, Local::now().date_naive())
+}
+
+fn status_of(h: &serde_json::Value, today: NaiveDate) -> Vec<ModelStatus> {
     h.as_object()
         .map(|o| {
             o.iter()
                 .map(|(name, runs)| {
-                    let last = runs.as_array().and_then(|a| a.last());
+                    let runs = runs.as_array().map(Vec::as_slice).unwrap_or_default();
+                    let last = runs.last();
+                    let ok = |r: &serde_json::Value| r.get("passed").and_then(serde_json::Value::as_bool);
                     let trained = last.and_then(|l| l.get("date")).and_then(|d| d.as_str()).and_then(|d| d.parse().ok());
-                    let passed = last.and_then(|l| l.get("passed")).and_then(serde_json::Value::as_bool);
-                    let old = trained.is_none_or(|t: NaiveDate| (today - t).num_days() > 45);
-                    ModelStatus { name: name.clone(), trained, passed, warning: old || passed == Some(false) }
+                    let passed = last.and_then(ok);
+                    let days = trained.map(|t: NaiveDate| (today - t).num_days());
+                    // 同一天可能重訓好幾次：和最近一次不同結果的那次比
+                    let before = runs.iter().rev().find_map(|r| ok(r).filter(|p| Some(*p) != passed));
+                    ModelStatus {
+                        name: name.clone(),
+                        trained,
+                        passed,
+                        warning: days.is_none_or(|n| n > 45),
+                        just_failed: passed == Some(false) && before == Some(true) && days.is_some_and(|n| n <= 7),
+                    }
                 })
                 .collect()
         })
@@ -216,6 +231,23 @@ fn model_status(dir: &Path) -> Vec<ModelStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_that_did_not_pass_is_not_a_problem_to_fix() {
+        let h = serde_json::json!({
+            "舊的": [{"date": "2026-10-01", "passed": true}],
+            "掉下來的": [{"date": "2026-12-07", "passed": true}, {"date": "2026-12-24", "passed": false}],
+            "從來沒過": [{"date": "2026-12-24", "passed": false}],
+            "好的": [{"date": "2026-12-24", "passed": true}],
+        });
+        let at = |d: &str| {
+            let v = status_of(&h, d.parse().unwrap());
+            move |n: &str| v.iter().find(|m| m.name == n).map(|m| (m.warning, m.just_failed)).unwrap()
+        };
+        let now = at("2026-12-25");
+        assert_eq!([now("舊的"), now("掉下來的"), now("從來沒過"), now("好的")], [(true, false), (false, true), (false, false), (false, false)]);
+        assert_eq!(at("2027-01-05")("掉下來的"), (false, false), "過一週就不再提");
+    }
 
     #[test]
     fn expected_date_before_and_after_daily_run() {

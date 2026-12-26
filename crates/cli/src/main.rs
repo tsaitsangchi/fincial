@@ -217,9 +217,6 @@ enum Command {
     },
     /// 每日更新：同步 → 特徵 → （必要時）重新訓練 → 風險報告 → 決策建議 → 備份（排程用，Windows 也適用）
     Daily {
-        /// 與 scikit-learn 比對訓練結果用的 Python（選用，預設為 ml/.venv）；沒有時略過比對
-        #[arg(long, env = "FINCIAL_PYTHON")]
-        python: Option<PathBuf>,
         /// 對這些持股產生決策建議，逗號分隔
         #[arg(long, env = "FINCIAL_HOLDINGS")]
         holdings: Option<String>,
@@ -295,7 +292,7 @@ enum Command {
         no_record: bool,
     },
     /// 今天的大盤方向機率（10、20 日上漲機率；crates/app/src/dirtoday.rs，ml/direction_today.py 的 Rust 版）：
-    /// 寫資料庫旁的 direction_today.json。GBDT 用 Python 每晚訓練、存成 JSON 的樹（ml/gbdt_train.py market）
+    /// 寫資料庫旁的 direction_today.json。梯度提升樹每晚重新訓練（Rust），存成 direction_gbdt_10.json、direction_gbdt_20.json
     DirectionToday {
         /// 寫到這個檔（預設：資料庫旁的 direction_today.json）
         #[arg(long)]
@@ -310,16 +307,48 @@ enum Command {
         #[arg(long)]
         side: Option<String>,
     },
+    /// 個股方向模型（跑贏加權指數、會漲的機會；一個月、5 日、10 日）：檢驗並訓練，寫 stock_direction_model.json
+    /// （ml/stock_direction.py 的 Rust 版）
+    StockDirection {
+        /// 30 天內訓練過的跳過（每日更新用）
+        #[arg(long)]
+        if_stale: bool,
+        /// 結果寫到這個資料夾（預設資料庫旁邊）
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// 短期反彈（大跌之後）和漲多拉回（大漲之後）的模型：檢驗並訓練，寫資料庫旁的 free_turning.json（ml/free_turning.py 的 Rust 版）
+    Rebound {
+        /// 30 天內訓練過的跳過（每日更新用）
+        #[arg(long)]
+        if_stale: bool,
+        /// 結果寫到這個資料夾（預設資料庫旁邊）
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// 紙上交易（crates/app/src/paper）：依各策略版本的規則產生今天的股票期貨名單、評估已完成的部位、自動汰換，
     /// 算操作建議頁的方向機率與預測對帳，寫資料庫旁的 paper_trading.json、stock_direction_today.json 和當週的週報。
-    /// ml/paper_trade.py 的 Rust 版（樹模型由 ml/gbdt_train.py paper 每月訓練、存成 JSON）
+    /// ml/paper_trade.py 的 Rust 版（樹模型每月第一次跑的時候重新訓練，也是 Rust）
     PaperTrade {
         /// 只評估：不產生名單、不記錄今天的機率
         #[arg(long)]
         report: bool,
-        /// 月換股日更新股票期貨流動性名單用的 Python（執行 ml/stock_futures_check.py；沒有時沿用上一份名單）
+    },
+    /// 股票期貨流動性名單（crates/app/src/paper/futures.rs）：每月換股日算一次哪些股票的期貨成交夠多，寫資料庫旁的
+    /// stock_futures_check.json 給紙上交易用；不是換股日就立刻結束。資料是每晚收的期交所行情，不用再抓
+    FuturesList {
+        /// 不管是不是換股日都算
         #[arg(long)]
-        python: Option<PathBuf>,
+        force: bool,
+        /// 當作這一天來算（檢查用；沒寫就是今天）
+        #[arg(long)]
+        as_of: Option<chrono::NaiveDate>,
+        /// 看最近幾天（日曆天）
+        #[arg(long, default_value_t = fincial_app::paper::futures::LOOK_BACK)]
+        days: u64,
+        /// 寫到這個檔（預設：資料庫旁的 stock_futures_check.json）
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// 一致性檢查（crates/app/src/consistency.rs）：同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳記下的數字，
     /// 寫資料庫旁的 consistency.json（「系統健康」顯示）；只檢查、不改數字。ml/consistency_check.py 的 Rust 版
@@ -789,9 +818,25 @@ async fn main() -> Result<()> {
                 println!("{line}");
             }
         }
-        Command::PaperTrade { report, python } => {
+        Command::StockDirection { if_stale, out } => {
+            use fincial_app::paper::dirtrain;
             let dir = daily::data_dir(&cli.db);
-            let lines = fincial_app::paper::run(&cli.db, &dir, &fincial_app::paper::Opts { report, python })?;
+            match dirtrain::train(&cli.db, &dir, out.as_deref().unwrap_or(&dir), taiwan_today(), if_stale)? {
+                None => println!("個股方向模型在 {} 天內訓練過，略過", dirtrain::RETRAIN_DAYS),
+                Some(j) => dirtrain::lines(&j).iter().for_each(|l| println!("{l}")),
+            }
+        }
+        Command::Rebound { if_stale, out } => {
+            use fincial_app::stockturn::rebound::{self, Side};
+            match rebound::train(&cli.db, &out.unwrap_or_else(|| daily::data_dir(&cli.db)), taiwan_today(), if_stale)? {
+                None => println!("短期反彈、漲多拉回的模型在 {} 天內訓練過，略過", rebound::RETRAIN_DAYS),
+                Some(all) => [Side::Rebound, Side::Pullback].iter().for_each(|s| println!("{}", rebound::line(&all, *s))),
+            }
+        }
+        Command::FuturesList { force, as_of, days, out } => extra::futures_list(&daily::data_dir(&cli.db), &cli.db, force, as_of, days, out)?,
+        Command::PaperTrade { report } => {
+            let dir = daily::data_dir(&cli.db);
+            let lines = fincial_app::paper::run(&cli.db, &dir, &fincial_app::paper::Opts { report })?;
             for line in lines {
                 println!("{line}");
             }
@@ -866,7 +911,7 @@ async fn main() -> Result<()> {
         Command::Serve { bind, password } => serve::run(serve::Config { db: cli.db.clone(), password }, &bind)?,
         Command::Evaluate { json } => evaluate::report(&store, json)?,
         Command::Train { dry_run, out } => train::run(&mut store, dry_run, out.as_deref())?,
-        Command::Daily { python, holdings, target_vol, skip_sync, catch_up, check } => {
+        Command::Daily { holdings, target_vol, skip_sync, catch_up, check } => {
             let missed = if catch_up { fincial_app::missed_daily(&daily::data_dir(&cli.db)) } else { None };
             if check {
                 std::process::exit(if missed.is_some() { 0 } else { 1 });
@@ -875,8 +920,7 @@ async fn main() -> Result<()> {
                 println!("不需要補跑：最近一次排程的每日更新已經開始過");
                 return Ok(());
             }
-            let python = python.or_else(daily::default_python);
-            let opts = daily::Options { db: cli.db.clone(), python, holdings, target_vol, skip_sync, catch_up: missed };
+            let opts = daily::Options { db: cli.db.clone(), holdings, target_vol, skip_sync, catch_up: missed };
             daily::run(&store, &opts)?
         }
         Command::Status => {

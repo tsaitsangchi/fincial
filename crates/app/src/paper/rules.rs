@@ -1,7 +1,6 @@
 //! 選股規則與產生名單（paper_trade.generate、c6.py、futures_strategies 的成本）。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::process::Command;
 
 use anyhow::Result;
 use chrono::{Duration, NaiveDate};
@@ -27,7 +26,7 @@ pub(crate) const LOT_CAPITALS: [(&str, f64); 5] =
     [("C3-100", 1e6), ("C3-300", 3e6), ("C3-1000", 1e7), ("C5-300", 3e6), ("C5-1000", 1e7)];
 const C3_BUFFER: usize = 30;
 const C3_MAX_OVER: f64 = 1.5;
-const HIGH_RISK_VOL: f64 = 0.80;
+pub(crate) const HIGH_RISK_VOL: f64 = 0.80;
 const BETA_WINDOW: usize = 120;
 const BETA_MIN: usize = 60;
 const RET_CLIP: f64 = 0.10;
@@ -334,26 +333,12 @@ fn refresh_futures_list(cx: &Ctx, today: NaiveDate) -> Result<Option<String>> {
     if lists.has(&ds) || !cx.cal.first_after_expiry(today, &cx.panel.dates) {
         return Ok(None);
     }
-    let check = cx.dir.join("stock_futures_check.json");
-    let ran = match &cx.python {
-        Some(py) => Command::new(py).arg("ml/stock_futures_check.py").env("FINCIAL_DB", cx.db).output().map_err(|e| e.to_string()),
-        None => Err("沒有 Python 可以執行 ml/stock_futures_check.py".into()),
-    };
+    // `fincial futures-list` 今天剛做好的（每晚在紙上交易前面跑）
     let wall = chrono::Local::now().date_naive().to_string();
-    let fresh = J::read(&check).ok().is_some_and(|c| c.get("run_at").str() == Some(wall.as_str()));
-    let failed = match &ran {
-        Ok(o) if o.status.success() && fresh => None,
-        Ok(o) => {
-            let text = if o.stderr.is_empty() { &o.stdout } else { &o.stderr };
-            let text = String::from_utf8_lossy(text);
-            Some(text.trim().lines().last().map_or("沒有輸出".to_string(), str::to_string))
-        }
-        Err(e) => Some(e.clone()),
+    let rows = match J::read(&cx.dir.join(super::futures::FILE)) {
+        Ok(c) if c.get("run_at").str() == Some(wall.as_str()) && !c.get("rows").arr().is_empty() => c,
+        _ => return Ok(Some("股票期貨流動性名單更新失敗，沿用上一份：今天沒有算好的檔".into())),
     };
-    if let Some(tail) = failed {
-        return Ok(Some(format!("股票期貨流動性名單更新失敗，沿用上一份：{tail}")));
-    }
-    let rows = J::read(&check)?;
     let mut ids: Vec<String> = rows
         .get("rows")
         .arr()

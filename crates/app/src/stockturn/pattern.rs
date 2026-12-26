@@ -12,6 +12,7 @@ use super::frames::{self, Row, PATTERN};
 use super::json::{jo, J};
 use super::nprng::{boot_p, Pcg64};
 use super::pd;
+use super::rebound::Side;
 
 pub const TOP: usize = 10;
 pub const COST: f64 = 0.003;
@@ -466,21 +467,22 @@ impl YearMonth for NaiveDate {
     }
 }
 
-// ---------------------------------------------------------------- 短期反彈名單（free_turning_v1.md 第 4 項）
+// ---------------------------------------------------------------- 短期反彈、漲多拉回名單（free_turning_v1.md 第 4 項、pullback_5d.md）
 
-/// 今天 5 日跌幅 ≥ 2 個合理波動的股票，用 ml/free_turning.py 存下的模型排序
-pub fn short_rebound(
+/// 今天 5 日跌（漲）幅 ≥ 2 個合理波動的股票，用 [`super::rebound`] 存下的模型排序
+pub fn short_list(
     conn: &Connection,
     dir: &std::path::Path,
     shorts: &[(String, Vec<(&'static str, f64)>)],
     names: &HashMap<String, String>,
     last: NaiveDate,
+    side: Side,
 ) -> Result<J> {
-    let free = J::read(&dir.join("free_turning.json"))?;
+    let free = J::read(&dir.join(super::rebound::FILE))?;
     if free.is_null() {
         return Ok(J::obj());
     }
-    let rep = free.get("第 4 項");
+    let rep = free.get(side.key());
     let spec = rep.get("上線模型");
     if !spec.truthy() {
         return Ok(J::obj());
@@ -509,7 +511,7 @@ pub fn short_rebound(
     let mut items: Vec<(String, f64, f64)> = Vec::new();
     for (sid, s) in shorts {
         let z5 = get(s, "z5");
-        if z5 > -2.0 {
+        if !side.is_candidate(z5) {
             continue;
         }
         let row = |k: &str| mkt.iter().find(|x| x.0 == k).map_or_else(|| get(s, k), |x| x.1);
@@ -525,9 +527,11 @@ pub fn short_rebound(
         items.push((sid.clone(), 1.0 / (1.0 + (-(dot + icpt)).exp()), z5));
     }
     items.sort_by(|a, b| pd::cmp_nan_last(-a.1, -b.1));
-    let lst = rep.get("短期反彈名單");
+    let lst = rep.get(side.list_key());
     let dm = J::read(&dir.join("stock_direction_model.json"))?;
     let base5 = if dm.is_null() { J::Num(0.466) } else if dm.at(&["horizons", "5"]).has("base") { dm.at(&["horizons", "5", "base"]).clone() } else { J::Num(0.466) };
+    // 平常跑贏大盤的機會；拉回那一邊看跑輸
+    let base5 = if side == Side::Pullback { J::from(1.0 - base5.f64().unwrap_or(f64::NAN)) } else { base5 };
     let keep = ["期數", "平均超額", "樣本其他平均", "命中率", "可行機率", "扣成本 0.3%"];
     Ok(jo! {
         "as_of" => last.to_string(), "candidates" => items.len(),

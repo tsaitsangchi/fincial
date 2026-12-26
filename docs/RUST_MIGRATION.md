@@ -6,7 +6,7 @@
 
 - 一次換一塊。換之前，同一份資料上 Rust 和 Python 的結果要一樣（數字差在 1e-9 以內、空值位置一樣、名單一樣），換了頁面的數字不會變。
 - 比對用的 Python 只是拿來對照（一次性的檢查程式放在暫存資料夾，不放進專案）。
-- 換好的步驟，Python 版先留著當備案（Rust 的結果沒有或太舊時才用，並在每晚的紀錄裡寫出來）；確定穩定後再拿掉。
+- 換好的步驟，Python 版先留著當備案，確定穩定後再拿掉（2026-12-24 全部拿掉了）。
 - 新的研究、檢驗一律用 Rust（`crates/cli/examples/`），不再寫 Python 匯出。
 
 ## 已經是 Rust 的
@@ -28,10 +28,13 @@
 | **一致性檢查**（2026-12-17 換） | `fincial consistency-check`（`crates/app/src/consistency.rs`）：寫 `data/consistency.json` |
 | **備份實際紀錄**（2026-12-17 換） | `fincial export-live-record`（`crates/app/src/liverecord.rs`） |
 | **拐點燈號（大盤）**（2026-12-21 換） | `fincial turning-points`（`crates/app/src/marketturn.rs`）：寫 `data/turning_points.json`、兩個預警機率記進預測對帳、燈號記進 light_log |
-| **梯度提升樹算機率**（2026-12-21） | `crates/app/src/gbdt.rs`：讀 `ml/gbdt_train.py` 存的樹（JSON），算出的機率和 scikit-learn 逐位元組相同。訓練照舊用 Python（使用者「樹存成檔、Rust 算」） |
+| **梯度提升樹算機率**（2026-12-21） | `crates/app/src/gbdt.rs`：讀 `ml/gbdt_train.py` 存的樹（JSON），算出的機率和 scikit-learn 逐位元組相同。訓練 2026-12-24 起也是 Rust（`crates/nn/src/hgb.rs`） |
 | **大盤方向機率**（2026-12-21 換） | `fincial direction-today`（`crates/app/src/dirtoday.rs`）：寫 `data/direction_today.json` |
 | **紙上交易**（2026-12-21 換） | `fincial paper-trade`（`crates/app/src/paper/`）：股票期貨名單（paper_signals／paper_lots）、評估與汰換、操作建議頁的方向機率、預測對帳，寫 `data/paper_trading.json`、`stock_direction_today.json`、`weekly/週報_*.md`。`--report`（只評估） |
 | **大漲、大跌預警**（2026-12-24 換，大漲是新的） | `fincial big-move`（`crates/app/src/bigmove.rs`）：寫 `data/big_down_model.json`、`data/big_up_model.json` |
+| **短期反彈、漲多拉回**（2026-12-24 換，漲多拉回是新的） | `fincial rebound`（`crates/app/src/stockturn/rebound.rs`）：寫 `data/free_turning.json` |
+| **個股方向模型**（2026-12-24 換） | `fincial stock-direction`（`crates/app/src/paper/dirtrain.rs`）：寫 `data/stock_direction_model.json` |
+| **股票期貨名單**（2026-12-24 換） | `fincial futures-list`（`crates/app/src/paper/futures.rs`） |
 
 ### 形狀比對的圖庫怎麼換的（2026-12-14，有實測）
 
@@ -141,19 +144,44 @@
 - 同一份資料（到 2026-12-23）：期數、大跌次數、訓練期間的比例、校準每一組的實際比例和期數完全一樣。
   Python 用 scikit-learn 預設的設定會提早停，機會差 0.07 個百分點；讓 Python 也算到底以後，67 個數字最多差 1.6e-7。
 
-### 提升樹的訓練（2026-12-24，寫好、還沒接上每晚更新）
+### 提升樹的訓練、股票期貨名單（2026-12-24 換，有實測）
 
 使用者 2026-12-24：「所有的程式都改rust版並優化」，取代 2026-12-21 的「樹存成檔、Rust 算」。
-`crates/nn/src/hgb.rs` 照 scikit-learn 1.9.1 的直方圖提升樹（分界、抽樣的亂數、小數點進位、平手時選哪一個）重寫；
-要和 `ml/gbdt_train.py` 存的樹一個節點一個節點比對過，才換上。
 
-## 還是 Python 的每晚步驟（建議的順序）
+- `crates/nn/src/hgb.rs` 照 scikit-learn 1.9.1 的直方圖提升樹重寫（分界、抽樣的亂數、小數點進位、平手時選哪一個）。
+  和 `ml/gbdt_train.py` 存的樹一個節點一個節點比：1,728、1,696、8,404 個節點全部相同。
+  紙上交易每月重訓：Python 43 秒、最多 2.58 GB → Rust 約 20 秒、0.33 GB。
+- `fincial futures-list`（`crates/app/src/paper/futures.rs`）取代 `ml/stock_futures_check.py`：同一天的 81 檔全部相同，多抓到 2327。
 
-| 步驟 | 程式 | 行數 | 說明 |
-|---|---|---|---|
-| 樹模型訓練 | `ml/gbdt_train.py` | 72 | Rust 版寫好了（`crates/nn/src/hgb.rs`），等逐節點比對 |
-| 每月重訓 | `ml/stock_direction.py`、`ml/free_turning.py` | 376、422 | 邏輯迴歸 Rust 已經有對得上的版本；個股方向模型是梯度提升樹＋isotonic 校準 |
-| 股票期貨流動性名單 | `ml/stock_futures_check.py` | 137 | 每月換股日一次，由 Rust 的紙上交易呼叫 |
+### 短期反彈，加上另一邊「漲多拉回」（2026-12-24 換，有實測）
+
+- `fincial rebound`（`crates/app/src/stockturn/rebound.rs`）取代 `ml/free_turning.py` 裡每晚還在用的第 4 項；其他項目都是考過沒採用的研究，不再每月重跑。
+- 同一份資料（到 2026-12-23）：5,248 筆候選完全相同，5 天漲跌（除以波動）最多差 7e-12；名單 93 期、每期 3.2 檔、命中率 54.3% 相同。
+  Python 多 5 筆，都是 7769（2024-11 上市，只有 522 天）：Python 要滿 300 天、Rust 要滿 750 天，和每晚列名單的規定一致，所以照 Rust 的。
+- 速度：Python 826 秒（含其他研究項目）→ Rust 22 秒。
+- 「漲多拉回」用同一段程式、把漲跌反過來算，考過沒過（[事先登記](preregistration/pullback_5d.md)）。
+
+### 個股方向模型（2026-12-24 換，有實測）
+
+- `fincial stock-direction`（`crates/app/src/paper/dirtrain.rs`）取代 `ml/stock_direction.py`：跑贏加權指數、會漲的機會（到下次換股日），和 5、10 個交易日跑贏的機會。
+- 同一份資料：一個月 6,447＋3,134 筆、5 日 39,054 筆、10 日 19,502 筆，筆數和平常的比例完全相同。
+  係數和「讓 Python 也算到底」的最多差 3e-6；Python 平常的設定會提早停，係數差到 0.09，但猜的成績一樣（AUC 0.5324 和 0.5321，Brier 都是 0.2471）。
+- 每月陪考、每次都輸的五個備選（集成、多空狀態、波動加權、依情境分開、等權重標籤）不再陪考；以前的成績在 Git 紀錄和 `stock_direction_v2.md`、`v3.md`。
+- 速度：Rust 10 秒；Python 只做同樣的部分要 80 秒以上。
+
+### 2026-12-26 新加的，一開始就是 Rust
+
+- `fincial market-vol`（`crates/app/src/marketvol`）：照選擇權的價格修正大盤一個月的漲跌幅度。和考試程式同一份程式；
+  逐年重算 2019–2022、2023–2026 年，誤差和考試的數字相同（0.1125、0.1372）。
+- `fincial stock-think`（`crates/app/src/stockthink`）：核心 AI 每晚自己寫公式、對答案、換代。第一次開始約 7 分鐘、1.1 GB，之後每晚不到 1 分鐘。
+  考試的 5 組各 50 個公式，正式的程式重算出來完全相同。
+- `fincial futures-list` 改用每晚收好的期交所行情，不再下載；同樣的日子重算，81 檔的 4 種數字完全相同。
+
+## 還是 Python 的每晚步驟
+
+沒有了（2026-12-24）。每晚、每月會跑的程式都是 Rust，`fincial daily` 不再需要 Python，也拿掉了「Rust 失敗時改跑 Python」的備案。
+
+`ml/` 裡剩下的是做完的研究：每一個都事先登記、只考一次，不能重考，所以留著當紀錄，不改寫。
 
 ## AI 核心的股票檢驗
 

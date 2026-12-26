@@ -3431,22 +3431,29 @@ async function loadStockLights() {
   // 每檔過去 30 個交易日的燈號（使用者 2026-12-04 要求；已經發生的事，預設收起）
   const lhc = lightHistoryCard(r);
   if (lhc) cards.push(lhc);
-  // 短期反彈名單（5 天）
-  const rb = r.rebound;
-  if (rb?.validation) {
+  // 短期反彈（5 天大跌之後）、漲多拉回（5 天大漲之後）：兩邊同一套規則、同一種寫法
+  const shortCard = (rb, up) => {
+    if (!rb?.validation) return;
     const vv = rb.validation;
+    const [name, moved, win, lose] = up ? ["漲多拉回", "漲", "跑輸", "跑贏"] : ["短期反彈", "跌", "跑贏", "跑輸"];
+    const ex = vv["平均超額"];
+    const says = `規則：5 天內${moved}超過正常幅度 2 倍的股票裡，挑之後 5 天最可能${win}大盤的 10 檔。2021 年起照這樣挑：之後 5 天平均比大盤${moreLess(up ? -ex : ex)}、`
+      + `${win}大盤的比例 ${pct(vv["命中率"])}、${lose} ${pctRest(vv["命中率"])}（平常 ${pct(rb.base)}、${pctRest(rb.base)}），不是運氣的把握 ${pct(vv["可行機率"])}（要 80% 才算通過）；`
+      + `扣掉股票期貨的交易成本 0.3% 後剩 ${signedPct(vv["扣成本 0.3%"])}。`;
+    const note = (textContent) => Object.assign(document.createElement("p"), { className: "muted small", textContent });
+    if (!rb.adopted) {
+      cards.push(summaryCard(`${name}名單（看 5 個交易日；考過，沒有通過，不列名單）`, [note(says)]));
+      return;
+    }
+    const cell = (p) => (up ? beatCell(1 - p) : beatCell(p));
     const body = rb.list?.length
-      ? simpleTable([["代號"], ["名稱"], ["5 天跌了正常幅度的幾倍", "num"], ["5 天內跑贏／跑輸大盤的機會", "num"]],
-        rb.list.map((x) => [[x.stock_id], [x.name], [Math.abs(x.z5).toFixed(1), "num"], [beatCell(x.p), "num"]]))
-      : Object.assign(document.createElement("p"), { className: "muted", textContent: `今天（${rb.as_of}）沒有股票在 5 天內跌超過正常幅度的 2 倍。` });
-    cards.push(summaryCard(`短期反彈名單（看 5 個交易日；${rb.adopted ? "勉強通過，紙上交易確認中" : "沒有通過"}）`, [body,
-      Object.assign(document.createElement("p"), {
-        className: "muted small",
-        textContent: `條件：5 天內跌超過正常幅度的 2 倍。2021 年起：之後 5 天平均比大盤${moreLess(vv["平均超額"])}、跑贏大盤的比例 ${pct(vv["命中率"])}、跑輸 ${pctRest(vv["命中率"])}`
-          + `（平常 ${pct(rb.base)}、${pctRest(rb.base)}）、可行機率 ${pct(vv["可行機率"])}；扣掉股票期貨的交易成本 0.3% 後剩 ${signedPct(vv["扣成本 0.3%"])}。`
-          + "模型挑的和「所有短期大跌的股票」差不多，效果主要來自「大跌後短期會反彈」本身。",
-      })]));
-  }
+      ? simpleTable([["代號"], ["名稱"], [`5 天${moved}了正常幅度的幾倍`, "num"], ["5 天內跑贏／跑輸大盤的機會", "num"]],
+        rb.list.map((x) => [[x.stock_id], [x.name], [Math.abs(x.z5).toFixed(1), "num"], [cell(x.p), "num"]]))
+      : Object.assign(document.createElement("p"), { className: "muted", textContent: `今天（${rb.as_of}）沒有股票在 5 天內${moved}超過正常幅度的 2 倍。` });
+    cards.push(summaryCard(`${name}名單（看 5 個交易日；勉強通過，紙上交易確認中）`, [body, note(says)]));
+  };
+  shortCard(r.rebound, false);
+  shortCard(r.pullback, true);
   // 價量型態挑的名單（沒有用，只供參考）
   const v = r.validation ?? {};
   const listTable = (title, xs, key) => {
@@ -3489,7 +3496,9 @@ async function loadHealth() {
   if (h.missed) text = `漏跑 ${h.missed} 22:30 的每日更新：開機後或下一個整點會自動補跑（只能補最近一天）｜${text}`;
   if (stale.length) text += `｜資料可能過期：${stale.map((x) => `${x.name}（${x.date ?? "無"}）`).join("、")}`;
   const badModels = (h.models ?? []).filter((m) => m.warning);
-  if (badModels.length) text += `｜模型需要注意：${badModels.map((m) => m.name).join("、")}`;
+  if (badModels.length) text += `｜太久沒有重新訓練：${badModels.map((m) => m.name).join("、")}`;
+  const dropped = (h.models ?? []).filter((m) => m.just_failed);
+  if (dropped.length) text += `｜這次重新評估沒過、先不用：${dropped.map((m) => m.name).join("、")}`;
   const bad = (h.consistency?.checks ?? []).filter((x) => x.status === "不一致");
   if (bad.length) text += `｜數字不一致：${bad.map((x) => x.name).join("、")}`;
   $("health-summary").textContent = text;
@@ -3499,8 +3508,8 @@ async function loadHealth() {
   if (h.consistency?.checks?.length) detail.push(consistencyTable(h.consistency));
   if (h.models?.length) {
     detail.push(simpleTable([["模型（每月重訓）"], ["最近訓練"], ["最近驗證"]],
-      h.models.map((m) => [[m.name], [m.trained ?? "—", m.warning && m.passed !== false ? "neg" : ""],
-        [m.passed == null ? "—" : m.passed ? "通過" : "未通過（頁面改用原本的做法）", m.passed === false ? "neg" : ""]])));
+      h.models.map((m) => [[m.name], [m.trained ?? "—", m.warning ? "neg" : ""],
+        [m.passed == null ? "—" : m.passed ? "通過" : "沒通過（頁面不用它）"]])));
   }
   if (d?.steps?.length) {
     detail.push(simpleTable([["步驟"], ["結果"], ["開始"], ["秒數", "num"]],

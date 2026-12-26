@@ -1,22 +1,18 @@
-//! 梯度提升樹（scikit-learn 的 HistGradientBoostingClassifier）：Python 訓練、存成 JSON（`ml/gbdt_export.py`），
-//! Rust 只用存下的樹算機率。2026-12-21 使用者決定「樹存成檔、Rust 算」。
+//! 梯度提升樹：訓練（`fincial_nn::hgb`，和 scikit-learn 1.9 的 HistGradientBoostingClassifier 同一套算法）、
+//! 存成 JSON、用存下的樹算機率。2026-12-24 起訓練也用 Rust（使用者：「所有的程式都改rust版並優化」）；
+//! 之前是 Python 訓練、存成檔給 Rust 算，檔案格式沒有變。
 //!
-//! 和 scikit-learn 1.9 的 `predict_proba` 逐位元組相同（docs/RUST_MIGRATION.md）：
+//! 算機率和 scikit-learn 的 `predict_proba` 逐位元組相同（docs/RUST_MIGRATION.md）：
 //! - 分數 = 0 + 起始值，再照樹的順序一棵一棵加上葉子值（`_raw_predict`、`_predict_iterations`）；
 //! - 每個分支：缺值（NaN）照節點記的方向走，其餘「值 ≤ 門檻」往左（`_predict_one_from_raw_data`）；
 //! - 機率 = 1 / (1 + exp(−分數))（scipy 的 `expit`；和 glibc 的 `exp` 算的逐位元相同，50 萬個值比過）。
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value};
+use fincial_nn::hgb::{self, Node, Params};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 
 pub const KIND: &str = "sklearn-hgb-binary";
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Node {
-    Leaf(f64),
-    Split { feature: usize, threshold: f64, missing_left: bool, left: usize, right: usize },
-}
 
 #[derive(Debug, Clone)]
 pub struct Gbdt {
@@ -95,6 +91,38 @@ impl Gbdt {
         Ok(Gbdt { features, baseline, trees, info: obj })
     }
 
+    /// 訓練：`cols[j]` 是 `features[j]` 的值（缺值是 NaN）、`y` 是 0 或 1；`info` 原樣存進檔案，用來判斷是不是最新的
+    pub fn train(features: Vec<String>, cols: &[Vec<f64>], y: &[f64], p: Params, info: Map<String, Value>) -> Gbdt {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)).min(8);
+        let t = hgb::fit(cols, y, p, threads);
+        Gbdt { features, baseline: t.baseline, trees: t.trees, info }
+    }
+
+    /// 存成 [`Gbdt::load`] 讀得回來的檔（先寫暫存檔再改名）
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let num = |v: f64| if v == f64::INFINITY { json!("inf") } else if v == f64::NEG_INFINITY { json!("-inf") } else { json!(v) };
+        let trees: Vec<Vec<Value>> = self
+            .trees
+            .iter()
+            .map(|t| {
+                t.iter()
+                    .map(|n| match *n {
+                        Node::Leaf(v) => json!([num(v)]),
+                        Node::Split { feature, threshold, missing_left, left, right } => json!([feature, num(threshold), u8::from(missing_left), left, right]),
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut obj = self.info.clone();
+        obj.insert("kind".into(), json!(KIND));
+        obj.insert("features".into(), json!(self.features));
+        obj.insert("baseline".into(), num(self.baseline));
+        obj.insert("trees".into(), json!(trees));
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&Value::Object(obj))?).with_context(|| format!("寫不了 {}", tmp.display()))?;
+        Ok(std::fs::rename(&tmp, path)?)
+    }
+
     pub fn n_trees(&self) -> usize {
         self.trees.len()
     }
@@ -169,6 +197,23 @@ mod tests {
         // 無限大的值 ≤ 無限大的門檻 → 往左
         assert_eq!(m.raw(&[0.0, f64::INFINITY]), -0.25 + 0.125 + 0.0625);
         assert_eq!(m.proba(&[0.0, 0.0]), 1.0 / (1.0 + (0.0625f64).exp()));
+    }
+
+    #[test]
+    fn trains_saves_and_comes_back_the_same() {
+        // 第一個線索大於 0 就是 1，缺值的也是 1；第二個是雜訊
+        let a: Vec<f64> = (0..600).map(|i| if i % 9 == 0 { f64::NAN } else { f64::from(i % 41) - 20.0 }).collect();
+        let b: Vec<f64> = (0..600).map(|i| f64::from(i * 13 % 57)).collect();
+        let y: Vec<f64> = a.iter().map(|v| f64::from(u8::from(v.is_nan() || *v > 0.0))).collect();
+        let p = Params { max_iter: 25, max_depth: 3, learning_rate: 0.2, min_samples_leaf: 20, l2: 1.0, seed: 0 };
+        let info = json!({"key": ["2026-12", 2]}).as_object().unwrap().clone();
+        let g = Gbdt::train(vec!["a".into(), "b".into()], &[a, b], &y, p, info);
+        let path = std::env::temp_dir().join(format!("fincial-gbdt-{}.json", std::process::id()));
+        g.save(&path).unwrap();
+        let r = Gbdt::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((&r.trees, r.baseline, &r.features, &r.info["key"]), (&g.trees, g.baseline, &g.features, &json!(["2026-12", 2])));
+        assert!(r.proba(&[5.0, 1.0]) > 0.9 && r.proba(&[-5.0, 1.0]) < 0.1 && r.proba(&[f64::NAN, 1.0]) > 0.9);
     }
 
     #[test]

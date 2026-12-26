@@ -85,13 +85,13 @@ fincial daily --skip-sync           # 不連網路同步，只用已有資料重
 scripts/install_cron.sh             # Linux／WSL：平日 22:30 執行 scripts/daily.sh（準備環境後呼叫 fincial daily）
 ```
 
-`fincial daily` 依序：同步大盤 → 同步選股範圍 → 更新選股範圍 → 特徵 → 5 天漲跌機會 → 面板 →（模型超過 30 天時以 Rust 重新訓練；有 Python 時另外與 scikit-learn 比對）→ 風險報告（補上漏掉的交易日）→ 決策建議 →（週一）紙上交易評估 → 書庫閉環 → 大腦重讀資料 → 備份。
+`fincial daily` 依序：同步大盤 → 同步選股範圍 → 更新選股範圍 → 特徵 → 5 天漲跌機會 → 面板 →（模型超過 30 天時重新訓練）→ 風險報告（補上漏掉的交易日）→ 決策建議 →（週一）紙上交易評估 → 書庫閉環 → 大腦重讀資料 → 備份。
 書庫閉環不讀股市資料的前段（讀書、自我測驗、AI 核心演化）從同步開始就在背景同時跑（[docs/LIBRARY.md](docs/LIBRARY.md)）。
 
 - 每一步是獨立的子程序：某步失敗（例如額度用完）會繼續，用已有資料產生報告，下次自動補齊
 - 同一時間只會跑一個（`data/logs/daily.lock` 檔案鎖，最多等 4 小時）
 - 紀錄：`data/logs/daily_YYYY-MM-DD.log`；報告：`data/risk_report_YYYY-MM-DD.txt`（都放在資料庫所在目錄）
-- 環境變數：`FINCIAL_HOLDINGS="2330,2317,2454"`（逗號分隔）會對自己的持股產生決策建議（`data/decision_YYYY-MM-DD.txt`）；`FINCIAL_TARGET_VOL`（預設 0.15）；`FINCIAL_BACKUP_DIR`；`FINCIAL_PYTHON`（選用：與 scikit-learn 比對訓練結果，預設 `ml/.venv`；沒有時略過比對）
+- 環境變數：`FINCIAL_HOLDINGS="2330,2317,2454"`（逗號分隔）會對自己的持股產生決策建議（`data/decision_YYYY-MM-DD.txt`）；`FINCIAL_TARGET_VOL`（預設 0.15）；`FINCIAL_BACKUP_DIR`
 
 Windows 工作排程器（在命令提示字元執行一次；FinMind token 用 `setx FINMIND_TOKEN ...` 設為使用者環境變數）：
 

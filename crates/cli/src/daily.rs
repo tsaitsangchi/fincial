@@ -1,7 +1,8 @@
 //! `fincial daily`：每日更新（取代 bash 的 scripts/daily.sh，Windows 也能用）。
 //!
 //! 同步資料 → 重算特徵 → （必要時）以 Rust 重新訓練 → 風險報告（補上漏掉的交易日）→ 決策建議
-//! →（週一）紙上交易評估 → 備份。全部在 Rust 完成；有 Python 時只多做訓練結果的比對。
+//! →（週一）紙上交易評估 → 備份。全部在 Rust 完成，每月重訓的模型也是
+//! （2026-12-24 起不再需要 Python）。
 //!
 //! - 每一步以子程序執行本程式的其他指令：某一步失敗（例如額度用完）不會中斷，
 //!   用已有的資料繼續產生報告，下次會自動補齊。
@@ -26,8 +27,6 @@ const LOCK_WAIT: Duration = Duration::from_secs(4 * 3600);
 
 pub struct Options {
     pub db: PathBuf,
-    /// 與 scikit-learn 比對訓練結果用的 Python（選用）；沒有時略過比對，其他步驟都不需要 Python。
-    pub python: Option<PathBuf>,
     pub holdings: Option<String>,
     pub target_vol: f64,
     pub skip_sync: bool,
@@ -68,11 +67,6 @@ impl Log {
 /// 資料庫所在的目錄（紀錄、報告、備份都放在這裡）。
 pub fn data_dir(db: &Path) -> PathBuf {
     db.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-}
-
-/// 預設的 Python：專案內的虛擬環境（Linux／macOS 與 Windows 的路徑不同）。
-pub fn default_python() -> Option<PathBuf> {
-    ["ml/.venv/bin/python", "ml/.venv/Scripts/python.exe"].iter().map(PathBuf::from).find(|p| p.exists())
 }
 
 fn acquire_lock(path: &Path, log: &mut Log) -> Result<Option<File>> {
@@ -167,17 +161,7 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
         log.line(&format!("--- 重新訓練風險模型（上次訓練資料到 {}）", trained.map_or("無".into(), |t| t.to_string())));
         let spec_json = dir.join("rust_train.json");
         let spec_arg = spec_json.to_string_lossy().into_owned();
-        // 訓練在 Rust 完成；有 Python 時另外與 scikit-learn 比對（只作檢查，不影響使用的模型）
-        if fincial(&mut log, "訓練", &["train", "--out", &spec_arg], None) {
-            match &opts.python {
-                Some(py) => {
-                    let mut cmd = python(py, "ml/train_parity.py", &opts.db);
-                    cmd.arg(&spec_json);
-                    step(&mut log, "訓練一致性（與 scikit-learn 比對）", cmd, None);
-                }
-                None => log.line("--- 沒有 Python，略過與 scikit-learn 的比對"),
-            }
-        }
+        fincial(&mut log, "訓練", &["train", "--out", &spec_arg], None);
     }
 
     let report = dir.join(format!("risk_report_{today}.txt"));
@@ -198,76 +182,34 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     fincial(&mut log, "形狀比對圖庫", &["shape-library"], None);
 
     // 休市日（證交所公布的休市日＋過去實際沒有交易的平日）：換股日、持有天數與健康檢查使用；網路失敗時沿用上次的資料。
-    // 2026-12-17 起用 Rust（crates/app/src/calendar.rs，和 ml/market_calendar.py 寫的檔逐位元組比對過，docs/RUST_MIGRATION.md）；
-    // Rust 失敗時改跑 Python 版
-    if !fincial(&mut log, "更新休市日", &["market-calendar"], None) {
-        if let Some(py) = &opts.python {
-            step(&mut log, "更新休市日（Python 備案）", python(py, "ml/market_calendar.py", &opts.db), None);
-        }
-    }
+    fincial(&mut log, "更新休市日", &["market-calendar"], None);
 
     // 大漲、大跌預警（兩週後漲、跌超過 5%）：每 30 天重新訓練，沒過期就立刻結束。2026-12-24 起用 Rust
     // （crates/app/src/bigmove.rs；大跌和 ml/big_down.py 的數字比對過，docs/RUST_MIGRATION.md）
     fincial(&mut log, "大漲、大跌預警（每月重訓）", &["big-move", "--if-stale"], None);
 
-    // 需要 Python 的模型訓練：個股方向每月重訓，梯度提升樹存成 JSON（「樹存成檔、Rust 算」）。
-    // 產生頁面機率的步驟（大盤方向機率、紙上交易）都是 Rust，讀這裡存的模型檔
-    if let Some(py) = &opts.python {
-        // 個股方向模型：每 30 天重新訓練（--if-stale：未過期時立即結束），結果記在 data/model_history.json
-        let mut cmd = python(py, "ml/stock_direction.py", &opts.db);
-        cmd.arg("--if-stale");
-        step(&mut log, "個股方向模型（每月重訓）", cmd, None);
-        // 梯度提升樹的訓練照舊用 Python（2026-12-21 使用者決定「樹存成檔、Rust 算」）：大盤方向的 GBDT 每晚重新訓練、
-        // 紙上交易的 GBDT 每月一次（這個月的已經有了就立刻結束），存成 JSON 給 Rust 算機率（crates/app/src/gbdt.rs）
-        step(&mut log, "樹模型訓練（Python）", python(py, "ml/gbdt_train.py", &opts.db), None);
-    }
-    // 大盤方向機率（操作建議頁使用；data/direction_today.json）。2026-12-21 起用 Rust（crates/app/src/dirtoday.rs）：
-    // GBDT 和 Python 逐位元組相同，邏輯迴歸解到最佳解（Python 的 lbfgs 提早停，差 0.07% 以內）；
-    // 樹檔不是今天的或其他失敗時改跑 Python 版
-    if !fincial(&mut log, "大盤方向機率", &["direction-today"], None) {
-        if let Some(py) = &opts.python {
-            step(&mut log, "大盤方向機率（Python 備案）", python(py, "ml/direction_today.py", &opts.db), None);
-        }
-    }
+    // 個股方向模型（跑贏加權指數、會漲的機會）：每 30 天重新檢驗、訓練，約 10 秒，結果記在 data/model_history.json。
+    // 2026-12-24 起用 Rust（crates/app/src/paper/dirtrain.rs；和 ml/stock_direction.py 的數字比對過，docs/RUST_MIGRATION.md）
+    fincial(&mut log, "個股方向模型（每月重訓）", &["stock-direction", "--if-stale"], None);
+    // 大盤方向機率（操作建議頁使用；data/direction_today.json；crates/app/src/dirtoday.rs）：兩個邏輯迴歸和梯度提升樹
+    // 每晚用全部已知結果的日子重新訓練
+    fincial(&mut log, "大盤方向機率", &["direction-today"], None);
     // 照上線結果自動校正（docs/preregistration/live_calibration.md）：用到期的預測對帳算每一種機率要不要整體調高或調低，
     // 結果寫入 data/live_calibration.json。放在產生頁面機率的步驟（拐點燈號、紙上交易、個股拐點燈號）之前；
-    // 失敗時這些步驟沿用前一次的結果（一致性檢查會提醒）。2026-12-17 起用 Rust（crates/app/src/livecal.rs，
-    // 和 ml/live_calibration.py 寫的檔逐位元組比對過）；Rust 失敗時改跑 Python 版
-    if !fincial(&mut log, "自動校正（照上線結果）", &["live-calibration"], None) {
-        if let Some(py) = &opts.python {
-            step(&mut log, "自動校正（Python 備案）", python(py, "ml/live_calibration.py", &opts.db), None);
-        }
-    }
+    // 失敗時這些步驟沿用前一次的結果（一致性檢查會提醒）
+    fincial(&mut log, "自動校正（照上線結果）", &["live-calibration"], None);
     // 拐點燈號（價量、乖離、波動三模組與預警；結果寫入 data/turning_points.json，預警機率納入預測對帳）。
-    // Rust（crates/app/src/marketturn.rs，2026-12-21 起）；失敗時改跑 Python 的 ml/turning_points.py
     let out = dir.join(format!("turning_points_{today}.txt"));
-    if !fincial(&mut log, "拐點燈號", &["turning-points"], Some(&out))
-        && let Some(py) = &opts.python
-    {
-        step(&mut log, "拐點燈號（Python 備案）", python(py, "ml/turning_points.py", &opts.db), Some(&out));
-    }
-    if let Some(py) = &opts.python {
-        // 不花錢轉折五項的模型（短期反彈）：每 30 天重建資料、重新訓練（--if-stale）
-        let mut cmd = python(py, "ml/free_turning.py", &opts.db);
-        cmd.arg("--if-stale");
-        step(&mut log, "短期反彈模型（每月重訓）", cmd, None);
-    }
-    // 紙上交易（各策略版本的股票期貨名單、評估與汰換、操作建議頁的方向機率、預測對帳、週報）。2026-12-21 起用 Rust
-    // （crates/app/src/paper；和 ml/paper_trade.py 在 12-18 與 12-17 月換股日兩個情境的資料庫副本上逐項比對過：
-    // 名單、口數、汰換、預測對帳、三個輸出檔和印出的文字都相同，docs/RUST_MIGRATION.md）。樹模型不是這個月的
-    // （ml/gbdt_train.py paper 沒跑成）或其他失敗時改跑 Python 版。月換股日要更新股票期貨流動性名單時，
-    // Rust 版呼叫 Python 的 ml/stock_futures_check.py（還沒改寫；沒有 Python 時沿用上一份名單）
+    fincial(&mut log, "拐點燈號", &["turning-points"], Some(&out));
+    // 短期反彈（大跌之後）、漲多拉回（大漲之後）：每 30 天重新檢驗、訓練，約 20 秒。2026-12-24 起用 Rust
+    // （crates/app/src/stockturn/rebound.rs；反彈和 ml/free_turning.py 的數字比對過，docs/RUST_MIGRATION.md）
+    fincial(&mut log, "短期反彈、漲多拉回（每月重訓）", &["rebound", "--if-stale"], None);
+    // 股票期貨流動性名單：每月換股日（到期後第一個交易日）才更新，其他日子立刻結束；讀每晚收好的期交所行情，不用連網
+    fincial(&mut log, "股票期貨名單（每月換股日）", &["futures-list"], None);
+    // 紙上交易（各策略版本的股票期貨名單、評估與汰換、操作建議頁的方向機率、預測對帳、週報；crates/app/src/paper）。
+    // 每月第一次跑的時候重新訓練它的梯度提升樹（約 20 秒、0.3 GB；以前用 Python 要 43 秒、2.6 GB）
     let out = dir.join(format!("paper_report_{today}.txt"));
-    let py_arg = opts.python.as_ref().and_then(|p| p.to_str()).map(str::to_string);
-    let mut args = vec!["paper-trade"];
-    if let Some(p) = &py_arg {
-        args.extend(["--python", p.as_str()]);
-    }
-    if !fincial(&mut log, "紙上交易", &args, Some(&out))
-        && let Some(py) = &opts.python
-    {
-        step(&mut log, "紙上交易（Python 備案）", python(py, "ml/paper_trade.py", &opts.db), Some(&out));
-    }
+    fincial(&mut log, "紙上交易", &["paper-trade"], Some(&out));
 
     // 核心 AI 的排名（Rust，crates/app/src/stockrank/live.rs；2026-12-22 名單的檢驗通過，使用者決定「換成核心 AI」）：
     // 把成交金額前 300 名裡、資料齊全的約 270 檔由最看好排到最不看好（2026-12-23 起，使用者「直接換」，docs/preregistration/stock_range_300.md）。放在個股燈號之前：每檔一個月後上漲的機會和燈號照這個排名（docs/preregistration/stock_light_rank.md，
@@ -280,49 +222,23 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
 
     // 個股拐點燈號與名單（Rust，crates/app/src/stockturn；data/stock_turning.json、chart_compare.json、預測對帳）。
     // 放在紙上交易之後：它讀紙上交易剛寫好的當天個股方向機率（data/stock_direction_today.json），否則會用到前一天的。
-    // 2026-12-14 起用 Rust（和 ml/stock_turning.py 逐欄比對過，docs/RUST_MIGRATION.md）；Rust 失敗時改跑 Python 版
     let out = dir.join(format!("stock_turning_{today}.txt"));
-    if !fincial(&mut log, "個股拐點燈號", &["stock-turning"], Some(&out)) {
-        if let Some(py) = &opts.python {
-            step(&mut log, "個股拐點燈號（Python 備案）", python(py, "ml/stock_turning.py", &opts.db), Some(&out));
-        }
-    }
+    fincial(&mut log, "個股拐點燈號", &["stock-turning"], Some(&out));
 
-    // 權證組合（權證組合頁籤）：證交所、櫃買中心的權證條件與收盤報價，需要網路（Rust，crates/app/src/warrantjob）。
-    // 2026-12-15 起用 Rust（和 ml/warrants.py 用同一份資料、同一天連線抓的資料逐欄比對過，docs/RUST_MIGRATION.md）；
-    // Rust 失敗時改跑 Python 版
+    // 權證組合（權證組合頁籤）：證交所、櫃買中心的權證條件與收盤報價，需要網路（crates/app/src/warrantjob）
     let out = dir.join(format!("warrants_{today}.txt"));
-    if !fincial(&mut log, "權證組合", &["warrants"], Some(&out)) {
-        if let Some(py) = &opts.python {
-            step(&mut log, "權證組合（Python 備案）", python(py, "ml/warrants.py", &opts.db), Some(&out));
-        }
-    }
+    fincial(&mut log, "權證組合", &["warrants"], Some(&out));
 
     // 實際結果檢討（預測對帳、燈號、紙上交易、權證和模型說的比較；docs/preregistration/live_review.md）：
-    // 放在最後，才有當天全部的紀錄；正式檢討日的結果存進資料庫。2026-12-17 起用 Rust（crates/app/src/livereview.rs，
-    // 和 ml/live_review.py 寫的檔逐位元組比對過）；Rust 失敗時改跑 Python 版
+    // 放在最後，才有當天全部的紀錄；正式檢討日的結果存進資料庫
     let out = dir.join(format!("live_review_{today}.txt"));
-    if !fincial(&mut log, "實際結果檢討", &["live-review"], Some(&out)) {
-        if let Some(py) = &opts.python {
-            step(&mut log, "實際結果檢討（Python 備案）", python(py, "ml/live_review.py", &opts.db), Some(&out));
-        }
-    }
+    fincial(&mut log, "實際結果檢討", &["live-review"], Some(&out));
     // 一致性檢查（同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳記下的數字；data/consistency.json，
-    // 「系統健康」顯示）：放在所有產生頁面數字的步驟之後；只檢查、不改數字。2026-12-17 起用 Rust（crates/app/src/consistency.rs，
-    // 和 ml/consistency_check.py 寫出的檔除了執行時間以外一個位元組都一樣）；Rust 失敗時改跑 Python 版
+    // 「系統健康」顯示）：放在所有產生頁面數字的步驟之後；只檢查、不改數字
     let out = dir.join(format!("consistency_{today}.txt"));
-    if !fincial(&mut log, "一致性檢查", &["consistency-check"], Some(&out)) {
-        if let Some(py) = &opts.python {
-            step(&mut log, "一致性檢查（Python 備案）", python(py, "ml/consistency_check.py", &opts.db), Some(&out));
-        }
-    }
-    // 每天記下、事後無法重做的實際紀錄，另存一份到 WSL 以外的資料夾（data/live_backup.json 設定；沒設定時略過）。
-    // 2026-12-17 起用 Rust（crates/app/src/liverecord.rs，和 ml/export_live_record.py 存的內容逐列比對過）；Rust 失敗時改跑 Python 版
-    if !fincial(&mut log, "備份實際紀錄", &["export-live-record"], None) {
-        if let Some(py) = &opts.python {
-            step(&mut log, "備份實際紀錄（Python 備案）", python(py, "ml/export_live_record.py", &opts.db), None);
-        }
-    }
+    fincial(&mut log, "一致性檢查", &["consistency-check"], Some(&out));
+    // 每天記下、事後無法重做的實際紀錄，另存一份到 WSL 以外的資料夾（data/live_backup.json 設定；沒設定時略過）
+    fincial(&mut log, "備份實際紀錄", &["export-live-record"], None);
 
     // 書庫的閉環：讀完排隊的書 → 自我測驗 → AI 核心（小神經網路）一代接一代 → 規則先登記再檢驗 → 學換個說法、
     // 重問以前問不到的（docs/LIBRARY.md）；在大腦重讀資料之前，大腦讀到的是這一輪的結果。
@@ -481,13 +397,6 @@ pub fn learn_done(total: Duration, memory_gb: Option<f64>, waited: Option<Durati
 fn learn_seconds(text: &str) -> Option<f64> {
     let rest = text.lines().find_map(|l| l.strip_prefix(&format!("{LEARN}完成（")))?;
     rest.split(" 秒").next()?.parse().ok()
-}
-
-/// Python 子程序：資料庫路徑以 FINCIAL_DB 傳入（ml/ 的程式都讀這個環境變數）。
-fn python(py: &Path, script: &str, db: &Path) -> Command {
-    let mut cmd = Command::new(py);
-    cmd.arg(script).env("FINCIAL_DB", db);
-    cmd
 }
 
 fn now() -> String {

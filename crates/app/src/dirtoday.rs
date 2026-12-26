@@ -4,8 +4,8 @@
 //! - 趨勢邏輯迴歸（twii_gap_ma200、twii_ret_60；C = 1）、邏輯迴歸（全部特徵；C = 0.05）：Rust 訓練。
 //!   中位數補缺值 → 標準化（母體標準差，同 StandardScaler）→ L2 邏輯迴歸。`logistic_l2` 解到最佳解，
 //!   scikit-learn 的 lbfgs 會提早停，所以機率差一點點（和個股、大盤拐點燈號一樣，docs/RUST_MIGRATION.md）。
-//! - GBDT（全部特徵）：每晚用 Python 訓練、存成 JSON（`ml/gbdt_train.py market`），Rust 用 [`crate::gbdt`] 算機率
-//!   （和 scikit-learn 逐位元組相同）。樹檔的資料日期不是今天就不算（失敗；每晚改跑 Python 版）。
+//! - GBDT（全部特徵）：每晚用全部已實現的資料重新訓練（[`crate::gbdt`]，2026-12-24 起用 Rust；和 scikit-learn 種的樹
+//!   一個節點一個節點比對過），存成 data/direction_gbdt_{10,20}.json；同一天的已經有了就直接用。
 //!
 //! 可行機率取自 data/feasibility.json（ml/feasibility.py：依預測進出場，相對一直持有的超額 > 0 的機率）。
 
@@ -14,6 +14,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags};
+
+use fincial_nn::hgb::Params;
+use serde_json::json;
 
 use crate::gbdt::Gbdt;
 use crate::stockturn::json::{J, py_dumps, py_pct};
@@ -124,6 +127,25 @@ fn logistic_today(f: &Frame, feats: &[usize], train: &[usize], y: &[f64], last: 
     crate::gbdt::expit(dot + b)
 }
 
+/// 種樹的設定（和逐年檢驗時相同，不改）
+const TREES: Params = Params { max_iter: 150, max_depth: 3, learning_rate: 0.03, min_samples_leaf: 150, l2: 1.0, seed: 0 };
+
+/// 今天的樹：檔案是今天的、特徵和天數都一樣就直接用，不然重新訓練並存檔
+fn trees_today(path: &Path, f: &Frame, h: usize, feats: &[usize], train: &[usize], y: &[f64], last: usize) -> Result<Gbdt> {
+    let names: Vec<String> = feats.iter().map(|&j| f.names[j].clone()).collect();
+    if let Ok(g) = Gbdt::load(path) {
+        let i = &g.info;
+        if i.get("data_date") == Some(&json!(f.dates[last])) && i.get("horizon") == Some(&json!(h)) && i.get("train_rows") == Some(&json!(train.len())) && g.features == names {
+            return Ok(g);
+        }
+    }
+    let cols: Vec<Vec<f64>> = feats.iter().map(|&j| train.iter().map(|&i| f.cols[j][i]).collect()).collect();
+    let info = json!({ "horizon": h, "data_date": f.dates[last], "train_rows": train.len() });
+    let g = Gbdt::train(names, &cols, &train.iter().map(|&i| y[i]).collect::<Vec<_>>(), TREES, info.as_object().cloned().unwrap_or_default());
+    g.save(path)?;
+    Ok(g)
+}
+
 pub fn run(db: &Path, data_dir: &Path, out: &Path) -> Result<(J, Vec<String>)> {
     let con = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| format!("開不了 {}", db.display()))?;
     let f = load(&con)?;
@@ -150,18 +172,9 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path) -> Result<(J, Vec<String>)> {
         let mut probs = Vec::new();
         probs.push((TREND_NAME, logistic_today(&f, &usable(&trend), &train, &y, last, 1.0)));
         probs.push((LR_NAME, logistic_today(&f, &usable(&core), &train, &y, last, 0.05)));
-        // GBDT：Python 每晚訓練、存成 JSON；資料日期和特徵都要對得上
-        let path = data_dir.join(format!("direction_gbdt_{h}.json"));
-        let g = Gbdt::load(&path)?;
-        let date = g.info.get("data_date").and_then(|v| v.as_str()).unwrap_or("");
-        if date != f.dates[last] || g.info.get("horizon").and_then(|v| v.as_u64()) != Some(h as u64) {
-            bail!("{} 是 {date} 的，不是今天（{}）的；請先執行 ml/gbdt_train.py market", path.display(), f.dates[last]);
-        }
-        let want: Vec<&String> = usable(&core).into_iter().map(|j| &f.names[j]).collect();
-        if g.features.iter().collect::<Vec<_>>() != want {
-            bail!("{} 的特徵和今天的資料不同；請先執行 ml/gbdt_train.py market", path.display());
-        }
-        let x: Vec<f64> = usable(&core).into_iter().map(|j| f.cols[j][last]).collect();
+        let feats = usable(&core);
+        let g = trees_today(&data_dir.join(format!("direction_gbdt_{h}.json")), &f, h, &feats, &train, &y, last)?;
+        let x: Vec<f64> = feats.iter().map(|&j| f.cols[j][last]).collect();
         probs.push((GBDT_NAME, g.proba(&x)));
         let hs = h.to_string();
         for &(name, p) in &probs {
@@ -169,7 +182,7 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path) -> Result<(J, Vec<String>)> {
             let trade = t.at(&["交易", TRADE]);
             let mut m = J::obj();
             m.set("上漲機率", p);
-            m.set("看法", if p > clim { "偏多" } else { "偏空" });
+            m.set("看法", if p > clim { "上漲的機會比平常高" } else { "下跌的機會比平常高" });
             m.set("預測準確度 P(AUC>0.5)", t.get("P(AUC>0.5)").clone());
             m.set("依預測進出場的可行機率", trade.get("可行機率").clone());
             m.set("依預測進出場的年化超額", trade.get("年化超額").clone());
@@ -182,8 +195,9 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path) -> Result<(J, Vec<String>)> {
             let fp = r.get("依預測進出場的可行機率").f64();
             let ex = r.get("依預測進出場的年化超額").f64();
             lines.push(format!(
-                "  {name}：上漲機率 {}（{}）｜歷史上依它進出場的可行機率 {}、年化超額 {}",
+                "  {name}：上漲 {}、下跌 {}（{}）｜歷史上依它進出場的可行機率 {}、年化超額 {}",
                 py_pct(r.get("上漲機率").f64().unwrap_or(f64::NAN), 0, false),
+                py_pct(1.0 - r.get("上漲機率").f64().unwrap_or(f64::NAN), 0, false),
                 r.get("看法").str().unwrap_or(""),
                 fp.map_or("-".to_string(), |v| py_pct(v, 0, false)),
                 ex.map_or("-".to_string(), |v| py_pct(v, 1, true)),

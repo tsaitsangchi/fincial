@@ -276,17 +276,22 @@ fn stale(path: &Path, today: NaiveDate) -> bool {
 }
 
 /// 每次重訓記一筆（data/model_history.json，留最近 24 次；和 ml/model_history.py 同一個檔）
-fn record(dir: &Path, side: Side, m: &J, today: NaiveDate) -> Result<()> {
+pub(crate) fn record_model(dir: &Path, name: &str, passed: bool, metrics: &[(&str, J)], today: NaiveDate) -> Result<()> {
     let path = dir.join(HISTORY);
     let mut h = if path.exists() { J::read(&path)? } else { J::obj() };
-    let name = format!("大盤{}模型", side.word());
-    let mut list: Vec<J> = h.get(&name).arr().to_vec();
-    list.push(jo! {"date" => today.to_string(), "passed" => m.get("放上頁面").clone(), "可行機率" => m.at(&["vs 歷史頻率", "可行機率"]).clone(),
-                   "期數" => m.get("期數").clone(), "最新" => m.at(&["最新", "p"]).clone()});
+    let mut list: Vec<J> = h.get(name).arr().to_vec();
+    let mut row = jo! {"date" => today.to_string(), "passed" => passed};
+    metrics.iter().for_each(|(k, v)| row.set(k, v.clone()));
+    list.push(row);
     let skip = list.len().saturating_sub(24);
-    h.set(&name, J::Arr(list.split_off(skip)));
+    h.set(name, J::Arr(list.split_off(skip)));
     std::fs::write(&path, py_dumps(&h, Some(1)))?;
     Ok(())
+}
+
+fn record(dir: &Path, side: Side, m: &J, today: NaiveDate) -> Result<()> {
+    let metrics = [("可行機率", m.at(&["vs 歷史頻率", "可行機率"]).clone()), ("期數", m.get("期數").clone()), ("最新", m.at(&["最新", "p"]).clone())];
+    record_model(dir, &format!("大盤{}模型", side.word()), m.get("放上頁面").truthy(), &metrics, today)
 }
 
 /// 訓練並存檔（`if_stale`：30 天內訓練過的跳過）。回傳給人看的幾行

@@ -17,6 +17,7 @@ pub const TURN30_FROM: &str = "2026-12-04";
 pub const KIND_LOW: &str = "個股 20 日跑贏加權指數（拐點低檔名單）";
 pub const KIND_HIGH: &str = "個股 20 日跑贏加權指數（拐點高檔名單）";
 pub const KIND_REBOUND: &str = "個股 5 日跑贏加權指數（短期反彈名單）";
+pub const KIND_PULLBACK: &str = "個股 5 日跑贏加權指數（漲多拉回名單）";
 const HALF: usize = 15;
 
 /// 預測對帳的一列 (date, kind, id, horizon, p, base, p_raw)

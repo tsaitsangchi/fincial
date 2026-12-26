@@ -6,26 +6,30 @@
 //! （由 Python 的 STRATEGIES／HISTORY 匯出）。
 //!
 //! 和 Python 逐位元組相同的做法（docs/RUST_MIGRATION.md）：
-//! - GBDT 分數：Python 每月訓練、存成 JSON 的樹（ml/gbdt_train.py paper），[`crate::gbdt`] 算機率；
+//! - GBDT 分數：每月第一次跑的時候訓練（[`crate::gbdt`]，2026-12-24 起用 Rust），存成 data/paper_gbdt.json；
 //! - 排名、平均、加總照 pandas／numpy／Python 3.12 的算法（同分平均名次、Kahan、兩兩相加、Neumaier 補償加總）；
 //! - 個股方向模型的矩陣乘法照 OpenBLAS（Haswell dgemv_t）的加法順序；
 //! - 拔靴的亂數照 numpy 的 default_rng(0)（各策略照名稱順序共用同一個）。
 //!
 //! 同分的排序兩邊都是穩定排序（同分照代號順序；2026-12-21 起 Python 也改成這樣，numpy 的 quicksort 同分時順序不固定）。
-//! 月換股日要更新股票期貨流動性名單時，呼叫 Python 的 ml/stock_futures_check.py（還沒改寫；沒有 Python 時沿用上一份）。
+//! 月換股日的股票期貨流動性名單讀 [`futures`] 剛做好的檔（`fincial futures-list`）；沒做成時沿用上一份。
 
 mod direction;
+pub mod dirtrain;
 mod eval;
+pub mod futures;
 pub(crate) mod ledger;
 mod rules;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration as StdDuration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{Datelike, Duration, NaiveDate};
+use fincial_nn::hgb::Params;
 use rusqlite::Connection;
+use serde_json::json;
 
 use crate::gbdt::Gbdt;
 use crate::stockturn::json::{J, jo, py_dumps, py_pct};
@@ -55,8 +59,6 @@ pub(crate) const HEDGE: f64 = 0.0001;
 pub struct Opts {
     /// 只評估（`--report`）：不產生名單、不記錄今天的機率
     pub report: bool,
-    /// 月換股日更新股票期貨流動性名單用的 Python（ml/stock_futures_check.py）
-    pub python: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------- Python／pandas／numpy 的算法
@@ -412,12 +414,10 @@ impl Prices {
 /// 執行時共用的東西
 pub(crate) struct Ctx<'a> {
     pub conn: Connection,
-    pub db: &'a Path,
     pub dir: &'a Path,
     pub panel: Panel,
     pub prices: Prices,
     pub cal: Cal,
-    pub python: Option<PathBuf>,
     revenue: std::cell::OnceCell<HashMap<String, Vec<(NaiveDate, f64)>>>,
 }
 
@@ -462,6 +462,46 @@ pub(crate) fn load_lists(dir: &Path) -> Result<J> {
         return Ok(J::obj());
     }
     Ok(J::read(&p)?.get("lists").clone())
+}
+
+/// 種樹的設定（和逐年檢驗時相同，不改）；訓練資料和最後一天隔這麼多個交易日
+const TREES: Params = Params { max_iter: 300, max_depth: 4, learning_rate: 0.05, min_samples_leaf: 500, l2: 1.0, seed: 0 };
+const PURGE_DAYS: usize = 15;
+
+/// 這個月的樹：檔案的 key（資料最新的月份、特徵數）對就直接用，不然重新訓練並存檔。
+/// 每個線索是當天在選股範圍內的百分位（缺值補 0.5），答案是之後 10 天比當天的中位數好
+fn trees_this_month(conn: &Connection, panel: &Panel, path: &Path) -> Result<Gbdt> {
+    let key = json!([panel.today().format("%Y-%m").to_string(), panel.feats.len()]);
+    if let Ok(g) = Gbdt::load(path)
+        && g.info.get("key") == Some(&key)
+    {
+        return Ok(g);
+    }
+    let k = panel.feats.len();
+    let sel: Vec<String> = panel.feats.iter().map(|c| format!("\"{c}\"")).collect();
+    let mut st = conn.prepare(&format!("SELECT fwd_ret_10, {} FROM stock_panel WHERE date = ?1 ORDER BY stock_id", sel.join(", ")))?;
+    let days = &panel.dates[..panel.dates.len().saturating_sub(PURGE_DAYS + 1)];
+    let (mut cols, mut y) = (vec![Vec::<f64>::new(); k], Vec::new());
+    for d in days {
+        let rows: Vec<Vec<f64>> = st.query_map([d.to_string()], |r| (0..=k).map(|j| Ok(r.get::<_, Option<f64>>(j)?.unwrap_or(f64::NAN))).collect())?.collect::<rusqlite::Result<_>>()?;
+        let mut known: Vec<f64> = rows.iter().map(|r| r[0]).filter(|v| !v.is_nan()).collect();
+        if known.is_empty() {
+            continue;
+        }
+        known.sort_by(f64::total_cmp);
+        let n = known.len();
+        let median = if n % 2 == 1 { known[n / 2] } else { (known[n / 2 - 1] + known[n / 2]) / 2.0 };
+        for (j, c) in cols.iter_mut().enumerate() {
+            let rank = fill(&rank_pct(&rows.iter().map(|r| r[j + 1]).collect::<Vec<_>>()), 0.5);
+            c.extend(rows.iter().zip(rank).filter(|(r, _)| !r[0].is_nan()).map(|(_, v)| v));
+        }
+        y.extend(rows.iter().filter(|r| !r[0].is_nan()).map(|r| f64::from(u8::from(r[0] > median))));
+    }
+    ensure!(y.len() > 100_000, "紙上交易的訓練資料只有 {} 筆", y.len());
+    let info = json!({ "key": key, "train_rows": y.len() });
+    let g = Gbdt::train(panel.feats.iter().map(|f| format!("r_{f}")).collect(), &cols, &y, TREES, info.as_object().cloned().unwrap_or_default());
+    g.save(path)?;
+    Ok(g)
 }
 
 /// 最近 5 個交易日的 GBDT 分數平均（paper_trade.scores_today）和最後一天的原始欄位；分數算不出來的股票不列
@@ -553,21 +593,14 @@ pub fn run(db: &Path, dir: &Path, opts: &Opts) -> Result<Vec<String>> {
         }
     }
     let panel = Panel::load(&conn)?;
-    let model = Gbdt::load(&dir.join(GBDT_JSON))?;
-    let key = J::from(vec![J::from(panel.today().format("%Y-%m").to_string()), J::from(panel.feats.len())]);
-    let got: J = serde_json::from_value(model.info.get("key").cloned().unwrap_or_default()).unwrap_or_default();
-    if got != key {
-        bail!("紙上交易的樹模型不是這個月的（{} ≠ {}）：請先執行 ml/gbdt_train.py paper", got.compact(), key.compact());
-    }
+    let model = trees_this_month(&conn, &panel, &dir.join(GBDT_JSON))?;
     let prices = Prices::load(&conn, &panel.ids)?;
     let cx = Ctx {
         conn,
-        db,
         dir,
         panel,
         prices,
         cal: Cal::load(dir),
-        python: opts.python.clone(),
         revenue: std::cell::OnceCell::new(),
     };
     let today = cx.panel.today();

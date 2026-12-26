@@ -1,6 +1,6 @@
 //! `fincial extra`：每晚自動讀可能讓個股預測更準的官方資料，和把抓好的歷史檔放進來。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -53,6 +53,8 @@ const AGAIN: u64 = 12;
 const FIRST: u64 = 27;
 /// 選擇權行情往前多算幾天（行情公布以後不會改）
 const OPTIONS_AGAIN: u64 = 4;
+/// 名單至少要有幾個交易日的期貨行情才算
+const FEWEST_DAYS: usize = 15;
 /// 庫藏股照決議日查，往回查久一點（一次請求）
 const BUYBACK_BACK: u64 = 70;
 
@@ -442,6 +444,33 @@ async fn intraday_history(dir: &Path, db: &Path, since: NaiveDate, minutes: u64,
             break;
         }
     }
+    Ok(())
+}
+
+/// 每月換股日的股票期貨流動性名單（fincial_app::paper::futures）
+pub fn futures_list(dir: &Path, db: &Path, force: bool, as_of: Option<NaiveDate>, days: u64, out: Option<PathBuf>) -> Result<()> {
+    use fincial_app::paper::futures;
+    if !force && !futures::due(db, dir)? {
+        println!("今天不是換股日，或名單已經有了");
+        return Ok(());
+    }
+    let to = as_of.unwrap_or_else(crate::taiwan_today);
+    let from = to - Days::new(days);
+    // 每晚收的行情；晚幾天才看到的也算（補跑）
+    let (con, seen) = (store::open_read(dir)?, to + Days::new(FIRST));
+    let mut f = snaps::days(&con, web::FUTURES_DAY, from, seen, parse::futures_day, |f| f.date)?;
+    f.retain(|f| (from..=to).contains(&f.date));
+    let mut large = snaps::days(&con, web::LARGE_DAY, from, seen, parse::large_day, |l| l.date)?;
+    large.retain(|l| (to - Days::new(13)..=to).contains(&l.date));
+    ensure!(!large.is_empty(), "{to} 以前兩週沒有收到期貨大額交易人的表，分不出哪些是股票期貨");
+    parse::stocks_only(&mut f, &large);
+    let n = f.iter().map(|f| f.date).collect::<BTreeSet<_>>().len();
+    ensure!(n >= FEWEST_DAYS, "{from}～{to} 只收到 {n} 天的期貨行情，不夠算名單");
+    let j = futures::check(&f, &large, &store::closes(db, from)?, &store::codes(&con)?, &futures::universe(db)?, to);
+    anyhow::ensure!(j.get("rows").arr().len() >= 30, "只認出 {} 檔有期貨，不完整", j.get("rows").arr().len());
+    let path = out.unwrap_or_else(|| dir.join(futures::FILE));
+    std::fs::write(&path, fincial_app::stockturn::json::py_dumps(&j, Some(1)))?;
+    println!("選股範圍 {} 檔裡 {} 檔有股票期貨 → {}", j.get("universe").f64().unwrap_or(0.0), j.get("rows").arr().len(), path.display());
     Ok(())
 }
 

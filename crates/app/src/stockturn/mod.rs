@@ -21,6 +21,7 @@ mod nprng_ziggurat;
 pub mod pattern;
 pub mod pd;
 pub mod probs;
+pub mod rebound;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -204,7 +205,8 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
     let n_stocks = items.len();
     let shorts: Vec<(String, Vec<(&'static str, f64)>)> =
         pt.iter().filter_map(|(s, _, _)| latest.get(s).map(|l| (s.clone(), l.short.clone()))).collect();
-    let rebound = pattern::short_rebound(&conn, &data_dir, &shorts, &names, last)?;
+    let rebound = pattern::short_list(&conn, &data_dir, &shorts, &names, last, rebound::Side::Rebound)?;
+    let pullback = pattern::short_list(&conn, &data_dir, &shorts, &names, last, rebound::Side::Pullback)?;
     let dm_check = J::read(&data_dir.join("stock_direction_model.json"))?.get("檢驗").clone();
     for (s, info) in &winfo {
         let head = jo! {"stock_id" => s, "name" => name(s), "light" => info.j.get("light")};
@@ -260,7 +262,7 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
         "threshold" => jo! {"低檔" => live.low.q90, "高檔" => live.high.q90},
         "low" => low.iter().map(|s| item(s, true)).collect::<Vec<_>>(), "high" => high.iter().map(|s| item(s, false)).collect::<Vec<_>>(),
         "validation" => val.clone(), "stocks" => J::Arr(stocks.iter().map(|x| x.j.clone()).collect()), "counts" => counts.clone(),
-        "light_validation" => lv.clone(), "rebound" => rebound.clone(), "light_rule" => if ai.is_some() { airank::LIGHT_RULE } else { "future_up20" }, "light_base" => light_base,
+        "light_validation" => lv.clone(), "rebound" => rebound.clone(), "pullback" => pullback.clone(), "light_rule" => if ai.is_some() { airank::LIGHT_RULE } else { "future_up20" }, "light_base" => light_base,
         "light_ai" => ai.as_ref().map(|a| {
             jo! {
                 "rank_as_of" => a.as_of.to_string(), "n" => a.n, "from" => airank::LOGGED_FROM,
@@ -302,7 +304,7 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
     std::fs::write(out_dir.join(CHART_OUT), chart_out.compact())?;
     let charts = chart_out.get("stocks");
 
-    // 預測對帳：成立的名單（機率 = 2021 起的命中率）、短期反彈名單、頁面上每檔的機會
+    // 預測對帳：成立的名單（機率 = 2021 起的命中率）、短期反彈和漲多拉回名單、頁面上每檔的機會
     let day = last.to_string();
     let mut ledger_rows = Vec::new();
     for (nm, kind, ids, flip) in [("低檔區名單", ledger::KIND_LOW, &low, false), ("高檔區名單", ledger::KIND_HIGH, &high, true)] {
@@ -314,10 +316,13 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
             }
         }
     }
-    if rebound.get("adopted").truthy() {
-        for x in rebound.get("list").arr() {
-            ledger_rows.push(LedgerRow::new(&day, ledger::KIND_REBOUND, x.get("stock_id").str().unwrap_or(""), 5,
-                                            rebound.get("hit_rate").f64().unwrap_or(f64::NAN), rebound.get("base"), &J::Null));
+    // 記的都是「跑贏大盤」的機會：拉回的命中率是跑輸，反過來
+    for (r, kind, flip) in [(&rebound, ledger::KIND_REBOUND, false), (&pullback, ledger::KIND_PULLBACK, true)] {
+        if r.get("adopted").truthy() {
+            let of = |k: &str| r.get(k).f64().map_or(f64::NAN, |v| if flip { 1.0 - v } else { v });
+            for x in r.get("list").arr() {
+                ledger_rows.push(LedgerRow::new(&day, kind, x.get("stock_id").str().unwrap_or(""), 5, of("hit_rate"), &J::Num(of("base")), &J::Null));
+            }
         }
     }
     ledger_rows.extend(ledger::chart_rows(&day, &stocks, charts, &ck));
