@@ -92,9 +92,8 @@ pub fn candidate_counts(passages: &[String]) -> HashMap<String, usize> {
             };
             for w in &words {
                 let letters = w.chars().filter(|c| c.is_alphabetic()).count();
-                if JOINERS.contains(&w.as_str()) && !run.is_empty() {
-                    run.push(w);
-                } else if letters >= 2 && !is_en_stop(w) && !w.chars().any(is_dense) {
+                let joins = JOINERS.contains(&w.as_str()) && !run.is_empty();
+                if joins || (letters >= 2 && !is_en_stop(w) && !w.chars().any(is_dense)) {
                     run.push(w);
                 } else {
                     flush(&mut run, &mut counts);
@@ -880,10 +879,10 @@ pub fn rules(passages: &[String]) -> Vec<RuleFound> {
                 continue;
             }
             let specs = specs_in(&s);
-            if specs.is_empty() {
-                if let Some(note) = note_in(&s) {
-                    out.push(RuleFound { text: clip(&s, 200), passage: pi, spec: None, note: Some(note) });
-                }
+            if specs.is_empty()
+                && let Some(note) = note_in(&s)
+            {
+                out.push(RuleFound { text: clip(&s, 200), passage: pi, spec: None, note: Some(note) });
             }
             for spec in specs {
                 out.push(RuleFound { text: clip(&s, 200), passage: pi, spec: Some(spec), note: None });

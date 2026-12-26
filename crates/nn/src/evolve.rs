@@ -756,7 +756,7 @@ pub fn population_directed(
         let (mut made, mut tries) = (0, 0);
         // 第 16 節：工作組好的配方先放（`extra` 是空的時亂數的抽法和以前一樣）
         for (g, ops) in &dir.extra {
-            if made >= dir.n_focus || out.len() >= n + 1 {
+            if made >= dir.n_focus || out.len() > n {
                 break;
             }
             if g != base && fresh(&out, g) {
@@ -766,7 +766,7 @@ pub fn population_directed(
         }
         // 第 14 節：一定要試的先做（只放不抽亂數的改法，所以 `force` 是空的時亂數的抽法和以前一樣）
         for &op in dir.force.iter().filter(|o| allowed.contains(o)) {
-            if made >= dir.n_focus || out.len() >= n + 1 {
+            if made >= dir.n_focus || out.len() > n {
                 break;
             }
             let mut g = base.clone();

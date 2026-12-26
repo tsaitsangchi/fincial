@@ -137,10 +137,10 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
     let mk = J::read(&data_dir.join("turning_points.json"))?;
     let mut followed = BTreeSet::new();
     for (sid, k) in MARKET_LINKED {
-        if let Some((_, it)) = winfo.iter_mut().find(|(s, _)| s == sid) {
-            if probs::follow_market(&conn, sid, it, k, &mk)? {
-                followed.insert(sid);
-            }
+        if let Some((_, it)) = winfo.iter_mut().find(|(s, _)| s == sid)
+            && probs::follow_market(&conn, sid, it, k, &mk)?
+        {
+            followed.insert(sid);
         }
     }
     for (sid, base) in INVERSE {
@@ -150,10 +150,10 @@ pub fn run(db: &Path, opts: &Opts) -> Result<Report> {
             .map(|(_, it)| it.j.clone())
             .filter(J::truthy)
             .or_else(|| latest.get(base).map(|l| l.to_j(false)));
-        if let (false, Some(u)) = (followed.contains(sid), u.filter(J::truthy)) {
-            if let Some((_, it)) = winfo.iter_mut().find(|(s, _)| s == sid) {
-                probs::mirror_light(&conn, sid, it, base, &u)?;
-            }
+        if let (false, Some(u)) = (followed.contains(sid), u.filter(J::truthy))
+            && let Some((_, it)) = winfo.iter_mut().find(|(s, _)| s == sid)
+        {
+            probs::mirror_light(&conn, sid, it, base, &u)?;
         }
     }
     let tro = pattern::taiex_open_tr(&conn)?;

@@ -286,7 +286,7 @@ impl Cal {
 
     /// 到期後的第一個交易日（月換股日）
     pub fn first_after_expiry(&self, today: NaiveDate, dates: &[NaiveDate]) -> bool {
-        let last = self.expiries.iter().map(|e| self.expiry_day(*e)).filter(|e| *e < today).last();
+        let last = self.expiries.iter().map(|e| self.expiry_day(*e)).rfind(|e| *e < today);
         let prev = if dates.len() > 1 { dates[dates.len() - 2] } else { today };
         last.is_some_and(|e| prev <= e && e < today)
     }

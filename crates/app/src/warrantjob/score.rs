@@ -3,6 +3,7 @@
 //! - 方向型：核心 AI 看好的 10 檔買認購、不看好的 10 檔買認售（2026-12-22 起）；沒有核心 AI 的排名時照以前的挑法：
 //!   紅色系燈號的股票裡一個月後上漲的機會最高的買認購、綠色系燈號的下跌的機會最高的買認售，各前 10 檔。
 //!   每檔股票自己的認購、認售前 5 名（each）。
+//!
 //! 股價分布不押方向（預測波動相近的歷史報酬，平均調成 0）；權證的貴度（隱含波動率）不變；用買價賣、扣交易稅。
 
 use std::cmp::Ordering;
@@ -391,10 +392,10 @@ pub fn read_lights(dir: &Path) -> Result<Lights> {
         let Some(sid) = x.get("stock_id").str() else { continue };
         l.chart.push(sid.to_string());
         let p = x.get("prob");
-        if let Some(up) = p.get("up").f64() {
-            if p.get("up_label").str() == Some("有歷史驗證") {
-                l.ups.insert(sid.to_string(), (up, p.get("up_raw").f64().unwrap_or(up)));
-            }
+        if let Some(up) = p.get("up").f64()
+            && p.get("up_label").str() == Some("有歷史驗證")
+        {
+            l.ups.insert(sid.to_string(), (up, p.get("up_raw").f64().unwrap_or(up)));
         }
         let s = match x.get("light").str() {
             Some("深紅" | "紅" | "淺紅") => Some(1),
@@ -434,7 +435,7 @@ fn why_none(sid: &str, call: bool, all: &[Warrant]) -> String {
 /// 不看好名單旁邊的參考（使用者 2026-12-24「附上當參考」：名單上的股票常常沒有認售權證）：由最後一名往前找，
 /// 不在名單、也不是續看的，燈號是綠色系、買得到認售權證的，最多 10 檔。只照名次，不看權證貴不貴；
 /// 名單、續看、紙上交易都不變（docs/preregistration/stock_range_300.md）
-fn put_reference<'a>(r: &'a Ranking, green: impl Fn(&str) -> bool, has_put: impl Fn(&str) -> bool) -> Vec<&'a Ranked> {
+fn put_reference(r: &Ranking, green: impl Fn(&str) -> bool, has_put: impl Fn(&str) -> bool) -> Vec<&Ranked> {
     let listed: HashSet<&str> =
         r.top().iter().chain(r.bottom()).chain(r.kept(true)).chain(r.kept(false)).map(|s| s.stock_id.as_str()).collect();
     r.stocks.iter().rev().filter(|s| !listed.contains(s.stock_id.as_str()) && green(&s.stock_id) && has_put(&s.stock_id)).take(TOP).collect()

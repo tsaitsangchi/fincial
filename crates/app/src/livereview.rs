@@ -493,7 +493,7 @@ fn stock_light_item(con: &Connection, ctx: &Ctx, data_dir: &Path) -> Result<J> {
     let hz: BTreeMap<&str, i64> = days.iter().map(|d| (*d, LIGHT_H as i64)).collect();
     let done: Vec<Vec<&str>> = periods(&days, &hz, &ctx.pos)
         .into_iter()
-        .filter(|q| ctx.pos[q[q.len() - 1]] + LIGHT_H + 1 <= last && q.iter().any(|d| stats.contains_key(d)))
+        .filter(|q| ctx.pos[q[q.len() - 1]] + LIGHT_H < last && q.iter().any(|d| stats.contains_key(d)))
         .collect();
     let x: Vec<f64> =
         done.iter().map(|q| np_mean(&q.iter().filter_map(|d| stats.get(d).copied()).collect::<Vec<_>>())).collect();
@@ -916,7 +916,7 @@ fn milestones(con: &Connection, review: &J) -> Result<J> {
                     None => counts.push((s, 1)),
                 }
             }
-            counts.sort_by(|a, b| b.1.cmp(&a.1));
+            counts.sort_by_key(|x| std::cmp::Reverse(x.1));
             m.set("status_counts", J::Obj(counts.into_iter().map(|(k, v)| (k, J::Int(v))).collect()));
             let flagged: Vec<String> = snap
                 .get("items")

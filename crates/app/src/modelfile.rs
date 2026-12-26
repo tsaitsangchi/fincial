@@ -509,7 +509,7 @@ mod tests {
     /// 人造的大盤：一段漲、一段跌
     fn waves(n: usize) -> Inputs {
         let mut close = vec![100.0f64];
-        let high = |i: usize| (i / 40) % 2 == 0;
+        let high = |i: usize| (i / 40).is_multiple_of(2);
         for i in 1..n {
             close.push(close[i - 1] * (1.0 + if i % 2 == 0 { 0.004 } else { -0.004 } + if high(i - 1) { 0.012 } else { -0.012 }));
         }

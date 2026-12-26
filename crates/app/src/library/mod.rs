@@ -63,7 +63,7 @@ pub const MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// 檔案大小的說法（300 MB、16 GB）
 pub fn size_text(bytes: u64) -> String {
     let mb = bytes / 1024 / 1024;
-    if mb >= 1024 && mb % 1024 == 0 { format!("{} GB", mb / 1024) } else { format!("{mb} MB") }
+    if mb >= 1024 && mb.is_multiple_of(1024) { format!("{} GB", mb / 1024) } else { format!("{mb} MB") }
 }
 /// 少於這麼多字（不算空白）當成讀不到文字（2026-12-09 從 200 改成 30：一頁的筆記、圖片常常不到 200 字）
 pub const MIN_CHARS: usize = 30;
@@ -2710,7 +2710,7 @@ pub fn search_in(lib: &Library, q: &str, k: usize) -> Vec<Hit> {
     lib.retriever()
         .search(q, k, &mut sc)
         .into_iter()
-        .filter_map(|(d, score)| {
+        .map(|(d, score)| {
             let (bi, pi) = lib.index.docs[d as usize];
             let b = &lib.books[bi as usize];
             let p = &b.passages[pi as usize];
@@ -2720,7 +2720,7 @@ pub fn search_in(lib: &Library, q: &str, k: usize) -> Vec<Hit> {
             let hit_base = base.iter().filter(|t| toks.contains(*t)).count();
             let hit_alias = qt.iter().filter(|(t, w)| *w < 1.0 && toks.contains(t)).count();
             let coverage = if base.is_empty() { 0.0 } else { ((hit_base as f64 + 0.7 * hit_alias.min(base.len()) as f64) / base.len() as f64).min(1.0) };
-            Some(Hit {
+            Hit {
                 book: b.id.clone(),
                 title: b.title.clone(),
                 chapter: b.chapters.get(p.ch as usize).map(|c| c.title.clone()).unwrap_or_default(),
@@ -2729,7 +2729,7 @@ pub fn search_in(lib: &Library, q: &str, k: usize) -> Vec<Hit> {
                 score,
                 coverage,
                 text: ptext.into_owned(),
-            })
+            }
         })
         .collect()
 }

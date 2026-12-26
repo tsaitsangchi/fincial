@@ -345,7 +345,7 @@ mod tests {
     fn turn_rule_matches_the_price_version() {
         let mut rng = Rng(7);
         let m = 0.09;
-        let th = (2.0 * m as f64).max(0.10);
+        let th = (2.0f64 * m).max(0.10);
         let mut c = vec![100.0];
         for _ in 0..400 {
             let r = (rng.below(2001) as f64 / 1000.0 - 1.0) * 0.05;

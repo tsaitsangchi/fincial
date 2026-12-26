@@ -28,7 +28,7 @@ pub fn k_blocks(k: usize, mnk: f64) -> Vec<(usize, usize)> {
         if min_l >= 2 * GEMM_Q {
             min_l = GEMM_Q;
         } else if min_l > GEMM_Q {
-            min_l = if threaded { (min_l + 1) / 2 } else { (min_l / 2 + 3) / 4 * 4 };
+            min_l = if threaded { min_l.div_ceil(2) } else { (min_l / 2).div_ceil(4) * 4 };
         }
         out.push((ls, ls + min_l));
         ls += min_l;

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 description = "應用層：CLI 與之後的 GUI／手機 app 共用的查詢與計算，回傳結構化結果（不輸出文字）"
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1.0.105"
 chrono = { version = "0.4.45", features = ["serde"] }

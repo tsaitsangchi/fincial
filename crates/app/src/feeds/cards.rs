@@ -54,7 +54,7 @@ pub struct Card {
 fn thousands(n: u64) -> String {
     let s = n.to_string();
     s.bytes().enumerate().fold(String::new(), |mut o, (i, b)| {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             o.push(',');
         }
         o.push(b as char);

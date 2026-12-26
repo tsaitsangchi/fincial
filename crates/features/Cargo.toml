@@ -3,6 +3,9 @@ name = "fincial-features"
 version.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 chrono = { version = "0.4.45", features = ["serde"] }
 fincial-core = { version = "0.1.0", path = "../core" }

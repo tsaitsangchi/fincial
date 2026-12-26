@@ -351,99 +351,6 @@ pub fn sig5(v: f64) -> f64 {
     format!("{v:.4e}").parse().unwrap_or(v)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rolling_mean_handles_flat_stretches_and_nan() {
-        let v = [1.0, 2.0, f64::NAN, 4.0, 4.0, 4.0, 4.0];
-        let m = rolling_mean(&v, 3);
-        assert!(m[0].is_nan() && m[1].is_nan() && m[2].is_nan() && m[3].is_nan() && m[4].is_nan());
-        assert_eq!(m[5], 4.0);
-        assert_eq!(m[6], 4.0);
-        let m2 = rolling_mean(&[1.0, 2.0, 3.0, 4.0], 2);
-        assert_eq!(m2[1..], [1.5, 2.5, 3.5]);
-    }
-
-    #[test]
-    fn rolling_std_is_bit_for_bit_pandas() {
-        // pandas 3.1.1：pd.Series(v).rolling(3).std()（有 NaN、無限大、一段一樣的值、大小差很多的值）
-        let v = [
-            1.0,
-            2.0,
-            4.0,
-            f64::NAN,
-            3.0,
-            3.0,
-            3.0,
-            3.0,
-            0.1,
-            0.2,
-            0.3,
-            0.7,
-            1e-3,
-            5.5,
-            f64::INFINITY,
-            0.5,
-            0.25,
-            0.125,
-            1e6,
-            1e-6,
-            2.0,
-        ];
-        let want = [
-            f64::NAN,
-            f64::NAN,
-            1.5275252316519465,
-            f64::NAN,
-            f64::NAN,
-            f64::NAN,
-            0.0,
-            0.0,
-            1.6743157806499145,
-            1.6462077633154326,
-            0.09999999999999318,
-            0.26457513110645664,
-            0.35071403355630354,
-            2.9935375394339054,
-            f64::NAN,
-            f64::NAN,
-            f64::NAN,
-            0.19094065395649334,
-            577350.1609364537,
-            577350.2331049488,
-            577349.691839934,
-        ];
-        let got = rolling_std(&v, 3);
-        for (i, (g, w)) in got.iter().zip(want).enumerate() {
-            assert!(g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()), "第 {i} 個：{g:?} 應該是 {w:?}");
-        }
-    }
-
-    #[test]
-    fn numpy_helpers_match_hand_values() {
-        let mut v = vec![4.0, 1.0, 3.0, 2.0];
-        assert_eq!(np_quantile(&mut v.clone(), 0.5), 2.5);
-        assert_eq!(np_quantile(&mut v, 0.25), 1.75);
-        assert_eq!(np_median(&mut vec![3.0, 1.0, 2.0]), 2.0);
-        assert_eq!(np_interp(0.5, &[0.0, 1.0], &[0.0, 2.0]), 1.0);
-        assert_eq!(np_interp(-1.0, &[0.0, 1.0], &[5.0, 2.0]), 5.0);
-        assert_eq!(np_interp(1.0, &[0.0, 1.0], &[5.0, 2.0]), 2.0);
-        assert_eq!(sig5(123.456789), 123.46);
-        assert_eq!(sig5(0.000123456), 0.00012346);
-        assert_eq!(rolling_days_since_ext(&[3.0, 1.0, 1.0, 2.0], 3, false)[3], 2.0, "視窗 [1, 1, 2]：最低點取最早的，在 2 天前");
-        assert_eq!(np_sum(&(1..=20).map(f64::from).collect::<Vec<_>>()), 210.0);
-        let neg_nan = f64::from_bits(0xFFF8_0000_0000_0000);
-        let mut v = [2.0, neg_nan, -1.0, f64::NAN];
-        v.sort_by(|a, b| cmp_nan_last(*a, *b));
-        assert_eq!(v[..2], [-1.0, 2.0], "NaN（不管正負號）排最後");
-        // scipy：norm.cdf(0.3)、norm.cdf(-1.7)、norm.cdf(9.5)、norm.cdf(-40.0)
-        assert_eq!([ndtr(0.3), ndtr(-1.7), ndtr(9.5), ndtr(-40.0)], [0.6179114221889526, 0.04456546275854304, 1.0, 0.0]);
-        assert_eq!(max_accumulate(&[0.2, 0.1, 0.5, f64::NAN, 0.9])[..3], [0.2, 0.2, 0.5]);
-    }
-}
-
 // ---------------------------------------------------------------- scipy 的常態分配（cephes，和 scipy.special.ndtr 逐位元相同）
 
 const ERF_P: [f64; 9] = [
@@ -539,4 +446,97 @@ pub fn max_accumulate(v: &[f64]) -> Vec<f64> {
             best
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_mean_handles_flat_stretches_and_nan() {
+        let v = [1.0, 2.0, f64::NAN, 4.0, 4.0, 4.0, 4.0];
+        let m = rolling_mean(&v, 3);
+        assert!(m[0].is_nan() && m[1].is_nan() && m[2].is_nan() && m[3].is_nan() && m[4].is_nan());
+        assert_eq!(m[5], 4.0);
+        assert_eq!(m[6], 4.0);
+        let m2 = rolling_mean(&[1.0, 2.0, 3.0, 4.0], 2);
+        assert_eq!(m2[1..], [1.5, 2.5, 3.5]);
+    }
+
+    #[test]
+    fn rolling_std_is_bit_for_bit_pandas() {
+        // pandas 3.1.1：pd.Series(v).rolling(3).std()（有 NaN、無限大、一段一樣的值、大小差很多的值）
+        let v = [
+            1.0,
+            2.0,
+            4.0,
+            f64::NAN,
+            3.0,
+            3.0,
+            3.0,
+            3.0,
+            0.1,
+            0.2,
+            0.3,
+            0.7,
+            1e-3,
+            5.5,
+            f64::INFINITY,
+            0.5,
+            0.25,
+            0.125,
+            1e6,
+            1e-6,
+            2.0,
+        ];
+        let want = [
+            f64::NAN,
+            f64::NAN,
+            1.5275252316519465,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            0.0,
+            0.0,
+            1.6743157806499145,
+            1.6462077633154326,
+            0.09999999999999318,
+            0.26457513110645664,
+            0.35071403355630354,
+            2.9935375394339054,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            0.19094065395649334,
+            577350.1609364537,
+            577350.2331049488,
+            577349.691839934,
+        ];
+        let got = rolling_std(&v, 3);
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!(g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()), "第 {i} 個：{g:?} 應該是 {w:?}");
+        }
+    }
+
+    #[test]
+    fn numpy_helpers_match_hand_values() {
+        let mut v = vec![4.0, 1.0, 3.0, 2.0];
+        assert_eq!(np_quantile(&mut v.clone(), 0.5), 2.5);
+        assert_eq!(np_quantile(&mut v, 0.25), 1.75);
+        assert_eq!(np_median(&mut [3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(np_interp(0.5, &[0.0, 1.0], &[0.0, 2.0]), 1.0);
+        assert_eq!(np_interp(-1.0, &[0.0, 1.0], &[5.0, 2.0]), 5.0);
+        assert_eq!(np_interp(1.0, &[0.0, 1.0], &[5.0, 2.0]), 2.0);
+        assert_eq!(sig5(123.456789), 123.46);
+        assert_eq!(sig5(0.000123456), 0.00012346);
+        assert_eq!(rolling_days_since_ext(&[3.0, 1.0, 1.0, 2.0], 3, false)[3], 2.0, "視窗 [1, 1, 2]：最低點取最早的，在 2 天前");
+        assert_eq!(np_sum(&(1..=20).map(f64::from).collect::<Vec<_>>()), 210.0);
+        let neg_nan = f64::from_bits(0xFFF8_0000_0000_0000);
+        let mut v = [2.0, neg_nan, -1.0, f64::NAN];
+        v.sort_by(|a, b| cmp_nan_last(*a, *b));
+        assert_eq!(v[..2], [-1.0, 2.0], "NaN（不管正負號）排最後");
+        // scipy：norm.cdf(0.3)、norm.cdf(-1.7)、norm.cdf(9.5)、norm.cdf(-40.0)
+        assert_eq!([ndtr(0.3), ndtr(-1.7), ndtr(9.5), ndtr(-40.0)], [0.6179114221889526, 0.04456546275854304, 1.0, 0.0]);
+        assert_eq!(max_accumulate(&[0.2, 0.1, 0.5, f64::NAN, 0.9])[..3], [0.2, 0.2, 0.5]);
+    }
 }

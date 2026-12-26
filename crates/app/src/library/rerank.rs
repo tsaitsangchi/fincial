@@ -784,7 +784,7 @@ fn prep(base: &Bm25, books: &[Arc<Book>], q: &Question, champion: Option<&Core>,
     if right.is_empty() {
         return None;
     }
-    let a2 = index::fnv(&q.q) % 5 == 0;
+    let a2 = index::fnv(&q.q).is_multiple_of(5);
     let mut p = gather(base, books, &q.q, scratch);
     p.a2 = a2;
     p.set_answers(&right);

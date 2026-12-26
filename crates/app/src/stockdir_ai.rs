@@ -474,7 +474,7 @@ mod tests {
         let mut rows = Vec::new();
         let mut d = NaiveDate::from_ymd_opt(2012, 1, 1).unwrap();
         while d < NaiveDate::from_ymd_opt(2017, 1, 1).unwrap() {
-            let up = if d < NaiveDate::from_ymd_opt(2016, 11, 1).unwrap() { Some(f64::from(u8::from(d.day() % 2 == 0))) } else { None };
+            let up = if d < NaiveDate::from_ymd_opt(2016, 11, 1).unwrap() { Some(f64::from(u8::from(d.day().is_multiple_of(2)))) } else { None };
             rows.push((d.format("%Y-%m-%d").to_string(), f64::from(d.day()), up, None));
             d += Duration::days(1);
         }

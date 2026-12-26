@@ -304,7 +304,8 @@ fn pack_answers(v: &[Option<(f32, NaiveDate)>]) -> (Vec<u8>, Vec<u8>) {
 fn unpack_answers(rel: &[u8], known: &[u8], n: usize) -> Result<Vec<Option<(f32, NaiveDate)>>> {
     let (rel, known) = (read(rel, f32::from_le_bytes), read(known, i32::from_le_bytes));
     ensure!(rel.len() == n && known.len() == n, "答案的檔數對不起來");
-    Ok(rel.into_iter().zip(known).map(|(r, k)| Some((r, NaiveDate::from_num_days_from_ce_opt(k)?)).filter(|_| r.is_finite() && k > 0)).collect())
+    let answer = |(r, k): (f32, i32)| if r.is_finite() && k > 0 { NaiveDate::from_num_days_from_ce_opt(k).map(|d| (r, d)) } else { None };
+    Ok(rel.into_iter().zip(known).map(answer).collect())
 }
 
 #[cfg(test)]

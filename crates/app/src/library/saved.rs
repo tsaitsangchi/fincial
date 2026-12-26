@@ -290,8 +290,8 @@ fn read_saved(d: &Path, key: &str, books: &[Arc<Book>]) -> Option<Index> {
             return None;
         }
     }
-    let postings = Postings::open_parts(&d, "body").ok()?;
-    let title_postings = Postings::open_parts(&d, "title").ok()?;
+    let postings = Postings::open_parts(d, "body").ok()?;
+    let title_postings = Postings::open_parts(d, "title").ok()?;
     if (postings.len(), postings.entries(), title_postings.len(), title_postings.entries()) != (meta.body_words, meta.body_entries, meta.title_words, meta.title_entries) {
         return None;
     }

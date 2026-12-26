@@ -64,7 +64,8 @@ fn main() -> Result<()> {
     let cal_rows: Vec<(f64, f64, f64)> = sr
         .champion_preds
         .iter()
-        .filter_map(|&(i, p)| Some((p, s[i].raw?, s[i].up?)).filter(|_| in_sel(s[i].date)))
+        .filter(|&&(i, _)| in_sel(s[i].date))
+        .filter_map(|&(i, p)| Some((p, s[i].raw?, s[i].up?)))
         .collect();
     let iso_ai = Iso::fit(&cal_rows.iter().map(|r| r.0).collect::<Vec<_>>(), &cal_rows.iter().map(|r| r.2).collect::<Vec<_>>());
     let iso_an = Iso::fit(&cal_rows.iter().map(|r| r.1).collect::<Vec<_>>(), &cal_rows.iter().map(|r| r.2).collect::<Vec<_>>());

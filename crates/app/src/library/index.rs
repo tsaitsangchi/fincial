@@ -1351,7 +1351,7 @@ mod tests {
         // 每題都一樣好：標準誤 0，t 用很大的有限數（JSON 存得下）
         let same = paired_rr(&quiz, &a, &a);
         assert_eq!((same.diff, same.t), (0.0, 0.0));
-        let all_up = paired_rr(&quiz, &vec![Some(Some(1)); 6], &vec![Some(Some(0)); 6]);
+        let all_up = paired_rr(&quiz, &[Some(Some(1)); 6], &[Some(Some(0)); 6]);
         assert!(all_up.t.is_finite() && all_up.t > 2.0);
         assert!(serde_json::from_str::<Paired>(&serde_json::to_string(&all_up).unwrap()).is_ok(), "存檔讀得回來");
     }

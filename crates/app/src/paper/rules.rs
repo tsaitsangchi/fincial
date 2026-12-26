@@ -113,7 +113,7 @@ pub(crate) fn c1_composite(sc: &Table, pred_vol: &HashMap<String, f64>, weights:
     for (f, w) in weights {
         let r = if x.has(f) { fill(&rank_pct(x.col(f)), 0.5) } else { vec![0.5; n] };
         for i in 0..n {
-            composite[i] += w * (if *w > 0.0 { r[i] } else { (1.0 - r[i]) * -1.0 });
+            composite[i] += w * (if *w > 0.0 { r[i] } else { -(1.0 - r[i]) });
         }
     }
     let total = py_sum(weights.iter().map(|(_, w)| w.abs()));

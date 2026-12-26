@@ -253,7 +253,7 @@ impl Mlp {
         let mut s = String::from("fincial-nn 1\n");
         for l in &self.layers {
             s.push_str(&format!("layer {} {} {}\n", l.n_in, l.n_out, l.act.name()));
-            s.push_str("w");
+            s.push('w');
             for v in &l.w {
                 s.push_str(&format!(" {v:?}"));
             }
@@ -515,7 +515,11 @@ fn listwise_batch(net: &Mlp, x: &[f64], pos: usize, also: &[usize], w: f64, g: O
             }
             let bo = l.b[o];
             for v in zo.iter_mut() {
-                *v = bo + *v;
+                // 加的順序和訓練時的紀錄一樣（逐位元相同）
+                #[allow(clippy::assign_op_pattern)]
+                {
+                    *v = bo + *v;
+                }
             }
         }
         let a = &mut rest[0];

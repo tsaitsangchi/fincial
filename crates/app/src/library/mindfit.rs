@@ -312,8 +312,8 @@ pub fn round(dir: &Path, lib: &Library, base: &Reranker, seed: u64) -> Result<Op
     let open = |d: usize| Mind::open_with(dir, &lib.index, &lib.books, d).context("讀過的書");
     let mut seen: HashMap<usize, Vec<Row>> = HashMap::new();
     for r in &tries {
-        if !seen.contains_key(&r.dims) {
-            seen.insert(r.dims, rows(base, &open(r.dims)?, &a));
+        if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(r.dims) {
+            e.insert(rows(base, &open(r.dims)?, &a));
         }
     }
     let a2 = seed % 5;

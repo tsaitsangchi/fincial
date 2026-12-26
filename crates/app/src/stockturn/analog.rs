@@ -140,7 +140,7 @@ impl Library {
             let (mut hit, mut known) = (0u32, 0u32);
             for &i in near {
                 let t = self.t30[i];
-                if !t.is_nan() || j + 1 <= 20 {
+                if !t.is_nan() || j < 20 {
                     known += 1;
                     if t <= k {
                         hit += 1;

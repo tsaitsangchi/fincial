@@ -1416,10 +1416,10 @@ pub(crate) mod tests {
             let v: Vec<(f64, f64)> = (0..100)
                 .map(|i| {
                     let up = match i {
-                        5..10 => k % 5 != 0,
-                        0..20 => k % 10 != 0,
-                        80.. => k % 5 == 0,
-                        _ => (i + k) % 2 == 0,
+                        5..10 => !k.is_multiple_of(5),
+                        0..20 => !k.is_multiple_of(10),
+                        80.. => k.is_multiple_of(5),
+                        _ => (i + k).is_multiple_of(2),
                     };
                     ((i as f64 + 0.5) / 100.0, f64::from(u8::from(up)))
                 })

@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn a_day_by_hand() {
         // 代號 50–59 漲、其他跌；但 0–4 也漲
-        let up = |k: usize| k >= 50 || k < 5;
+        let up = |k: usize| !(5..50).contains(&k);
         let items: Vec<Item> = (0..60).map(|k| item(k, k as f64, 0.5, if up(k) { 0.10 } else { -0.02 })).collect();
         let c = Compared::of(&Day { date: d("2021-03-01"), items: items.clone() }).unwrap();
         // 新的看好 = 50–59（全漲）；現行的看好、不看好都是 0–9（一樣高照代號排；5 檔漲）；新的不看好 = 0–9

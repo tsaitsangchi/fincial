@@ -472,7 +472,7 @@ impl PostingsBuilder {
             let list = at[i] as usize;
             let data = list + skip_bytes(df[i] as usize);
             let c = count[i] as usize;
-            if c > 0 && c % BLOCK == 0 {
+            if c > 0 && c.is_multiple_of(BLOCK) {
                 let p = list + (c / BLOCK - 1) * 8;
                 bytes[p..p + 4].copy_from_slice(&prev[i].to_le_bytes());
                 bytes[p + 4..p + 8].copy_from_slice(&cursor[i].to_le_bytes());
@@ -588,9 +588,7 @@ mod tests {
             for (j, &(d, tf)) in l.iter().enumerate() {
                 assert_eq!(got.tf_of(d), Some(tf), "{t} {d}");
                 // 兩筆之間、第一筆之前的編號都查不到
-                if j == 0 {
-                    assert_eq!(got.tf_of(d - 1), None);
-                } else if l[j - 1].0 + 1 < d {
+                if j == 0 || l[j - 1].0 + 1 < d {
                     assert_eq!(got.tf_of(d - 1), None);
                 }
             }

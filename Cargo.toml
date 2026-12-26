@@ -5,3 +5,18 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+
+# 寫法檢查（clippy）：這六種不照它的建議改，其他的都要改（自動檢查有一個警告就不通過）
+[workspace.lints.clippy]
+# 算法和 Python／numpy 一行對一行，照索引寫比較好對照
+needless_range_loop = "allow"
+# 常數照原始資料的位數抄，好核對
+excessive_precision = "allow"
+# 只用在一兩個地方的型別，另外取名字反而要多查一層
+type_complexity = "allow"
+# 沒有數字（NaN）要算在「不符合」這一邊，照建議反過來寫意思就變了
+neg_cmp_op_on_partial_ord = "allow"
+# 函式收的是「一天一段範圍」的清單，只有一天時就是一段
+single_range_in_vec_init = "allow"
+# 新版才有的純風格建議：chunks_exact 已經說得很清楚
+chunks_exact_to_as_chunks = "allow"

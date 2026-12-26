@@ -157,7 +157,7 @@ pub(crate) mod tests {
 
     /// 人造資料：第一個特徵每 40 天高低輪流，高的時候之後一直漲、低的時候一直跌
     pub(crate) fn waves(n: usize) -> Inputs {
-        let high = |i: usize| (i / 40) % 2 == 0;
+        let high = |i: usize| (i / 40).is_multiple_of(2);
         let mut close = vec![100.0f64];
         for i in 1..n {
             let wave = if i % 2 == 0 { 0.004 } else { -0.004 };

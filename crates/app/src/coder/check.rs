@@ -424,7 +424,7 @@ fn returns_bool(f: &FnItem) -> bool {
 /// 照位置由後往前套用修改（範圍不能重疊）
 fn apply_edits(src: &str, edits: &[(usize, usize, String)]) -> String {
     let mut e: Vec<&(usize, usize, String)> = edits.iter().collect();
-    e.sort_by(|a, b| b.0.cmp(&a.0));
+    e.sort_by_key(|x| std::cmp::Reverse(x.0));
     let mut s = src.to_string();
     for (a, b, r) in e {
         s.replace_range(*a..*b, r);

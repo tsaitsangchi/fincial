@@ -91,7 +91,7 @@ impl Pcg64 {
 
     /// rng.integers(0, n)（n ≤ 2^32；numpy 的 Lemire 方法）
     pub fn below(&mut self, n: u64) -> u64 {
-        assert!(n >= 1 && n <= 1 << 32);
+        assert!((1..=1 << 32).contains(&n));
         let rng = (n - 1) as u32;
         if rng == 0 {
             return 0;
