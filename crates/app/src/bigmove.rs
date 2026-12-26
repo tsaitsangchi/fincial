@@ -164,13 +164,52 @@ fn labels(con: &Connection, f: &Frame, side: Side) -> Result<Vec<f64>> {
     Ok(f.dates.iter().map(|d| map.get(d).copied().flatten().filter(|r| !r.is_nan()).map_or(f64::NAN, |r| f64::from(u8::from(side.hit(r))))).collect())
 }
 
+/// 逐年考試裡的一天：說的機會、平常的比例、後來有沒有發生
+pub struct Said {
+    pub date: NaiveDate,
+    pub p: f64,
+    pub base: f64,
+    pub y: f64,
+}
+
+/// `from` 年起，每年只用以前的資料重新訓練，那一年每天說的機會（考新線索時當起點用）
+pub fn walk_forward(db: &Path, side: Side, from: i32) -> Result<Vec<Said>> {
+    let con = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| format!("開不了 {}", db.display()))?;
+    let f = dirtoday::load(&con)?;
+    let cols = columns(&f)?;
+    let y = labels(&con, &f, side)?;
+    let year = |i: usize| f.dates[i][..4].parse::<i32>().unwrap_or(0);
+    let mut out = Vec::new();
+    for t in from..=year(f.dates.len() - 1) {
+        let test: Vec<usize> = (0..f.dates.len()).filter(|&i| year(i) == t).collect();
+        let (m, base) = before(&f, &cols, &y, t)?;
+        for (&i, p) in test.iter().zip(m.predict(&cols, &test)) {
+            if !y[i].is_nan() {
+                out.push(Said { date: f.dates[i].parse()?, p, base, y: y[i] });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn columns(f: &Frame) -> Result<Vec<&[f64]>> {
+    FEATS.iter().map(|n| f.names.iter().position(|x| x == n).map(|j| f.cols[j].as_slice()).with_context(|| format!("大盤特徵沒有 {n}"))).collect()
+}
+
+/// 只用 `t` 年以前、結果在那年以前就知道的日子訓練；回傳模型和平常的比例
+fn before(f: &Frame, cols: &[&[f64]], y: &[f64], t: i32) -> Result<(Fit, f64)> {
+    let mut train: Vec<usize> = (0..y.len()).filter(|&i| !y[i].is_nan() && f.dates[i][..4].parse::<i32>().unwrap_or(0) < t).collect();
+    // 扣掉最後 10 天：它們的答案會用到要考的那一年
+    train.truncate(train.len().saturating_sub(H));
+    ensure!(train.len() > 250, "{t} 年的資料不夠");
+    let base = pd::np_mean(&train.iter().map(|&i| y[i]).collect::<Vec<_>>());
+    Ok((fit(cols, &train, y), base))
+}
+
 /// 逐年檢驗、用全部資料訓練上線的模型
 fn build(con: &Connection, side: Side, today: NaiveDate) -> Result<J> {
     let f = dirtoday::load(con)?;
-    let cols: Vec<&[f64]> = FEATS
-        .iter()
-        .map(|n| f.names.iter().position(|x| x == n).map(|j| f.cols[j].as_slice()).with_context(|| format!("大盤特徵沒有 {n}")))
-        .collect::<Result<_>>()?;
+    let cols = columns(&f)?;
     let y = labels(con, &f, side)?;
     let known: Vec<usize> = (0..y.len()).filter(|&i| !y[i].is_nan()).collect();
     let mut old: HashMap<String, f64> = HashMap::new();
@@ -183,12 +222,8 @@ fn build(con: &Connection, side: Side, today: NaiveDate) -> Result<J> {
     let mut days: Vec<Day> = Vec::new();
     for t in FIRST_YEAR..=last {
         let test: Vec<usize> = (0..f.dates.len()).filter(|&i| year(i) == t).collect();
-        let mut train: Vec<usize> = known.iter().copied().filter(|&i| year(i) < t).collect();
-        // 扣掉最後 10 天：它們的答案會用到要考的那一年
-        train.truncate(train.len().saturating_sub(H));
-        ensure!(!test.is_empty() && train.len() > 250, "{t} 年的資料不夠");
-        let m = fit(&cols, &train, &y);
-        let base = pd::np_mean(&train.iter().map(|&i| y[i]).collect::<Vec<_>>());
+        ensure!(!test.is_empty(), "{t} 年沒有資料");
+        let (m, base) = before(&f, &cols, &y, t)?;
         for (&i, p) in test.iter().zip(m.predict(&cols, &test)) {
             if !y[i].is_nan() {
                 days.push(Day { p, base, y: y[i], old: old.get(&f.dates[i]).copied() });

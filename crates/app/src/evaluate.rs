@@ -173,12 +173,26 @@ pub fn evaluate(store: &SqliteStorage) -> Result<Vec<VersionEvaluation>> {
         .map(|(i, r)| ((r.date, r.stock_id.as_str()), (outcomes.future_vol[i], outcomes.extreme[i])))
         .collect();
 
+    // 大盤「過去 20 天的波動」只有風險模型記（同一天每個版本都一樣）：照選擇權價格修正的那個版本拿同一天的來比
+    let mut market_past: HashMap<NaiveDate, f64> = HashMap::new();
+    for (version, _, _) in &versions {
+        store.for_each_risk_prediction(version, "market", &mut |date, _, metric, value| {
+            if metric == "past_vol_20" {
+                market_past.insert(date, value);
+            }
+        })?;
+    }
+
     let mut out = Vec::new();
     for (version, first, last) in versions {
         let mut m: BTreeMap<NaiveDate, MarketPred> = BTreeMap::new();
         store.for_each_risk_prediction(&version, "market", &mut |date, _, metric, value| {
             let e = m.entry(date).or_default();
             match metric {
+                crate::marketvol::METRIC => {
+                    e.pred_vol = Some(value);
+                    e.past_vol = market_past.get(&date).copied();
+                }
                 "pred_vol_20" => e.pred_vol = Some(value),
                 "past_vol_20" => e.past_vol = Some(value),
                 "p_down5_10" => e.p_down = Some(value),

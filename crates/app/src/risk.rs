@@ -44,6 +44,12 @@ pub struct RiskReport {
     pub stocks: Vec<NamedStockRisk>,
     /// 這次補上的交易日（`catch_up` 時）
     pub caught_up: Vec<NaiveDate>,
+    /// `market` 的波動是照選擇權價格修正過的（[`crate::marketvol`]）時，風險模型原本的數字
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_vol: Option<f64>,
+    /// 大盤一個月的範圍過去有多常對（落在裡面、漲超過、跌超過）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_seen: Option<String>,
 }
 
 impl RiskReport {
@@ -101,16 +107,25 @@ pub fn risk_report(store: &mut SqliteStorage, version: Option<&str>, date: Optio
         market,
         stocks,
         caught_up,
+        model_vol: None,
+        market_seen: None,
     })
 }
 
 /// 最新一天的風險報告，**不寫入**資料庫（給介面檢視用；紙上交易紀錄由 `fincial daily` 寫入）。
+/// 大盤之後 20 天的波動：那天有照選擇權價格修正過的、而且正在用，就用它（紀錄裡兩個都有）。
 pub fn latest_risk(store: &SqliteStorage) -> Result<RiskReport> {
     let models = RiskModels::from_rows(&store.risk_models(None)?).map_err(anyhow::Error::msg)?;
     let market_date = crate::last_market_date(store)?.context("沒有加權指數資料")?;
     let latest_panel = store.latest_panel_date()?.context("沒有個股面板，請先執行：fincial stock-features")?;
     let panel_date = market_date.min(latest_panel);
     let (market, stocks, rsi) = assess(store, &models, market_date, panel_date)?;
+    let better = crate::marketvol::on_day(store, market_date)?;
+    let model_vol = better.map(|_| market.pred_vol);
+    let market = match better {
+        Some(v) => market.with_vol(&models, v),
+        None => market,
+    };
     Ok(RiskReport {
         model_version: models.version.clone(),
         trained_through: models.trained_through,
@@ -119,6 +134,8 @@ pub fn latest_risk(store: &SqliteStorage) -> Result<RiskReport> {
         market,
         stocks: named(store, stocks, &rsi, market_date)?,
         caught_up: Vec::new(),
+        model_vol,
+        market_seen: store.dir().and_then(|dir| crate::marketvol::seen_on(&dir, market_date)).map(|s| s.text()),
     })
 }
 

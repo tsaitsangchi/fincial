@@ -125,6 +125,15 @@ pub struct MarketRisk {
     pub state: RiskState,
 }
 
+impl MarketRisk {
+    /// 之後 20 天的波動換成 `vol`（照選擇權價格修正過的），維持目標波動要放多少股票跟著重算
+    pub fn with_vol(self, m: &RiskModels, vol: f64) -> Self {
+        let extra = |key: &str| m.market_vol.extra.get(key).copied();
+        let exposure = extra("target_vol").zip(extra("max_exposure")).map_or(self.exposure, |(target, cap)| (target / vol).min(cap));
+        Self { pred_vol: vol, exposure, ..self }
+    }
+}
+
 /// 依大盤特徵計算風險；`features` 為當天的大盤特徵值。
 pub fn market_risk(m: &RiskModels, features: &HashMap<String, f64>) -> Result<MarketRisk, String> {
     let value = |name: &str| features.get(name).copied();

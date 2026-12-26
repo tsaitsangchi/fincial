@@ -342,6 +342,11 @@ const MARKET_LIGHT_LOG: &str = "CREATE TABLE IF NOT EXISTS market_light_log (
 ) WITHOUT ROWID;";
 
 impl SqliteStorage {
+    /// 資料庫檔案所在的資料夾（每晚算好的檔案都放在旁邊）；記憶體裡的資料庫是 None
+    pub fn dir(&self) -> Option<std::path::PathBuf> {
+        self.conn.path().filter(|p| !p.is_empty()).and_then(|p| Path::new(p).parent()).map(Path::to_path_buf)
+    }
+
     /// 開啟（或建立）資料庫檔案，並套用尚未執行的 migration。
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();

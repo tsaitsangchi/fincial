@@ -104,6 +104,12 @@ pub struct MarketVol {
     pub date: String,
     /// 預估的一年漲跌幅度（年化波動）
     pub pred_vol: f64,
+    /// 照選擇權的價格修正過時，風險模型原本的數字
+    #[serde(default)]
+    pub model: Option<f64>,
+    /// 這個範圍過去有多常對
+    #[serde(default)]
+    pub seen: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -258,7 +264,7 @@ pub fn learn(store: &SqliteStorage, dir: &Path, docs: Option<&Path>) -> Result<K
     }
 
     // 6b. 風險模型預估的大盤漲跌幅度（沒有模型或資料時略過）
-    k.market_vol = crate::risk::latest_risk(store).ok().map(|r| MarketVol { date: r.market_date.to_string(), pred_vol: r.market.pred_vol });
+    k.market_vol = crate::risk::latest_risk(store).ok().map(|r| MarketVol { date: r.market_date.to_string(), pred_vol: r.market.pred_vol, model: r.model_vol, seen: r.market_seen });
 
     // 7. 讀書筆記
     if let Some(text) = docs.and_then(|d| std::fs::read_to_string(d.join("BOOKS.md")).ok()) {
@@ -1713,10 +1719,17 @@ impl Brain {
             let m = mv.pred_vol * (20.0f64 / 252.0).sqrt();
             let points = num(&t["swing"]["最新"]).map(|l| format!("（約 {} 點）", thousands((l * m).round() as i64))).unwrap_or_default();
             normal = normal.fact("一個月上下約", format!("{}{points}", pct(m)), VERIFIED).line(
-                "風險模型算的（和「今日風險」分頁相同）。在這個範圍內的漲跌都算正常，不代表轉向；這是幅度，不是方向。",
+                if mv.model.is_some() {
+                    "風險模型算的，再照選擇權的價格修正（和「今日風險」分頁相同）。在這個範圍內的漲跌都算正常，不代表轉向；這是幅度，不是方向。"
+                } else {
+                    "風險模型算的（和「今日風險」分頁相同）。在這個範圍內的漲跌都算正常，不代表轉向；這是幅度，不是方向。"
+                },
             )
             // 美股 1900 年以來的檢查（docs/preregistration/dow_crash_check.md，2026-12-15）
             .line("美股 1900 年以來用只看價格的同一種算法檢查：該有一半落在 25%～75% 的範圍，實際只有 43%，大跌時 39%；所以實際漲跌超出範圍的時候比算的多。");
+            if let Some(s) = &mv.seen {
+                normal = normal.line(format!("過去有多常對：{s}。"));
+            }
         }
         // 燈號（2026-12-08 起只說接下來的機會，和頁面的 marketLight 相同）；0050、00631L 的燈號跟著它，00632R 反過來
         let light = Section::new("燈號")
@@ -5180,11 +5193,18 @@ mod tests {
         // 2026-12-09 起「正常的漲跌幅度」用風險模型（有歷史驗證），不照最近三個月算；沒有模型的資料就不說
         assert!(!ask("大盤現在怎樣").sections.iter().any(|s| s.title.contains("正常的漲跌幅度")));
         let mut b = brain();
-        b.k.market_vol = Some(MarketVol { date: "2026-12-03".into(), pred_vol: 0.2 });
+        b.k.market_vol = Some(MarketVol { date: "2026-12-03".into(), pred_vol: 0.2, ..Default::default() });
         let r = b.ask("大盤現在怎樣", &BrainCtx::default());
         let sec = r.sections.iter().find(|s| s.title == "接下來一個月正常的漲跌幅度").expect("正常的漲跌幅度");
         // 0.2 × √(20/252) ≈ 5.6%；38,886 點 × 5.63% ≈ 2,191 點
         assert_eq!((sec.facts[0].value.as_str(), sec.facts[0].check.as_str()), ("6%（約 2,191 點）", VERIFIED));
+        assert!(!sec.lines.iter().any(|l| l.contains("過去有多常對")));
+        // 有「過去有多常對」時照寫（和頁面同一句）
+        let seen = crate::marketvol::Seen { from: 2019, days: 1918, inside: 0.544, above: 0.313, below: 0.143 }.text();
+        b.k.market_vol = Some(MarketVol { date: "2026-12-03".into(), pred_vol: 0.2, seen: Some(seen), ..Default::default() });
+        let r = b.ask("大盤現在怎樣", &BrainCtx::default());
+        let sec = r.sections.iter().find(|s| s.title == "接下來一個月正常的漲跌幅度").expect("正常的漲跌幅度");
+        assert!(sec.lines.iter().any(|l| l.contains("落在範圍裡 55%、漲超過範圍 31%、跌超過範圍 14%")), "{:?}", sec.lines);
     }
 
     #[test]

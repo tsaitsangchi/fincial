@@ -132,19 +132,36 @@ fn trading_days_between(a: NaiveDate, b: NaiveDate, holidays: &HashSet<NaiveDate
     n
 }
 
+/// 照選擇權價格修正的大盤漲跌幅度（沒算出來的那天用風險模型原本的）；還沒開始用就不列
+const VOL: &str = "大盤一個月的漲跌幅度";
+/// 期交所的行情只留一天，漏掉就補不回來，所以也看有沒有收到
+const OPTIONS: &str = "臺指選擇權的行情";
+const FUTURES: &str = "個股期貨的行情（當天的隔天早上收）";
+
 fn json_date(dir: &Path, file: &str, key: &str) -> Option<NaiveDate> {
     let text = std::fs::read_to_string(dir.join(file)).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     v.get(key)?.as_str()?.parse().ok()
 }
 
+/// 期交所的行情收到哪一天：選擇權、個股期貨（和大額交易人，看比較舊的那一份）
+fn received(dir: &Path) -> Result<[Option<NaiveDate>; 2]> {
+    let con = crate::extra::open_read(dir)?;
+    let last = |s: &str| anyhow::Ok(crate::extra::span(&con, s)?.map(|x| x.1));
+    Ok([crate::marketvol::latest(&con)?, last(crate::extra::FUTURES)?.min(last(crate::extra::LARGE)?)])
+}
+
 pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
     let holidays = holidays(dir);
     let expected = expected_date(Local::now().naive_local(), &holidays);
     let daily = std::fs::read_to_string(dir.join(STATUS_FILE)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let [options, futures] = received(dir).unwrap_or_default();
     let items = [
         ("加權指數", crate::last_market_date(store)?),
+        (OPTIONS, options),
+        (FUTURES, futures),
         ("個股面板", store.latest_panel_date()?),
+        (VOL, json_date(dir, crate::marketvol::OUT, "as_of")),
         ("紙上交易與方向機率", json_date(dir, crate::ADVICE_FILE, "as_of")),
         ("個股燈號", json_date(dir, crate::STOCK_TURNING_FILE, "as_of")),
         ("核心 AI 的名單", json_date(dir, crate::stockrank::live::OUT, "as_of")),
@@ -154,6 +171,7 @@ pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
     ];
     let data: Vec<DataAge> = items
         .into_iter()
+        .filter(|(name, date)| ![VOL, OPTIONS, FUTURES].contains(name) || date.is_some())
         .map(|(name, date)| {
             let behind = date.map(|d| trading_days_between(d, expected, &holidays));
             DataAge { name: name.to_string(), date, behind, stale: behind.is_none_or(|b| b >= STALE_DAYS) }

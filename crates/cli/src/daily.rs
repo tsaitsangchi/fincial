@@ -189,6 +189,10 @@ pub fn run(store: &SqliteStorage, opts: &Options) -> Result<()> {
     // 寫入 risk_predictions（ai_vol_20）。個股線圖的灰色範圍用它，放在個股拐點燈號之前；失敗時灰色範圍改用風險模型
     fincial(&mut log, "AI 核心的波動", &["ai-vol"], None);
 
+    // 大盤之後 20 天的漲跌幅度照選擇權價格修正（crates/app/src/marketvol；2026-12-26 考過）：接著風險報告的數字，
+    // 放在拐點燈號（轉向的機會用它）之前；失敗或沒有選擇權行情時頁面用風險模型原本的
+    fincial(&mut log, "大盤漲跌幅度（照選擇權價格）", &["market-vol"], None);
+
     // 形狀比對的圖庫（Rust，crates/app/src/shape.rs；頁面上個股一個月方向、四種走勢、比較圖用，ml/shape_analog.py 讀）：
     // 超過 30 天才重建，放在個股拐點燈號之前
     fincial(&mut log, "形狀比對圖庫", &["shape-library"], None);

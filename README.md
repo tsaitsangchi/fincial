@@ -74,6 +74,7 @@ fincial extra market                # 不連網：用收好的期交所行情，
 fincial model make                  # 把每晚的模型包成一個檔（docs/MODEL_FILE.md）
 fincial train                       # 訓練風險模型，寫入 risk_models
 fincial risk                        # 第一次風險報告
+fincial market-vol                  # 大盤一個月的漲跌幅度：照選擇權的價格修正（docs/preregistration/market_intraday_vol.md）
 ```
 
 ## 每日使用

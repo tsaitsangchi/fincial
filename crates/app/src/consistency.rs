@@ -1654,9 +1654,9 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path) -> Result<J> {
     let (st, cc, pt, w, tpj, n5, cal) = (r(ST_FILE)?, r(CC_FILE)?, r(PT_FILE)?, r(W_FILE)?, r(TP_FILE)?, r(N5_FILE)?, r(CAL_FILE)?);
     let ck = Checks::read(data_dir)?;
     let con = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| format!("開不了 {}", db.display()))?;
-    // 風險模型的日期（AI 核心的 ai_vol_20 另外算，不算在內）
+    // 風險模型的日期（AI 核心的 ai_vol_20、照選擇權價格修正的 opt_vol_20 另外算，不算在內）
     let rdate = |scope: &str| -> Result<Option<String>> {
-        Ok(con.query_row("SELECT MAX(date) FROM risk_predictions WHERE scope = ?1 AND metric != 'ai_vol_20'", [scope], |r| r.get(0))?)
+        Ok(con.query_row("SELECT MAX(date) FROM risk_predictions WHERE scope = ?1 AND metric NOT IN ('ai_vol_20', 'opt_vol_20')", [scope], |r| r.get(0))?)
     };
     let risk = (rdate("market")?, rdate("stock")?);
     // 同一天有幾個模型版本時用最後一個（和個股燈號相同）

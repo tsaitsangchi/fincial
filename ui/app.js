@@ -548,7 +548,9 @@ async function loadRisk() {
   state.className = `badge ${m.state}`;
   $("m-vol").textContent = monthly(m.pred_vol);
   // 美股 1900 年以來的檢查（docs/preregistration/dow_crash_check.md）：同一種大盤波動算法的範圍偏窄
-  $("m-past").textContent = `最近一個月實際約上下 ${monthly(m.past_vol)}；平常約上下 4–6%；${US_RANGE_NOTE}`;
+  // 2026-12-26 起照選擇權的價格修正（docs/preregistration/market_intraday_vol.md 問題 B 考過；r.model_vol 是風險模型原本的數字）。那天沒有行情就是原本的
+  $("m-past").textContent = (r.model_vol != null ? `照選擇權的價格修正過（原本的算法說 ${monthly(r.model_vol)}；考試時誤差少 17–24%）；` : "")
+    + `最近一個月實際約上下 ${monthly(m.past_vol)}；平常約上下 4–6%；${r.market_seen ?? US_RANGE_NOTE}`;
   // 兩週後漲超過 3%：和今日重點、操作建議同一個數字（照上線結果自動校正過的話是調整後的）；日期不同或讀不到時用風險模型的紀錄
   const bu = adv?.direction?.big_up;
   $("m-up").textContent = pct(bu?.p != null && bu.date === r.market_date ? bu.p : m.p_up);
@@ -1855,12 +1857,13 @@ function turningCard(t, risk, dir, n5) {
   const chance = (k) => `${pct(t.today[k])}（平常 ${pct(t.bases[k])}）`;
   const high = (k) => t.today[k] >= 2 * t.bases[k];
 
-  // 接下來一個月正常的漲跌幅度：風險模型（有歷史驗證，和「今日風險」分頁相同）
+  // 接下來一個月正常的漲跌幅度：和「今日風險」分頁同一個數字（風險模型，照選擇權的價格修正；有歷史驗證）
   const level = t.swing?.["最新"];
   const mv = risk?.market?.pred_vol;
   const normal = mv == null ? null : `一個月上下約 ${monthly(mv)}`
     + (level ? `（約 ${money(level * mv * Math.sqrt(20 / 252))} 點）` : "")
-    + "（風險模型，有歷史驗證，和「今日風險」分頁相同）。在這個範圍內的漲跌都算正常，不代表轉向；這是幅度，不是方向。";
+    + `（風險模型${risk.model_vol != null ? "照選擇權的價格修正" : ""}，有歷史驗證，和「今日風險」分頁相同）。在這個範圍內的漲跌都算正常，不代表轉向；這是幅度，不是方向。`
+    + (risk.market_seen ? `過去有多常對：${risk.market_seen}。` : "");
   // 現在的位置
   const sw = t.swing ?? {};
   const lp = t.light_position;

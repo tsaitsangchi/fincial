@@ -17,6 +17,7 @@ use chrono::{Datelike, Months, NaiveDate, Weekday};
 use rusqlite::Connection;
 
 use crate::paper::ledger::SELF_RESOLVED;
+use crate::marketvol;
 use crate::stockrank::live::{self, KEEP_TESTED, Outcome, TESTED_RECENT};
 use crate::stockrank::{keep, lists};
 use crate::stockturn::json::{J, py_dumps, py_fixed as fixed, py_pct as pct, py_text as pystr};
@@ -638,6 +639,53 @@ fn paper_items(con: &Connection, ctx: &Ctx, data_dir: &Path) -> Result<Vec<J>> {
     Ok(out)
 }
 
+const VOL_ITEM: &str = "大盤一個月的漲跌幅度：照選擇權價格修正，比原本的算法準";
+
+/// 大盤一個月的漲跌幅度（docs/preregistration/market_intraday_vol.md 問題 B）：照選擇權價格修正以後，誤差比風險模型原本的少多少。
+/// `said`：每晚記下的那一天 →（新的、原本的）誤差，還不知道答案的是 None；還沒開始記就沒有這一項
+fn vol_item(said: &BTreeMap<NaiveDate, Option<(f64, f64)>>, ctx: &Ctx) -> Option<J> {
+    let said: BTreeMap<String, Option<(f64, f64)>> = said.iter().map(|(d, v)| (d.to_string(), *v)).filter(|(d, _)| ctx.pos.contains_key(d)).collect();
+    let days: Vec<&str> = said.keys().map(String::as_str).collect();
+    let first = *days.first()?;
+    let hz: BTreeMap<&str, i64> = days.iter().map(|d| (*d, marketvol::DAYS as i64)).collect();
+    let mean = |v: &[f64]| np_mean(v);
+    let x: Vec<f64> = periods(&days, &hz, &ctx.pos)
+        .into_iter()
+        .filter_map(|q| q.iter().map(|d| said[*d].map(|(new, old)| old - new)).collect::<Option<Vec<f64>>>())
+        .map(|v| mean(&v))
+        .collect();
+    let known: Vec<(f64, f64)> = said.values().flatten().copied().collect();
+    // 兩段考試裡進步比較小的那一段
+    let mut item = J::obj();
+    item.set("group", "大盤");
+    item.set("name", VOL_ITEM);
+    item.set("type", "vol");
+    item.set("horizon", marketvol::DAYS);
+    item.set("expected_backtest", marketvol::EXAM_GAIN);
+    item.update(judge(&x, marketvol::EXAM_GAIN));
+    item.set("first", first);
+    item.set("resolved", known.len());
+    item.set("pending", days.len() - known.len());
+    item.set("overdue", 0);
+    let exam = format!("考試時少 {:.0}～{:.0}%", 100.0 * marketvol::EXAM.first.2, 100.0 * marketvol::EXAM.second.2);
+    let (new, old) = known.iter().fold((0.0, 0.0), |s, v| (s.0 + v.0, s.1 + v.1));
+    item.set("compare", if known.is_empty() {
+        format!("已記錄 {} 天，第一批 {} 個交易日後對答案（{exam}）", days.len(), marketvol::DAYS)
+    } else {
+        format!(
+            "{} 天的平均誤差比原本{} {:.0}%（{exam}）；滿 {} 天時比較大就換回原本的",
+            known.len(),
+            if new <= old { "少" } else { "多" },
+            100.0 * (new / old - 1.0).abs(),
+            marketvol::ENOUGH
+        )
+    });
+    if (py_int(item.get("periods"), 0) as usize) < MIN_JUDGE {
+        item.set("ready_by", ctx.eta(first, (MIN_JUDGE * marketvol::DAYS) as i64));
+    }
+    Some(item)
+}
+
 /// 新名單比以前的名單準多少：檢驗裡全部年份的（比 2021 年以後的小，取小的）
 fn better() -> f64 {
     live::TESTED.half() - live::OLD_TESTED.half()
@@ -889,6 +937,7 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path) -> Result<J> {
     let mut items = ledger_items(&con, &ctx)?;
     items.push(stock_light_item(&con, &ctx, data_dir)?);
     items.extend(rank_items(&con, &ctx, live::RANGE_FROM)?);
+    items.extend(vol_item(&marketvol::answers(db, data_dir)?, &ctx));
     let mut review = J::obj();
     review.set("as_of", ctx.cal[ctx.last].as_str());
     review.set("since", START);
@@ -1034,6 +1083,26 @@ mod tests {
         v.set("f", f);
         assert_eq!(py_dumps(&v, None), expected::DUMPS_COMPACT);
         assert_eq!(py_dumps(&v, Some(1)), expected::DUMPS_INDENT);
+    }
+
+    /// 大盤的漲跌幅度：每 20 個交易日算一期，少多少誤差是正的；還沒記就沒有這一項
+    #[test]
+    fn market_range_item() {
+        use crate::stockrank::live::tests::date;
+        let cal: Vec<String> = (0..60).map(date).collect();
+        let ctx = Ctx { pos: cal.iter().enumerate().map(|(i, d)| (d.clone(), i)).collect(), last: cal.len() - 1, cal, holidays: HashSet::new() };
+        assert!(vol_item(&BTreeMap::new(), &ctx).is_none());
+        let day = |i: i64| date(i).parse::<NaiveDate>().unwrap();
+        let mut said: BTreeMap<NaiveDate, Option<(f64, f64)>> = (45..50).map(|i| (day(i), None)).collect();
+        let i = vol_item(&said, &ctx).unwrap();
+        assert_eq!((i.get("resolved").f64(), i.get("pending").f64(), i.get("periods").f64()), (Some(0.0), Some(5.0), Some(0.0)));
+        assert_eq!(i.get("compare").str(), Some("已記錄 5 天，第一批 20 個交易日後對答案（考試時少 17～24%）"));
+        said.extend((5..35).map(|i| (day(i), Some((0.15, 0.20)))));
+        let i = vol_item(&said, &ctx).unwrap();
+        // 第 5～24 天一期、第 25～44 天的只到 34（都知道答案）又一期；45 起還不知道
+        assert_eq!((i.get("resolved").f64(), i.get("pending").f64()), (Some(30.0), Some(5.0)));
+        assert!((i.get("actual").f64().unwrap() - 0.05).abs() < 1e-12);
+        assert_eq!(i.get("compare").str(), Some("30 天的平均誤差比原本少 25%（考試時少 17～24%）；滿 120 天時比較大就換回原本的"));
     }
 
     /// 核心 AI 名單的對帳：每 20 個交易日算一期，看好多漲、不看好少漲都是正的

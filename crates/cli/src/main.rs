@@ -144,6 +144,17 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// 大盤之後 20 個交易日的漲跌幅度：風險模型的數字照選擇權的價格修正（docs/preregistration/market_intraday_vol.md 問題 B，
+    /// 2026-12-26 考過），寫 risk_predictions（opt_vol_20）和資料庫旁的 market_vol.json。原本的照樣記；
+    /// 滿 120 個有結果的交易日、平均誤差比原本大，就自己換回原本的
+    MarketVol {
+        /// 只算不寫
+        #[arg(long)]
+        dry_run: bool,
+        /// 核對用：照考試的做法從哪一年走到哪一年，只印平均誤差
+        #[arg(long, num_args = 2, value_names = ["從", "到"])]
+        walk: Option<Vec<i32>>,
+    },
     /// 核心 AI 的名單（docs/preregistration/stock_rank_ai_core.md，2026-12-22 名單的檢驗通過、使用者決定「換成核心 AI」；
     /// 當晚加上提升樹，stock_rank_trees.md）：
     /// 把成交金額前 300 名裡、資料齊全的約 270 檔由最看好排到最不看好（2026-12-23 起，使用者「直接換」，stock_range_300.md；以前從選股範圍約 100 檔裡挑，
@@ -534,6 +545,33 @@ enum SyncCommand {
 }
 
 /// 形狀比對的圖庫（`fincial shape-library`）
+fn market_vol(db: &std::path::Path, dry_run: bool, walk: Option<&[i32]>) -> Result<()> {
+    use fincial_app::marketvol as mv;
+    let dir = db.parent().context("資料庫沒有資料夾")?;
+    if let Some(&[from, to]) = walk {
+        let (n, old, new) = mv::Book::load(db, dir)?.walk(from, to);
+        println!("{from}～{to} 年 {n} 天：平均誤差 原本 {old:.5} → 修正後 {new:.5}（{:+.2}%）", 100.0 * (new / old - 1.0));
+        let book = mv::Book::load(db, dir)?;
+        for (name, fixed) in [("原本的", false), ("修正後", true)] {
+            println!("  {name}範圍：{}", book.seen(from, fixed).text());
+        }
+        return Ok(());
+    }
+    let t = mv::run(db, dir, &extra::now().1, dry_run)?;
+    let month = |v: f64| 100.0 * v * (mv::DAYS as f64 / mv::YEAR).sqrt();
+    println!(
+        "大盤之後 {} 個交易日的漲跌幅度（資料到 {}）：原本一個月上下約 {:.1}%，照選擇權價格修正後 {:.1}%（年化 {:.1}% → {:.1}%）",
+        mv::DAYS, t.as_of, month(t.old), month(t.new), 100.0 * t.old, 100.0 * t.new
+    );
+    match t.market {
+        Some([a, b]) => println!("  選擇權的價格認為：之後 5 天年化 {:.1}%、20 天年化 {:.1}%{}", 100.0 * a, 100.0 * b, if t.fresh { "" } else { "（沿用前幾天的行情）" }),
+        None => println!("  沒有最近幾天的選擇權行情，今天用原本的數字"),
+    }
+    println!("  修正用 {} 年以前的 {} 天學（到 {}）；上線後對過 {} 天的答案{}", t.year, t.learned, t.through, t.judged.days, if t.on { "" } else { "，比原本差，已換回原本的" });
+    println!("  {}", t.seen.text());
+    Ok(())
+}
+
 fn ai_vol(store: &mut SqliteStorage, db: &std::path::Path, dry_run: bool, force: bool) -> Result<()> {
     use fincial_app::stockvol_ai as sv;
     let t0 = std::time::Instant::now();
@@ -701,6 +739,7 @@ async fn main() -> Result<()> {
         Command::ShapeLibrary { force, as_of, t30_as_of, built, out } => shape_library(&cli.db, force, as_of, t30_as_of, built, out)?,
         Command::StockTurning { out, dry_run } => stock_turning(&cli.db, out, dry_run)?,
         Command::AiVol { dry_run, force } => ai_vol(&mut store, &cli.db, dry_run, force)?,
+        Command::MarketVol { dry_run, walk } => market_vol(&cli.db, dry_run, walk.as_deref())?,
         Command::StockRank { dir, dry_run, retrain } => stock_rank(&cli.db, dir, dry_run, retrain)?,
         Command::Warrants { cached, relist, dir, dry_run, any_date } => warrants::run(&cli.db, cached, relist, dir, dry_run, any_date).await?,
         Command::Risk { model_version, date, catch_up, json } => risk::report(&mut store, model_version.as_deref(), date, catch_up, json)?,

@@ -767,15 +767,16 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path, record: bool) -> Result<(J, V
             swing.set("反向極值", x);
         }
     }
-    // 未來 h 個交易日內碰到確認價位的機會（docs/preregistration/turn_probability.md；隨機漫步，用風險模型的大盤漲跌幅度預測）
+    // 未來 h 個交易日內碰到確認價位的機會（docs/preregistration/turn_probability.md；隨機漫步，用大盤漲跌幅度的預測，
+    // 和「今日風險」分頁同一個數字：有照選擇權價格修正過的就用它，沒有就是風險模型原本的）
     let mv: Option<f64> = con
         .query_row(
-            "SELECT value FROM risk_predictions WHERE scope = 'market' AND metric = 'pred_vol_20' ORDER BY date DESC, model_version LIMIT 1",
+            "SELECT date, value FROM risk_predictions WHERE scope = 'market' AND metric = 'pred_vol_20' ORDER BY date DESC, model_version LIMIT 1",
             [],
-            |r| r.get::<_, Option<f64>>(0),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?)),
         )
         .ok()
-        .flatten()
+        .and_then(|(day, v)| crate::marketvol::in_use(&con, &day).ok().flatten().or(v))
         .filter(|v| *v != 0.0);
     let latest = c[n - 1];
     let hit = |confirm: f64, h: f64| -> Option<f64> {
