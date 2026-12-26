@@ -3,8 +3,9 @@
 //! 用法：
 //!   mind_exam import <data> <先讀好的檔案>
 //!   mind_exam people <data> <我寫的題目.jsonl>…
-//!   mind_exam fit <data> [--dims 768,256,128] [--wd 0.0001,0.01] [--mask 0,1,2/…] [--old 題數] [--share 用幾成的書] [--save]
-//!   mind_exam exam <data>        （只跑一次）
+//!   mind_exam fit <data> [--dims 768,256,128] [--wd 0.0001,0.01] [--gate 2,0.9] [--weight 0.5,0.8] [--mask 0,1,2/…] [--old 題數] [--share 用幾成的書] [--save]
+//!   mind_exam exam <data> [--ledger 帳本的資料夾]        （只跑一次）
+//!   mind_exam adopt <data> <考試用的資料夾> <老師讀好的檔案>   （考過才換得上）
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -12,9 +13,10 @@ use anyhow::{Context, Result, ensure};
 use fincial_app::library::Library;
 use fincial_app::library::index::{Retriever, Scratch, fnv};
 use fincial_app::library::mind::{self, Deep, Mind, N_MIX};
-use fincial_app::library::mindfit::{self, Ask, Kind, Recipe, Row, SEEDS, paired, place, share, train};
+use fincial_app::library::mindfit::{self, ALWAYS, Ask, Kind, Recipe, Row, SEEDS, paired, place, share, train};
 use fincial_app::library::people;
 use fincial_app::library::rerank::Reranker;
+use fincial_app::trials::{self, Trial};
 use fincial_nn::Mlp;
 use fincial_nn::evolve::par_map;
 use serde_json::json;
@@ -55,19 +57,20 @@ fn table(rows: &[Row], mix: &[Rank]) {
 fn cross(rows: &[Row], r: &Recipe) -> Vec<Vec<Rank>> {
     let jobs: Vec<(u64, u64)> = (1..=SEEDS).flat_map(|s| (0..5).map(move |f| (s, f))).collect();
     let nets: Vec<Mlp> = par_map(&jobs, |(s, f)| train(&rows.iter().filter(|r| r.fold != *f).collect::<Vec<_>>(), r, *s, false).0);
-    (0..SEEDS as usize).map(|s| rows.iter().map(|w| place(w, &nets[s * 5 + w.fold as usize], &r.mask)).collect()).collect()
+    (0..SEEDS as usize).map(|s| rows.iter().map(|w| place(w, &nets[s * 5 + w.fold as usize], r)).collect()).collect()
 }
 
 fn saved(dir: &Path) -> PathBuf {
     dir.join(mind::DIR).join("net.json")
 }
 
-fn exam(dir: &Path, lib: &Library) -> Result<()> {
+fn exam(dir: &Path, lib: &Library, ledger: Option<PathBuf>) -> Result<()> {
     let out = dir.join(mind::DIR).join("exam.json");
     ensure!(!out.exists(), "{} 已經有了：B 半只看一次", out.display());
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(saved(dir)).context("先用 fit --save 學好")?)?;
     let recipe: Recipe = serde_json::from_value(v["recipe"].clone())?;
-    let net = Mlp::from_text(v["net"].as_str().unwrap_or("")).context("第二層")?;
+    let text = v["net"].as_str().unwrap_or("");
+    let net = Mlp::from_text(text).context("第二層")?;
     let m = Mind::open_with(dir, &lib.index, &lib.books, recipe.dims).context("讀過的書")?;
     let mut asks = mindfit::people_asks(lib, &people::load(dir), 1);
     asks.extend(mindfit::old_asks(lib, 1, OLD_B));
@@ -75,7 +78,7 @@ fn exam(dir: &Path, lib: &Library) -> Result<()> {
     let investing = |a: &Ask| lib.book(&a.book).is_some_and(|b| b.passages.iter().filter(|p| mind::about_investing(&p.text.get())).count() * 10 >= b.passages.len());
     let inv: Vec<bool> = par_map(&asks, |a| a.kind != Kind::Old && investing(a));
     let rows = mindfit::rows(&base(lib), &m, &asks);
-    let mix: Vec<Rank> = par_map(&rows, |w| place(w, &net, &recipe.mask));
+    let mix: Vec<Rank> = par_map(&rows, |w| place(w, &net, &recipe));
     println!("老師讀過 {} 段；考 {} 題", m.len(), rows.len());
     table(&rows, &mix);
     let of = |keep: &dyn Fn(usize) -> bool| -> (Vec<Rank>, Vec<Rank>, Vec<Rank>) {
@@ -97,7 +100,7 @@ fn exam(dir: &Path, lib: &Library) -> Result<()> {
     let old = compare("原本的考題", &|i| rows[i].kind == Kind::Old);
     let num = |v: &serde_json::Value, k: &str, i: usize| v[k][i].as_f64().unwrap_or(f64::NAN);
     // 第 4 條（省資源）：記憶體在網站上量；這裡先量一題要多久（老師已經開著）
-    let deep = Deep { base: base(lib), mind: &m, net: &net, mask: &recipe.mask };
+    let deep = Deep { base: base(lib), mind: &m, net: &net, recipe: &recipe };
     let (mut sc, some) = (Scratch::default(), asks.iter().filter(|a| a.kind != Kind::Old).take(20));
     let took: Vec<f64> = some.map(|a| { let t = Instant::now(); let _ = deep.search(&a.q, 20, &mut sc); t.elapsed().as_secs_f64() }).collect();
     let slow = took.iter().copied().fold(0.0, f64::max);
@@ -109,9 +112,32 @@ fn exam(dir: &Path, lib: &Library) -> Result<()> {
         slow <= 3.0,
     ];
     println!("四個條件（第 4 條的記憶體另外在網站上量）{gates:?} → {}", if gates.iter().all(|g| *g) { "過了" } else { "沒過" });
-    let v = json!({"plan": "docs/preregistration/reading_loop.md 第 19 節", "made": fincial_app::library::now_text(), "read": m.len(), "recipe": recipe,
-        "investing": investing, "people": people, "old": old, "seconds": slow, "gates": gates, "passed": gates.iter().all(|g| *g)});
-    Ok(std::fs::write(out, serde_json::to_string_pretty(&v)?)?)
+    let passed = gates.iter().all(|g| *g);
+    let p = |v: &serde_json::Value, k: &str| format!("{:.1}%", 100.0 * v[k].as_f64().unwrap_or(f64::NAN));
+    let say = format!(
+        "講投資的白話題（{} 題）前 3 名：只看字 {}、原本 {}、加上懂意思 {}（t = {:.1}）；全部白話題 {} → {}；原本的考題 {} → {}",
+        investing["n"], p(&investing, "word"), p(&investing, "core"), p(&investing, "new"), num(&investing, "vs_core", 1), p(&people, "core"), p(&people, "new"), p(&old, "core"), p(&old, "new")
+    );
+    println!("{say}");
+    let v = json!({"plan": "docs/preregistration/reading_loop.md 第 19 節", "made": fincial_app::library::now_text(), "read": m.len(), "recipe": recipe, "net_id": mindfit::net_id(text),
+        "investing": investing, "people": people, "old": old, "seconds": slow, "gates": gates, "passed": passed, "say": say});
+    std::fs::write(out, serde_json::to_string_pretty(&v)?)?;
+    // 帳本：沒過的也記
+    let Some(ledger) = ledger else { return Ok(()) };
+    trials::append(&ledger, &Trial {
+        at: fincial_app::library::now_text(),
+        core: trials::READING.into(),
+        exam: mindfit::EXAM.into(),
+        kind: "換代".into(),
+        what: format!("第 19 節：老師先把書讀過、第二層連意思一起看（每段 {} 個數字、{} 個線索、把握 {}、重量 {}、力道 {}）", recipe.dims, recipe.mask.len(), recipe.gate, recipe.old, recipe.wd),
+        tried: 26,
+        diff: Some(num(&investing, "vs_core", 0)),
+        t: Some(num(&investing, "vs_core", 1)),
+        bar: Some(2.0),
+        passed,
+        note: say,
+        ..Trial::default()
+    })
 }
 
 fn main() -> Result<()> {
@@ -145,16 +171,43 @@ fn main() -> Result<()> {
                 let some = |a: &Ask| (fnv(&format!("一部分|{}", a.book)) % 1000) as f64 >= part * 1000.0;
                 rows.iter_mut().zip(&asks).filter(|(_, a)| some(a)).for_each(|(r, _)| r.skip = true);
                 println!("\n== 每段 {d} 個數字（讀過 {} 段；{:.0} 秒）", m.len(), t.elapsed().as_secs_f64());
+                let now = |old: bool| {
+                    let v: Vec<Rank> = rows.iter().filter(|x| (x.kind == Kind::Old) == old && (old || x.read)).map(|x| x.core).collect();
+                    (v.len(), 100.0 * share(&v, 3))
+                };
+                // 進步的空間：只照意思排會對幾成、答案在不在第二層挑得到的前 25 名裡
+                let some: Vec<&Row> = rows.iter().filter(|x| x.kind != Kind::Old && x.read).collect();
+                let alone: Vec<Rank> = some.iter().map(|w| {
+                    let of = |i: usize| w.p.x[i][0];
+                    let best = w.pos.iter().map(|i| of(*i)).fold(f64::NEG_INFINITY, f64::max);
+                    (!w.pos.is_empty()).then(|| (0..w.p.x.len()).filter(|i| of(*i) > best).count())
+                }).collect();
+                let part = |f: &dyn Fn(&Row) -> bool| 100.0 * some.iter().filter(|w| f(w)).count() as f64 / some.len().max(1) as f64;
+                println!(
+                    "白話題（讀過的書）：只照意思排 {:.1}%；答案在候選裡 {:.1}%、在挑得到的前 25 名裡 {:.1}%",
+                    100.0 * share(&alone, 3), part(&|w| !w.pos.is_empty()), part(&|w| w.pos.iter().any(|i| mind::near(&w.p.x[*i])))
+                );
+                println!("現在的核心 AI：白話題（讀過的書，{} 題）前 3 名 {:.1}%，原本的考題（{} 題）{:.2}%", now(false).0, now(false).1, now(true).0, now(true).1);
                 for mask in &masks {
+                    let mut ways = Vec::new();
                     for wd in nums("--wd", "0.0001,0.01") {
-                        let r = Recipe { dims: d as usize, mask: mask.clone(), wd };
+                        for old in nums("--weight", "0.5") {
+                            nums("--gate", &ALWAYS.to_string()).into_iter().for_each(|gate| ways.push((wd, old, gate)));
+                        }
+                    }
+                    for (wd, old, gate) in ways {
+                        let r = Recipe { dims: d as usize, mask: mask.clone(), wd, gate, old };
                         let runs = cross(&rows, &r);
                         let of = |v: &[Rank], old: bool| {
                             let x: Vec<Rank> = rows.iter().zip(v).filter(|(x, _)| (x.kind == Kind::Old) == old && (old || x.read)).map(|(_, p)| *p).collect();
                             100.0 * share(&x, 3)
                         };
                         let mean = |old: bool| runs.iter().map(|r| of(r, old)).sum::<f64>() / SEEDS as f64;
-                        println!("線索 {mask:?} 力道 {wd}：白話題（讀過的書）前 3 名 {:.1}%，原本的考題 {:.2}%（五個種子平均；{:.0} 秒）", mean(false), mean(true), t.elapsed().as_secs_f64());
+                        let left = 100.0 * rows.iter().filter(|w| w.kind == Kind::Old && w.p.sure >= gate).count() as f64 / rows.iter().filter(|w| w.kind == Kind::Old).count().max(1) as f64;
+                        println!(
+                            "線索 {mask:?} 力道 {wd} 重量 {old} 把握 {gate}：白話題（讀過的書）前 3 名 {:.1}%，原本的考題 {:.2}%（{left:.0}% 沒動；五個種子平均；{:.0} 秒）",
+                            mean(false), mean(true), t.elapsed().as_secs_f64()
+                        );
                         if !args.iter().any(|a| a == "--short") {
                             table(&rows, &runs[0]);
                         }
@@ -167,8 +220,9 @@ fn main() -> Result<()> {
                 }
             }
         }
-        "exam" => exam(&dir, &lib)?,
-        _ => anyhow::bail!("import、people、fit、exam"),
+        "exam" => exam(&dir, &lib, flag(&args, "--ledger").map(PathBuf::from))?,
+        "adopt" => println!("{}", mindfit::adopt(&dir, &lib.books, files.first().context("考試用的資料夾")?, files.get(1).context("老師讀好的檔案")?)?),
+        _ => anyhow::bail!("import、people、fit、exam、adopt"),
     }
     println!("共 {:.0} 秒", t.elapsed().as_secs_f64());
     Ok(())

@@ -41,6 +41,8 @@ pub const CANDIDATES: usize = 20;
 pub const MAX_CANDIDATES: usize = 100;
 /// 第 16 個特徵（前一段或後一段也在候選裡）的位置：看的段數不同時要重算
 const NEIGHBOR: usize = 15;
+/// 第 11 個特徵的位置：這一段對上問題裡幾成的字（照稀有程度加權）；「懂意思」也看這個
+pub const COVERED: usize = 10;
 /// 鄰段最多補前幾個候選的前後段（[`evolve::NEARS`] 的最大值；第 13 節）
 const NEAR_MAX: usize = 20;
 /// 連續幾圈沒換代就放大突變（第 13 節）

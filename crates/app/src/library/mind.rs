@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::index::{Index, Retriever, Scratch, clean_query, fnv, query_tokens};
 use super::mindfit::{Recipe, pick};
-use super::rerank::{QueryCtx, Reranker, candidates, features, q_form};
+use super::rerank::{COVERED, QueryCtx, Reranker, candidates, features, q_form};
 use super::spill::Mapped;
 use super::{Book, read_json, spill, write_json};
 use crate::coder::{self, Ollama};
@@ -47,10 +47,10 @@ pub const EXTRA: usize = 60;
 const NEED_MB: u64 = 1200;
 const IDLE: Duration = Duration::from_secs(180);
 /// 第二層網路看幾個數字、各是什麼
-pub const N_MIX: usize = 13;
+pub const N_MIX: usize = 15;
 pub const CLUES: [&str; N_MIX] = [
     "意思有多像", "和最像的差多少", "在意思裡排第幾", "讀過沒有", "最像的有多像", "核心 AI 給幾分", "核心 AI 排第幾", "字對上多少", "旁邊的段落像不像",
-    "在問「X 是什麼」", "核心 AI 覺得是它的機會", "核心 AI 有多確定", "問題很短",
+    "在問「X 是什麼」", "核心 AI 覺得是它的機會", "核心 AI 有多確定", "問題很短", "對上問題裡幾成的字", "對上最多的那一段有幾成",
 ];
 
 fn cut(s: &str, n: usize) -> &str {
@@ -128,6 +128,9 @@ pub struct State {
     pub generation: u32,
     #[serde(default)]
     pub adopted_at: String,
+    /// 最近一次挑戰的結果（換或不換；頁面用）
+    #[serde(default)]
+    pub last: String,
 }
 
 fn folder(dir: &Path) -> PathBuf {
@@ -142,7 +145,7 @@ pub fn state(dir: &Path) -> State {
 pub fn page(dir: &Path) -> serde_json::Value {
     let st = state(dir);
     let read = fs::metadata(folder(dir).join(VECTORS)).map_or(0, |m| m.len() as usize / REC);
-    serde_json::json!({"read": read, "on": !st.net.is_empty(), "generation": st.generation, "exam": st.exam, "updated": st.updated, "adopted_at": st.adopted_at, "teacher": MODEL})
+    serde_json::json!({"read": read, "on": !st.net.is_empty(), "generation": st.generation, "exam": st.exam, "updated": st.updated, "adopted_at": st.adopted_at, "last": st.last, "teacher": MODEL})
 }
 
 pub fn save_state(dir: &Path, s: &State) -> Result<()> {
@@ -364,14 +367,17 @@ pub fn read(dir: &Path, books: &[Arc<Book>], share: f64, until: Instant, now: &s
     Ok(got)
 }
 
+/// 讀書、換上第二層都要先拿到的鎖（同一時間只有一個在寫）；別人拿著就是 None
+pub fn hold(dir: &Path) -> Result<Option<File>> {
+    fs::create_dir_all(folder(dir))?;
+    let door = File::create(folder(dir).join("reading.lock"))?;
+    Ok(door.try_lock().is_ok().then_some(door))
+}
+
 /// 每晚更新以後（`fincial library mind`）：老師接著讀還沒讀過的段落，再從讀過的投資書出幾題白話題（第 20 節第 7 條），
 /// 做完就把自己開的關掉。沒裝老師、記憶體不夠、別人在讀，都只是今晚不讀。回傳一句話
 pub fn night(dir: &Path, books: &[Arc<Book>], reading: Duration, asking: Duration, now: &str, mut say: impl FnMut(&str)) -> Result<String> {
-    fs::create_dir_all(folder(dir))?;
-    let door = File::create(folder(dir).join("reading.lock"))?;
-    if door.try_lock().is_err() {
-        return Ok("老師正在讀，這次不用再開".into());
-    }
+    let Some(_door) = hold(dir)? else { return Ok("老師正在讀，這次不用再開".into()) };
     if let Err(e) = wake() {
         return Ok(format!("老師開不起來，今晚不讀（{e:#}）"));
     }
@@ -433,9 +439,9 @@ pub struct Mind {
     norm: Vec<f32>,
     /// 書庫的哪一段 → `rows` 的第幾個
     at: HashMap<u32, u32>,
-    /// 過了考試的第二層網路、它看哪幾個線索
+    /// 過了考試的第二層網路、它的配方
     pub net: Option<Mlp>,
-    pub mask: Vec<usize>,
+    pub recipe: Recipe,
 }
 
 impl Mind {
@@ -477,10 +483,10 @@ impl Mind {
         let norm = rows.iter().map(|(r, _)| long(&map[*r as usize * REC + HEAD..][..dims])).collect();
         let at = rows.iter().enumerate().map(|(k, (_, d))| (*d, k as u32)).collect();
         let st = state(dir);
-        let mask = st.recipe.mask;
-        let ok = mask.iter().all(|i| *i < N_MIX);
-        let net = Some(st.net).filter(|t| !t.is_empty() && ok).and_then(|t| Mlp::from_text(&t)).filter(|n| n.n_in() == mask.len() && n.n_out() == 1);
-        Some(Self { map, dims, rows, norm, at, net, mask })
+        let recipe = st.recipe;
+        let ok = recipe.mask.iter().all(|i| *i < N_MIX);
+        let net = Some(st.net).filter(|t| !t.is_empty() && ok).and_then(|t| Mlp::from_text(&t)).filter(|n| n.n_in() == recipe.mask.len() && n.n_out() == 1);
+        Some(Self { map, dims, rows, norm, at, net, recipe })
     }
 
     fn slice(&self, row: u32) -> &[u8] {
@@ -521,17 +527,71 @@ impl Mind {
 }
 
 /// 一題的候選和每個候選的 [`N_MIX`] 個數字
+#[derive(Default)]
 pub struct Prepared {
     pub docs: Vec<u32>,
     pub x: Vec<Vec<f64>>,
     /// 原本核心 AI 的分數（沒有意思可以用的時候照它排）
     pub core: Vec<f64>,
+    /// 核心 AI 自己找到的（照它自己的順序）；其他的是照意思加進來的
+    pub own: Vec<usize>,
+    /// 核心 AI 有多確定：只看它自己找到的，給第一名的機率
+    pub sure: f64,
+}
+
+/// 核心 AI 自己找到的候選和分數
+fn alone(base: &Reranker, q: &str, scratch: &mut Scratch) -> (Vec<(u32, f64)>, Vec<f64>) {
+    let cands = candidates(&base.base, q, &base.core.genome, scratch);
+    let core = match cands.len() {
+        0 => Vec::new(),
+        _ => base.core.scores(&features(base.base.index, base.books, &QueryCtx::new(q, base.base.groups), &cands)),
+    };
+    (cands, core)
+}
+
+/// 分數換成機率以後，第一名分到多少（沒有候選是 0）
+fn certain(core: &[f64]) -> f64 {
+    let top = core.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if core.is_empty() { 0.0 } else { 1.0 / core.iter().map(|c| (c - top).exp()).sum::<f64>() }
+}
+
+/// 分數由高到低的順序（一樣高照原本的順序）
+fn best_first(s: &[f64]) -> Vec<usize> {
+    let mut o: Vec<usize> = (0..s.len()).collect();
+    o.sort_by(|a, b| s[*b].total_cmp(&s[*a]).then(a.cmp(b)));
+    o
+}
+
+/// 第二層只挑「意思」或「核心 AI」排在前 25 名的候選（第 3、第 7 個線索是 1 ÷ 名次）；其他的照核心 AI 排在後面。
+/// 學的時候也只看這些：不然「排很後面的那一個」一定是答案，會學成「越不像越對」（2026-12-24 就是這樣學壞的）
+const NEAR: f64 = 1.0 / 25.0;
+
+pub fn near(x: &[f64]) -> bool {
+    x[2] >= NEAR || x[6] >= NEAR
+}
+
+impl Prepared {
+    /// 照第二層的分數排好：第幾個候選。核心 AI 很有把握的（配方的 `gate`）和沒有第二層時一樣，照意思加進來的放最後
+    pub fn order(&self, net: &Mlp, r: &Recipe) -> Vec<usize> {
+        if self.sure >= r.gate {
+            // 照意思加進來的都接在自己找到的後面
+            return self.own.iter().copied().chain(self.own.len()..self.x.len()).collect();
+        }
+        let (mut front, mut back): (Vec<usize>, Vec<usize>) = (0..self.x.len()).partition(|i| near(&self.x[*i]));
+        let s = fincial_nn::scores(net, &front.iter().map(|i| pick(&self.x[*i], &r.mask)).collect::<Vec<_>>());
+        let of: HashMap<usize, f64> = front.iter().copied().zip(s).collect();
+        front.sort_by(|a, b| of[b].total_cmp(&of[a]).then(a.cmp(b)));
+        back.sort_by(|a, b| self.core[*b].total_cmp(&self.core[*a]).then(a.cmp(b)));
+        front.extend(back);
+        front
+    }
 }
 
 /// 候選＝原本找到的 ∪ 意思最像的 [`EXTRA`] 段；第二層看：意思像不像、在意思裡排第幾、原本的核心 AI 給幾分、排第幾、字對上多少
 pub fn prepare(base: &Reranker, mind: &Mind, q: &str, v: &[i8], scratch: &mut Scratch) -> Prepared {
     let ix = base.base.index;
-    let mut cands = candidates(&base.base, q, &base.core.genome, scratch);
+    let (mut cands, mine) = alone(base, q, scratch);
+    let (own, certainty) = (best_first(&mine), certain(&mine));
     let near = mind.top(v, EXTRA);
     let qt = query_tokens(q, base.base.groups);
     for (d, _) in &near {
@@ -541,14 +601,16 @@ pub fn prepare(base: &Reranker, mind: &Mind, q: &str, v: &[i8], scratch: &mut Sc
     }
     let docs: Vec<u32> = cands.iter().map(|c| c.0).collect();
     if docs.is_empty() {
-        return Prepared { docs, x: Vec::new(), core: Vec::new() };
+        return Prepared::default();
     }
-    let core = base.core.scores(&features(ix, base.books, &QueryCtx::new(q, base.base.groups), &cands));
+    let all = features(ix, base.books, &QueryCtx::new(q, base.base.groups), &cands);
+    let core = base.core.scores(&all);
+    // 問題裡的字對得上幾成：對得上的該信字，對不上的該信意思
+    let covered: Vec<f64> = all.iter().map(|v| v[COVERED]).collect();
+    let most = covered.iter().copied().fold(0.0, f64::max);
     let place = |s: &[f64]| -> Vec<usize> {
-        let mut o: Vec<usize> = (0..s.len()).collect();
-        o.sort_by(|a, b| s[*b].total_cmp(&s[*a]).then(a.cmp(b)));
         let mut p = vec![0; s.len()];
-        o.into_iter().enumerate().for_each(|(k, i)| p[i] = k);
+        best_first(s).into_iter().enumerate().for_each(|(k, i)| p[i] = k);
         p
     };
     let n = docs.len() as f64;
@@ -559,7 +621,7 @@ pub fn prepare(base: &Reranker, mind: &Mind, q: &str, v: &[i8], scratch: &mut Sc
     let sense: HashMap<u32, usize> = near.iter().enumerate().map(|(k, x)| (x.0, k)).collect();
     let best = near.first().map_or(0.0, |x| x.1);
     let def = f64::from(u8::from(q_form(q) == QForm::Def));
-    // 核心 AI 自己有多確定（分到的機率）
+    // 核心 AI 覺得每一個是答案的機會、它有多確定（連照意思加進來的一起算）
     let top = core.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let sum: f64 = core.iter().map(|c| (c - top).exp()).sum();
     let sure = 1.0 / sum;
@@ -582,10 +644,12 @@ pub fn prepare(base: &Reranker, mind: &Mind, q: &str, v: &[i8], scratch: &mut Sc
                 (core[i] - top).exp() / sum,
                 sure,
                 short,
+                covered[i],
+                most,
             ]
         })
         .collect();
-    Prepared { docs, x, core }
+    Prepared { docs, x, core, own, sure: certainty }
 }
 
 /// 核心 AI 加上「懂意思」
@@ -593,7 +657,7 @@ pub struct Deep<'a> {
     pub base: Reranker<'a>,
     pub mind: &'a Mind,
     pub net: &'a Mlp,
-    pub mask: &'a [usize],
+    pub recipe: &'a Recipe,
 }
 
 impl Retriever for Deep<'_> {
@@ -605,12 +669,17 @@ impl Retriever for Deep<'_> {
         if clean_query(q).is_empty() {
             return self.base.search(q, k, scratch);
         }
+        // 核心 AI 很有把握的不動，也就不用叫醒老師
+        if self.recipe.gate <= 1.0 {
+            let (cands, core) = alone(&self.base, q, scratch);
+            if certain(&core) >= self.recipe.gate {
+                return best_first(&core).into_iter().take(k).map(|i| (cands[i].0, core[i])).collect();
+            }
+        }
         let Some(v) = ask(q) else { return self.base.search(q, k, scratch) };
         let p = prepare(&self.base, self.mind, q, &v, scratch);
-        let s = fincial_nn::scores(self.net, &p.x.iter().map(|x| pick(x, self.mask)).collect::<Vec<_>>());
-        let mut o: Vec<usize> = (0..s.len()).collect();
-        o.sort_by(|a, b| s[*b].total_cmp(&s[*a]).then(a.cmp(b)));
-        o.into_iter().take(k).map(|i| (p.docs[i], s[i])).collect()
+        // 分數只拿來比前後：第一名 0 分，往後一個一個少
+        p.order(self.net, self.recipe).into_iter().take(k).enumerate().map(|(n, i)| (p.docs[i], -(n as f64))).collect()
     }
 }
 

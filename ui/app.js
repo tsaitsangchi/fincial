@@ -4348,7 +4348,7 @@ function renderLibLoop(v) {
   if (mind?.read) {
     kids.push(el("h3", { textContent: "懂意思" }), el("p", { className: "small", textContent:
       `老師（本機的小模型，只在讀書和有人問問題時開）讀過 ${mind.read.toLocaleString()} 段，` +
-      (mind.on ? `第 ${mind.generation} 代上線中：用字不一樣、意思一樣的段落也找得到。` : "還在考試，沒有上線；現在的找法不變。") + (mind.exam ? `成績：${mind.exam}。` : "") }));
+      (mind.on ? `第 ${mind.generation} 代上線中：用字不一樣、意思一樣的段落也找得到。` : "還在考試，沒有上線；現在的找法不變。") + (mind.exam ? `${mind.exam}。` : "") + (mind.last ? `最近一次挑戰：${mind.last}。` : "") }));
   }
   const led = c.trials;
   if (led?.total) {

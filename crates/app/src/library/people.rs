@@ -224,6 +224,23 @@ pub fn add_mine(dir: &Path, books: &[Arc<Book>], lines: &str) -> Result<usize> {
     Ok(n)
 }
 
+/// 把另一份題目合進來：同一句、同一段的不重複加；看過的段落也合起來。回傳加了幾題
+pub fn merge(dir: &Path, other: People) -> Result<usize> {
+    let mut p = load(dir);
+    let key = |x: &PeopleQ| (x.q.clone(), x.book.clone(), x.passage);
+    let mut have: HashSet<(String, String, u32)> = p.items.iter().map(key).collect();
+    let before = p.items.len();
+    p.items.extend(other.items.into_iter().filter(|x| have.insert(key(x))));
+    let mut seen: HashSet<String> = p.seen.iter().cloned().collect();
+    p.seen.extend(other.seen.into_iter().filter(|x| seen.insert(x.clone())));
+    if p.model.is_empty() {
+        p.model = other.model;
+    }
+    p.updated = now_text();
+    write_json(&dir.join(FILE), &p, false)?;
+    Ok(p.items.len() - before)
+}
+
 /// 段落沒有變的題目：（題目、書庫的哪一段）
 pub fn usable<'a>(p: &'a People, ix: &Index, books: &[Arc<Book>]) -> Vec<(&'a PeopleQ, u32)> {
     let at: HashMap<&str, &Arc<Book>> = books.iter().map(|b| (b.id.as_str(), b)).collect();

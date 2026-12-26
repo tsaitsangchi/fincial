@@ -1534,23 +1534,20 @@ impl Library {
         // 段落文字一本讀完就放到檔案（2026-12-17）：放掉的記憶體下一本接著用。全部讀完才一起放的話，
         // 62 萬小塊放掉後夾在其他資料中間，約 240 MB 還不回系統（2026-12-17 量）
         let spill_to = spill::enabled();
-        // 每本書 book.json 的檢查碼：書沒變才用存好的索引
-        let mut sums: Vec<(String, u64)> = Vec::new();
-        let mut books: Vec<Arc<Book>> = catalog
-            .books
-            .iter()
-            .filter(|m| m.status == Status::Read && keep(m))
-            .filter_map(|m| {
-                let raw = fs::read(book_path(dir, &m.id)).ok()?;
-                let mut b: Book = serde_json::from_slice(&raw).ok()?;
-                sums.push((m.id.clone(), saved::content_hash(&raw)));
-                drop(raw);
-                if spill_to {
-                    spill_book_text(dir, &mut b);
-                }
-                Some(Arc::new(b))
-            })
-            .collect();
+        // 每本書 book.json 的檢查碼：書沒變才用存好的索引。
+        // 幾本同時讀、結果照目錄的順序（2026-12-26：1,475 本一本一本讀要 24 秒，網站重開後第一次查書都在等這個）
+        let wanted: Vec<&BookMeta> = catalog.books.iter().filter(|m| m.status == Status::Read && keep(m)).collect();
+        let read = fincial_nn::evolve::par_map(&wanted, |m| {
+            let raw = fs::read(book_path(dir, &m.id)).ok()?;
+            let mut b: Book = serde_json::from_slice(&raw).ok()?;
+            let sum = saved::content_hash(&raw);
+            drop(raw);
+            if spill_to {
+                spill_book_text(dir, &mut b);
+            }
+            Some(((m.id.clone(), sum), Arc::new(b)))
+        });
+        let (sums, mut books): (Vec<(String, u64)>, Vec<Arc<Book>>) = read.into_iter().flatten().unzip();
         // 重點詞用整個書庫重算（新書進來，舊書的重點詞也會跟著調整）
         let (df, n) = doc_freq(books.iter().map(|b| b.counts.as_slice()));
         for b in &mut books {
@@ -1597,7 +1594,7 @@ impl Library {
         let Some(core) = &self.core else { return Box::new(self.bm25()) };
         let base = rerank::Reranker { base: self.bm25(), core, books: &self.books };
         match self.mind.as_ref().and_then(|m| Some((m, m.net.as_ref()?))) {
-            Some((mind, net)) => Box::new(mind::Deep { base, mind, net, mask: &mind.mask }),
+            Some((mind, net)) => Box::new(mind::Deep { base, mind, net, recipe: &mind.recipe }),
             None => Box::new(base),
         }
     }
