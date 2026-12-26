@@ -74,6 +74,8 @@ const FLAG_NAMES: [(&str, &str); 6] = [
     ("f_shrinkbreak", "量縮破底"),
     ("shrink_fall", "量縮價跌"),
 ];
+/// 大盤的趨勢規則：2026-12-01 照事先登記選好（不加乖離模組），2026-12-02 起的實際紀錄跟著它，選好就不再換。
+/// 前幾名幾乎打平（Calmar 0.166 和 0.167），照每晚的分數重選，資料補幾天就會在紀錄中途換規則
 const R3: &str = "R3 漲跌 10% 轉折";
 const WARN_DN: &str = "轉空預警（20 日內跌 ≥ 8%）";
 const WARN_UP: &str = "轉多預警（20 日內漲 ≥ 8%）";
@@ -659,19 +661,14 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path, record: bool) -> Result<(J, V
         hold.set(pname, backtest(&cx, &ones, day(lo).expect("日期"), day(hi).expect("日期"), &mut rng));
     }
     let ev: Vec<J> = rules.iter().map(|(_, v)| evaluate(&cx, v, &mut rng)).collect();
-    let mut ci = 0;
-    for k in 1..rules.len() {
-        if tuple_gt(score(&ev[k]), score(&ev[ci])) {
-            ci = k;
-        }
-    }
+    // 用的是 2026-12-01 選好的那一個；照最新資料重排第一的只給人看
+    let best = (1..rules.len()).fold(0, |b, k| if tuple_gt(score(&ev[k]), score(&ev[b])) { k } else { b });
+    let ci = rules.iter().position(|r| r.0 == R3).context("找不到選好的趨勢規則")?;
     let chosen = rules[ci].0;
-    // 乖離模組
     let with_bias = bias_module(&rules[ci].1, &p_pb, &b_pb, &p_rb, &b_rb);
     let ev_bias = evaluate(&cx, &with_bias, &mut rng);
-    let use_bias = tuple_gt(score(&ev_bias), score(&ev[ci]));
-    let fin: &[f64] = if use_bias { &with_bias } else { &rules[ci].1 };
-    let ev_final = if use_bias { &ev_bias } else { &ev[ci] };
+    let first = if tuple_gt(score(&ev_bias), score(&ev[best])) { format!("{chosen}＋乖離模組") } else { rules[best].0.to_string() };
+    let (fin, ev_final): (&[f64], &J) = (&rules[ci].1, &ev[ci]);
     let bh = hold.get(KEY);
     let fb = ev_final.get(KEY).get("0050／00632R");
     let num = |v: &J| v.f64().unwrap_or(f64::NAN);
@@ -797,9 +794,7 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path, record: bool) -> Result<(J, V
     }
     // 燈號（漲跌 10% 轉折）現在的位置、轉向的價位與一個月內轉向的機會（沒有驗證過，僅供參考）
     let mut light_pos = J::Null;
-    if chosen == R3
-        && let Some(&lp) = pts10.last()
-    {
+    if let Some(&lp) = pts10.last() {
         let after: Vec<usize> = (0..n).filter(|&i| dates[i] > dates[lp.at]).collect();
         if let Some(e) = pick(&after, !lp.high) {
             let ext_v = c[e];
@@ -844,7 +839,7 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path, record: bool) -> Result<(J, V
     let holding = match state_today {
         1 => "0050",
         -1 => "00632R",
-        _ => "空手（乖離模組等待中）",
+        _ => "空手",
     };
     let mut res = J::obj();
     res.set("as_of", ds(last));
@@ -862,7 +857,7 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path, record: bool) -> Result<(J, V
     res.set("state", state_today);
     res.set("base_state", base_state);
     res.set("rule", chosen);
-    res.set("bias_module", use_bias);
+    res.set("bias_module", false);
     res.set("holding", holding);
     let mut tj = J::obj();
     for (k, v) in &today {
@@ -1011,8 +1006,7 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path, record: bool) -> Result<(J, V
         }
     }
     lines.push(format!(
-        "選擇：{chosen}；乖離模組：{}；歷史結果條件：{}",
-        if use_bias { "採用" } else { "不採用" },
+        "選擇：{chosen}（2026-12-01 選好就不再換；照現在的資料重排，第一名是 {first}）；歷史結果條件：{}",
         if show { "通過" } else { "未通過" }
     ));
     lines.push(format!(

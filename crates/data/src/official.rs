@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use chrono::{Datelike, Days, NaiveDate, Weekday};
 use fincial_core::{DailyBar, StockInstitutional, StockMargin, StockSeriesPoint, StockShareholding, StockValuation, decimal};
-use fincial_storage::{StockStorage, StorageError};
+use fincial_storage::{StockStorage, Storage, StorageError};
 use serde_json::{Value, json};
 
 use crate::finmind::{FinMindClient, FinMindError, price_event};
@@ -493,6 +493,42 @@ fn roc_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(y.trim().parse::<i32>().ok()? + 1911, m.trim().parse().ok()?, d.trim().parse().ok()?)
 }
 
+/// 「115/02/26」→ 2026-02-26
+fn roc_slash(s: &str) -> Option<NaiveDate> {
+    let mut p = s.trim().split('/').map(|x| x.trim().parse::<u32>().ok());
+    let (y, m, d) = (p.next()??, p.next()??, p.next()??);
+    NaiveDate::from_ymd_opt(i32::try_from(y).ok()? + 1911, m, d)
+}
+
+/// 整個股市一天的成交量（股）、成交金額（元）、成交筆數，和加權指數的收盤
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarketDay {
+    pub date: NaiveDate,
+    pub volume: i64,
+    pub turnover: i64,
+    pub trades: i64,
+    pub close: rust_decimal::Decimal,
+}
+
+/// 證交所「市場成交資訊」：一次一個月
+pub fn month_url(day: NaiveDate) -> String {
+    format!("{TWSE}/afterTrading/FMTQIK?date={}&response=json", day.format("%Y%m01"))
+}
+
+pub fn parse_month(v: &Value) -> Parsed<Vec<MarketDay>> {
+    let stat = text(&v["stat"]);
+    if !stat.eq_ignore_ascii_case("ok") {
+        return Err(format!("網站回應：{}", stat.chars().take(60).collect::<String>()));
+    }
+    rows(v, &[(0, "日期"), (1, "成交股數"), (2, "成交金額"), (3, "成交筆數"), (4, "發行量加權股價指數")])?
+        .into_iter()
+        .map(|r| {
+            let date = roc_slash(&text(&r[0])).ok_or_else(|| format!("看不懂的日期 {}", r[0]))?;
+            Ok(MarketDay { date, volume: integer(&r[1])?, turnover: integer(&r[2])?, trades: integer(&r[3])?, close: price(&r[4])? })
+        })
+        .collect()
+}
+
 /// 借券成交明細：一段日子、全部股票，每檔每天彙總成一組（和 FinMind 逐檔抓的算法相同）
 #[derive(Debug, Default)]
 pub struct Lending {
@@ -578,6 +614,43 @@ impl Source for Official {
 }
 
 // ---------------------------------------------------------------- 寫進資料庫
+
+/// 一次最多補幾個月（一個月一個請求）
+const MAX_MONTHS: usize = 6;
+
+/// 大盤日 K 有成交量是 0 的日子：FinMind 有時當天晚一點才補，有時整個月都沒有（2017-12、2018-09、2026-02）。
+/// 大盤的模型只看有成交量的日子，少了的話「5 天後」會數錯。改用證交所的「市場成交資訊」補上：收盤指數一樣的才寫，
+/// 官方也沒有的留著，下次再補。回傳補了哪幾天、哪裡沒補到。
+pub async fn fill_market_volume(web: &Official, store: &mut impl Storage, index: &str) -> Result<(Vec<NaiveDate>, Vec<String>), StorageError> {
+    fill_from(web, store, index).await
+}
+
+async fn fill_from(web: &impl Source, store: &mut impl Storage, index: &str) -> Result<(Vec<NaiveDate>, Vec<String>), StorageError> {
+    let empty: Vec<DailyBar> = store.daily_bars(index, None, None)?.into_iter().filter(|b| b.volume == 0).collect();
+    let months: BTreeSet<NaiveDate> = empty.iter().filter_map(|b| b.date.with_day(1)).collect();
+    let (mut fixed, mut notes) = (Vec::new(), Vec::new());
+    for m in months.into_iter().rev().take(MAX_MONTHS) {
+        let month = match web.get(Market::Twse, &month_url(m)).await.and_then(|v| parse_month(&v)) {
+            Ok(v) => v,
+            Err(e) => {
+                notes.push(format!("{} 沒補到：{e}", m.format("%Y-%m")));
+                continue;
+            }
+        };
+        for b in empty.iter().filter(|b| b.date.with_day(1) == Some(m)) {
+            match month.iter().find(|x| x.date == b.date && x.volume > 0) {
+                Some(x) if x.close == b.close => {
+                    store.upsert_daily_bars(&[DailyBar { volume: x.volume, turnover: x.turnover, trades: x.trades, ..b.clone() }])?;
+                    fixed.push(b.date);
+                }
+                Some(x) => notes.push(format!("{} 的收盤和官方不一樣（{}、{}），先不補", b.date, b.close, x.close)),
+                None => notes.push(format!("{} 官方也還沒有", b.date)),
+            }
+        }
+    }
+    fixed.sort_unstable();
+    Ok((fixed, notes))
+}
 
 /// 這一次用官方資料補了什麼
 #[derive(Debug, Default)]
@@ -1256,6 +1329,40 @@ mod tests {
             self.asked.borrow_mut().push(url.to_string());
             self.pages.get(url).cloned().ok_or_else(|| "回應 503".to_string())
         }
+    }
+
+    #[test]
+    fn a_market_day_without_volume_is_filled_from_the_official_month() {
+        let fill = |web: &Fake, store: &mut SqliteStorage| fill_from(web, store, "TAIEX").now_or_never().expect("假網站不用等").unwrap();
+        let mut store = SqliteStorage::open_in_memory().unwrap();
+        let bar = |date: &str, close: f64, volume: i64| {
+            let c = decimal::from_f64(close).unwrap();
+            DailyBar { stock_id: "TAIEX".into(), date: d(date), open: c, high: c, low: c, close: c, volume, turnover: volume, trades: volume }
+        };
+        store.upsert_daily_bars(&[bar("2026-01-30", 32063.75, 7), bar("2026-02-02", 31624.03, 0), bar("2026-02-03", 32195.0, 0), bar("2026-02-04", 32289.81, 0)]).unwrap();
+        let page = json!({"stat": "OK", "fields": ["日期", "成交股數", "成交金額", "成交筆數", "發行量加權股價指數", "漲跌點數"], "data": [
+            ["115/02/02", "11,735,154,321", "771,419,543,919", "5,758,292", "31,624.03", "-439.72"],
+            ["115/02/03", "11,518,844,202", "821,574,120,123", "4,708,431", "32,195.36", "571.33"]]});
+        assert_eq!(month_url(d("2026-02-26")), "https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?date=20260201&response=json");
+        let web = Fake { pages: HashMap::from([(month_url(d("2026-02-01")), page.clone())]), asked: RefCell::default() };
+        let (fixed, notes) = fill(&web, &mut store);
+        assert_eq!(fixed, [d("2026-02-02")], "收盤一樣的才補");
+        assert!(notes.len() == 2 && notes[0].contains("不一樣") && notes[1].contains("還沒有"), "{notes:?}");
+        let got = store.daily_bars("TAIEX", None, None).unwrap();
+        assert_eq!((got[1].volume, got[1].turnover, got[1].trades), (11_735_154_321, 771_419_543_919, 5_758_292));
+        assert_eq!((got[0].volume, got[2].volume, got[3].volume), (7, 0, 0), "別的日子不動");
+        assert_eq!(web.asked.borrow().len(), 1, "一個月一個請求");
+        // 網站出錯、欄位變了：不寫，寫明原因
+        let broken = Fake { pages: HashMap::from([(month_url(d("2026-02-01")), json!({"stat": "OK", "fields": ["日期"], "data": []}))]), asked: RefCell::default() };
+        let (fixed, notes) = fill(&broken, &mut store);
+        assert!(fixed.is_empty() && notes[0].contains("欄位變了"), "{notes:?}");
+        assert!(parse_month(&json!({"stat": "很抱歉，沒有符合條件的資料!"})).is_err());
+        // 都有成交量：不問
+        let mut full = SqliteStorage::open_in_memory().unwrap();
+        full.upsert_daily_bars(&[bar("2026-01-30", 32063.75, 7)]).unwrap();
+        let quiet = Fake { pages: HashMap::new(), asked: RefCell::default() };
+        assert_eq!(fill(&quiet, &mut full), (Vec::new(), Vec::new()));
+        assert!(quiet.asked.borrow().is_empty());
     }
 
     impl Fake {

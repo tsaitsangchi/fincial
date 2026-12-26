@@ -16,7 +16,7 @@ mod warrants;
 use anyhow::{Context, Result};
 use chrono::{FixedOffset, NaiveDate, Utc};
 use clap::{Parser, Subcommand};
-use fincial_data::{FinMindClient, SyncReport, market, sync};
+use fincial_data::{FinMindClient, SyncReport, market, official, sync};
 use fincial_storage::{SqliteStorage, Storage};
 
 /// 台股資料與回測工具
@@ -877,6 +877,20 @@ async fn sync_market(
                 failed.push(id.to_string());
             }
         }
+    }
+    // FinMind 沒有成交量的日子（舊的有三個月整個月都沒有）用證交所的補；沒補到不影響別的，下次再試
+    let filled = match official::Official::new() {
+        Ok(web) => official::fill_market_volume(&web, store, "TAIEX").await.map_err(|e| e.to_string()),
+        Err(e) => Err(e),
+    };
+    match filled {
+        Ok((days, notes)) => {
+            if let (Some(a), Some(b)) = (days.first(), days.last()) {
+                println!("大盤的成交量：用證交所的補了 {} 天（{a}～{b}）", days.len());
+            }
+            notes.iter().for_each(|n| eprintln!("大盤的成交量：{n}"));
+        }
+        Err(e) => eprintln!("大盤的成交量沒補到：{e}"),
     }
     for spec in market::MARKET_SPECS {
         match sync::sync_series(client, store, spec, start, today).await {
