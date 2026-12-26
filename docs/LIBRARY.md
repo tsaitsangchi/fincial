@@ -448,9 +448,9 @@
 
 | 讀什麼 | 多久讀一次 | 放在哪裡 |
 | --- | --- | --- |
-| 公告、新聞、政策（8 個來源） | 每小時 | `data/feeds.db`：標題、摘要、連結，和講到哪幾檔股票 |
-| 教學文章（4 個來源） | 每晚 | 同上，全文另外合成書放進書庫（每個來源每年一本） |
-| AI 研究：公司文章、論文（9 個來源） | 每晚 | 同上；只收和「AI 造 AI」、預測、小模型有關的 |
+| 公告、新聞、政策（6 個來源） | 每小時 | `data/feeds.db`：標題、摘要、連結，和講到哪幾檔股票 |
+| 股票、選擇權、預測的研究和教學（53 個來源） | 每晚 | 同上，全文另外合成書放進書庫（每個來源每年一本） |
+| AI 研究：公司、大學、研究人員、論文（72 個來源） | 每晚 | 同上；什麼都寫的網站只收和「AI 造 AI」、預測、小模型有關的 |
 | Hugging Face 每日論文、模型說明；GitHub 專案說明 | 每晚，說明一晚最多各 8 個 | 同上；只讀說明，**不下載程式、不下載模型** |
 | 維基百科：投資、財報、衍生性商品、預測、AI、科學方法（中文和英文） | 每小時最多 8 分鐘 | `data/wiki.db`，合成書放進書庫 |
 
@@ -462,6 +462,41 @@
   （2026-12-24 剛上線時，網站給的代號裡有「清單上第幾則」，同一則每小時又存一次；當天改掉，存重複的開檔時清掉）。
 - 每晚新增的文章不拿來出考題（考題會天天變），書的總數也不算它們，免得每晚都重跑一圈。
 - **還沒有拿來預測股價**：這些來源只留最近的內容，要先累積幾個月，才驗得出有沒有用。
+
+### 每晚讀的 125 個網站（公告、新聞、政策另外 6 個，每小時讀）
+
+使用者 2026-12-24：「除了以上這些還有哪些網站有資料是研究AI都要抓進來」「全球有關股票操作研究網站可以讀，並用來進化預測」。
+當天一個一個試連約 170 個公開網站，留下讀得到正文、網站允許程式讀、和三個目標有關的。
+
+| 種類 | 幾個 | 網站 |
+| --- | --- | --- |
+| 台灣投資教學、研究 | 6 | 財報狗、股感、TEJ 台灣經濟新報、FinLab、量化通、市場先生 |
+| 量化研究、選股因子 | 18 | Alpha Architect、Quantpedia、AQR、CFM、Verdad、Bridgeway、Larry Swedroe、Klement on Investing、CXO Advisory、QuantSeeker、Quantitativo、QuantInsti、Robot Wealth、Portfolio Optimizer、Rob Carver、Capitalmind、Elm Wealth、Of Dollars And Data |
+| 短線、波動、選擇權 | 5 | Alvarez Quant Trading、Quantifiable Edges、Harbourfront、Moontower、The Capital Spectator |
+| 估價、財報、預測方法 | 3 | Damodaran 教授、The Footnotes Analyst、Rob Hyndman 教授 |
+| 央行研究 | 6 | 紐約聯準銀行、美國聯準會、國際清算銀行、歐洲央行、英格蘭銀行、舊金山聯準銀行 |
+| 期刊、工作論文 | 8 | Journal of Finance、Journal of Futures Markets、NEP 預測、NEP 金融市場、NEP 風險管理、NEP 市場結構、NEP 計算經濟、arXiv：股票與選擇權 |
+| 公開教科書（10 本，一晚最多讀 40 頁） | 10 | ChartSchool、Zerodha Varsity、選擇權產業協會 OIC、Option Alpha、Tidy Finance、Machine Learning for Factor Investing、預測：原理與實務、QuantEcon、動手學深度學習、Interpretable Machine Learning |
+| AI 公司、實驗室 | 31 | Anthropic（Claude）、Anthropic 對齊研究、Transformer Circuits、OpenAI、Google DeepMind、Google Research、微軟研究院、Apple 機器學習、Amazon Science、Meta 工程、NVIDIA 技術文章、IBM 研究院、Salesforce AI 研究、Mistral AI、Cohere 論文、DeepSeek、字節跳動 Seed、艾倫 AI 研究所、EleutherAI、Hugging Face 文章、Together AI、Thinking Machines、Prime Intellect、Liquid AI、Adaption、ARC Prize、Nixtla、Goodfire、vLLM、PyTorch、Sakana AI |
+| 大學、非營利 | 13 | 柏克萊 BAIR、卡內基美隆大學、史丹佛 CRFM、麻省理工學院、Epoch AI、METR、預測研究所 FRI、英國 AI 安全研究院、Alignment Forum、Apollo Research、Distill、台灣人工智慧實驗室、台灣人工智慧學校 |
+| AI 論文、專案 | 6 | arXiv：AI 造 AI、Hugging Face 每日論文、機器學習期刊 JMLR、Nature Machine Intelligence、Hugging Face 模型、GitHub 專案 |
+| 研究人員、電子報、報導 | 19 | Lilian Weng、Andrej Karpathy、Sebastian Raschka、Cameron Wolfe、Tim Dettmers、Maarten Grootendorst、Hamel Husain、Eugene Yan、Answer.AI、fast.ai、Import AI、Interconnects、AI 論文週報、Latent Space、AI as Normal Technology、麻省理工科技評論、InfoQ、MarkTechPost、Towards Data Science |
+
+- 一個網站一晚只抓清單一次、文章最多 8 篇（教科書 40 頁），同一個網站兩次之間隔 2 秒以上；全部讀一次約 6 分鐘。
+- 期刊和工作論文只有摘要，因為正文要付費。
+- 讀到的做法先當「線索」，用沒看過的資料考過才放進預測；讀了不等於有用。
+
+### 試過、沒有放進來的網站
+
+| 原因 | 網站 |
+| --- | --- |
+| 網站寫明不給 AI 訓練用 | Redwood Research、CMT 技術分析師協會、Price Action Lab、algos.org、VoxEU、批踢踢 |
+| 擋程式讀（不繞過去） | NBER、OpenReview、量子位、xAI、Vector Institute、Turing Post、Unsloth、普林斯頓語言智慧實驗室、牛津和劍橋的財金期刊、Allocate Smartly、Macrosynergy、財經 M 平方、Headlands、Investor.gov、Quantified Strategies、公開資訊觀測站的歷史公告 |
+| 要申請金鑰或太忙 | Semantic Scholar、OpenAlex |
+| 只給標題，沒有摘要 | Journal of Financial Economics 等 ScienceDirect 期刊、Quantitative Finance、Management Science |
+| 要開瀏覽器才看得到內容 | Dimensional、Cboe、富果、GMO、OpenStax |
+| 沒有可以照順序讀的清單 | Kimi、Hazy Research、LMSYS、Preferred Networks、Nous、機器之心、Mila、36氪、智源、數位時代、國際貨幣基金、Man Group、Epsilon Theory |
+| 不需要 | 產品教學、停刊的部落格、Podcast、只列連結的網站；ACL、PMLR 的論文 arXiv 和 Hugging Face 已經有 |
 
 ## 懂意思、試驗帳本（2026-12-24，[規則](preregistration/reading_loop.md)第 19、20 節）
 

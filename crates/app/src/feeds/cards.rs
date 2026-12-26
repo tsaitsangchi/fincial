@@ -204,11 +204,21 @@ pub fn papers(bytes: &[u8]) -> Result<Vec<Item>, String> {
     Ok(list.iter().filter_map(one).filter(|i| !i.title.is_empty()).collect())
 }
 
-/// arXiv 的論文編號：arXiv 的連結（…/abs/2612.10760v1）和 Hugging Face 的（…/papers/2612.10760）是同一篇
+/// arXiv 的論文編號：arXiv 的連結（…/abs/2612.10760v1）、Hugging Face 的（…/papers/2612.10760）和 NEP 的（…RePEc:arx:papers:2612.10760&…）是同一篇
 pub fn paper_id(link: &str) -> Option<&str> {
-    let rest = link.split_once("arxiv.org/abs/").or_else(|| link.split_once("huggingface.co/papers/"))?.1;
-    let id = rest.split(['v', '?', '#', '/']).next()?;
+    let rest = ["arxiv.org/abs/", "huggingface.co/papers/", "RePEc:arx:papers:"].iter().find_map(|p| link.split_once(p))?.1;
+    let id = rest.split(['v', '?', '#', '/', '&']).next()?;
     (id.len() >= 9 && id.chars().all(|c| c.is_ascii_digit() || c == '.')).then_some(id)
+}
+
+/// 同一篇論文在別的來源會是哪些連結（SQL 的 LIKE 寫法）；不是論文的是空的
+pub fn same_paper(link: &str) -> Vec<String> {
+    if let Some(id) = paper_id(link) {
+        return vec![format!("%arxiv.org/abs/{id}%"), format!("%huggingface.co/papers/{id}"), format!("%RePEc:arx:papers:{id}&%")];
+    }
+    // NEP 的幾份清單會收到同一篇：…?u=RePEc:xxx:yyyy:zz&r=&r=for
+    let handle = link.split_once("u=RePEc:").and_then(|(_, r)| r.split('&').next()).filter(|h| h.len() > 8);
+    handle.map(|h| format!("%u=RePEc:{}&%", h.replace(['%', '_'], "_"))).into_iter().collect()
 }
 
 /// 說明裡這些段落沒有內容：怎麼安裝、怎麼引用、授權、贊助、目錄
@@ -420,5 +430,10 @@ mod tests {
         assert_eq!((v[0].title.as_str(), v[0].published.as_str(), v[0].link.as_str()), ("Agents that improve", "2026-12-23", "https://huggingface.co/papers/2612.10760"));
         assert_eq!(paper_id("http://arxiv.org/abs/2612.10760v2"), paper_id(&v[0].link));
         assert_eq!(paper_id("https://huggingface.co/blog/x"), None);
+        let nep = |list: &str| format!("https://d.repec.org/n?u=RePEc:arx:papers:2612.10760&r=&r={list}");
+        assert_eq!(paper_id(&nep("for")), Some("2612.10760"));
+        assert!(same_paper(&nep("for")).iter().any(|p| p.contains("arxiv.org/abs/2612.10760")));
+        assert_eq!(same_paper("https://d.repec.org/n?u=RePEc:tin:wpaper:20260097&r=&r=for"), ["%u=RePEc:tin:wpaper:20260097&%"]);
+        assert!(same_paper("https://example.com/a").is_empty());
     }
 }

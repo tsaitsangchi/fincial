@@ -11,45 +11,182 @@ fn now() -> String {
     Utc::now().with_timezone(&tw).format("%Y-%m-%d %H:%M").to_string()
 }
 
+/// 同時最多讀幾個網站
+const AT_ONCE: usize = 10;
+/// 同一個網站兩次之間隔幾秒（arXiv 要求 3 秒最多一次）
+const SAME_SITE: u64 = 4;
+
+/// 同時最多跑 `most` 件，全部跑完才回來（順序是跑完的順序）
+async fn at_most<T: Send + 'static, F: Future<Output = T> + Send + 'static>(jobs: impl IntoIterator<Item = F>, most: usize) -> Result<Vec<T>> {
+    let mut left = jobs.into_iter();
+    let mut set = tokio::task::JoinSet::new();
+    for j in left.by_ref().take(most) {
+        set.spawn(j);
+    }
+    let mut out = Vec::new();
+    while let Some(r) = set.join_next().await {
+        out.push(r?);
+        if let Some(j) = left.next() {
+            set.spawn(j);
+        }
+    }
+    Ok(out)
+}
+
+/// 要一篇一篇抓的網頁
+enum Page {
+    /// 網站清單裡的文章
+    Article(String),
+    /// RSS 裡只有標題或簡介的文章
+    Fill(feeds::Item),
+    /// GitHub 專案、Hugging Face 模型的說明
+    Card(cards::Card),
+}
+
+impl Page {
+    /// 記在「看過了」裡的網址，和實際要抓的網址
+    fn urls(&self) -> (&str, &str) {
+        match self {
+            Page::Article(u) => (u, u),
+            Page::Fill(it) => (&it.link, &it.link),
+            Page::Card(c) => (&c.page, &c.readme),
+        }
+    }
+
+    /// 抓到的變成一則；`None`＝不是文章
+    fn item(&self, bytes: &[u8]) -> Option<feeds::Item> {
+        match self {
+            Page::Article(u) => feeds::page_item(u, bytes),
+            Page::Fill(it) => Some(feeds::fill(it, bytes)),
+            Page::Card(c) => cards::card_item(c, bytes),
+        }
+    }
+}
+
+/// 一個網頁讀完：（看過的網址, 讀到的那一則）
+type Seen = (String, Option<feeds::Item>);
+
+/// 一個來源的網頁一篇一篇讀（隔 2 秒）。網頁不存在、不給看的記下來不再抓；其他原因沒抓到的留到下次
+async fn read_pages(s: &'static Source, pages: Vec<Page>) -> Vec<Seen> {
+    let mut out = Vec::new();
+    for p in pages {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let (seen, url) = p.urls();
+        let it = match fincial_data::feeds::get(url, s.hosts).await {
+            Ok(b) => p.item(&b),
+            Err(e) if ["401", "403", "404", "410"].iter().any(|n| e.ends_with(n)) => match &p {
+                Page::Fill(it) => Some(it.clone()),
+                _ => None,
+            },
+            Err(_) => continue,
+        };
+        out.push((seen.to_string(), it));
+    }
+    out
+}
+
 /// 讀一次：`hourly`＝只讀「只留最近半天」的公告和新聞。一個來源沒讀到不影響其他來源；全部都沒讀到才算失敗
 pub async fn read(dir: &Path, db: &Path, hourly: bool) -> Result<()> {
     let sources: Vec<&'static Source> = SOURCES.iter().filter(|s| s.hourly || !hourly).collect();
     let names = Names::load(db)?;
-    // 不同網站同時抓，一個網站只有一個請求
-    let mut jobs = tokio::task::JoinSet::new();
+    // 1. 每個來源的清單：不同網站同時讀，同一個網站的來源排隊。GitHub、Hugging Face 有好幾份清單（隔 7 秒，GitHub 一分鐘最多查 10 次）
+    let mut sites: Vec<Vec<(usize, &'static Source)>> = Vec::new();
     for (i, s) in sources.iter().copied().enumerate() {
-        // 同一個網站的第二個來源晚一點再抓（arXiv 要求 3 秒最多一次）
-        let wait = 4 * sources[..i].iter().filter(|x| x.hosts[0] == s.hosts[0]).count() as u64;
-        jobs.spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-            (i, fincial_data::feeds::get(s.url, s.hosts).await)
-        });
+        match sites.iter_mut().find(|v| v[0].1.hosts[0] == s.hosts[0]) {
+            Some(v) => v.push((i, s)),
+            None => sites.push(vec![(i, s)]),
+        }
     }
-    let mut got: Vec<Option<Result<Vec<u8>, String>>> = sources.iter().map(|_| None).collect();
-    while let Some(r) = jobs.join_next().await {
-        let (i, r) = r?;
+    let lists = at_most(
+        sites.into_iter().map(|site| async move {
+            let mut out = Vec::new();
+            for (k, (i, s)) in site.into_iter().enumerate() {
+                if k > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(SAME_SITE)).await;
+                }
+                let mut r = fincial_data::feeds::get(s.url, s.hosts).await.map(|b| vec![b]);
+                if let (Ok(v), Some(urls)) = (&mut r, cards::lists_of(s)) {
+                    for url in &urls[1..] {
+                        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+                        v.extend(fincial_data::feeds::get(url, s.hosts).await);
+                    }
+                }
+                out.push((i, r));
+            }
+            out
+        }),
+        AT_ONCE,
+    )
+    .await?;
+    let mut got: Vec<Option<Result<Vec<Vec<u8>>, String>>> = sources.iter().map(|_| None).collect();
+    for (i, r) in lists.into_iter().flatten() {
         got[i] = Some(r);
     }
+
+    // 2. 清單變成文章；只有標題、簡介的列出還沒讀過的網頁
     let mut con = feeds::open(dir)?;
-    let at = now();
-    let (mut added, mut failed) = (0, 0);
-    for (s, r) in sources.iter().zip(got) {
+    let mut items: Vec<Result<Vec<feeds::Item>, String>> = Vec::new();
+    let mut todo: Vec<(usize, Vec<Page>)> = Vec::new();
+    for (i, (s, r)) in sources.iter().zip(got).enumerate() {
         let r = r.unwrap_or_else(|| Err("沒有讀到".into()));
-        let r = if let Some((_, under)) = feeds::SITEMAPS.iter().find(|x| x.0 == s.key) {
-            match r.and_then(|b| feeds::sitemap(&b)) {
-                Ok(list) => Ok(read_pages(&con, s, &list, under, &at).await?),
-                Err(e) => Err(e),
+        items.push(match r {
+            Err(e) => Err(e),
+            Ok(v) => {
+                let mut pages: Vec<Page> = Vec::new();
+                let r = if let Some((_, under)) = feeds::SITEMAPS.iter().find(|x| x.0 == s.key) {
+                    match feeds::sitemap(&v[0], s.url) {
+                        Ok(list) => {
+                            pages = feeds::pages_due(&con, &list, under, feeds::pages_a_night(s))?.into_iter().map(Page::Article).collect();
+                            Ok(Vec::new())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else if cards::lists_of(s).is_some() {
+                    match cards::cards(&v[0]) {
+                        Ok(first) => {
+                            let lists: Vec<_> = std::iter::once(first).chain(v[1..].iter().filter_map(|b| cards::cards(b).ok())).collect();
+                            pages = cards::cards_due(&con, &lists)?.into_iter().map(Page::Card).collect();
+                            Ok(Vec::new())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else if s.key == "hfpapers" {
+                    cards::papers(&v[0])
+                } else {
+                    match feeds::parse(&v[0]) {
+                        Ok(list) if feeds::FULL_PAGES.contains(&s.key) => {
+                            pages = feeds::items_due(&con, s, list)?.into_iter().map(Page::Fill).collect();
+                            Ok(Vec::new())
+                        }
+                        r => r,
+                    }
+                };
+                if !pages.is_empty() {
+                    todo.push((i, pages));
+                }
+                r
             }
-        } else if let Some(urls) = cards::lists_of(s) {
-            match r.and_then(|b| cards::cards(&b)) {
-                Ok(first) => Ok(read_cards(&con, s, first, &urls[1..], &at).await?),
-                Err(e) => Err(e),
+        });
+    }
+
+    // 3. 網頁：不同來源同時讀，一個來源一篇一篇讀
+    let at = now();
+    let jobs = todo.into_iter().map(|(i, pages)| {
+        let s = sources[i];
+        async move { (i, read_pages(s, pages).await) }
+    });
+    for (i, seen) in at_most(jobs, AT_ONCE).await? {
+        for (url, it) in seen {
+            feeds::save_page(&con, sources[i], &url, &at, it.as_ref())?;
+            if let Ok(v) = &mut items[i] {
+                v.extend(it);
             }
-        } else if s.key == "hfpapers" {
-            r.and_then(|b| cards::papers(&b))
-        } else {
-            r.and_then(|b| feeds::parse(&b))
-        };
+        }
+    }
+
+    // 4. 存起來
+    let (mut added, mut failed) = (0, 0);
+    for (s, r) in sources.iter().zip(items) {
         match r {
             Ok(items) => {
                 let v = feeds::save(&mut con, s, &items, &names, &at)?;
@@ -78,43 +215,6 @@ pub async fn read(dir: &Path, db: &Path, hourly: bool) -> Result<()> {
         bail!("{failed} 個來源都沒讀到（多半是網路不通）");
     }
     Ok(())
-}
-
-/// 只有網站清單的來源：還沒看過的文章一篇一篇抓（隔 2 秒）；一篇沒抓到就留到下次
-async fn read_pages(con: &feeds::Connection, s: &Source, list: &[(String, String)], under: &[&str], at: &str) -> Result<Vec<feeds::Item>> {
-    let mut out = Vec::new();
-    for url in feeds::pages_due(con, list, under)? {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let Ok(b) = fincial_data::feeds::get(&url, s.hosts).await else { continue };
-        let it = feeds::page_item(&url, &b);
-        feeds::save_page(con, s, &url, at, it.as_ref())?;
-        out.extend(it);
-    }
-    Ok(out)
-}
-
-/// GitHub 專案、Hugging Face 模型：其他幾種題目的清單（隔 7 秒，GitHub 一分鐘最多查 10 次），再一個一個讀說明（隔 2 秒）。
-/// 說明不存在的記下來不再抓；其他原因沒抓到的留到下次
-async fn read_cards(con: &feeds::Connection, s: &Source, first: Vec<cards::Card>, more: &[&str], at: &str) -> Result<Vec<feeds::Item>> {
-    let mut lists = vec![first];
-    for url in more {
-        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
-        if let Ok(v) = fincial_data::feeds::get(url, s.hosts).await.and_then(|b| cards::cards(&b)) {
-            lists.push(v);
-        }
-    }
-    let mut out = Vec::new();
-    for c in cards::cards_due(con, &lists)? {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let it = match fincial_data::feeds::get(&c.readme, s.hosts).await {
-            Ok(b) => cards::card_item(&c, &b),
-            Err(e) if ["401", "403", "404"].iter().any(|n| e.ends_with(n)) => None,
-            Err(_) => continue,
-        };
-        feeds::save_page(con, s, &c.page, at, it.as_ref())?;
-        out.extend(it);
-    }
-    Ok(out)
 }
 
 /// 列出每個來源最近讀的情形

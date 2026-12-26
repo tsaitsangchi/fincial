@@ -1,11 +1,12 @@
 //! 讀書頁「每晚自動讀的 RSS」（2026-12-24 使用者「讓讀書每晚自動讀」，選了 12 個來源；做法見 docs/LIBRARY.md）。
-//! 同一天加上 9 個 AI 研究的來源（「最新的AI造AI的資料都要詳讀，並做為此核心AI進化的依據」），
-//! 和 GitHub、Hugging Face 的專案、模型、論文（[`cards`]）。
+//! 同一天加上 AI 研究的來源：「最新的AI造AI的資料都要詳讀，並做為此核心AI進化的依據」、GitHub 和 Hugging Face（[`cards`]）、
+//! 「還有哪些網站有資料是研究AI都要抓進來」。名單在 [`sites`]。
 //!
 //! 網路的部分在 `fincial_data::feeds`（只抓名單上的網址）；這裡負責解析、去掉重複、認出講的是哪一檔股票、存檔：
 //! - 公告、新聞、政策：只存標題、摘要（最多 300 個字）和原文連結，記每檔股票每天有幾則；
 //! - 教學文章：另外存內文，每個來源每年合成一本「書」放進書庫，問問題時找得到。這些書不出考題，也不算「有新書」；
-//! - AI 研究：和教學文章一樣，但只收和核心 AI 有關的（怎麼讓 AI 自己進步、怎麼更小更省、怎麼預測），產品消息不收。
+//! - AI 研究：和教學文章一樣；什麼都寫的網站只收和系統目標有關的（怎麼讓 AI 自己進步、怎麼更小更省、怎麼預測），產品消息不收。
+//!   RSS 裡只有標題或簡介的，再到原網頁讀全文。
 //!
 //! 存在資料庫旁的 `feeds.db`，和股市資料分開。RSS 是別人寫的：一律當資料，去掉 HTML，連結只留 http(s)。
 //! **還沒有拿來預測**：來源只留最近的內容，沒有過去可以檢驗，要先累積幾個月。
@@ -23,6 +24,10 @@ use serde_json::{Value, json};
 use crate::library::{self, TextBook, extract, index, text};
 
 pub mod cards;
+mod sites;
+
+pub use sites::{FULL_PAGES, PAGES_A_NIGHT, SITEMAPS, SOURCES, pages_a_night};
+use sites::wanted;
 
 /// 存在資料庫旁的檔名
 pub const DB_FILE: &str = "feeds.db";
@@ -64,248 +69,6 @@ pub struct Source {
     /// 只留最近半天的來源：每小時也讀一次，不然白天的會漏掉
     pub hourly: bool,
     pub about: &'static str,
-}
-
-/// 使用者 2026-12-24 同意自動讀的來源
-pub const SOURCES: &[Source] = &[
-    Source {
-        key: "mops",
-        name: "公開資訊觀測站",
-        url: "https://mopsov.twse.com.tw/nas/rss/mopsrss201001.xml",
-        hosts: &["mopsov.twse.com.tw"],
-        kind: Kind::Notice,
-        hourly: true,
-        about: "上市櫃公司的重大訊息（官方）",
-    },
-    Source {
-        key: "yahoo",
-        name: "Yahoo股市",
-        url: "https://tw.stock.yahoo.com/rss?category=tw-market",
-        hosts: &["tw.stock.yahoo.com"],
-        kind: Kind::News,
-        hourly: true,
-        about: "台股動態",
-    },
-    Source {
-        key: "cna",
-        name: "中央社",
-        url: "https://feeds.feedburner.com/rsscna/finance",
-        hosts: &["feeds.feedburner.com"],
-        kind: Kind::News,
-        hourly: true,
-        about: "產經證券",
-    },
-    Source {
-        key: "ltn",
-        name: "自由財經",
-        url: "https://news.ltn.com.tw/rss/business.xml",
-        hosts: &["news.ltn.com.tw"],
-        kind: Kind::News,
-        hourly: true,
-        about: "財經新聞",
-    },
-    Source {
-        key: "cbc",
-        name: "中央銀行",
-        url: "https://www.cbc.gov.tw/tw/rss-302-1.xml",
-        hosts: &["www.cbc.gov.tw"],
-        kind: Kind::Policy,
-        hourly: false,
-        about: "新聞稿：利率、匯率、貨幣供給",
-    },
-    Source {
-        key: "fsc",
-        name: "金管會",
-        url: "https://www.fsc.gov.tw/RSS/Messages?serno=201202290009&language=chinese",
-        hosts: &["www.fsc.gov.tw"],
-        kind: Kind::Policy,
-        hourly: false,
-        about: "新聞稿：股市規定、融資融券、當沖",
-    },
-    Source {
-        key: "statementdog",
-        name: "財報狗",
-        url: "https://blog.statementdog.com/blog/feed",
-        hosts: &["blog.statementdog.com", "statementdog.com"],
-        kind: Kind::Article,
-        hourly: false,
-        about: "台股財務分析教學",
-    },
-    Source {
-        key: "stockfeel",
-        name: "股感",
-        url: "https://www.stockfeel.com.tw/feed/",
-        hosts: &["www.stockfeel.com.tw"],
-        kind: Kind::Article,
-        hourly: false,
-        about: "投資知識、產業、總體經濟（全文）",
-    },
-    Source {
-        key: "footnotes",
-        name: "The Footnotes Analyst",
-        url: "https://www.footnotesanalyst.com/feed/",
-        hosts: &["www.footnotesanalyst.com"],
-        kind: Kind::Article,
-        hourly: false,
-        about: "怎麼看財報附註（英文，摘要）",
-    },
-    Source {
-        key: "damodaran",
-        name: "Damodaran 教授",
-        url: "https://aswathdamodaran.blogspot.com/feeds/posts/default",
-        hosts: &["aswathdamodaran.blogspot.com"],
-        kind: Kind::Article,
-        hourly: false,
-        about: "公司估價（英文，全文）",
-    },
-    Source {
-        key: "alphaarchitect",
-        name: "Alpha Architect",
-        url: "https://alphaarchitect.com/feed/",
-        hosts: &["alphaarchitect.com"],
-        kind: Kind::Article,
-        hourly: false,
-        about: "選股因子的研究（英文，全文）",
-    },
-    Source {
-        key: "quantpedia",
-        name: "Quantpedia",
-        url: "https://quantpedia.com/feed/",
-        hosts: &["quantpedia.com"],
-        kind: Kind::Article,
-        hourly: false,
-        about: "交易策略的研究（英文，摘要）",
-    },
-    Source {
-        key: "anthropic",
-        name: "Anthropic（Claude）",
-        url: "https://www.anthropic.com/sitemap.xml",
-        hosts: &["www.anthropic.com"],
-        kind: Kind::Ai,
-        hourly: false,
-        about: "研究文章全文（英文；沒有 RSS，讀網站自己列的清單，一晚最多 8 篇）",
-    },
-    Source {
-        key: "openai",
-        name: "OpenAI",
-        url: "https://openai.com/news/rss.xml",
-        hosts: &["openai.com"],
-        kind: Kind::Ai,
-        hourly: false,
-        about: "研究文章的標題和簡介（英文）",
-    },
-    Source {
-        key: "deepmind",
-        name: "Google DeepMind",
-        url: "https://deepmind.google/blog/rss.xml",
-        hosts: &["deepmind.google"],
-        kind: Kind::Ai,
-        hourly: false,
-        about: "研究文章的標題和簡介（英文）",
-    },
-    Source {
-        key: "googleresearch",
-        name: "Google Research",
-        url: "https://research.google/blog/rss/",
-        hosts: &["research.google"],
-        kind: Kind::Ai,
-        hourly: false,
-        about: "研究文章的標題（英文）",
-    },
-    Source {
-        key: "huggingface",
-        name: "Hugging Face 文章",
-        url: "https://huggingface.co/blog/feed.xml",
-        hosts: &["huggingface.co"],
-        kind: Kind::Ai,
-        hourly: false,
-        about: "開放模型的文章標題（英文）",
-    },
-    Source {
-        key: "bair",
-        name: "柏克萊 BAIR",
-        url: "https://bair.berkeley.edu/blog/feed.xml",
-        hosts: &["bair.berkeley.edu"],
-        kind: Kind::Ai,
-        hourly: false,
-        about: "AI 研究文章（英文，全文）",
-    },
-    Source {
-        key: "sakana",
-        name: "Sakana AI",
-        url: "https://sakana.ai/feed.xml",
-        hosts: &["sakana.ai"],
-        kind: Kind::Ai,
-        hourly: false,
-        about: "AI 造 AI 的研究（英文、日文，全文）",
-    },
-    Source {
-        key: "arxivai",
-        name: "arXiv：AI 造 AI",
-        url: "https://export.arxiv.org/api/query?search_query=all:%22self-improving%22+OR+all:%22recursive+self-improvement%22+OR+all:%22automated+machine+learning%22+OR+all:%22AI+scientist%22+OR+all:%22automated+AI+research%22+OR+all:%22AI+research+agent%22+OR+all:%22AI+research+agents%22+OR+ti:AutoML+OR+ti:distillation&sortBy=submittedDate&sortOrder=descending&max_results=50",
-        hosts: &["export.arxiv.org"],
-        kind: Kind::Ai,
-        hourly: false,
-        about: "自我改進、自動研究、小模型的新論文（英文，摘要）",
-    },
-    Source {
-        key: "arxivfinance",
-        name: "arXiv：股票與選擇權",
-        url: "https://export.arxiv.org/api/query?search_query=%28cat:q-fin.ST+OR+cat:q-fin.TR+OR+cat:q-fin.PM+OR+cat:q-fin.CP+OR+cat:q-fin.PR%29+AND+%28abs:stock+OR+abs:stocks+OR+abs:option+OR+abs:options+OR+abs:volatility+OR+abs:alpha%29&sortBy=submittedDate&sortOrder=descending&max_results=50",
-        hosts: &["export.arxiv.org"],
-        kind: Kind::Ai,
-        hourly: false,
-        about: "股票、選擇權、波動預測的新論文（英文，摘要）",
-    },
-    Source {
-        key: "hfpapers",
-        name: "Hugging Face 每日論文",
-        url: "https://huggingface.co/api/daily_papers?limit=100",
-        hosts: &["huggingface.co"],
-        kind: Kind::Ai,
-        hourly: false,
-        about: "大家每天挑出來的新論文（英文，摘要；arXiv 已經有的不重複收）",
-    },
-    Source {
-        key: "hfmodels",
-        name: "Hugging Face 模型",
-        url: "https://huggingface.co/api/models?pipeline_tag=time-series-forecasting&sort=trendingScore&direction=-1&limit=40",
-        hosts: &["huggingface.co"],
-        kind: Kind::Ai,
-        hourly: false,
-        about: "預測數列、表格、比對意思的模型說明（英文；一晚最多 8 個，只讀說明，不下載模型）",
-    },
-    Source {
-        key: "github",
-        name: "GitHub 專案",
-        url: "https://api.github.com/search/repositories?q=self-improving+stars:%3E200+archived:false&sort=stars&order=desc&per_page=50",
-        hosts: &["api.github.com", "raw.githubusercontent.com"],
-        kind: Kind::Ai,
-        hourly: false,
-        about: "自我改進、量化投資、時間序列、選擇權、小模型的專案說明（英文；一晚最多 8 個，只讀說明，不下載程式）",
-    },
-];
-
-/// 沒有 RSS、只有網站清單（sitemap）的來源：清單裡哪些網址是文章。文章一篇一篇抓，一晚最多 `PAGES_A_NIGHT` 篇
-pub const SITEMAPS: &[(&str, &[&str])] = &[("anthropic", &["https://www.anthropic.com/research/", "https://www.anthropic.com/institute/"])];
-pub const PAGES_A_NIGHT: usize = 8;
-
-/// AI 研究只收這些題目：AI 自己進步、更小更省、預測。標題、簡介、分類、內文開頭有其中一個就收（英文比小寫）
-const AI_WORDS: &[&str] = &[
-    "self-improv", "recursive", "automl", "ai research", "research agent", "automated research", "auto-research", "ai scientist", "scientific discovery",
-    "evolution", "evolve", "meta-learning", "architecture search", "hyperparameter", "training data", "synthetic data", "reward model", "benchmark",
-    "distill", "quantiz", "compress", "embedding", "retriev", "rerank", "small model", "smaller model", "on-device", "memory", "continual learning", "sparse",
-    "time series", "time-series", "forecast", "financ", "stock", "trading", "option pricing", "volatility", "calibrat", "進化", "自己改善", "自己進步",
-];
-
-/// 這一則要不要收：AI 研究以外的來源全收；arXiv 的搜尋條件已經挑過
-fn wanted(src: &Source, it: &Item) -> bool {
-    if src.kind != Kind::Ai || src.key.starts_with("arxiv") {
-        return true;
-    }
-    let start: String = it.body.chars().take(1500).collect();
-    let text = format!("{} {} {} {start}", it.title, it.summary, it.tags.join(" ")).to_lowercase();
-    AI_WORDS.iter().any(|w| text.contains(w))
 }
 
 pub fn source(key: &str) -> Option<&'static Source> {
@@ -450,9 +213,9 @@ fn lines(html: &str) -> Vec<String> {
         .collect()
 }
 
-/// 網站內的連結（`/xxx/`；Sakana 這樣寫）補上網站
+/// 網站內的連結（`/xxx/`；Sakana 這樣寫）補上網站，統計用的參數拿掉
 fn full_link(src: &Source, link: &str) -> String {
-    if link.starts_with('/') { format!("https://{}{link}", src.hosts[0]) } else { link.to_string() }
+    if link.starts_with('/') { format!("https://{}{link}", src.hosts[0]) } else { clean_link(link) }
 }
 
 /// 一行的文字（標題、分類）：有 HTML 才當 HTML 拆
@@ -501,7 +264,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Item>, String> {
         let n = name.to_ascii_lowercase();
         match n.as_str() {
             "rss" | "feed" | "rdf:rdf" => feed = true,
-            "item" | "entry" if feed && !empty => out.extend(read_item(&mut toks, &n)),
+            "item" | "entry" | "rss:item" if feed && !empty => out.extend(read_item(&mut toks, &n)),
             _ => {}
         }
     }
@@ -520,7 +283,7 @@ fn read_item(toks: &mut Toks, item: &str) -> Option<Item> {
                 let rel = attr(tag, "rel").unwrap_or_else(|| "alternate".into());
                 let href = attr(tag, "href");
                 let (v, end) = if empty { (String::new(), false) } else { field(toks, item) };
-                match name.as_str() {
+                match name.strip_prefix("rss:").unwrap_or(&name) {
                     "title" => it.title = one_line(&v),
                     "link" => {
                         let l = web_link(href.as_deref().unwrap_or(&v));
@@ -891,18 +654,13 @@ pub fn save(con: &mut Connection, src: &Source, items: &[Item], names: &Names, a
             Some((_, t)) => (t.as_str(), ""),
             None => (it.title.as_str(), it.summary.as_str()),
         };
-        // 同一篇論文，arXiv 和 Hugging Face 都有時只留先讀到的
-        if let Some(paper) = cards::paper_id(&it.link) {
-            let twin = tx
-                .query_row(
-                    "SELECT 1 FROM items WHERE source <> ?1 AND (link LIKE ?2 OR link LIKE ?3) LIMIT 1",
-                    params![src.key, format!("%arxiv.org/abs/{paper}%"), format!("%huggingface.co/papers/{paper}")],
-                    |_| Ok(()),
-                )
-                .optional()?;
-            if twin.is_some() {
-                continue;
-            }
+        // 同一篇論文，arXiv、Hugging Face、NEP 的幾份清單都有時只留先讀到的
+        let mut twin = false;
+        for same in cards::same_paper(&it.link) {
+            twin |= tx.query_row("SELECT 1 FROM items WHERE source <> ?1 AND link LIKE ?2 LIMIT 1", params![src.key, same], |_| Ok(())).optional()?.is_some();
+        }
+        if twin {
+            continue;
         }
         let day = if it.published.is_empty() { &at[..10] } else { &it.published[..10] };
         let guid = own.as_ref().and_then(|_| notice_guid(&it.link)).unwrap_or_else(|| it.guid.clone());
@@ -931,14 +689,14 @@ pub fn save(con: &mut Connection, src: &Source, items: &[Item], names: &Names, a
             )?;
         }
     }
-    let gap = known > 0 && !items.is_empty() && added == items.len();
+    let gap = sites::keeps_all(src) && known > 0 && !items.is_empty() && added == items.len();
     tx.execute("INSERT INTO reads VALUES (?1, ?2, ?3, ?4, ?5, '')", params![src.key, at, items.len() as i64, added as i64, gap])?;
     tx.commit()?;
     Ok(Saved { items: items.len(), added, gap })
 }
 
-/// 網站清單（sitemap.xml）：（網址, 最後更新）
-pub fn sitemap(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+/// 網站清單（sitemap.xml）或目錄頁裡的網址：（網址, 最後更新），照原來的順序。`base`＝這一頁的網址
+pub fn sitemap(bytes: &[u8], base: &str) -> Result<Vec<(String, String)>, String> {
     let (xml, _) = extract::decode_text(bytes, declared(bytes).as_deref());
     let mut toks = Toks { s: &xml, at: 0 };
     let (mut out, mut ok) = (Vec::new(), false);
@@ -956,18 +714,53 @@ pub fn sitemap(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
             _ => {}
         }
     }
-    if ok { Ok(out) } else { Err("網站回的不是清單（可能是錯誤頁）".into()) }
+    if !ok {
+        out = page_links(&xml, base).into_iter().map(|u| (u, String::new())).collect();
+    }
+    if out.is_empty() { Err("網站回的不是清單（可能是錯誤頁）".into()) } else { Ok(out) }
 }
 
-/// 清單裡還沒看過的文章，新的在前，一次最多 `PAGES_A_NIGHT` 篇
-pub fn pages_due(con: &Connection, list: &[(String, String)], under: &[&str]) -> Result<Vec<String>> {
-    let mut v: Vec<&(String, String)> = list.iter().filter(|(u, _)| under.iter().any(|p| u.starts_with(p) && u.len() > p.len())).collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+/// 目錄頁裡的連結，補成完整的網址
+fn page_links(html: &str, base: &str) -> Vec<String> {
+    let html = without(html, &["script", "style"]);
+    let site = base.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+    let here = &base[..base.rfind('/').map_or(base.len(), |i| i + 1)];
+    let mut out: Vec<String> = Vec::new();
+    for t in (Toks { s: &html, at: 0 }) {
+        let Tok::Open { name, tag, .. } = t else { continue };
+        let Some(href) = name.eq_ignore_ascii_case("a").then(|| attr(tag, "href")).flatten() else { continue };
+        let href = href.split('#').next().unwrap_or("");
+        let full = match href {
+            "" => continue,
+            h if h.contains("://") => h.to_string(),
+            h if h.starts_with("//") || h.starts_with("mailto:") || h.starts_with("javascript:") => continue,
+            h if h.starts_with('/') => format!("{site}{h}"),
+            h => format!("{here}{}", h.trim_start_matches("./")),
+        };
+        let full = web_link(&full);
+        if !full.is_empty() && !out.contains(&full) {
+            out.push(full);
+        }
+    }
+    out
+}
+
+/// 連結後面給網站統計用的參數（utm_…）拿掉
+fn clean_link(link: &str) -> String {
+    let Some((page, q)) = link.split_once('?') else { return link.to_string() };
+    let keep: Vec<&str> = q.split('&').filter(|p| !p.starts_with("utm_")).collect();
+    if keep.is_empty() { page.to_string() } else { format!("{page}?{}", keep.join("&")) }
+}
+
+/// 清單裡還沒看過的文章，新的在前（沒有日期的照清單順序），一次最多 `most` 篇
+pub fn pages_due(con: &Connection, list: &[(String, String)], under: &[&str], most: usize) -> Result<Vec<String>> {
+    let mut v: Vec<&(String, String)> = list.iter().filter(|(u, _)| under.iter().any(|p| u.starts_with(p) && u.len() > p.len()) && !sites::not_an_article(u)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
     let mut out = Vec::new();
     for (u, _) in v {
-        if con.query_row("SELECT 1 FROM pages WHERE url = ?1", [u], |_| Ok(())).optional()?.is_none() {
+        if !out.contains(u) && con.query_row("SELECT 1 FROM pages WHERE url = ?1", [u], |_| Ok(())).optional()?.is_none() {
             out.push(u.clone());
-            if out.len() == PAGES_A_NIGHT {
+            if out.len() == most {
                 break;
             }
         }
@@ -975,36 +768,156 @@ pub fn pages_due(con: &Connection, list: &[(String, String)], under: &[&str]) ->
     Ok(out)
 }
 
-/// 一篇網頁文章：標題、日期、簡介、`<article>` 裡的全文；不是文章是 None
-pub fn page_item(url: &str, bytes: &[u8]) -> Option<Item> {
-    let (html, _) = extract::decode_text(bytes, Some("utf-8"));
+/// 拿掉這些標籤和裡面的內容
+fn without(html: &str, tags: &[&str]) -> String {
+    let low = html.to_ascii_lowercase();
+    let is = |rest: &str, t: &str| rest.starts_with(t) && rest[t.len()..].starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/');
+    let mut out = String::with_capacity(html.len());
+    let mut at = 0;
+    while let Some(i) = low[at..].find('<').map(|i| at + i) {
+        out.push_str(&html[at..i]);
+        let Some(t) = tags.iter().find(|t| is(&low[i + 1..], t)) else {
+            out.push('<');
+            at = i + 1;
+            continue;
+        };
+        let head = low[i..].find('>').map_or(low.len(), |e| i + e + 1);
+        at = head;
+        if low[..head].ends_with("/>") {
+            continue;
+        }
+        // 同樣的標籤可能一層包一層；script、style 裡面的字不算
+        let (open, close) = (format!("<{t}"), format!("</{t}"));
+        let flat = matches!(*t, "script" | "style");
+        let (mut from, mut depth) = (head, 1usize);
+        while let Some(c) = low[from..].find(&close).map(|c| from + c) {
+            if !flat {
+                depth += low[from..c].match_indices(&open).filter(|(k, _)| is(&low[from + k + 1..], t)).count();
+            }
+            depth -= 1;
+            from = low[c..].find('>').map_or(low.len(), |e| c + e + 1);
+            if depth == 0 {
+                at = from;
+                break;
+            }
+        }
+    }
+    out.push_str(&html[at.min(html.len())..]);
+    out
+}
+
+/// 最外層的 `<tag>…</tag>`，有好幾個時拿最長的（旁邊的「相關文章」通常也是 `<article>`）
+fn longest<'a>(html: &'a str, tag: &str) -> Option<&'a str> {
+    let mut toks = Toks { s: html, at: 0 };
+    let (mut depth, mut start, mut best) = (0usize, 0usize, "");
+    loop {
+        let before = toks.at;
+        match toks.next() {
+            None => break,
+            Some(Tok::Open { name, empty: false, .. }) if name.eq_ignore_ascii_case(tag) => {
+                if depth == 0 {
+                    start = toks.at;
+                }
+                depth += 1;
+            }
+            Some(Tok::Close(n)) if n.eq_ignore_ascii_case(tag) && depth > 0 => {
+                depth -= 1;
+                if depth == 0 && before - start > best.len() {
+                    best = &html[start..before];
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth > 0 && html.len() - start > best.len() {
+        best = &html[start..];
+    }
+    (!best.is_empty()).then_some(best)
+}
+
+/// 網頁的主要內容，一段一行：文章的部分；網站沒有標出哪裡是文章就拿整頁。選單、頁尾、旁邊的欄位不要
+fn main_text(html: &str) -> Vec<String> {
+    let html = without(html, &["script", "style", "noscript", "template", "svg", "iframe", "nav", "aside", "footer", "button", "select", "dialog"]);
+    let size = |v: &[String]| v.iter().map(|l| l.chars().count()).sum::<usize>();
+    for tag in ["article", "d-article", "main"] {
+        let v = longest(&html, tag).map(lines).unwrap_or_default();
+        if size(&v) >= 500 {
+            return v;
+        }
+    }
+    lines(&without(longest(&html, "body").unwrap_or(&html), &["header"]))
+}
+
+/// 網頁開頭給的資料（`<meta property="og:title" …>`）
+fn metas(html: &str) -> HashMap<String, String> {
     let mut meta: HashMap<String, String> = HashMap::new();
-    let mut toks = Toks { s: &html, at: 0 };
-    while let Some(t) = toks.next() {
+    let head = without(&html[..html.find("</head>").unwrap_or(html.len())], &["script", "style"]);
+    for t in (Toks { s: &head, at: 0 }) {
         if let Tok::Open { name, tag, .. } = t
             && name.eq_ignore_ascii_case("meta")
             && let (Some(k), Some(v)) = (attr(tag, "property").or_else(|| attr(tag, "name")), attr(tag, "content"))
         {
-            meta.entry(k.to_lowercase()).or_insert_with(|| extract::decode_entities(&v));
+            meta.entry(k.to_lowercase()).or_insert_with(|| one_line(&extract::decode_entities(&v)));
         }
     }
-    let get = |k: &str| meta.get(k).map(|v| one_line(v)).unwrap_or_default();
-    let start = html.find("<article")?;
-    let end = html[start..].rfind("</article>").map_or(html.len(), |e| start + e);
-    let body = clip_lines(lines(&html[start..end]));
-    let title = get("og:title");
-    (!title.is_empty() && body.chars().count() > 200).then(|| Item {
+    if let Some(t) = longest(&head, "title") {
+        meta.entry("title".into()).or_insert_with(|| one_line(t));
+    }
+    meta
+}
+
+/// 網頁寫的日期：`article:published_time`，或給搜尋引擎看的 `"datePublished":"…"`
+fn page_date(html: &str, meta: &HashMap<String, String>) -> String {
+    let at = meta.get("article:published_time").map(|t| taiwan_time(t)).unwrap_or_default();
+    if !at.is_empty() {
+        return at;
+    }
+    let Some(i) = html.find("\"datePublished\"") else { return String::new() };
+    html[i + 15..].split('"').nth(1).map(taiwan_time).unwrap_or_default()
+}
+
+/// 一篇網頁文章：標題、日期、簡介、全文；不是文章是 None
+pub fn page_item(url: &str, bytes: &[u8]) -> Option<Item> {
+    let (html, _) = extract::decode_text(bytes, Some("utf-8"));
+    let meta = metas(&html);
+    let get = |k: &str| meta.get(k).cloned().unwrap_or_default();
+    let title = [get("og:title"), get("title")].into_iter().find(|t| !t.is_empty())?;
+    let body = clip_lines(main_text(&html));
+    (body.chars().count() > 200).then(|| Item {
         guid: url.into(),
         link: url.into(),
         title,
-        published: taiwan_time(&get("article:published_time")),
-        summary: text::clip(&get("description"), SUMMARY_CHARS),
+        published: page_date(&html, &meta),
+        summary: text::clip(&[get("description"), get("og:description")].into_iter().find(|t| !t.is_empty()).unwrap_or_default(), SUMMARY_CHARS),
         body,
         tags: Vec::new(),
     })
 }
 
-/// 這一篇看過了：`kept`＝有收進來（題目無關的也記，下次不再抓）
+/// RSS 只給標題或簡介：用原網頁的全文補上（網頁讀不出更多內容就照 RSS 的）
+pub fn fill(it: &Item, bytes: &[u8]) -> Item {
+    let Some(page) = page_item(&it.link, bytes) else { return it.clone() };
+    let longer = page.body.chars().count() > it.body.chars().count();
+    Item {
+        published: if it.published.is_empty() { page.published } else { it.published.clone() },
+        summary: if it.summary.is_empty() { page.summary } else { it.summary.clone() },
+        body: if longer { page.body } else { it.body.clone() },
+        ..it.clone()
+    }
+}
+
+/// 這個來源的 RSS 裡，要到原網頁讀全文的（還沒看過、看得出有關或看不出來的），一次最多 `PAGES_A_NIGHT` 篇
+pub fn items_due(con: &Connection, src: &Source, items: Vec<Item>) -> Result<Vec<Item>> {
+    let mut list: Vec<Item> = items.into_iter().filter(|it| sites::worth_page(src, it)).collect();
+    for it in &mut list {
+        it.link = full_link(src, &it.link);
+    }
+    let urls: Vec<(String, String)> = list.iter().map(|it| (it.link.clone(), it.published.clone())).collect();
+    let due = pages_due(con, &urls, &["https://"], PAGES_A_NIGHT)?;
+    Ok(due.iter().filter_map(|u| list.iter().find(|it| it.link == *u).cloned()).collect())
+}
+
+/// 這一篇網頁看過了，下次不再抓：最後一欄＝有沒有收進來（題目無關的不收）
 pub fn save_page(con: &Connection, src: &Source, url: &str, at: &str, it: Option<&Item>) -> Result<()> {
     con.execute("INSERT OR REPLACE INTO pages VALUES (?1, ?2, ?3, ?4)", params![url, src.key, at, it.is_some_and(|i| wanted(src, i))])?;
     Ok(())
@@ -1157,7 +1070,16 @@ pub fn page(dir: &Path, names: &Names, today: NaiveDate) -> Result<Value> {
             Ok(json!({"id": id, "name": names.label.get(&id), "notices": r.get::<_, i64>(1)?, "news": r.get::<_, i64>(2)?}))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    Ok(json!({"sources": sources, "items": item_rows(&con, "1", &[], &names.label)?, "stocks": stocks, "today": today}))
+    Ok(json!({"sources": sources, "items": item_rows(&con, &first_look(), &[], &names.label)?, "stocks": stocks, "today": today}))
+}
+
+/// 沒有指定種類、也沒有要找的字時列的：台股的公告、新聞、政策（研究文章一多，會把它們蓋住）
+fn first_look() -> String {
+    among(|s| matches!(s.kind, Kind::Notice | Kind::News | Kind::Policy))
+}
+
+fn among(keep: impl Fn(&Source) -> bool) -> String {
+    format!("i.source IN ({})", SOURCES.iter().filter(|s| keep(s)).map(|s| format!("'{}'", s.key)).collect::<Vec<_>>().join(","))
 }
 
 /// 找一檔股票（代號或名稱）、一個關鍵字，或一種來源（公告、新聞、政策、文章）的最新幾則
@@ -1166,8 +1088,7 @@ pub fn find(dir: &Path, names: &Names, q: &str, kind: &str) -> Result<Value> {
         return Ok(json!({"items": []}));
     };
     let q = q.trim();
-    let keys: Vec<&str> = SOURCES.iter().filter(|s| kind.is_empty() || s.kind.name() == kind).map(|s| s.key).collect();
-    let within = format!("i.source IN ({})", keys.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(","));
+    let within = if kind.is_empty() && q.is_empty() { first_look() } else { among(|s| kind.is_empty() || s.kind.name() == kind) };
     if q.is_empty() {
         return Ok(json!({"items": item_rows(&con, &within, &[], &names.label)?}));
     }
@@ -1203,8 +1124,8 @@ mod tests {
     #[test]
     fn sources_are_https_and_unique() {
         let keys: HashSet<&str> = SOURCES.iter().map(|s| s.key).collect();
-        assert_eq!(keys.len(), 24);
-        assert!(SITEMAPS.iter().all(|(k, _)| source(k).is_some_and(|s| s.kind == Kind::Ai)));
+        assert_eq!(keys.len(), 131);
+        assert!(SITEMAPS.iter().all(|(k, _)| source(k).is_some_and(|s| matches!(s.kind, Kind::Ai | Kind::Article))), "一篇一篇讀的都放進書庫");
         for (k, urls) in cards::LISTS {
             let s = source(k).expect("清單要有來源");
             assert_eq!(urls[0], s.url, "第一份清單就是來源的網址");
@@ -1256,19 +1177,62 @@ mod tests {
     }
 
     #[test]
+    fn an_index_page_gives_its_links_in_order() {
+        let html = r##"<html><script>var a = '<a href="/no">';</script><nav><a href="/">首頁</a></nav>
+            <a href="2026/new/">新</a><a class="x" href="/2025/old/#top">舊</a><a href="2026/new/">又一次</a>
+            <a href="https://other.example.com/x">外面</a><a href="mailto:a@b.c">信</a></html>"##;
+        let v = sitemap(html.as_bytes(), "https://a.example.com/").unwrap();
+        let v: Vec<&str> = v.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(v, ["https://a.example.com/", "https://a.example.com/2026/new/", "https://a.example.com/2025/old/", "https://other.example.com/x"]);
+    }
+
+    #[test]
+    fn the_article_is_found_without_menus_and_related_posts() {
+        let text = "這是文章的內容，說明怎麼把模型變小。".repeat(40);
+        let page = |inner: &str| format!("<html><head><title>頁面標題</title></head><body><nav>選單<nav>子選單</nav>還是選單</nav>{inner}<footer>版權</footer></body></html>");
+        // 好幾個 <article>：拿最長的；script 裡的 < 和引號不會切錯
+        let v = main_text(&page(&format!("<script>if (a<b) x = \"'<article>\";</script><article><p>{text}</p></article><article>相關文章</article>")));
+        assert_eq!(v, [text.clone()]);
+        // <main>；沒有標的整頁拿，選單、頁首、頁尾不要
+        assert_eq!(main_text(&page(&format!("<main><h1>大標</h1><p>{text}</p><aside>訂閱</aside></main>"))), ["大標".to_string(), text.clone()]);
+        assert_eq!(main_text(&page(&format!("<header>網站名稱</header><p>{text}</p><button>按我</button>"))), std::slice::from_ref(&text));
+        // 沒有 og:title 用 <title>，日期用給搜尋引擎看的
+        let html = page(&format!("<main>{text}</main>")).replace("</body>", r#"<script>{"@type":"Article","datePublished":"2026-12-20T00:00:00Z"}</script></body>"#);
+        let it = page_item("https://a.example.com/p", html.as_bytes()).unwrap();
+        assert_eq!((it.title.as_str(), it.published.as_str()), ("頁面標題", "2026-12-20"));
+    }
+
+    #[test]
+    fn short_feed_items_are_filled_from_the_page() {
+        let con = open(&folder("fill")).unwrap();
+        let src = source("infoq").unwrap();
+        let it = |t: &str, u: &str, d: &str| Item { title: t.into(), link: u.into(), guid: u.into(), published: d.into(), summary: "Shrinking a memory-hungry model".into(), body: "Shrinking a memory-hungry model".into(), ..Default::default() };
+        let list = vec![it("Old", "https://www.infoq.com/a?utm_source=rss&id=3&utm_medium=x", "2026-12-20"), it("New", "https://www.infoq.com/b?utm_source=rss", "2026-12-23")];
+        let due = items_due(&con, src, list.clone()).unwrap();
+        assert_eq!(due.iter().map(|i| i.link.as_str()).collect::<Vec<_>>(), ["https://www.infoq.com/b", "https://www.infoq.com/a?id=3"], "新的在前，統計用的參數拿掉");
+        let text = "How we made it smaller. ".repeat(40);
+        let full = fill(&due[0], format!("<html><head><title>x</title></head><body><article><p>{text}</p></article></body></html>").as_bytes());
+        assert_eq!((full.title.as_str(), full.summary.as_str(), full.published.as_str()), ("New", "Shrinking a memory-hungry model", "2026-12-23"), "標題、簡介、日期照 RSS 的");
+        assert_eq!(full.body, text.trim());
+        assert_eq!(fill(&due[0], b"<html><body>403</body></html>"), due[0], "網頁讀不出來就照 RSS 的");
+        save_page(&con, src, &due[0].link, "2026-12-24 22:30", Some(&full)).unwrap();
+        assert_eq!(items_due(&con, src, list).unwrap().len(), 1, "讀過的不再抓");
+    }
+
+    #[test]
     fn a_site_list_gives_the_newest_unread_pages() {
         let xml = r#"<?xml version="1.0"?><urlset><url><loc>https://a.example.com/research/old</loc><lastmod>2026-01-02T00:00:00Z</lastmod></url>
 <url><loc>https://a.example.com/research/new?x=1&amp;y=2</loc><lastmod>2026-12-20T00:00:00Z</lastmod></url>
 <url><loc>https://a.example.com/research/</loc><lastmod>2026-12-24T00:00:00Z</lastmod></url><url><loc>https://a.example.com/shop/x</loc></url></urlset>"#;
-        let v = sitemap(xml.as_bytes()).unwrap();
+        let v = sitemap(xml.as_bytes(), "https://a.example.com/sitemap.xml").unwrap();
         assert_eq!(v.len(), 4);
-        assert!(sitemap(b"<html>no</html>").is_err());
+        assert!(sitemap(b"<html>no</html>", "https://a.example.com/").is_err());
         let d = folder("pages");
         let con = open(&d).unwrap();
         let under = &["https://a.example.com/research/"];
-        assert_eq!(pages_due(&con, &v, under).unwrap(), ["https://a.example.com/research/new?x=1&y=2", "https://a.example.com/research/old"], "清單頁自己不算文章");
+        assert_eq!(pages_due(&con, &v, under, 8).unwrap(), ["https://a.example.com/research/new?x=1&y=2", "https://a.example.com/research/old"], "清單頁自己不算文章");
         save_page(&con, source("anthropic").unwrap(), "https://a.example.com/research/new?x=1&y=2", "2026-12-24 22:30", None).unwrap();
-        assert_eq!(pages_due(&con, &v, under).unwrap(), ["https://a.example.com/research/old"], "看過的不再抓，收不收都一樣");
+        assert_eq!(pages_due(&con, &v, under, 8).unwrap(), ["https://a.example.com/research/old"], "看過的不再抓，收不收都一樣");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

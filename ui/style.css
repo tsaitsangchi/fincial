@@ -497,6 +497,7 @@ button.busy { opacity: 0.8; }
 #rss-items { margin-top: 10px; }
 .rss-more { margin: 8px 0; }
 .rss-more td { white-space: normal; }
+.rss-kind { margin: 6px 0 6px 14px; }
 .lib-loop .metrics { margin-bottom: 4px; }
 .lib-loop table, .lib-rules table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
 .lib-rule { border-top: 1px solid var(--border); padding: 8px 0; overflow-wrap: anywhere; }

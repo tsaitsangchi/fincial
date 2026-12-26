@@ -3981,12 +3981,12 @@ function renderFeeds() {
   $("rss-take").textContent = !read.length
     ? "還沒讀過。每晚 22:30 的更新會開始讀，公告和新聞每小時也會讀一次。"
     : `今天有 ${sources.reduce((a, s) => a + s.today, 0)} 則：${RSS_KINDS.map((k) => `${k} ${n(k)}`).join("、")}。`
-      + (bad.length ? `這次沒讀到：${bad.map((s) => `${s.name}（${s.last.error}）`).join("、")}，下次會再試。` : "");
+      + (bad.length ? `有 ${bad.length} 個網站這次沒讀到（${bad.slice(0, 3).map((s) => s.name).join("、")}${bad.length > 3 ? "…" : ""}），下次會再試。` : "");
   const many = stocks.filter((s) => s.notices + s.news > 1).slice(0, 10);
   $("rss-stocks").replaceChildren(...(many.length ? [el("span", { className: "muted small", textContent: "今天最多則的股票：" })] : []),
     ...many.map((s) => rssStock({ id: s.id, label: `${s.id} ${s.name ?? ""} ${[s.notices ? `公告 ${s.notices}` : "", s.news ? `新聞 ${s.news}` : ""].filter(Boolean).join("、")}` })));
   $("rss-kinds").replaceChildren(...["", ...RSS_KINDS].map((k) => {
-    const b = el("button", { type: "button", textContent: k || "全部", onclick: () => {
+    const b = el("button", { type: "button", textContent: k || "公告和新聞", onclick: () => {
       rss.kind = k;
       for (const x of $("rss-kinds").children) x.setAttribute("aria-pressed", String(x === b));
       findFeeds().catch(showError);
@@ -3996,11 +3996,19 @@ function renderFeeds() {
   }));
   const often = (s) => (s.hourly ? "每小時" : "每晚");
   const state = (s) => (!s.last ? "還沒讀過" : s.last.error ? `${s.last.at} 沒讀到：${s.last.error}` : `${s.last.at}${s.last.gap ? "（中間可能漏了幾則）" : ""}`);
-  $("rss-sources").replaceChildren(el("table", {},
-    el("thead", {}, el("tr", {}, ...["來源", "讀什麼", "多久讀一次", "最近一次", "今天的", "一共存了"].map((t, i) => el("th", { textContent: t, className: i > 3 ? "num" : "" })))),
-    el("tbody", {}, ...sources.map((s) => el("tr", {},
-      el("td", { textContent: s.name }), el("td", { textContent: `${s.kind}：${s.about}` }), el("td", { textContent: often(s) }), el("td", { textContent: state(s) }),
-      el("td", { className: "num", textContent: s.today }), el("td", { className: "num", textContent: s.total }))))));
+  $("rss-count").textContent = `${sources.length} 個網站讀的情形`;
+  // 一種一段，點開才列出來；沒讀到的排前面
+  $("rss-sources").replaceChildren(...RSS_KINDS.map((k) => [k, sources.filter((s) => s.kind === k)]).filter(([, v]) => v.length).map(([k, v]) => {
+    const failed = v.filter((s) => s.last?.error).length;
+    return el("details", { className: "rss-kind" },
+      el("summary", { className: "small", textContent: `${k}：${v.length} 個，一共 ${v.reduce((a, s) => a + s.total, 0).toLocaleString()} 則${failed ? `，${failed} 個這次沒讀到` : ""}` }),
+      el("div", { className: "table-wrap" }, el("table", {},
+        el("thead", {}, el("tr", {}, ...["網站", "讀什麼", "多久讀一次", "最近一次", "今天的", "一共存了"].map((t, i) => el("th", { textContent: t, className: i > 3 ? "num" : "" })))),
+        el("tbody", {}, ...[...v].sort((a, b) => !!b.last?.error - !!a.last?.error).map((s) => el("tr", {},
+          el("td", {}, el("a", { href: s.url, target: "_blank", rel: "noopener noreferrer", textContent: s.name })), el("td", { textContent: s.about }),
+          el("td", { textContent: often(s) }), el("td", { textContent: state(s) }),
+          el("td", { className: "num", textContent: s.today }), el("td", { className: "num", textContent: s.total })))))));
+  }));
 }
 
 async function findFeeds() {
