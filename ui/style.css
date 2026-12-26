@@ -93,6 +93,10 @@ main { max-width: 1120px; margin: 0 auto; padding: 16px 20px 8px; }
 .grid2 + .card { margin-top: 16px; }
 /* 兩張並排的個股表：標題和產業可以換行，最後一欄才不會被切掉 */
 .grid2 table.stocks th, .grid2 table.stocks td.industry { white-space: normal; }
+table.slim th, table.slim td:first-child { white-space: normal; }
+table.slim td:first-child { min-width: 104px; }
+table.slim .since { display: block; margin-left: 0; }
+@media (max-width: 480px) { table.slim th, table.slim td { padding-left: 4px; padding-right: 4px; } }
 .row-between { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-bottom: 8px; }
 .row-between h2 { margin: 0; }
 

@@ -4072,7 +4072,7 @@ fn light_why(x: &Value) -> String {
     format!("{l}：{place}一個月後{lead}——比現在高的機會 {up}{base}，有歷史驗證{weak}；{CHANCE_NOTE}")
 }
 
-const WHY_NOTE: &str = "「拉高、拉低名次的」是核心 AI 看到的線索裡影響最大的幾個（和同一天其他股票比），不是漲跌的原因。";
+const WHY_NOTE: &str = "「加分、扣分」是核心 AI 排名次的時候影響最大的幾個線索（和同一天其他股票比），不是漲跌的原因。";
 
 /// 這檔的機會和燈號是不是照核心 AI 的排名（2026-12-22 起；crate::stockturn::airank）
 fn by_rank(x: &Value) -> bool {
@@ -4085,22 +4085,22 @@ fn rank_place(x: &Value) -> Option<String> {
     by_rank(x).then(|| format!("核心 AI 和同一天其他股票比，這檔排第 {k} 名（共 {n} 檔，第 1 名最看好）"))
 }
 
-/// 為什麼排在這裡：拉高、拉低名次的線索（和頁面的 rankWhy 相同）；`first` 先寫拉高的，`both` 兩邊都寫
+/// 為什麼排在這裡：加分、扣分的線索（和頁面的 rankWhy 相同）；`first` 先寫加分的，`both` 兩邊都寫
 fn rank_why(x: &Value, first: bool, both: bool) -> Option<String> {
     let part = |up: bool| {
         let v: Vec<&str> = x["rank_why"][if up { "up" } else { "down" }].as_array()?.iter().filter_map(Value::as_str).collect();
-        (!v.is_empty()).then(|| format!("拉{}名次的：{}", if up { "高" } else { "低" }, v.join("、")))
+        (!v.is_empty()).then(|| format!("{}：{}", if up { "加分" } else { "扣分" }, v.join("、")))
     };
     let parts: Vec<String> = [Some(first), both.then_some(!first)].into_iter().flatten().filter_map(part).collect();
     (!parts.is_empty()).then(|| parts.join("；"))
 }
 
-/// 名單的緩衝是什麼、檢驗的結果（權證步驟從核心 AI 的排名檔抄過來的 `keep_tested`；沒有的是 None，以前的檔）
 /// 核心 AI 從哪一批股票裡挑（後面接檔數）：2026-12-23 起成交金額前 300 名裡，以前的檔沒有 `range`（選股範圍約 100 檔）
 fn range_text(d: &Value) -> String {
     d["range"].as_u64().map_or("選股範圍的".into(), |n| format!("成交金額前 {n} 名裡的"))
 }
 
+/// 名單的緩衝是什麼、檢驗的結果（權證步驟從核心 AI 的排名檔抄過來的 `keep_tested`；沒有的是 None，以前的檔）
 fn keep_text(t: &Value) -> Option<String> {
     let p = |k: &str| num(&t[k]).map(|v| format!("{} 上漲、{} 下跌", pct(v), pct_rest(v)));
     let week = |k: &str| num(&t[k]).map(|v| format!("{:.2}%", v * 100.0));
@@ -5080,7 +5080,7 @@ mod tests {
     }
 
     /// 燈號照核心 AI 的排名（2026-12-22 起，使用者問「為什麼不看好不是綠燈」「華星光為什麼是不看好」）：
-    /// 名單、機會、燈號說同一件事，每一檔寫出拉高、拉低名次的線索
+    /// 名單、機會、燈號說同一件事，每一檔寫出加分、扣分的線索
     #[test]
     fn ranked_lights_agree_with_the_lists_and_say_why() {
         let mut b = brain();
@@ -5106,8 +5106,8 @@ mod tests {
         };
         let lists = text("今天的做多做空名單");
         for want in [
-            "一個月後比現在高的機會 60%；燈號 淺紅；拉高名次的：月營收的年增率比 90% 的股票高",
-            "一個月後比現在低的機會 52%；燈號 淺綠；拉低名次的：最近一個月的漲幅比 95% 的股票高、殖利率比 88% 的股票低",
+            "一個月後比現在高的機會 60%；燈號 淺紅；加分：月營收的年增率比 90% 的股票高",
+            "一個月後比現在低的機會 52%；燈號 淺綠；扣分：最近一個月的漲幅比 95% 的股票高、殖利率比 88% 的股票低",
             "看好的是紅色系、不看好的是綠色系",
         ] {
             assert!(lists.contains(want), "沒有「{want}」：\n{lists}");
@@ -5116,7 +5116,7 @@ mod tests {
         let one = text("3661 怎麼樣");
         assert!(one.contains("比現在高的機會 48%、比現在低 52%（平常 53%、47%）") && one.contains("燈號淺綠"), "{one}");
         assert!(one.contains("這檔排第 99 名（共 99 檔，第 1 名最看好）；上漲、下跌的機會和燈號都照這個名次換算。"), "{one}");
-        assert!(one.contains("拉低名次的：最近一個月的漲幅比 95% 的股票高、殖利率比 88% 的股票低。"), "{one}");
+        assert!(one.contains("扣分：最近一個月的漲幅比 95% 的股票高、殖利率比 88% 的股票低。"), "{one}");
         assert!(light_why(&b.st["stocks"][1]).contains("綠色系是比其他股票弱，不是一定會跌"));
         let down = text("下跌機會最高的股票");
         assert!(down.contains("機會照核心 AI 的名次換算") && down.contains("「做空名單」就是同一個排名的最後 10 名"), "{down}");

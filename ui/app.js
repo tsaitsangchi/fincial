@@ -322,10 +322,10 @@ const rankEnds = (stl) => {
 // crates/app/src/stockrank/why.rs）。first：先寫哪一邊
 function rankWhy(x, first = "up") {
   const w = x?.rank_why;
-  const part = { up: w?.up?.length ? `拉高名次的：${w.up.join("、")}` : "", down: w?.down?.length ? `拉低名次的：${w.down.join("、")}` : "" };
+  const part = { up: w?.up?.length ? `加分：${w.up.join("、")}` : "", down: w?.down?.length ? `扣分：${w.down.join("、")}` : "" };
   return [part[first], part[first === "up" ? "down" : "up"]].filter(Boolean).join("；");
 }
-const WHY_NOTE = "「拉高、拉低名次的」是核心 AI 看到的線索裡影響最大的幾個（和同一天其他股票比），不是漲跌的原因。";
+const WHY_NOTE = "「加分、扣分」是核心 AI 排名次的時候影響最大的幾個線索（和同一天其他股票比），不是漲跌的原因。";
 // 檢驗的結果（權證步驟從核心 AI 的排名檔抄過來）：看好／不看好 10 檔和同一天全部股票，一個月後上漲的比例
 function aiTested(d, up) {
   const t = d?.tested, r = d?.tested_recent;
@@ -2178,6 +2178,8 @@ const foldBar = (title, ...kids) => el("details", { className: "fold-bar" }, el(
 // ---------------------------------------------------------------- 今日重點
 
 // 收起來的細節：標題先說裡面是什麼，點開才看（2026-12-26 起首頁先看重點；內容一個字都沒有少，只是先收著）
+// 今日重點的表：手機上標題和第一欄可以換行，重要的欄才不會被切掉
+const slim = (table) => { table.classList.add("slim"); return table; };
 const fold = (title, ...kids) => el("details", { className: "fold" }, el("summary", { textContent: title }), ...kids);
 
 function summaryCard(title, children, id = "") {
@@ -2311,9 +2313,10 @@ function longShort(t, dir, n) {
 function countsTable(c) {
   const total = Object.values(c ?? {}).reduce((s, x) => s + x, 0) || 1;
   const side = (k) => LIGHTS.filter((l) => LIGHT_SIDE[l] === k).reduce((s, l) => s + (c?.[l] ?? 0), 0);
-  const share = (k) => `${side(k)} 檔（${pct(side(k) / total)}）`;
-  return simpleTable([...LIGHTS.map((l) => [l, "num"]), ["紅色系（占全部股票）", "num"], ["綠色系（占全部股票）", "num"]],
-    [[...LIGHTS.map((l) => [String(c?.[l] ?? 0), "num"]), [share(1), "num"], [share(-1), "num"]]]);
+  const share = (k) => `${side(k)} 檔，占全部的 ${pct(side(k) / total)}`;
+  // 兩個合計寫成一句：放在表格裡，手機上會被切掉
+  return el("div", {}, simpleTable(LIGHTS.map((l) => [l, "num"]), [LIGHTS.map((l) => [String(c?.[l] ?? 0), "num"])]),
+    el("p", { className: "small", textContent: `紅色系（一個月後上漲的機會比平常高）${share(1)}；綠色系（下跌的機會比平常高）${share(-1)}。` }));
 }
 // 上面各燈號股數的說明。照核心 AI 排名的日子（2026-12-22 起）：燈號是和同一天其他股票比出來的，每天各色的檔數差不多。
 // 照線圖比對的日子：51.5% 是校正曲線的最低點（data/chart_up_down_check.json 的「校正後範圍」，固定的）；燈號的 e = 2 ×（機會 − 平常），≤ −0.05 才是綠色系
@@ -2478,12 +2481,10 @@ async function loadSummary() {
     const near = nearTurn(stl.stocks);
     if (near.length) {
       cards.push(summaryCard(`一週內可能確認轉向的股票（機會 ${pct(TURN_P)} 以上：可能${dirCount(near.map((v) => v.x.position))}）`, [
-        simpleTable([["股票"], ["接下來：可能的轉向"], ["核心 AI 名次", "num"], ["接下來一週：轉折（確認轉向）", "num"], ["接下來一個月：轉折（確認轉向）", "num"], ["接下來一個月：上漲（比現在高）", "num"], ["接下來一個月：下跌（比現在低）", "num"], [BEAT_TH, "num"], ["現在：價格"], ["現在：要到多少才確認"],
-          ["現在：還差", "num"]],
-          near.slice(0, 5).map(({ x, gap }) => [[`${x.stock_id} ${x.name}`], [comingDir(x.position)], [rankCell(x, w), "num"], [probCell(x.prob.turn5, x.prob.turn5_label), "num"],
-            [probCell(x.prob.turn, x.prob.turn_label), "num"],
-            [upCell(x), "num"], [downCell(x), "num"], [beatCell(x.prob.beat), "num"], [priceFmt(x.position.latest)], [nearTarget(x.position)], [pct(gap, 1), "num"]])),
-        el("p", { className: "muted small", textContent: `${near.length > 5 ? `只列機會最高的 5 檔，` : ""}完整清單在「個股燈號」分頁。${RANK_NOTE}` }),
+        slim(simpleTable([["股票"], ["接下來一週：轉向的機會", "num"], ["核心 AI 名次", "num"], ["現在：價格", "num"], ["現在：要到多少才確認"], ["現在：還差", "num"]],
+          near.slice(0, 5).map(({ x, gap }) => [[el("span", { textContent: `${x.stock_id} ${x.name}` }, el("span", { className: "since", textContent: comingDir(x.position) }))],
+            [probCell(x.prob.turn5, x.prob.turn5_label), "num"], [rankCell(x, w), "num"], [priceFmt(x.position.latest), "num"], [nearTarget(x.position)], [pct(gap, 1), "num"]]))),
+        el("p", { className: "muted small", textContent: `${near.length > 5 ? `只列機會最高的 5 檔，` : ""}完整清單和一個月的機會在「個股燈號」分頁。${RANK_NOTE}` }),
         fold("轉折的機會怎麼算、以前多準", el("p", { className: "muted small", textContent: nearNote(stl) })),
       ], "summary-turn"));
     }
@@ -2504,15 +2505,14 @@ async function loadSummary() {
       rows.push([[`大${word}預警（兩週後${word}超過 5%）`], [`${pct(b.p)}${out}`, "num"], [pct(b.base), "num"],
         [`${pct(b.feasibility_alt)}–${pct(b.feasibility)}`, "num"]]);
     }
-    cards.push(summaryCard("大盤", [simpleTable([["預測"], ["機會", "num"], ["平常", "num"], ["可靠度（可行機率）", "num"]], rows)]));
+    cards.push(summaryCard("大盤", [slim(simpleTable([["預測"], ["機會", "num"], ["平常", "num"], ["可靠度（可行機率）", "num"]], rows))]));
     if (byAi(w.directional)) {
       // 看好、不看好：核心 AI 的名單（和操作建議、權證同一份）。2026-12-21 以前這張卡片是方向模型挑的（會不會跑贏加權指數），
       // 那份只留在操作建議下面，標明是另一個模型：同一個詞不要有兩份不同的名單
       const five = (side) => w.directional.top.filter((c) => c.side === side).slice(0, 5);
       const list = (side) => simpleTable([["名次", "num"], ["股票"], ["燈號"], [MONTH_TH, "num"]],
         five(side).map((c) => [[String(c.rank ?? "—"), "num"], [nameCell(`${c.stock_id} ${c.stock_name}`, c)],
-          [lightText(lights.get(c.stock_id), null, false)], [dirChance(lights, c), "num"]]),
-        five(side).map((c) => rankWhy(lights.get(c.stock_id), side === "看多" ? "up" : "down")));
+          [lightText(lights.get(c.stock_id), null, false)], [dirChance(lights, c), "num"]]));
       const grid = document.createElement("div");
       grid.className = "grid2";
       for (const [t, side] of [["最看好的 5 檔", "看多"], ["最不看好的 5 檔", "看空"]]) {
@@ -2520,19 +2520,22 @@ async function loadSummary() {
         box.append(Object.assign(document.createElement("h3"), { textContent: t }), list(side));
         grid.append(box);
       }
-      // 名單和上一次比：新進、離開、續看各幾檔（第一份名單沒有得比）
+      // 名單和上一次比：新進、離開、續看各幾檔（第一份名單沒有得比）；看好的直接說要怎麼做（使用者 2026-12-26「讓人可以更直接的進行操作」）
       const moves = w.directional.list_before ? [true, false].map((up) => {
-        const fresh = w.directional.top.filter((c) => c.side === sideOf(up) && c.new).map((c) => `${c.stock_id} ${c.stock_name}`).join("、");
-        const kept = keptOf(w.directional, up).map((c) => `${c.stock_id} ${c.stock_name}`).join("、");
-        return `${up ? "看好" : "不看好"}名單：今天新進 ${fresh || "沒有"}；續看 ${kept || "沒有"}；離開 ${goneNames(w.directional, up) || "沒有"}。`;
+        const fresh = w.directional.top.filter((c) => c.side === sideOf(up) && c.new).map((c) => `${c.stock_id} ${c.stock_name}`).join("、") || "沒有";
+        const kept = keptOf(w.directional, up).map((c) => `${c.stock_id} ${c.stock_name}`).join("、") || "沒有";
+        const gone = goneNames(w.directional, up) || "沒有", edge = `${up ? "前" : "最後"} ${w.directional.keep} 名`;
+        return up ? `看好的：今天新進 ${fresh}。以前照名單買的，還在${edge}的先留著：${kept}；掉出去的賣掉：${gone}。`
+          : `不看好的：今天新進 ${fresh}；還在${edge}的 ${kept}；離開的 ${gone}。`;
       }) : [];
+      const why = ["看多", "看空"].flatMap((side) => five(side).map((c) => [c, rankWhy(lights.get(c.stock_id), side === "看多" ? "up" : "down")])).filter(([, t]) => t);
       cards.push(summaryCard(`看好、不看好的股票（核心 AI 挑的；${w.directional.rank_as_of} 收盤的資料，共排 ${w.directional.rank_n} 檔）`, [grid,
         ...moves.map((t) => Object.assign(document.createElement("p"), { className: "small", textContent: t })),
         el("p", { className: "muted small", textContent: arrowNote([...five("看多"), ...five("看空")].map((c) => c.stock_id), lights)
-          + (moves.length ? `「續看」是進過名單、還在前 ${w.directional.keep} 名（不看好是最後 ${w.directional.keep} 名）的，先不用換；掉出去才離開。` : "")
           + "各 10 檔和對應的權證在「操作建議」分頁。" }),
-        fold("以前多準、怎麼挑的", el("p", { className: "muted small", textContent: aiTested(w.directional, true) + aiTested(w.directional, false) + aiVsLight(lights)
-          + ([...five("看多"), ...five("看空")].some((c) => rankWhy(lights.get(c.stock_id))) ? WHY_NOTE : "") }))], "summary-lists"));
+        ...(why.length ? [fold("為什麼排在這裡", ...why.map(([c, t]) => el("p", { className: "muted small" }, el("b", { textContent: `${c.stock_id} ${c.stock_name}　` }), `${t}。`)),
+          el("p", { className: "muted small", textContent: WHY_NOTE }))] : []),
+        fold("以前多準、怎麼挑的", el("p", { className: "muted small", textContent: aiTested(w.directional, true) + aiTested(w.directional, false) + aiVsLight(lights) }))], "summary-lists"));
     } else if (d.model_long?.length) {
       const tx = d.stock_relative_name?.includes("加權指數");
       const list = (xs, down) => simpleTable([["代號"], ["名稱"], [`跑贏／跑輸${tx ? "加權指數" : "大盤"}的機會`, "num"], [MONTH_TH, "num"]],
@@ -3604,9 +3607,9 @@ function chartBody(cc, id, stl) {
   if (aiLight(x)) {
     out.push(Object.assign(document.createElement("p"), {
       className: "small",
-      textContent: `核心 AI 和同一天其他股票比，這檔排第 ${x.prob.up_rank} 名（共 ${x.prob.up_n} 檔，第 1 名最看好）；上漲、下跌的機會和燈號（${x.light ?? "—"}）都照這個名次換算。`
-        + (why ? `${why}。${WHY_NOTE}` : ""),
+      textContent: `核心 AI 和同一天其他股票比，這檔排第 ${x.prob.up_rank} 名（共 ${x.prob.up_n} 檔，第 1 名最看好）；上漲、下跌的機會和燈號（${x.light ?? "—"}）都照這個名次換算。`,
     }));
+    if (why) out.push(fold("為什麼排在這裡", el("p", { className: "muted small", textContent: `${why}。${WHY_NOTE}` })));
   }
   if (c.mirror_of) {
     const m = c.mirror_of;
