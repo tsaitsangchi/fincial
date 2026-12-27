@@ -19,7 +19,7 @@
 | AI 核心（小神經網路、自我進化、書庫找段落） | `crates/nn`、`crates/app/src/library/` |
 | **形狀比對的圖庫**（2026-12-14 換） | `fincial shape-library`（`crates/app/src/shape.rs`）；`ml/shape_analog.py` 讀 `data/shape_library.json`／`.bin` |
 | **個股拐點燈號**（2026-12-14 換） | `fincial stock-turning`（`crates/app/src/stockturn/`）；寫 `data/stock_turning.json`、`chart_compare.json`、預測對帳。燈號和上漲的機會 2026-12-22 起照核心 AI 的排名（`stockturn/airank.rs` 讀 `stock_rank.json`，排在 `fincial stock-rank` 之後）；Python 備案也讀同一個檔，比過 13,624 個值：燈號、機會、名次、理由 99 檔完全相同，不同的 241 個都是邏輯迴歸的機率。Rust 失敗時每晚改跑 `ml/stock_turning.py` |
-| **權證組合**（2026-12-15 換） | `fincial warrants`（`crates/app/src/warrantjob/`；抓資料在 `crates/data/src/twse.rs`）：寫 `data/warrants_top.json`、`warrants_by_stock.json`、權證報價和紙上交易。`--cached`（沿用上次的報價重算）、`--relist`（重新查詢全部權證）、`--dry-run`（不寫資料庫）。暫存是 `warrants_candidates.json`、`warrants_official.json`（Python 版的 `.pkl` 不動）。Rust 失敗時每晚改跑 `ml/warrants.py` |
+| **權證組合**（2026-12-15 換） | `fincial warrants`（`crates/app/src/warrantjob/`；抓資料在 `crates/data/src/twse.rs`）：寫 `data/warrants_top.json`、`warrants_by_stock.json`、權證價格和紙上交易。`--cached`（沿用上次抓的資料重算）、`--dry-run`（不寫資料庫）。暫存是 `warrants_candidates.json`、`warrants_official.json`。2026-12-26 起上市權證用估計價（`estimate.rs`；[DATA_SOURCES.md](DATA_SOURCES.md)），30 秒做完；`ml/warrants.py` 停用，只留著當紀錄 |
 | **AI 核心的個股波動**（2026-12-15 新增，一開始就是 Rust） | `fincial ai-vol`（`crates/app/src/stockvol_ai.rs`）：寫 risk_predictions 的 `ai_vol_20`；個股線圖的灰色範圍用它（Rust 和 Python 備案都讀它） |
 | **核心 AI 的名單**（2026-12-22 新增，一開始就是 Rust） | `fincial stock-rank`（`crates/app/src/stockrank/`、`crates/nn/src/batch.rs`、`trees.rs`；神經網路和提升樹一起投票，1 月、7 月自動重新訓練）：寫 `data/stock_rank.json`，名次記進 `stock_rank_log`；`fincial warrants` 用它挑看好、不看好各 10 檔，加上續看的（`keep.rs`：進過名單、還在前 20 名，2026-12-23 起）。`--dry-run`（不寫入）、`--retrain`（重新訓練這半年的模型） |
 | **休市日**（2026-12-17 換） | `fincial market-calendar`（`crates/app/src/calendar.rs`；抓證交所休市日在 `crates/data/src/twse.rs`）：寫 `data/market_holidays.json` |
@@ -85,7 +85,9 @@
   方向型的權證如果不再符合篩選條件就拿不到報價：待進場的會記成無法進場，持有中的到期後會以 0 結算（12-14 有 76 檔方向型待進場或持有中，
   11 檔沒有報價）。改了以後 12-15 多報價 18 檔；頁面的兩個檔完全不變。以前記下的紀錄不改。
 - 速度：`--cached` 7 秒（Python 142 秒）、連線 279 秒（Python 459 秒）、`--relist` 14 秒（Python 21 秒）。
-- 每晚的「權證組合」步驟 2026-12-15 起跑 `fincial warrants`，失敗時改跑 `ml/warrants.py`（紀錄裡寫「權證組合（Python 備案）」）。
+- 每晚的「權證組合」步驟 2026-12-15 起跑 `fincial warrants`（2026-12-24 起沒有 Python 備案）。
+- 2026-12-26 起價格只用准許程式讀的來源：上櫃是授權的收盤報價，上市的是估計價（[DATA_SOURCES.md](DATA_SOURCES.md)）。
+  上面比對過的 `bs`、`dist`、算機率的方法都沒有改；`--relist` 拿掉了（每次都重新查詢全部權證）。
 
 ### 休市日、自動校正、實際結果檢討、一致性檢查、備份實際紀錄怎麼換的（2026-12-17，有實測）
 

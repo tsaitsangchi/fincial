@@ -63,6 +63,11 @@ pub fn as_of(con: &Connection, name: &str, on: NaiveDate) -> Result<Option<(Naiv
     got.map(|(d, z)| Ok((date(d), miniz_oxide::inflate::decompress_to_vec(&z).map_err(|e| anyhow::anyhow!("解不開：{e:?}"))?))).transpose()
 }
 
+/// 最近一份是哪天看到的
+pub fn last_seen(con: &Connection, name: &str) -> Result<Option<NaiveDate>> {
+    Ok(con.query_row("SELECT MAX(day) FROM snaps WHERE name = ?1", [name], |r| r.get::<_, Option<i64>>(0))?.map(date))
+}
+
 /// 這段日子看到的每一份，由早到晚讀成一列一列；同一天的行情收過兩次（更正），只用後來的。`date`：一列是哪一天的
 pub fn days<T>(con: &Connection, name: &str, from: NaiveDate, to: NaiveDate, read: impl Fn(&[u8]) -> Vec<T>, date: impl Fn(&T) -> NaiveDate) -> Result<Vec<T>> {
     let mut q = con.prepare("SELECT body FROM snaps WHERE name = ?1 AND day BETWEEN ?2 AND ?3 ORDER BY day")?;
@@ -105,6 +110,7 @@ mod tests {
         assert!(save(&con, "x", d("2026-12-24"), b"{}").is_err() && save(&con, "x", d("2026-12-24"), b"<html>").is_err());
         assert!(!save(&con, "x", d("2026-12-24"), b"[]").unwrap(), "那天一筆都沒有");
         assert_eq!(list(&con).unwrap()[0].3, 2);
+        assert_eq!((last_seen(&con, "董監持股").unwrap(), last_seen(&con, "沒有這種").unwrap()), (Some(d("2026-12-28")), None));
         // 集保的是 CSV
         let t = "\u{feff}資料日期,股票代號,股票名稱,本週餘額\r\n1151218,2330,台積電,160041245\r\n";
         assert!(save_csv(&con, "設質", d("2026-12-24"), t.as_bytes()).unwrap() && !save_csv(&con, "設質", d("2026-12-25"), t.as_bytes()).unwrap());

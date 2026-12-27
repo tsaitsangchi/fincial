@@ -273,11 +273,8 @@ fn api(cfg: &Config, name: &str, body: &[u8]) -> Reply {
         "warrants" => file_reply(&dir.join(fincial_app::WARRANTS_FILE), fincial_app::warrants),
         "warrant_list" => {
             let args: IdArgs = serde_json::from_slice(body).map_err(|e| format!("參數格式錯誤：{e}"))?;
-            let file = dir.join(fincial_app::WARRANT_LIST_FILE);
-            match cached_value(&file)? {
-                Some(v) => Ok(Reply::json(&fincial_app::warrant_list_in(&v, args.id.trim()))),
-                None => fincial_app::warrant_list(&file, args.id.trim()).map(|r| Reply::json(&r)).map_err(|e| format!("{e:#}")),
-            }
+            // 檔案還不存在時 rows 是 null
+            Ok(Reply::json(&warrant_book(&dir.join(fincial_app::WARRANT_LIST_FILE))?.map_or_else(|| serde_json::json!({ "rows": null }), |l| l.find(args.id.trim()))))
         }
         // 大腦（AI 對話分頁）：用資料庫旁的 brain.json 和頁面檔案回答；不用付費 AI
         "brain" => {
@@ -411,22 +408,19 @@ fn file_reply(path: &Path, load: fn(&Path) -> anyhow::Result<serde_json::Value>)
     Ok(Reply::json_bytes(body))
 }
 
-/// 整份權證清單（約 2MB）解析一次留在記憶體裡，檔案沒變就沿用；檔案不存在時回傳 None。
-fn cached_value(path: &Path) -> Result<Option<Arc<serde_json::Value>>, String> {
-    type Cache = Mutex<HashMap<PathBuf, ((SystemTime, u64), Arc<serde_json::Value>)>>;
-    static CACHE: OnceLock<Cache> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+/// 整份權證清單讀一次留著（[`fincial_app::WarrantList`]：各檔留原文，約 5 MB），檔案沒變就沿用；檔案不存在時回傳 None。
+fn warrant_book(path: &Path) -> Result<Option<Arc<fincial_app::WarrantList>>, String> {
+    type Cache = Mutex<Option<(PathBuf, (SystemTime, u64), Arc<fincial_app::WarrantList>)>>;
+    static CACHE: Cache = Mutex::new(None);
     let Some(stamp) = file_stamp(path) else { return Ok(None) };
-    if let Some(v) = lock(cache).get(path).filter(|(cs, _)| *cs == stamp).map(|(_, v)| Arc::clone(v)) {
-        return Ok(Some(v));
+    if let Some(l) = lock(&CACHE).as_ref().filter(|(p, s, _)| p == path && *s == stamp).map(|(_, _, l)| Arc::clone(l)) {
+        return Ok(Some(l));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("無法讀取 {}：{e}", path.display()))?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{} 格式錯誤：{e}", path.display()))?;
-    let value = Arc::new(value);
+    let Some(list) = fincial_app::WarrantList::read(path).map_err(|e| format!("{e:#}"))?.map(Arc::new) else { return Ok(None) };
     if file_stamp(path) == Some(stamp) {
-        lock(cache).insert(path.to_path_buf(), (stamp, Arc::clone(&value)));
+        *lock(&CACHE) = Some((path.to_path_buf(), stamp, Arc::clone(&list)));
     }
-    Ok(Some(value))
+    Ok(Some(list))
 }
 
 fn header(name: &str, value: &str) -> Header {

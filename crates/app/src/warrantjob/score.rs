@@ -273,7 +273,7 @@ pub fn score_json(c: &ScoreCtx, best: &[Pair], candidates: usize, as_of: Option<
         jo! {
             "code" => &r.code, "name" => &r.name, "type" => &r.kind, "strike" => r.k, "ratio" => r.ratio,
             "last_day" => ymd(r), "bid" => r.bid, "ask" => r.ask, "iv_ask" => r.iv_ask, "iv_bid" => r.iv_bid,
-            "moneyness" => r.money, "volume" => r.volume, "bid_size" => r.bid_size, "ask_size" => r.ask_size,
+            "moneyness" => r.money, "volume" => r.volume, "est" => r.est,
             "vol_to_expiry" => vol_to_expiry(long(sid), r.t * 252.0),
         }
     };
@@ -330,7 +330,7 @@ pub fn score_json(c: &ScoreCtx, best: &[Pair], candidates: usize, as_of: Option<
         "candidates" => candidates,
         "stocks" => best.len(),
         "pairs" => pairs,
-        "note" => "權證沒有免費的歷史價格，這頁的機率是模型推算的：股價的漲跌用過去「漲跌幅度相近」的股票來模擬（不猜方向），\
+        "note" => "權證沒有免費的歷史價格，這頁的機率是模型推算的（上市權證的買價、賣價是估計的）：股價的漲跌用過去「漲跌幅度相近」的股票來模擬（不猜方向），\
                    假設權證的貴度不變；兩邊張數配好、不押方向；機率沒算手續費。",
         "groups" => J::Arr(groups),
         "top" => J::Arr(top),
@@ -359,10 +359,17 @@ fn leg_eval(legs: &[&Warrant], d: &Dist, mut rng: Pcg64) -> (Vec<f64>, Vec<f64>,
     (feas, mean, pwin)
 }
 
+/// 同一檔股票、同一邊的每張權證：（可行機率、平均報酬、單次賺錢的機會）。`drift`：這段時間股價平均漲跌多少（0 = 不押方向）
+pub fn rate(legs: &[&Warrant], d: &Dist, sid: &str, drift: f64) -> Vec<(f64, f64, f64)> {
+    let d = Dist { r: d.r.iter().map(|x| x + drift).collect(), months: d.months.clone() };
+    let (f, m, p) = leg_eval(legs, &d, side_rng(sid, if legs[0].call { "call" } else { "put" }));
+    f.into_iter().zip(m).zip(p).map(|((f, m), p)| (f, m, p)).collect()
+}
+
 fn brief(r: &Warrant, feas: f64, mean: f64, pwin: f64) -> J {
     jo! {
         "code" => &r.code, "name" => &r.name, "strike" => r.k, "last_day" => ymd(r), "bid" => r.bid, "ask" => r.ask,
-        "iv_ask" => r.iv_ask, "moneyness" => r.money, "volume" => r.volume,
+        "iv_ask" => r.iv_ask, "moneyness" => r.money, "volume" => r.volume, "est" => r.est,
         "feasibility" => feas, "mean" => mean, "p_win" => pwin,
     }
 }
@@ -582,7 +589,7 @@ pub fn directional(
             "leg" => jo! {
                 "code" => &r.code, "name" => &r.name, "type" => &r.kind, "strike" => r.k, "ratio" => r.ratio,
                 "last_day" => ymd(r), "bid" => r.bid, "ask" => r.ask, "iv_ask" => r.iv_ask,
-                "moneyness" => r.money, "volume" => r.volume, "bid_size" => r.bid_size, "ask_size" => r.ask_size,
+                "moneyness" => r.money, "volume" => r.volume, "est" => r.est,
             },
         }
     };

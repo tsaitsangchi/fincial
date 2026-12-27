@@ -189,6 +189,54 @@ pub fn large_day(json: &[u8]) -> Vec<Large> {
         .collect()
 }
 
+/// 一檔上市權證一天的成交（有成交的才有）
+#[derive(Debug, Clone, PartialEq)]
+pub struct WarrantDay {
+    pub date: NaiveDate,
+    pub code: String,
+    pub name: String,
+    /// 幾張（一張 1,000 單位）
+    pub lots: f64,
+    /// 成交均價（元，一單位）
+    pub price: f64,
+}
+
+/// 上市權證每日成交的一列有沒有成交
+fn traded(r: &Row) -> Option<(f64, f64)> {
+    let units = r.number("成交張數").or_else(|| r.number("成交數量"))?;
+    let money = r.number("成交金額")?;
+    (units > 0.0 && money > 0.0).then_some((units, money))
+}
+
+/// 上市權證每日成交（公開介面 `t187ap42_L`，民國日期）。成交量的欄位在介面說明裡叫「成交張數」，同一種表的上櫃版寫的卻是單位數，
+/// 所以看整張表的均價來分：一單位多半 0.2～5 元，中位數超過 100 就是照張數寫的
+pub fn warrants_day(json: &[u8]) -> Vec<WarrantDay> {
+    let mut v: Vec<WarrantDay> = Row::all(json)
+        .iter()
+        .filter_map(|r| {
+            let (units, money) = traded(r)?;
+            let n: u32 = r.text("交易日期").parse().ok()?;
+            let date = NaiveDate::from_ymd_opt(i32::try_from(n / 10_000).ok()? + 1911, n / 100 % 100, n % 100)?;
+            Some(WarrantDay { date, code: r.text("權證代號").into(), name: r.text("權證名稱").into(), lots: units / 1000.0, price: money / units })
+        })
+        .collect();
+    let mut p: Vec<f64> = v.iter().map(|x| x.price).collect();
+    p.sort_by(f64::total_cmp);
+    if p.get(p.len() / 2).is_some_and(|m| *m > 100.0) {
+        for x in &mut v {
+            (x.lots, x.price) = (x.lots * 1000.0, x.price / 1000.0);
+        }
+    }
+    v
+}
+
+/// 上市權證每日成交有四、五萬列，大多沒有成交：存檔前只留有成交的
+pub fn traded_only(json: &[u8]) -> Result<Vec<u8>, String> {
+    let v: Vec<serde_json::Map<String, Value>> = serde_json::from_slice(json.strip_prefix(b"\xef\xbb\xbf").unwrap_or(json)).map_err(|_| "看不懂回來的內容".to_string())?;
+    let kept: Vec<Value> = v.into_iter().map(Row).filter(|r| traded(r).is_some()).map(|r| Value::Object(r.0)).collect();
+    serde_json::to_vec(&kept).map_err(|e| e.to_string())
+}
+
 /// 第幾季（從西元 0 年數）
 pub fn quarter(d: NaiveDate) -> i32 {
     d.year() * 4 + d.month0() as i32 / 3
@@ -435,6 +483,24 @@ mod tests {
     }
 
     /// 期交所兩個年代的格式：沒有交易時段的、有盤後和價差單的
+    #[test]
+    fn warrant_trades_read_the_same_in_lots_or_units() {
+        let row = |code: &str, money: &str, n: &str, key: &str| format!(r#"{{"出表日期":"1151229","交易日期":"1151228","權證代號":"{code}","權證名稱":"甲元大61購01","成交金額":"{money}","{key}":"{n}"}}"#);
+        let units = format!("[{},{},{}]", row("030285", "1257260.00", "1116000", "成交數量"), row("030286", "0.00", "0", "成交數量"), row("030287", "4310", "1000", "成交數量"));
+        let lots = format!("[{},{},{}]", row("030285", "1,257,260", "1,116", "成交張數"), row("030286", "0", "0", "成交張數"), row("030287", "4310", "1", "成交張數"));
+        let (a, b) = (warrants_day(units.as_bytes()), warrants_day(lots.as_bytes()));
+        assert_eq!(a.iter().map(|x| (x.code.as_str(), x.lots)).collect::<Vec<_>>(), [("030285", 1116.0), ("030287", 1.0)]);
+        assert!((a[0].price - 1.12658).abs() < 1e-4 && a[0].date == NaiveDate::from_ymd_opt(2026, 12, 28).unwrap());
+        for (x, y) in a.iter().zip(&b) {
+            assert!(x.code == y.code && (x.lots - y.lots).abs() < 1e-9 && (x.price - y.price).abs() < 1e-9, "{x:?} {y:?}");
+        }
+        // 存檔前只留有成交的，讀回來一樣；休市的第二天整張是空的
+        let kept = traded_only(units.as_bytes()).unwrap();
+        assert!(!String::from_utf8_lossy(&kept).contains("030286") && warrants_day(&kept) == a);
+        assert_eq!((traded_only(b"[\n]").unwrap(), warrants_day(b"[]").len()), (b"[]".to_vec(), 0));
+        assert!(traded_only(b"<html>").is_err());
+    }
+
     #[test]
     fn futures_file() {
         let mut csv = b"\xa5\xe6\xa9\xf6\xa4\xe9\xb4\xc1,x\r\n2016/1/4,CDF,201601,142.5,143,139,139.5,-3.5,-2.45%,2505,139.5,3025,139.5,140,145,136.5\r\n".to_vec();

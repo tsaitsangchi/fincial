@@ -28,9 +28,10 @@ CREATE TABLE IF NOT EXISTS warrant_quotes (
     last     REAL,
     iv_bid   REAL,
     iv_ask   REAL,
-    volume   REAL,            -- 當天成交張數
-    bid_size REAL,            -- 最佳買價的委買張數
-    ask_size REAL,            -- 最佳賣價的委賣張數
+    volume   REAL,            -- 當天成交張數（估計的那一列沒有：隔天早上才公布，在 extra.db 的 snaps）
+    bid_size REAL,            -- 最佳買價的委買張數（2026-12-28 起沒有）
+    ask_size REAL,            -- 最佳賣價的委賣張數（2026-12-28 起沒有）
+    est      INTEGER NOT NULL DEFAULT 0,  -- 1：買價、賣價是估的（上市權證，2026-12-28 起；estimate.rs）
     PRIMARY KEY (date, code)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS warrant_paper (
@@ -82,16 +83,12 @@ CREATE TABLE IF NOT EXISTS warrant_dir_paper (
 /// 到期時沒有買價：最多延後 5 個交易日，之後沒有買價的一邊以 0 計
 pub const SETTLE_GRACE: i64 = 5;
 
-/// 即時報價（收盤後是當天最後的報價）
+/// 收盤時的買價、賣價。上櫃是真的，上市是估的（`est`）；兩個都沒有：知道沒有人掛價，或估不出來、已經下市
 #[derive(Clone, Debug, Default)]
 pub struct Quote {
     pub bid: Option<f64>,
     pub ask: Option<f64>,
-    pub last: Option<f64>,
-    pub date: Option<String>,
-    pub volume: Option<f64>,
-    pub bid_size: Option<f64>,
-    pub ask_size: Option<f64>,
+    pub est: bool,
 }
 
 fn columns(db: &Connection, table: &str) -> Result<BTreeSet<String>> {
@@ -100,11 +97,14 @@ fn columns(db: &Connection, table: &str) -> Result<BTreeSet<String>> {
     Ok(cols)
 }
 
-/// 2026-12-04 起每筆紙上交易記下持有天數，方向型另外記挑法；之前的那些是 20 天、方向模型挑的
+/// 2026-12-04 起每筆紙上交易記下持有天數，方向型另外記挑法；之前的那些是 20 天、方向模型挑的。
+/// 2026-12-28 起記下買或賣有沒有用到估計價（est）
 fn add_columns(db: &Connection) -> Result<()> {
+    const EST: (&str, &str) = ("est", "INTEGER NOT NULL DEFAULT 0");
     for (table, cols) in [
-        ("warrant_paper", vec![("hold_days", "INTEGER NOT NULL DEFAULT 20")]),
-        ("warrant_dir_paper", vec![("hold_days", "INTEGER NOT NULL DEFAULT 20"), ("rule", "TEXT NOT NULL DEFAULT '方向模型'")]),
+        ("warrant_paper", vec![("hold_days", "INTEGER NOT NULL DEFAULT 20"), EST]),
+        ("warrant_dir_paper", vec![("hold_days", "INTEGER NOT NULL DEFAULT 20"), ("rule", "TEXT NOT NULL DEFAULT '方向模型'"), EST]),
+        ("warrant_quotes", vec![("volume", "REAL"), ("bid_size", "REAL"), ("ask_size", "REAL"), EST]),
     ] {
         let have = columns(db, table)?;
         for (col, decl) in cols {
@@ -119,14 +119,12 @@ fn add_columns(db: &Connection) -> Result<()> {
 /// 建表、補欄位（每天的流程一開始做）
 pub fn ensure_schema(db: &Connection) -> Result<()> {
     db.execute_batch(SCHEMA)?;
-    add_columns(db)?;
-    let have = columns(db, "warrant_quotes")?;
-    for c in ["volume", "bid_size", "ask_size"] {
-        if !have.contains(c) {
-            db.execute(&format!("ALTER TABLE warrant_quotes ADD COLUMN {c} REAL"), [])?;
-        }
-    }
-    Ok(())
+    add_columns(db)
+}
+
+/// 報價是不是估的那一欄；還沒有這一欄的資料庫（2026-12-28 以前）全部是真的
+pub fn est_column(db: &Connection) -> Result<&'static str> {
+    Ok(if columns(db, "warrant_quotes")?.contains("est") { "est" } else { "0" })
 }
 
 /// 紙上交易持有中、待進場的權證代號（即使不再符合篩選也要報價）
@@ -155,14 +153,18 @@ fn opt(x: f64) -> Option<f64> {
     if x.is_nan() { None } else { Some(x) }
 }
 
-/// 當天所有報價過的權證（含紙上交易持有中的）；要有標的、履約價、行使比例
+/// 當天所有有報價的權證（含紙上交易持有中的）；要有標的、履約價、行使比例。
+/// 估計的那一列不記張數和成交價（是前一天的），也不蓋掉真的報價
 pub fn save_quotes(db: &Connection, qd: &str, rows: &[&Warrant]) -> Result<usize> {
     let tx = db.unchecked_transaction()?;
     let mut n = 0;
     {
         let mut st = tx.prepare(
-            "INSERT OR REPLACE INTO warrant_quotes (date, code, stock_id, type, strike, ratio, last_day, spot, bid, ask, last, \
-             iv_bid, iv_ask, volume, bid_size, ask_size) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            "INSERT INTO warrant_quotes (date, code, stock_id, type, strike, ratio, last_day, spot, bid, ask, last, iv_bid, iv_ask, volume, est) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) ON CONFLICT (date, code) DO UPDATE SET \
+             stock_id = excluded.stock_id, type = excluded.type, strike = excluded.strike, ratio = excluded.ratio, last_day = excluded.last_day, \
+             spot = excluded.spot, bid = excluded.bid, ask = excluded.ask, last = excluded.last, iv_bid = excluded.iv_bid, iv_ask = excluded.iv_ask, \
+             volume = excluded.volume, est = excluded.est WHERE excluded.est <= est",
         )?;
         for r in rows {
             let Some(sid) = &r.stock_id else { continue };
@@ -180,12 +182,11 @@ pub fn save_quotes(db: &Connection, qd: &str, rows: &[&Warrant]) -> Result<usize
                 opt(r.s),
                 opt(r.bid),
                 opt(r.ask),
-                opt(r.last),
+                opt(r.last).filter(|_| !r.est),
                 opt(r.iv_bid),
                 opt(r.iv_ask),
-                opt(r.volume),
-                opt(r.bid_size),
-                opt(r.ask_size)
+                opt(r.volume).filter(|_| !r.est),
+                r.est
             ])?;
             n += 1;
         }
@@ -204,7 +205,8 @@ fn truthy(x: Option<f64>) -> Option<f64> {
     x.filter(|v| *v != 0.0 && !v.is_nan())
 }
 
-/// 跨式／勒式的紙上交易：前一天的名單在今天收盤以賣價進場；持有滿天數後在收盤以買價賣出；再記下今天的前 10 名
+/// 跨式／勒式的紙上交易：前一天的名單在今天收盤以賣價進場；持有滿天數後在收盤以買價賣出；再記下今天的前 10 名。
+/// `q` 裡沒有的（那個市場的報價今天沒抓到）先不動，明天再看
 pub fn paper_update(db: &Connection, qd: &str, q: &HashMap<String, Quote>, top: &[J]) -> Result<String> {
     let pos = calendar(db)?;
     let n = pos.len() as i64;
@@ -215,12 +217,11 @@ pub fn paper_update(db: &Connection, qd: &str, q: &HashMap<String, Quote>, top: 
         .query_map([qd], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<_, _>>()?;
     for (sd, rank, cc, pc) in waiting {
-        let ca = truthy(q.get(&cc).and_then(|x| x.ask));
-        let pa = truthy(q.get(&pc).and_then(|x| x.ask));
-        if let (Some(ca), Some(pa)) = (ca, pa) {
+        let (Some(c), Some(p)) = (q.get(&cc), q.get(&pc)) else { continue };
+        if let (Some(ca), Some(pa)) = (truthy(c.ask), truthy(p.ask)) {
             tx.execute(
-                "UPDATE warrant_paper SET status = '持有中', entry_date = ?1, call_entry = ?2, put_entry = ?3 WHERE signal_date = ?4 AND rank = ?5",
-                params![qd, ca, pa, sd, rank],
+                "UPDATE warrant_paper SET status = '持有中', entry_date = ?1, call_entry = ?2, put_entry = ?3, est = MAX(est, ?6) WHERE signal_date = ?4 AND rank = ?5",
+                params![qd, ca, pa, sd, rank, c.est || p.est],
             )?;
         } else {
             tx.execute("UPDATE warrant_paper SET status = '無法進場' WHERE signal_date = ?1 AND rank = ?2", params![sd, rank])?;
@@ -242,8 +243,8 @@ pub fn paper_update(db: &Connection, qd: &str, q: &HashMap<String, Quote>, top: 
         if held < hd {
             continue;
         }
-        let cb = q.get(&cc).and_then(|x| x.bid);
-        let pb = q.get(&pc).and_then(|x| x.bid);
+        let (Some(c), Some(p)) = (q.get(&cc), q.get(&pc)) else { continue };
+        let (cb, pb) = (c.bid, p.bid);
         if (cb.is_none() || pb.is_none()) && held < hd + SETTLE_GRACE {
             continue;
         }
@@ -251,8 +252,8 @@ pub fn paper_update(db: &Connection, qd: &str, q: &HashMap<String, Quote>, top: 
         let cost = (cl as f64 * ce + pl as f64 * pe) * 1000.0 * (1.0 + FEE);
         let value = (cl as f64 * cb + pl as f64 * pb) * 1000.0 * (1.0 - FEE - TAX);
         tx.execute(
-            "UPDATE warrant_paper SET status = '已結算', exit_date = ?1, call_exit = ?2, put_exit = ?3, net = ?4 WHERE signal_date = ?5 AND rank = ?6",
-            params![qd, cb, pb, value / cost - 1.0, sd, rank],
+            "UPDATE warrant_paper SET status = '已結算', exit_date = ?1, call_exit = ?2, put_exit = ?3, net = ?4, est = MAX(est, ?7) WHERE signal_date = ?5 AND rank = ?6",
+            params![qd, cb, pb, value / cost - 1.0, sd, rank, c.est || p.est],
         )?;
         settled += 1;
     }
@@ -283,7 +284,7 @@ pub fn paper_update(db: &Connection, qd: &str, q: &HashMap<String, Quote>, top: 
     Ok(format!("紙上交易：今天結算 {settled} 筆，新增名單 {} 組（{qd} 收盤後）", top.len()))
 }
 
-/// 方向型名單的紙上交易：下一個交易日收盤以賣價進場，持有滿天數後收盤以買價賣出；同時記錄標的價格
+/// 方向型名單的紙上交易：下一個交易日收盤以賣價進場，持有滿天數後收盤以買價賣出；同時記錄標的價格。`q` 裡沒有的先不動
 pub fn dir_paper_update(db: &Connection, qd: &str, q: &HashMap<String, Quote>, spot: &BTreeMap<String, f64>, top: &[J], rule: &str) -> Result<String> {
     db.execute_batch(DIR_SCHEMA)?;
     add_columns(db)?;
@@ -296,10 +297,11 @@ pub fn dir_paper_update(db: &Connection, qd: &str, q: &HashMap<String, Quote>, s
         .query_map([qd], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<_, _>>()?;
     for (sd, rank, code, sid) in waiting {
-        if let Some(a) = truthy(q.get(&code).and_then(|x| x.ask)) {
+        let Some(x) = q.get(&code) else { continue };
+        if let Some(a) = truthy(x.ask) {
             tx.execute(
-                "UPDATE warrant_dir_paper SET status = '持有中', entry_date = ?1, entry = ?2, entry_spot = ?3 WHERE signal_date = ?4 AND rank = ?5",
-                params![qd, a, spot.get(&sid), sd, rank],
+                "UPDATE warrant_dir_paper SET status = '持有中', entry_date = ?1, entry = ?2, entry_spot = ?3, est = MAX(est, ?6) WHERE signal_date = ?4 AND rank = ?5",
+                params![qd, a, spot.get(&sid), sd, rank, x.est],
             )?;
         } else {
             tx.execute("UPDATE warrant_dir_paper SET status = '無法進場' WHERE signal_date = ?1 AND rank = ?2", params![sd, rank])?;
@@ -312,14 +314,15 @@ pub fn dir_paper_update(db: &Connection, qd: &str, q: &HashMap<String, Quote>, s
     let mut settled = 0;
     for (sd, rank, code, sid, ed, e, hd) in holding {
         let held = at(qd) - at(&ed);
-        let b = q.get(&code).and_then(|x| x.bid);
+        let Some(x) = q.get(&code) else { continue };
+        let b = x.bid;
         if held < hd || (b.is_none() && held < hd + SETTLE_GRACE) {
             continue;
         }
         let b = truthy(b).unwrap_or(0.0);
         tx.execute(
-            "UPDATE warrant_dir_paper SET status = '已結算', exit_date = ?1, exit = ?2, exit_spot = ?3, net = ?4 WHERE signal_date = ?5 AND rank = ?6",
-            params![qd, b, spot.get(&sid), b * (1.0 - TAX) / e - 1.0, sd, rank],
+            "UPDATE warrant_dir_paper SET status = '已結算', exit_date = ?1, exit = ?2, exit_spot = ?3, net = ?4, est = MAX(est, ?7) WHERE signal_date = ?5 AND rank = ?6",
+            params![qd, b, spot.get(&sid), b * (1.0 - TAX) / e - 1.0, sd, rank, x.est],
         )?;
         settled += 1;
     }
@@ -395,6 +398,13 @@ fn table_exists(db: &Connection, t: &str) -> Result<bool> {
     Ok(db.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |_| Ok(())).optional()?.is_some())
 }
 
+fn settled_on_estimates(db: &Connection) -> Result<i64> {
+    if !columns(db, "warrant_paper")?.contains("est") {
+        return Ok(0);
+    }
+    Ok(db.query_row("SELECT COUNT(*) FROM warrant_paper WHERE status = '已結算' AND est = 1", [], |r| r.get(0))?)
+}
+
 /// 跨式／勒式紙上交易的結果：實際 vs 模型預估；可行機率以月份分組 bootstrap，滿 6 個月才算
 pub fn paper_summary(db: &Connection, rng: &mut Pcg64) -> Result<J> {
     if !table_exists(db, "warrant_paper")? {
@@ -437,6 +447,8 @@ pub fn paper_summary(db: &Connection, rng: &mut Pcg64) -> Result<J> {
         "holding" => count("持有中"),
         "failed" => count("無法進場"),
         "settled" => done.len(),
+        // 已結算的裡面，買或賣用到估計價的
+        "estimated" => settled_on_estimates(db)?,
         "signal_days" => done.iter().map(|r| r.0.as_str()).collect::<BTreeSet<_>>().len(),
         "hold_days" => J::Arr(hold.into_iter().map(J::Int).collect()),
     };
@@ -482,6 +494,8 @@ struct DirRow {
     pred_p_dir: f64,
     hold_days: i64,
     rule: String,
+    /// 買或賣用到估計價
+    est: bool,
 }
 
 fn dir_stats(t: &[&DirRow], rng: &mut Pcg64) -> J {
@@ -494,6 +508,7 @@ fn dir_stats(t: &[&DirRow], rng: &mut Pcg64) -> J {
         "holding" => count("持有中"),
         "failed" => count("無法進場"),
         "settled" => done.len(),
+        "estimated" => done.iter().filter(|r| r.est).count(),
         "hold_days" => t.iter().map(|r| r.hold_days).max().unwrap_or(0),
     };
     if !done.is_empty() {
@@ -526,8 +541,9 @@ pub fn dir_paper_summary(db: &Connection, rng: &mut Pcg64) -> Result<J> {
     }
     let cols = columns(db, "warrant_dir_paper")?;
     let (rule, hold) = if cols.contains("rule") { ("rule", "hold_days") } else { ("'方向模型'", "20") };
+    let est = if cols.contains("est") { "est" } else { "0" };
     let sql = format!(
-        "SELECT signal_date, side, status, entry_spot, exit_spot, net, pred_mean, pred_p_win, pred_p_dir, {hold}, {rule} FROM warrant_dir_paper"
+        "SELECT signal_date, side, status, entry_spot, exit_spot, net, pred_mean, pred_p_win, pred_p_dir, {hold}, {rule}, {est} FROM warrant_dir_paper"
     );
     let t: Vec<DirRow> = db
         .prepare(&sql)?
@@ -544,6 +560,7 @@ pub fn dir_paper_summary(db: &Connection, rng: &mut Pcg64) -> Result<J> {
                 pred_p_dir: opt_f(r, 8)?,
                 hold_days: r.get(9)?,
                 rule: r.get(10)?,
+                est: r.get(11)?,
             })
         })?
         .collect::<Result<_, _>>()?;

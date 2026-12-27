@@ -1242,4 +1242,6 @@ def score(con, w, spot, vol, quote_date, stock_names) -> dict:
     return out
 
 if __name__ == "__main__":
-    main()
+    # 2026-12-26 起停用：價格改用准許程式讀的來源（docs/DATA_SOURCES.md），現在的做法是 `fincial warrants`
+    # （上櫃是授權的收盤報價，上市的是估計價；docs/preregistration/warrant_estimate.md）。這個檔只留著當紀錄
+    raise SystemExit("已停用：請改用 fincial warrants")

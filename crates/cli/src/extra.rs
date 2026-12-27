@@ -321,14 +321,19 @@ async fn options_tonight(con: &mut Connection, dir: &Path, db: &Path) -> Result<
     Ok(())
 }
 
-/// 早上補收期交所前一個交易日的三張表（期貨、大額交易人、選擇權）
+/// 早上補收前一天的行情：上市權證的成交、期交所的三張表（期貨、大額交易人、選擇權）
 async fn late(dir: &Path, db: &Path) -> Result<()> {
     let t = clock();
-    let want = session(t.date() - Days::new(1), &marketvol::closed_days(dir));
-    let mut con = store::open(dir)?;
-    let have = |s: &str| -> Result<bool> { Ok(store::span(&con, s)?.is_some_and(|x| x.1 >= want)) };
-    if t.hour() < OUT_BY || (have(FUTURES)? && have(LARGE)?) {
+    if t.hour() < OUT_BY {
         return Ok(());
+    }
+    let closed = marketvol::closed_days(dir);
+    let mut con = store::open(dir)?;
+    let warrants = warrants_late(&con, t, &closed).await;
+    let want = session(t.date() - Days::new(1), &closed);
+    let have = |s: &str| -> Result<bool> { Ok(store::span(&con, s)?.is_some_and(|x| x.1 >= want)) };
+    if have(FUTURES)? && have(LARGE)? {
+        return warrants;
     }
     let at = t.format("%Y-%m-%d %H:%M").to_string();
     let web = Client::new().map_err(|e| anyhow::anyhow!(e))?;
@@ -341,12 +346,34 @@ async fn late(dir: &Path, db: &Path) -> Result<()> {
         // 先看期貨那一張換了沒有；還是舊的就下一個小時再看
         if k == 0 && parse::futures_day(&body).iter().map(|f| f.date).max().is_none_or(|d| d < want) {
             println!("{at} 期交所還沒有 {want} 的行情");
-            return Ok(());
+            return warrants;
         }
         snaps::save(&con, name, t.date(), &body)?;
     }
     println!("{at} 收到期交所 {want} 的行情");
-    taifex(&mut con, dir, db, t.date(), &at)
+    taifex(&mut con, dir, db, t.date(), &at)?;
+    warrants
+}
+
+/// 上市權證的每日成交只留一天，而且隔天早上才有：昨天有開盤、今天還沒收過就收一份（星期六早上收星期五的）
+async fn warrants_late(con: &Connection, t: NaiveDateTime, closed: &HashSet<NaiveDate>) -> Result<()> {
+    let day = t.date() - Days::new(1);
+    if session(day, closed) != day || snaps::last_seen(con, web::WARRANTS_DAY)? == Some(t.date()) {
+        return Ok(());
+    }
+    let at = t.format("%Y-%m-%d %H:%M");
+    let url = web::SNAPS.iter().find(|s| s.1 == web::WARRANTS_DAY).context("沒有這張表")?.2;
+    let web = Client::new().map_err(|e| anyhow::anyhow!(e))?;
+    let body = web.small(&web::snap(url)).await.map_err(|e| anyhow::anyhow!("{at} {}：{e}", web::WARRANTS_DAY))?;
+    let body = parse::traded_only(&body).map_err(|e| anyhow::anyhow!("{at} {}：{e}", web::WARRANTS_DAY))?;
+    let n = parse::warrants_day(&body).iter().filter(|w| w.date == day).count();
+    if n == 0 {
+        println!("{at} 還沒有 {day} 的{}", web::WARRANTS_DAY);
+    } else {
+        snaps::save(con, web::WARRANTS_DAY, t.date(), &body)?;
+        println!("{at} 收到 {day} 的{}：{n} 檔有成交", web::WARRANTS_DAY);
+    }
+    Ok(())
 }
 
 /// 自己發現的新表存檔用的名字
@@ -394,8 +421,10 @@ async fn read_snaps(con: &Connection, web: &Client, today: NaiveDate) -> (usize,
         failed.push(format!("自己發現的新表：{e}"));
         Vec::new()
     });
+    // 上市權證的成交有好幾萬列：早上收過就不再抓
+    let have = snaps::last_seen(con, web::WARRANTS_DAY).ok().flatten() == Some(today);
     let site = |name: &'static str| {
-        let own = web::SNAPS.iter().filter(move |s| s.0 == name).map(|s| (s.1.to_string(), s.2.to_string()));
+        let own = web::SNAPS.iter().filter(move |s| s.0 == name && !(have && s.1 == web::WARRANTS_DAY)).map(|s| (s.1.to_string(), s.2.to_string()));
         let list: Vec<(String, String)> = own.chain(found.iter().filter(|i| i.site == name).map(|i| (found_name(i), i.url.clone()))).collect();
         async move {
             let mut got = Vec::new();
@@ -413,6 +442,7 @@ async fn read_snaps(con: &Connection, web: &Client, today: NaiveDate) -> (usize,
     let json = a.into_iter().chain(b).chain(c).map(|x| (x, false));
     for ((table, r), csv) in json.chain(d.into_iter().map(|x| (x, true))) {
         let keep = if csv { snaps::save_csv } else { snaps::save };
+        let r = r.and_then(|b| if table == web::WARRANTS_DAY { parse::traded_only(&b) } else { Ok(b) });
         match r.map_err(|e| anyhow::anyhow!(e)).and_then(|b| keep(con, &table, today, &b)) {
             Ok(true) => new += 1,
             Ok(false) => same += 1,

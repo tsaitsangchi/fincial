@@ -46,12 +46,14 @@ pub fn holders() -> Request {
 pub const FUTURES_DAY: &str = "期貨每日行情";
 pub const LARGE_DAY: &str = "期貨大額交易人部位";
 pub const OPTIONS_DAY: &str = "選擇權每日行情";
+/// 每一檔上市權證前一天的成交金額、張數（隔天早上 5 點半左右公布，只留一天；前一天沒有開盤的是空的）
+pub const WARRANTS_DAY: &str = "上市權證每日成交";
 
 /// 集保結算所：表是 CSV，沒有給程式看的目錄
 pub const DEPOSITORY: &str = "集保";
 
 /// 官方開放資料裡只有最新一天（一週）、對個股可能有用的表：（哪個網站, 名字, 網址）。官方不給歷史，每晚收一份自己累積
-pub const SNAPS: [(&str, &str, &str); 34] = [
+pub const SNAPS: [(&str, &str, &str); 35] = [
     ("證交所", "上市：董監事持股和設質", "https://openapi.twse.com.tw/v1/opendata/t187ap11_L"),
     ("證交所", "上市：內部人申報要賣", "https://openapi.twse.com.tw/v1/opendata/t187ap12_L"),
     ("證交所", "上市：內部人申報後沒賣", "https://openapi.twse.com.tw/v1/opendata/t187ap13_L"),
@@ -62,6 +64,7 @@ pub const SNAPS: [(&str, &str, &str); 34] = [
     ("證交所", "上市：停資停券預告", "https://openapi.twse.com.tw/v1/exchangeReport/BFI84U"),
     ("證交所", "上市上櫃：當天可以借券賣出的股數", "https://openapi.twse.com.tw/v1/SBL/TWT96U"),
     ("證交所", "定期定額人數前 20 名", "https://openapi.twse.com.tw/v1/ETFReport/ETFRank"),
+    ("證交所", WARRANTS_DAY, "https://openapi.twse.com.tw/v1/opendata/t187ap42_L"),
     ("證交所", "上市：注意次數快到處置的", "https://openapi.twse.com.tw/v1/announcement/notetrans"),
     ("櫃買中心", "上櫃：董監事持股和設質", "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap11_O"),
     ("櫃買中心", "上櫃：內部人申報要賣", "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap12_O"),
@@ -162,7 +165,7 @@ mod tests {
         assert!(CATALOGS.iter().all(|c| c.2.is_empty() || (open(c.1) && open(&format!("{}/x", c.2)) && c.1.starts_with("https://"))));
         let tdcc = |s: &(&str, &str, &str)| s.0 == DEPOSITORY && s.2.starts_with("https://opendata.tdcc.com.tw/getOD.ashx?id=");
         assert!(SNAPS.iter().all(|s| tdcc(s) || CATALOGS.iter().any(|c| c.0 == s.0 && s.2.starts_with(c.2))), "除了集保，每張表的網站都有目錄可以看");
-        assert!([FUTURES_DAY, LARGE_DAY, OPTIONS_DAY].iter().all(|n| SNAPS.iter().any(|s| s.1 == *n)));
+        assert!([FUTURES_DAY, LARGE_DAY, OPTIONS_DAY, WARRANTS_DAY].iter().all(|n| SNAPS.iter().any(|s| s.1 == *n)));
         assert!(SNAPS.iter().enumerate().all(|(k, s)| (tdcc(s) || !s.2.contains('?')) && SNAPS[..k].iter().all(|t| t.1 != s.1 && t.2 != s.2)));
     }
 }

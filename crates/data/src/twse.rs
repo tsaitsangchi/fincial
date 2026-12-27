@@ -1,6 +1,7 @@
-//! 證交所、櫃買中心的公開資料（免費、不用帳號）：權證基本資料、每日收盤行情、櫃買中心的權證資料和上櫃收盤行情、
-//! 證交所即時報價。權證組合（`fincial warrants`，crates/app/src/warrantjob）用；這裡只負責抓，解析在 app。
-//! 和 ml/warrants.py 的 get_json 相同：每次最多試 3 次，間隔 5 秒。
+//! 證交所、櫃買中心的公開資料（免費、不用帳號）：權證基本資料、上櫃權證的發行資料和收盤行情。
+//! 權證組合（`fincial warrants`，crates/app/src/warrantjob）用；這裡只負責抓，解析在 app。
+//! 只讀給程式用的公開介面，和授權給政府資料開放平臺的檔。上市權證的買賣價沒有這種來源，用估的
+//! （2026-12-28 起；crates/app/src/warrantjob/estimate.rs）。每次最多試 3 次，間隔 5 秒。
 
 use std::time::Duration;
 
@@ -11,10 +12,6 @@ use crate::official::Page;
 /// 權證基本資料：上市（證交所）與上櫃（櫃買中心），欄位相同
 pub const BASIC_TSE: &str = "https://openapi.twse.com.tw/v1/opendata/t187ap37_L";
 pub const BASIC_OTC: &str = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap37_O";
-/// 證交所即時報價（最佳一檔買價／賣價；每次最多 50 檔）
-const MIS: &str = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?json=1&delay=0&ex_ch=";
-/// 證交所每日收盤行情：0999 認購權證、0999P 認售權證、ALLBUT0999 全部（不含權證）
-const MI_INDEX: &str = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX";
 /// 上櫃權證發行基本資料（標的代號）
 pub const TPEX_ISSUE: &str = "https://www.tpex.org.tw/openapi/v1/tpex_warrant_issue";
 /// 上櫃權證收盤行情（授權給政府資料開放平臺的 CSV）：成交量、收市價；最後買價、賣價在上櫃收盤行情（[`crate::official::url`]）
@@ -101,18 +98,5 @@ impl Twse {
     /// 證交所的開（休）市日期（公開介面，只有最新公布的那一年）
     pub async fn holiday_schedule(&self) -> Result<Vec<Value>, String> {
         self.get_list(HOLIDAY, 30).await
-    }
-
-    /// 證交所每日收盤行情（date：YYYY-MM-DD；kind：0999、0999P、ALLBUT0999）
-    pub async fn mi_index(&self, date: &str, kind: &str, timeout_secs: u64) -> Result<Value, String> {
-        let url = format!("{MI_INDEX}?date={}&type={kind}&response=json", date.replace('-', ""));
-        self.get_json(&url, timeout_secs).await
-    }
-
-    /// 即時報價：channels 是「tse_2330.tw」這樣的代號（最多 50 個）；回傳 msgArray
-    pub async fn mis(&self, channels: &[String]) -> Result<Vec<Value>, String> {
-        let url = format!("{MIS}{}", channels.join("|"));
-        let v = self.get_json(&url, 30).await?;
-        Ok(v.get("msgArray").and_then(Value::as_array).cloned().unwrap_or_default())
     }
 }

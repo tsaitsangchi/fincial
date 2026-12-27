@@ -5,13 +5,14 @@
 //! - 每個標的還在交易的全部權證和第一個不符合的條件（頁面的權證清單、查權證）。
 //!
 //! 寫資料庫旁的 warrants_top.json、warrants_by_stock.json。抓資料（證交所、櫃買中心）在 fincial-data 的 twse.rs，
-//! 整個流程在 CLI 的 `fincial warrants`；這裡是解析和計算。和 Python 版的算法一模一樣（同樣的暫存算出同樣的名單和機率）：
+//! 整個流程在 CLI 的 `fincial warrants`；這裡是解析和計算。上櫃權證的買賣價是真的收盤報價，上市的 2026-12-28 起是估的（estimate.rs）。和 Python 版的算法一模一樣（同樣的暫存算出同樣的名單和機率）：
 //! 亂數、numpy 的加總順序、OpenBLAS 矩陣乘法的加總順序都照做；只有某一邊只有一檔權證時 numpy 改用另一種乘法（gemv），
 //! 那些數字的最後幾位小數可能不同。
 
 pub mod blas;
 pub mod bs;
 pub mod dist;
+pub mod estimate;
 pub mod frac;
 pub mod job;
 pub mod lists;
@@ -38,22 +39,20 @@ pub const TAX: f64 = 0.001;
 pub const MIN_DAYS: i64 = 40;
 pub const MAX_MONEY: f64 = 0.25;
 pub const MAX_SPREAD: f64 = 0.05;
-/// 當天成交張數至少這麼多
+/// 最近一個交易日的成交張數至少這麼多（上櫃是當天；上市的隔天早上才公布，看前一個交易日）
 pub const MIN_VOLUME: f64 = 10.0;
-/// 最佳買價、最佳賣價各至少掛這麼多張
-pub const MIN_DEPTH: f64 = 10.0;
 pub const VOL_BAND: f64 = 0.05;
 pub const TOP: usize = 10;
 pub const OK: &str = "ok";
 /// 每檔權證記第一個不符合的條件（照這個順序檢查）；頁面也照這個順序分組
-pub const REASON_KEYS: [&str; 13] =
-    [OK, "listing", "kind", "days", "data", "money", "quote", "spread", "volume", "depth", "iv", "other", "late"];
+pub const REASON_KEYS: [&str; 14] =
+    [OK, "listing", "kind", "days", "data", "money", "unknown", "quote", "spread", "volume", "cheap", "unsteady", "iv", "other"];
 
 pub const OUT: &str = "warrants_top.json";
 pub const LIST_OUT: &str = "warrants_by_stock.json";
-/// 上次的候選和報價（--cached、--relist 沿用）；Python 版的暫存是 .pkl，兩邊各用各的
+/// 上次的候選和報價（--cached 沿用）
 pub const CACHE: &str = "warrants_candidates.json";
-/// 官方收盤資料＋上櫃權證另外查的報價
+/// 每檔權證最近一天的成交（上櫃的加上買賣價）
 pub const OFF_CACHE: &str = "warrants_official.json";
 
 pub fn reasons_json() -> J {
@@ -64,13 +63,14 @@ pub fn reasons_json() -> J {
         "days" => format!("快到期（離最後交易日不到 {MIN_DAYS} 天）"),
         "data" => "資料不完整（沒有股價或履約價）",
         "money" => "履約價離現在的股價太遠（超過 25%）",
+        "unknown" => "最近沒有人買賣，估不出價格",
         "quote" => "沒有買價或賣價",
         "spread" => "買價和賣價差太多（超過 5%）",
-        "volume" => "太少人買賣（當天不到 10 張）",
-        "depth" => "掛出來買或賣的太少（不到 10 張）",
+        "volume" => "太少人買賣（最近一個交易日不到 10 張）",
+        "cheap" => "太便宜（估計不到 0.2 元，差一個跳動單位就差很多）",
+        "unsteady" => "這家券商收盤時常常沒有好好掛價（買賣價差太多，或只掛一邊）",
         "iv" => "算不出價格合不合理",
-        "other" => "標的不在名單範圍（只列出收盤資料，不算可行機率）",
-        "late" => "重新查詢時才查到的新權證（還沒評估，下一次每日更新才評估）",
+        "other" => "標的不在名單範圍（只列出成交資料，不算可行機率）",
     }
 }
 
@@ -125,12 +125,12 @@ pub struct Warrant {
     pub ask: f64,
     #[serde(with = "nan_null", default = "nan")]
     pub last: f64,
+    /// 買價、賣價是估的（上市權證，2026-12-28 起）
+    #[serde(default)]
+    pub est: bool,
+    /// 最近一個交易日成交幾張
     #[serde(with = "nan_null", default = "nan")]
     pub volume: f64,
-    #[serde(with = "nan_null", default = "nan")]
-    pub bid_size: f64,
-    #[serde(with = "nan_null", default = "nan")]
-    pub ask_size: f64,
     /// 離最後交易日的年數（天數 ÷ 365）
     #[serde(with = "nan_null", default = "nan")]
     pub t: f64,
@@ -138,7 +138,7 @@ pub struct Warrant {
     pub iv_bid: f64,
     #[serde(with = "nan_null", default = "nan")]
     pub iv_ask: f64,
-    /// 官方收盤價（只給清單用，不存暫存）
+    /// 最近的成交價：上櫃是收盤價，上市是最近一天的成交均價（只給清單用，不存暫存）
     #[serde(skip, default = "nan")]
     pub close: f64,
     #[serde(default)]
@@ -167,9 +167,8 @@ impl Default for Warrant {
             bid: f64::NAN,
             ask: f64::NAN,
             last: f64::NAN,
+            est: false,
             volume: f64::NAN,
-            bid_size: f64::NAN,
-            ask_size: f64::NAN,
             t: f64::NAN,
             iv_bid: f64::NAN,
             iv_ask: f64::NAN,
@@ -180,14 +179,12 @@ impl Default for Warrant {
     }
 }
 
-/// 一檔權證當天的官方收盤資料（上市：證交所每日收盤行情；上櫃：櫃買中心的權證收盤行情和上櫃收盤行情）
+/// 一檔權證最近一天的成交。上櫃：櫃買中心的權證收盤行情，和上櫃收盤行情的最後買賣價；上市：前一個交易日的張數和成交均價
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Off {
     pub bid: Option<f64>,
     pub ask: Option<f64>,
-    pub bid_size: Option<f64>,
-    pub ask_size: Option<f64>,
     pub volume: Option<f64>,
     pub close: Option<f64>,
 }
@@ -205,16 +202,19 @@ pub struct Candidates {
     /// 權證組合照舊只從選股範圍挑
     #[serde(default)]
     pub range_vol: Vec<(String, f64)>,
+    /// 上市權證的估計價：成交是哪一天的、和後來公布的成交差多少
+    #[serde(default)]
+    pub estimate: estimate::Info,
     pub allw: Vec<Warrant>,
 }
 
-/// 官方收盤資料的暫存
+/// 每檔權證最近一天的成交（暫存）
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Official {
     /// 報價日期（YYYYMMDD）
     pub date: String,
     pub off: BTreeMap<String, Off>,
-    /// 上櫃權證有沒有買賣價
+    /// 上櫃權證這次有沒有抓到
     pub otc: Option<bool>,
 }
 
@@ -315,8 +315,10 @@ pub fn finish(
     }
     out.set("directional", directional);
     out.set("reasons", reasons_json());
+    out.set("estimate", estimate::page(&cand.estimate));
     let as_of = out.get("as_of").clone();
-    let counts = lists::stock_lists(&list, &as_of, names, &lights.chart, off.and_then(|o| o.otc), &dir.join(LIST_OUT), lines)?;
+    let (counts, done) = lists::stock_lists(&list, &as_of, names, &lights.chart, off.and_then(|o| o.otc), cand.estimate.traded_on, &dir.join(LIST_OUT))?;
+    lines.push(done);
     out.set("by_stock", counts);
     Ok(out)
 }

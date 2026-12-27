@@ -187,11 +187,13 @@ const VOL: &str = "大盤一個月的漲跌幅度";
 /// 期交所的行情只留一天，漏掉就補不回來，所以也看有沒有收到
 const OPTIONS: &str = "臺指選擇權的行情";
 const FUTURES: &str = "個股期貨的行情（當天的隔天早上收）";
+/// 估上市權證的價格用的；公開介面也只留一天
+const SOLD: &str = "上市權證的成交（當天的隔天早上收）";
 
 fn json_date(dir: &Path, file: &str, key: &str) -> Option<NaiveDate> {
     let text = std::fs::read_to_string(dir.join(file)).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v.get(key)?.as_str()?.parse().ok()
+    v.pointer(&format!("/{key}"))?.as_str()?.parse().ok()
 }
 
 /// 期交所的行情收到哪一天：選擇權、個股期貨（和大額交易人，看比較舊的那一份）
@@ -216,14 +218,15 @@ pub fn health(store: &SqliteStorage, dir: &Path) -> Result<Health> {
         ("個股燈號", json_date(dir, crate::STOCK_TURNING_FILE, "as_of")),
         ("核心 AI 的名單", json_date(dir, crate::stockrank::live::OUT, "as_of")),
         (THINK, json_date(dir, night::OUT, "as_of")),
-        ("權證報價", json_date(dir, crate::WARRANTS_FILE, "as_of")),
+        ("權證價格", json_date(dir, crate::WARRANTS_FILE, "as_of")),
+        (SOLD, json_date(dir, crate::WARRANTS_FILE, "estimate/traded_on")),
         ("實際結果檢討", json_date(dir, crate::LIVE_REVIEW_FILE, "as_of")),
         ("一致性檢查", json_date(dir, CONSISTENCY_FILE, "as_of")),
     ];
     let started = dir.join(crate::stockthink::store::DB_FILE).exists();
     let data: Vec<DataAge> = items
         .into_iter()
-        .filter(|(name, date)| (*name != THINK || started) && (![VOL, OPTIONS, FUTURES].contains(name) || date.is_some()))
+        .filter(|(name, date)| (*name != THINK || started) && (![VOL, OPTIONS, FUTURES, SOLD].contains(name) || date.is_some()))
         .map(|(name, date)| {
             let behind = date.map(|d| trading_days_between(d, expected, &holidays));
             DataAge { name: name.to_string(), date, behind, stale: behind.is_none_or(|b| b >= STALE_DAYS) }

@@ -10,7 +10,8 @@ use chrono::NaiveDate;
 use rusqlite::Connection;
 use serde_json::Value;
 
-use super::{reasons_json, Off, Warrant, MAX_MONEY, MAX_SPREAD, MIN_DAYS, MIN_DEPTH, MIN_VOLUME, OK, REASON_KEYS};
+use super::estimate::{MIN_PRICE, MIN_STEADY};
+use super::{reasons_json, Off, Warrant, MAX_MONEY, MAX_SPREAD, MIN_DAYS, MIN_VOLUME, OK, REASON_KEYS};
 use crate::stockturn::json::{jo, py_round, J};
 
 /// Python 的 str.isspace()（多算 0x1C–0x1F 四個分隔字元）
@@ -92,8 +93,19 @@ pub fn kind_ok(r: &Warrant) -> bool {
     cat == "一般型" || (matches!(cat, "一般型；重設型-單一單價" | "重設型-單一單價") && at_listing)
 }
 
+/// 標的名稱和股票名稱不一樣、照名稱會對不到或對錯的（公開介面的上市權證只有名稱；代號是 2026-12-24 官方資料裡的）
+const ALIASES: [(&str, &str); 7] = [
+    ("臺股指數", "IX0001"),
+    ("電子類", "IX0027"),
+    ("金融類", "IX0039"),
+    ("FB臺灣加權正2", "00675L"),
+    ("FB上証", "006205"),
+    ("國泰台灣領袖 50", "00922"),
+    ("上緯控股", "3708"),
+];
+
 /// 每檔權證的標的股票代號：先用官方的代號；沒有的再用名稱（同一個名稱在代號對照裡出現過就用那個代號，
-/// 否則用股票名稱，名稱後的 * 去掉、同名的新舊代號取最近還有交易的）；還是對不到的取名稱開頭最長的股票簡稱（至少兩個字）
+/// 再來是 [`ALIASES`]，否則用股票名稱，名稱後的 * 去掉、同名的新舊代號取最近還有交易的）；還是對不到的取名稱開頭最長的股票簡稱（至少兩個字）
 pub fn map_underlying(rows: &mut [Warrant], conn: &Connection, codes: &HashMap<String, String>) -> Result<()> {
     let u: Vec<String> = rows.iter().map(|r| py_strip(&r.underlying).to_string()).collect();
     let by_code: Vec<Option<String>> = rows.iter().map(|r| codes.get(&r.code).cloned()).collect();
@@ -165,6 +177,7 @@ pub fn map_underlying(rows: &mut [Warrant], conn: &Connection, codes: &HashMap<S
         r.stock_id = by_code[i]
             .clone()
             .or_else(|| learned.get(u[i].as_str()).cloned())
+            .or_else(|| ALIASES.iter().find(|(name, _)| *name == u[i]).map(|(_, id)| id.to_string()))
             .or_else(|| at.get(u[i].trim_end_matches('*')).map(|&j| names[j].1.clone()))
             .or_else(|| prefix(&u[i]));
     }
@@ -180,7 +193,7 @@ pub fn moneyness(r: &Warrant) -> f64 {
     if r.call { r.s / r.k - 1.0 } else { r.k / r.s - 1.0 }
 }
 
-/// 只列出的權證：不抓即時報價、不算機率；每檔記第一個不符合的（類型、快到期、沒有股價或履約價、價內外），其他的記 rest
+/// 只列出的權證：不估價、不算機率；每檔記第一個不符合的（類型、快到期、沒有股價或履約價、價內外），其他的記 rest
 pub fn list_only(rows: &mut [Warrant], under: &HashMap<String, f64>, today: NaiveDate, rest: &str) {
     for r in rows.iter_mut() {
         r.in_model = false;
@@ -225,46 +238,40 @@ pub fn data_reason(r: &Warrant) -> Option<&'static str> {
     }
 }
 
-/// 報價和成交的條件，依序檢查：有買價也有賣價、價差 ≤ 5%、當天成交 ≥ 10 張、買賣各掛 ≥ 10 張、算得出隱含波動率
-pub fn liquidity_reason(r: &Warrant) -> &'static str {
-    let z = |v: f64| if v.is_nan() { 0.0 } else { v };
-    if r.bid.is_nan() || r.ask.is_nan() || !(r.bid > 0.0) {
-        "quote"
-    } else if !(r.ask / r.bid - 1.0 <= MAX_SPREAD) {
-        "spread"
-    } else if z(r.volume) < MIN_VOLUME {
-        "volume"
-    } else if z(r.bid_size) < MIN_DEPTH || z(r.ask_size) < MIN_DEPTH {
-        "depth"
-    } else if r.iv_ask.is_nan() || r.iv_bid.is_nan() {
-        "iv"
-    } else {
-        OK
+/// 報價和成交的條件，依序檢查。上櫃的有真的收盤報價：有買價也有賣價、價差 ≤ 5%、成交 ≥ 10 張。
+/// 上市的是估計價，看不到有沒有人掛價：估得出來、成交 ≥ 10 張、估計的賣價 ≥ 0.2 元、平常（`steady`）有好好掛價的日子 ≥ 60%。
+/// 最後都要算得出隱含波動率
+pub fn liquidity_reason(r: &Warrant, steady: f64) -> &'static str {
+    let missing = r.bid.is_nan() || r.ask.is_nan() || !(r.bid > 0.0);
+    match () {
+        () if missing && r.ex != "otc" => "unknown",
+        () if missing => "quote",
+        () if !r.est && !(r.ask / r.bid - 1.0 <= MAX_SPREAD) => "spread",
+        // 沒有成交資料的當作沒有人買賣
+        () if !(r.volume >= MIN_VOLUME) => "volume",
+        () if r.est && r.ask < MIN_PRICE => "cheap",
+        () if r.est && steady < MIN_STEADY => "unsteady",
+        () if r.iv_ask.is_nan() || r.iv_bid.is_nan() => "iv",
+        () => OK,
     }
 }
 
-/// 官方收盤資料裡沒有的權證（剛發行、還沒開始交易）改記 listing；只改不符合條件的。
-/// 某個市場的權證查得到的不到一半（那個市場的官方資料沒抓到）時，那個市場不改
+/// 上櫃收盤行情裡沒有的上櫃權證（剛發行、還沒開始交易）改記 listing；只改不符合條件的。
+/// 查得到的不到一半（那張表沒抓到）時不改。上市的沒有「還在交易的全部權證」這種表，不改
 pub fn mark_listing(rows: &mut [Warrant], off: &BTreeMap<String, Off>) {
-    if off.is_empty() {
+    let otc = |r: &&mut Warrant| r.ex == "otc";
+    let (all, found) = rows.iter().filter(|r| r.ex == "otc").fold((0, 0), |(n, k), r| (n + 1, k + usize::from(off.contains_key(&r.code))));
+    if 2 * found < all {
         return;
     }
-    let mut by_ex: HashMap<&str, (usize, usize)> = HashMap::new();
-    for r in rows.iter() {
-        let e = by_ex.entry(r.ex.as_str()).or_default();
-        e.0 += usize::from(off.contains_key(&r.code));
-        e.1 += 1;
-    }
-    let ok_ex: BTreeSet<String> =
-        by_ex.into_iter().filter(|(_, (f, n))| *f as f64 / *n as f64 >= 0.5).map(|(ex, _)| ex.to_string()).collect();
-    for r in rows.iter_mut() {
-        if !off.contains_key(&r.code) && ok_ex.contains(&r.ex) && r.reason.as_deref() != Some(OK) {
+    for r in rows.iter_mut().filter(otc) {
+        if !off.contains_key(&r.code) && r.reason.as_deref() != Some(OK) {
             r.reason = Some("listing".into());
         }
     }
 }
 
-/// 即時報價沒有的用官方收盤資料補，再加上收盤價（只給清單用）
+/// 沒有的買賣價、張數用最近一天的成交資料補，再加上成交價（只給清單用）
 pub fn fill_official(rows: &mut [Warrant], off: &BTreeMap<String, Off>) {
     for r in rows.iter_mut() {
         let o = off.get(&r.code);
@@ -273,8 +280,6 @@ pub fn fill_official(rows: &mut [Warrant], off: &BTreeMap<String, Off>) {
             (&mut r.bid, (|o: &Off| o.bid) as fn(&Off) -> Option<f64>),
             (&mut r.ask, |o: &Off| o.ask),
             (&mut r.volume, |o: &Off| o.volume),
-            (&mut r.bid_size, |o: &Off| o.bid_size),
-            (&mut r.ask_size, |o: &Off| o.ask_size),
             (&mut r.close, |o: &Off| o.close),
         ] {
             if v.is_nan() {
@@ -288,18 +293,19 @@ fn num(x: f64, d: usize) -> J {
     if x.is_nan() { J::Null } else { J::Num(py_round(x, d)) }
 }
 
-pub const LIST_FIELDS: [&str; 11] = ["代號", "名稱", "認購", "履約價", "最後交易日", "價內外", "買價", "賣價", "成交張數", "原因", "收盤價"];
+/// 估計：1 是買價、賣價用估的（上市權證）
+pub const LIST_FIELDS: [&str; 12] = ["代號", "名稱", "認購", "履約價", "最後交易日", "價內外", "買價", "賣價", "成交張數", "原因", "成交價", "估計"];
 
-/// 每個標的還在交易的全部權證：檔數和各原因的檔數（回傳，放進 warrants_top.json）；逐檔清單另存 list_out
+/// 每個標的還在交易的全部權證：檔數和各原因的檔數（放進 warrants_top.json）、存了什麼的一句話；逐檔清單另存 list_out
 pub fn stock_lists(
     rows: &[Warrant],
     as_of: &J,
     names: &HashMap<String, String>,
     chart: &[String],
     otc_quotes: Option<bool>,
+    traded_on: Option<NaiveDate>,
     list_out: &Path,
-    lines: &mut Vec<String>,
-) -> Result<J> {
+) -> Result<(J, String)> {
     let order: HashMap<&str, usize> = REASON_KEYS.iter().enumerate().map(|(i, k)| (*k, i)).collect();
     let mut groups: BTreeMap<&str, Vec<&Warrant>> = BTreeMap::new();
     let mut labels: HashMap<&str, String> = HashMap::new();
@@ -357,6 +363,7 @@ pub fn stock_lists(
                             num(r.volume, 0),
                             r.reason.clone().map_or(J::Null, J::Str),
                             num(r.close, 2),
+                            J::Int(i64::from(r.est)),
                         ])
                     })
                     .collect(),
@@ -370,12 +377,13 @@ pub fn stock_lists(
         "reasons" => reasons_json(),
         "fields" => J::Arr(LIST_FIELDS.iter().map(|f| J::Str((*f).into())).collect()),
         "otc_quotes" => otc_quotes,
+        // 上市權證的張數、成交價是哪一天的
+        "traded_on" => traded_on.map(|d| d.to_string()),
         "names" => J::Obj(out_names),
         "stocks" => J::Obj(out_rows),
     };
     std::fs::write(list_out, file.compact()).with_context(|| format!("寫不進 {}", list_out.display()))?;
-    lines.push(format!("已寫入 {}：{n_stocks} 個標的、{total} 檔權證", list_out.display()));
-    Ok(J::Obj(counts))
+    Ok((J::Obj(counts), format!("已寫入 {}：{n_stocks} 個標的、{total} 檔權證", list_out.display())))
 }
 
 #[cfg(test)]
@@ -384,6 +392,25 @@ mod tests {
 
     fn w(category: &str, note: &str) -> Warrant {
         Warrant { category: category.into(), note: note.into(), ..Warrant::default() }
+    }
+
+    #[test]
+    fn names_find_the_right_stock() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE securities (stock_id TEXT, name TEXT, market TEXT); CREATE TABLE daily_bars (stock_id TEXT, date TEXT);
+             INSERT INTO securities VALUES ('2330', '台積電', 'twse'), ('4733', '上緯', 'tpex'), ('3708', '上緯投控', 'twse'), ('6531', '愛普*', 'twse'), ('5289', '宜鼎', 'tpex');",
+        )
+        .unwrap();
+        let w = |code: &str, under: &str| Warrant { code: code.into(), underlying: under.into(), ..Warrant::default() };
+        let mut rows = vec![
+            w("1", "台積電"), w("2", "上緯控股"), w("3", "臺股指數"), w("4", "愛普"), w("5", "FB臺灣加權正2"), w("6", "沒聽過"),
+            w("7", "宜鼎國際"), w("8", "宜鼎國際"),
+        ];
+        // 官方代號對照裡有的照官方的，同一個名稱的也跟著用
+        map_underlying(&mut rows, &db, &HashMap::from([("7".to_string(), "9999".to_string())])).unwrap();
+        let got: Vec<Option<&str>> = rows.iter().map(|r| r.stock_id.as_deref()).collect();
+        assert_eq!(got, [Some("2330"), Some("3708"), Some("IX0001"), Some("6531"), Some("00675L"), None, Some("9999"), Some("9999")]);
     }
 
     #[test]
@@ -402,12 +429,41 @@ mod tests {
     }
 
     #[test]
-    fn liquidity_order() {
-        let mut r = Warrant { bid: 1.0, ask: 1.04, volume: 20.0, bid_size: 20.0, ask_size: 20.0, iv_bid: 0.3, iv_ask: 0.32, ..Warrant::default() };
-        assert_eq!(liquidity_reason(&r), OK);
-        r.ask = 1.2;
-        assert_eq!(liquidity_reason(&r), "spread");
-        r.bid = f64::NAN;
-        assert_eq!(liquidity_reason(&r), "quote");
+    fn real_quotes_and_estimates_have_their_own_conditions() {
+        let otc = Warrant { ex: "otc".into(), bid: 1.0, ask: 1.04, volume: 20.0, iv_bid: 0.3, iv_ask: 0.32, ..Warrant::default() };
+        let check = |change: fn(&mut Warrant), steady: f64| {
+            let mut r = otc.clone();
+            change(&mut r);
+            liquidity_reason(&r, steady)
+        };
+        assert_eq!(check(|_| (), 0.0), OK, "上櫃的看得到報價，不看平常");
+        assert_eq!(check(|r| r.ask = 1.2, 0.0), "spread");
+        assert_eq!(check(|r| (r.ask, r.bid) = (1.2, f64::NAN), 0.0), "quote");
+        assert_eq!(check(|r| r.volume = f64::NAN, 0.0), "volume");
+        assert_eq!(check(|r| r.iv_bid = f64::NAN, 0.0), "iv");
+        let listed = |r: &mut Warrant| (r.ex, r.est) = ("tse".into(), true);
+        assert_eq!(check(listed, 0.6), OK);
+        assert_eq!(check(listed, 0.59), "unsteady");
+        let mut r = otc.clone();
+        listed(&mut r);
+        (r.bid, r.ask) = (0.18, 0.19);
+        assert_eq!(liquidity_reason(&r, 1.0), "cheap");
+        r.volume = 9.0;
+        assert_eq!(liquidity_reason(&r, 1.0), "volume", "先看有沒有人買賣");
+        (r.bid, r.ask, r.est) = (f64::NAN, f64::NAN, false);
+        assert_eq!(liquidity_reason(&r, 1.0), "unknown");
+    }
+
+    #[test]
+    fn only_otc_warrants_can_be_seen_as_not_trading_yet() {
+        let w = |code: &str, ex: &str| Warrant { code: code.into(), ex: ex.into(), reason: Some("quote".into()), ..Warrant::default() };
+        let mut rows = [w("70001P", "otc"), w("70002P", "otc"), w("030001", "tse")];
+        let off: BTreeMap<String, Off> = [("70001P".to_string(), Off::default())].into();
+        mark_listing(&mut rows, &off);
+        assert_eq!(rows.each_ref().map(|r| r.reason.as_deref().unwrap()), ["quote", "listing", "quote"]);
+        // 上櫃那張表沒抓到：都不改
+        let mut rows = [w("70001P", "otc"), w("70002P", "otc"), w("70003P", "otc")];
+        mark_listing(&mut rows, &off);
+        assert!(rows.iter().all(|r| r.reason.as_deref() == Some("quote")));
     }
 }
