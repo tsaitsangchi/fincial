@@ -363,6 +363,8 @@ impl SqliteStorage {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL").map_err(backend)?;
+        // 每晚重寫個股面板會把暫存檔（-wal）撐到將近 300 MB，之後一直佔著：寫完縮回 64 MB
+        conn.pragma_update(None, "journal_size_limit", 64 << 20).map_err(backend)?;
         conn.pragma_update(None, "foreign_keys", "ON").map_err(backend)?;
         let mut storage = Self { conn };
         storage.migrate()?;

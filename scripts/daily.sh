@@ -2,7 +2,7 @@
 # 每日更新（Linux／WSL 的 cron 入口）：準備環境後執行 `fincial daily`。
 #
 # 實際步驟都在 Rust（crates/cli/src/daily.rs）：同步 → 特徵 → （必要時）重新訓練 → 風險報告
-# （補上漏掉的交易日）→ 決策建議 →（週一）紙上交易評估 → 備份；同一時間只會跑一個（檔案鎖）。
+# （補上漏掉的交易日）→ 決策建議 → 紙上交易評估 → 備份；同一時間只會跑一個（檔案鎖）。
 # Windows 請用工作排程器直接執行：fincial.exe daily
 #
 # 用法：scripts/daily.sh              # 平日 22:30 的排程

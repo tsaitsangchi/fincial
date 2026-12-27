@@ -583,13 +583,7 @@ pub fn options_on(dir: &Path, day: NaiveDate) -> Option<String> {
 
 /// 頁面、AI 對話用的數字：那天有修正過的、而且正在用，就用它；沒有是 None（用風險模型原本的）
 pub fn on_day(store: &SqliteStorage, day: NaiveDate) -> Result<Option<f64>> {
-    let mut v = None;
-    store.for_each_risk_prediction(VERSION, "market", &mut |d, _, metric, x| {
-        if d == day && metric == METRIC {
-            v = Some(x);
-        }
-    })?;
-    Ok(v)
+    Ok(store.market_prediction(day, METRIC, VERSION)?)
 }
 
 /// 同 [`on_day`]，給直接讀資料庫的地方用

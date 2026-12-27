@@ -8,16 +8,26 @@ use super::{SqliteStorage, backend, date_str, parse_date};
 use crate::{Result, RiskStorage, StorageError};
 
 impl SqliteStorage {
-    /// 成績單用到的資料有沒有變：預測記到哪天、一共幾筆，大盤和個股面板到哪天
+    /// 成績單用到的資料有沒有變：預測記到哪天、最近一個月有幾筆（補跑的看得出來），大盤和個股面板到哪天。
+    /// 不數整張表：將近九十萬筆，檔案不在記憶體時要 2 秒
     pub fn evaluation_stamp(&self) -> Vec<String> {
         // 新的資料庫還沒有個股面板：當作空的
         let one = |sql: &str| self.conn.query_row(sql, [], |r| r.get::<_, Option<String>>(0)).ok().flatten().unwrap_or_default();
         vec![
             one("SELECT max(date) FROM risk_predictions"),
-            one("SELECT CAST(count(*) AS TEXT) FROM risk_predictions"),
+            one("SELECT CAST(count(*) AS TEXT) FROM risk_predictions WHERE date >= date((SELECT max(date) FROM risk_predictions), '-31 days')"),
             one("SELECT max(date) FROM daily_bars WHERE stock_id = 'TAIEX'"),
             one("SELECT max(date) FROM stock_panel"),
         ]
+    }
+
+    /// 某一天的一個大盤預測：照主鍵直接找。整張表有好幾十萬列，頁面要的一個數字不要用
+    /// [`RiskStorage::for_each_risk_prediction`] 掃出來（檔案不在記憶體時要 2 秒）
+    pub fn market_prediction(&self, date: NaiveDate, metric: &str, version: &str) -> Result<Option<f64>> {
+        self.conn
+            .prepare_cached("SELECT value FROM risk_predictions WHERE date = ?1 AND scope = 'market' AND id = 'TAIEX' AND metric = ?2 AND model_version = ?3")
+            .and_then(|mut q| q.query_row(params![date_str(date), metric, version], |r| r.get(0)).optional())
+            .map_err(backend)
     }
 }
 
@@ -255,6 +265,10 @@ mod tests {
         s.for_each_risk_prediction("v2", "stock", &mut |date, id, metric, value| seen.push((date, id.to_string(), metric.to_string(), value))).unwrap();
         assert_eq!(seen, vec![(d("2026-11-26"), "2330".to_string(), "pred_vol_20".to_string(), 0.32)]);
         s.for_each_risk_prediction("v2", "market", &mut |_, _, _, _| panic!("沒有大盤資料")).unwrap();
+        let m = |date: &str, metric: &str, version: &str, value: f64| RiskPrediction { date: d(date), scope: "market".into(), id: "TAIEX".into(), metric: metric.into(), value, model_version: version.into() };
+        s.upsert_risk_predictions(&[m("2026-11-26", "vol", "v2", 0.2), m("2026-11-26", "vol", "v3", 0.3), m("2026-11-26", "up", "v3", 0.5), m("2026-11-27", "vol", "v3", 0.4)]).unwrap();
+        let one = |date: &str, metric: &str, version: &str| s.market_prediction(d(date), metric, version).unwrap();
+        assert_eq!((one("2026-11-26", "vol", "v3"), one("2026-11-27", "vol", "v3"), one("2026-11-27", "vol", "v2")), (Some(0.3), Some(0.4), None));
 
         assert_eq!(s.latest_panel_date().unwrap(), None);
         let info = FeatureSetInfo { name: "stock".into(), version: 1, columns: vec!["vol_20".into(), "shortable".into()], computed_at: None };
