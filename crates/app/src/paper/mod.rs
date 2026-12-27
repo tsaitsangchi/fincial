@@ -21,6 +21,8 @@ pub mod futures;
 pub(crate) mod ledger;
 mod rules;
 
+pub use rules::industries;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration as StdDuration;

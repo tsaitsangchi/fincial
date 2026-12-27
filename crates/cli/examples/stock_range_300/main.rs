@@ -33,6 +33,9 @@
 
 mod again;
 mod evolve;
+mod exits;
+mod follow;
+mod sizing;
 mod links;
 mod more;
 mod newdata;
@@ -1390,6 +1393,16 @@ fn main() -> Result<()> {
         "wiki-first" => more::first(&more::WIKI, &work, db.parent().context("--db 的資料夾")?, threads)?,
         "wiki-check" => more::check(&more::WIKI, &work, threads)?,
         "wiki" => more::exam(&more::WIKI, &work, db.parent().context("--db 的資料夾")?, threads)?,
+        // 停損、停利、等跌再買（docs/preregistration/list_exits.md）
+        "exits" => exits::run(&db, &work, threads)?,
+        "exits-years" => exits::by_year(&db, &work, threads)?,
+        // 要拿多少錢去買、同一個產業最多買幾檔（docs/preregistration/list_sizing.md）
+        "sizing" => sizing::run(&db, &work, threads)?,
+        // 照單子做，和直接放 0050 比（docs/preregistration/list_vs_0050.md）
+        "follow" => follow::run(&db, &work, threads)?,
+        "follow-new" => follow::run_new(&db, &work, threads)?,
+        "exits-path" => exits::path(&db, &work, threads)?,
+        "exits-lists" => exits::dump(&db, &work, threads, Path::new("data/research/list_dump.json"))?,
         "repair" if part == "early" => repair::design(&work, threads)?,
         "repair" if part == "final" => repair::exam(&work)?,
         _ => bail!("看不懂 {step}"),

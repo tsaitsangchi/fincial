@@ -821,6 +821,26 @@ fn rank_items(con: &Connection, ctx: &Ctx, from: NaiveDate) -> Result<Vec<J>> {
     Ok(out)
 }
 
+/// 名單走到哪了：不用等一個月，每晚用收盤價算（只給人看，不拿來下結論、不拿來改模型）
+fn soon(con: &Connection) -> Result<J> {
+    let v = live::so_far(con, live::LOG)?;
+    let mut out = J::obj();
+    out.set("text", live::so_far_text(&v).as_deref().unwrap_or("名單從下一個交易日收盤開始，看得到走到哪。"));
+    // 滿一個月的（2027-01-22 起）：和同一段時間放 0050 比
+    out.set("done", live::done_text(&v).as_deref().unwrap_or(""));
+    let row = |s: &live::Soon| {
+        let mut x = J::obj();
+        x.set("date", s.date.to_string().as_str());
+        x.set("days", s.days);
+        for (k, v) in [("top", Some(s.top)), ("bottom", Some(s.bottom)), ("all", Some(s.all)), ("etf", s.etf)] {
+            x.set(k, v);
+        }
+        x
+    };
+    out.set("lists", J::Arr(v.iter().rev().filter(|s| s.days < crate::stockrank::data::H).map(row).collect()));
+    Ok(out)
+}
+
 /// 續看的那一項（[`rank_items`]）
 const KEPT_ITEM: &str = "核心 AI 續看的（進過名單、還在前 20 名）：照看好、不看好的方向，比同一天全部股票好（一個月後）";
 /// 自己寫的公式那一層（[`rank_items`]）
@@ -864,6 +884,8 @@ fn warrant_items(con: &Connection) -> Result<Vec<J>> {
         for k in ["mean", "pred_mean", "win", "pred_p_win", "dir_ok", "pred_p_dir"] {
             item.set(k, s.get(k));
         }
+        // 上市權證 2026-12-28 起沒有真的報價：用估計的價格結算的有幾筆
+        item.set("estimated", get_or(&s, "estimated", J::Int(0)));
         item.set("months", get_or(&s, "months", J::Int(0)));
         item.set("p_feasible", s.get("feasibility"));
         if s.get("feasibility").is_null() && s.get("first_signal").truthy() {
@@ -962,6 +984,7 @@ pub fn run(db: &Path, data_dir: &Path, out: &Path) -> Result<J> {
     review.set("since", START);
     review.set("doc", DOC);
     review.set("items", J::Arr(items));
+    review.set("soon", soon(&con)?);
     review.set("market_light", market_light(&con, &ctx)?);
     review.set("paper", J::Arr(paper_items(&con, &ctx, data_dir)?));
     review.set("warrants", J::Arr(warrant_items(&con)?));
@@ -990,6 +1013,7 @@ pub fn report(review: &J) -> Vec<String> {
         })
         .collect();
     lines.push(format!("正式檢討：{}", ms.join("、")));
+    lines.push(format!("名單走到哪了：{}{}", pystr(review.get("soon").get("text")), pystr(review.get("soon").get("done"))));
     let pc = |v: &J| if v.is_null() { "—".to_string() } else { pct(v.f64().unwrap_or(f64::NAN), 0, false) };
     for i in review.get("items").arr() {
         let extra = if i.get("overdue").truthy() {
@@ -1047,8 +1071,9 @@ pub fn report(review: &J) -> Vec<String> {
             )
         };
         let ready = if w.get("ready_by").truthy() { format!("，約 {} 滿 6 個月", pystr(w.get("ready_by"))) } else { String::new() };
+        let est = if w.get("estimated").truthy() { format!("（{} 筆用到估計的價格）", pystr(w.get("estimated"))) } else { String::new() };
         lines.push(format!(
-            "- {}：已結算 {} 筆、持有中 {}、待進場 {}{mean}{ready}",
+            "- {}：已結算 {} 筆{est}、持有中 {}、待進場 {}{mean}{ready}",
             pystr(w.get("name")),
             pystr(w.get("settled")),
             pystr(w.get("holding")),

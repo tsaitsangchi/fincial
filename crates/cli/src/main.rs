@@ -386,6 +386,9 @@ enum Command {
         /// 其中照名單買的
         #[arg(long, value_delimiter = ',')]
         listed: Vec<String>,
+        /// 下單時買不到的權證（代號，用逗號分開）：換成下一順位
+        #[arg(long, value_delimiter = ',')]
+        cant: Vec<String>,
     },
     /// 一致性檢查（crates/app/src/consistency.rs）：同一件事在不同分頁的數字、連動的 ETF、資料日期、預測對帳記下的數字，
     /// 寫資料庫旁的 consistency.json（「系統健康」顯示）；只檢查、不改數字。ml/consistency_check.py 的 Rust 版
@@ -891,7 +894,7 @@ async fn main() -> Result<()> {
                 println!("{line}");
             }
         }
-        Command::Plan { show, money, count, way, all, held, listed } => {
+        Command::Plan { show, money, count, way, all, held, listed, cant } => {
             use fincial_app::plan;
             let dir = daily::data_dir(&cli.db);
             let p = if show {
@@ -905,7 +908,7 @@ async fn main() -> Result<()> {
                 "put" => plan::Way::Put,
                 other => bail!("--way 只能是 stock、call、put，不是「{other}」"),
             };
-            let ask = plan::Ask { money, count, way, all, held, listed, legs: Vec::new() };
+            let ask = plan::Ask { money, count, way, all, held, listed, legs: Vec::new(), cant };
             for line in plan::report(&plan::todo(&p, &ask, plan::now())) {
                 println!("{line}");
             }

@@ -1016,6 +1016,20 @@ function directionTop(lights, ids, up) {
     .slice(0, DIR_N);
 }
 
+// 上市權證（代號 0 開頭）的買價、賣價 2026-12-28 起是估計的（使用者 12-26「改用估計價」；crates/app/src/warrantjob/estimate.rs）：前面寫「約」
+const about = (l, v) => (v == null ? "—" : `${l?.est ? "約 " : ""}${v.toFixed(2)}`);
+const askText = (l) => about(l, l?.ask);
+// 估計價怎麼來、差多少（warrants_top.json 的 estimate）；12/24 以前的檔沒有，不寫
+function estText(w) {
+  const e = w?.estimate;
+  if (!e?.exam?.most) return "";
+  const gap = (x) => `一半差不到 ${pct(x.half, 1)}，九成差不到 ${pct(x.most, 1)}`;
+  return "寫「約」的是估計的價格：上市權證（代號 0 開頭）收盤時真的買賣價，沒有免費又允許程式讀的來源，所以用每天公布的成交均價推算。"
+    + `用 2026 年 12 月真的賣價考過，${gap(e.exam)}`
+    + (e.checked ? `；${mdDate(e.checked.from)} 到 ${mdDate(e.checked.to)} 的估計，和後來公布的成交均價比，${gap(e.checked)}` : "")
+    + `。${e.traded_on ? `上市的成交張數要隔天早上才公布，這裡是 ${mdDate(e.traded_on)} 的。` : ""}上櫃權證（代號 7 開頭）是真的收盤價。下單前看券商 App 上真的賣價。`;
+}
+
 // src：名單來自權證的方向型名單時是 { pool }（各邊有符合條件權證的檔數），自己排時是 null
 // 每檔對應的權證（做多、做空名單和灰燈的參考共用）：items 是權證分頁方向型名單的項目（directional.top、reference）
 // side：寫「一個月後上漲／下跌的機會」那一欄（items 的 chance 是哪一邊的機會："看多"、"看空"）；null 不寫
@@ -1031,7 +1045,7 @@ function legTable(items, lights, side = null, withRank = false) {
       ...mix(side ? [[lightText(x, null, false)], [monthSides(x, w.chance, side === "看空"), "num"]] : [],
         [[w.leg ? `${l.code ?? ""} ${l.name ?? ""}` : "沒有符合條件的"]]),
       [w.leg ? priceFmt(l.strike) : "—", "num"], [l.moneyness == null ? "—" : moneyText(l.moneyness), "num"],
-      [l.last_day ?? "—"], [l.ask == null ? "—" : l.ask.toFixed(2), "num"], [l.volume == null ? "—" : fmtNum(Math.round(l.volume)), "num"],
+      [l.last_day ?? "—"], [askText(l), "num"], [l.volume == null ? "—" : fmtNum(Math.round(l.volume)), "num"],
       [w.feasibility == null ? "—" : pct(w.feasibility), "num"]];
   }));
 }
@@ -1052,7 +1066,7 @@ function putReference(d, lights, asOf = null, title = "h4") {
     const [lo, hi] = [pct(Math.min(...v)), pct(Math.max(...v))];
     return !v.length ? "—" : lo === hi ? lo : `${lo}–${hi}`;
   };
-  return [el(title, `參考：名次也在後面、買得到認售權證的 ${items.length} 檔（不在不看好名單上${asOf ? `；${asOf} 收盤的報價` : ""}）`),
+  return [el(title, `參考：名次也在後面、買得到認售權證的 ${items.length} 檔（不在不看好名單上${asOf ? `；${asOf} 收盤的價格` : ""}）`),
     legTable(items, lights, "看空", true),
     el("p", "名單上的股票常常沒有認售權證，所以另外列這幾檔（2026-12-24 起，你要求的）；名單和名次都沒有變。"
       + "照名次由最後面往前找，燈號要是綠色系、有符合條件的認售權證，最多 10 檔；權證貴不貴不影響。"
@@ -1084,7 +1098,7 @@ function directionTable(title, rows, up, lights, beatName, base, src = null, cc 
       ? `今天沒有：個股沒有一檔是${fam}燈號（每檔一個月後${dir}的機會都沒有比平常高多少），所以沒有${title}的股票`
         + (ref.length ? `；下面另外列出灰燈的股票裡，一個月後${dir}的機會最高的 ${ref.length} 檔和它們的${kind}權證，只供參考。` : `，也就沒有對應的${kind}權證。`)
         + (etfs.length ? `${fam}燈號只有自選清單的 ${etfs.join("、")}（跟著大盤燈號），ETF 不放進名單。` : "")
-      : pool === 0 ? `今天沒有：${fam}燈號的股票，${kind}權證都不符合條件（到期太近、履約價離現價太遠、成交或掛單太少，或買賣價差太大），所以沒有${title}的股票。`
+      : pool === 0 ? `今天沒有：${fam}燈號的股票，${kind}權證都不符合條件（到期太近、履約價離現價太遠、太少人買賣，或買賣價差太大），所以沒有${title}的股票。`
         + (ref.length ? `下面另外列出灰燈的股票裡，一個月後${dir}的機會最高的 ${ref.length} 檔和它們的${kind}權證，只供參考。` : "")
       : `今天沒有符合條件的股票。`;
     h.textContent = same ? `${title}（${same}）` : title;
@@ -1095,7 +1109,7 @@ function directionTable(title, rows, up, lights, beatName, base, src = null, cc 
       const range = !ch.length ? "—" : pct(lo) === pct(hi) ? pct(lo) : `${pct(lo)}–${pct(hi)}`;
       const usual = base == null ? "" : `，平常約 ${up ? pct(base) : pctRest(base)}`;
       wrap.append(Object.assign(document.createElement("h4"), {
-        textContent: `參考：灰燈的股票裡，一個月後${dir}的機會最高的 ${ref.length} 檔和它們的${kind}權證（不是${title}名單${src.as_of ? `；${src.as_of} 收盤的報價` : ""}）`,
+        textContent: `參考：灰燈的股票裡，一個月後${dir}的機會最高的 ${ref.length} 檔和它們的${kind}權證（不是${title}名單${src.as_of ? `；${src.as_of} 收盤的價格` : ""}）`,
       }), legTable(ref, lights, up ? "看多" : "看空"), Object.assign(document.createElement("p"), {
         className: "muted small",
         textContent: `這幾檔是灰燈：一個月後${dir}的機會 ${range}${usual}，和平常差不多，沒有驗證過的優勢，所以不放進${title}名單、也不做紙上交易。`
@@ -1151,7 +1165,7 @@ function directionTable(title, rows, up, lights, beatName, base, src = null, cc 
   if (base != null) notes.push(`平常一檔股票一個月後上漲的機會約 ${pct(base)}、下跌約 ${pctRest(base)}。`);
   if (src && !ai && rows.length < DIR_N) {
     notes.push(`名單最多 ${DIR_N} 檔，今天只有 ${rows.length} 檔：${fam}燈號的股票裡，有符合條件${kind}權證的只有這幾檔`
-      + `（其他的${kind}權證都到期太近、履約價離現價太遠、成交或掛單太少，或買賣價差太大）。`);
+      + `（其他的${kind}權證都到期太近、履約價離現價太遠、太少人買賣，或買賣價差太大）。`);
   }
   if (notes.length) wrap.append(Object.assign(document.createElement("p"), { className: "muted small", textContent: notes.join("") }));
   // 對應的權證（使用者 2026-12-15 要求「操作建議要列出做多與做空對應的權証」）：每檔就是權證分頁方向型名單上的那一檔
@@ -1160,13 +1174,13 @@ function directionTable(title, rows, up, lights, beatName, base, src = null, cc 
   const legs = src ? listed.filter((r) => r.w?.leg || (ai && r.w)) : [];
   const noLeg = legs.filter((r) => !r.w.leg).length;
   if (legs.length) {
-    const as = src.as_of ? `（${src.as_of} 收盤的報價）` : "";
+    const as = src.as_of ? `（${src.as_of} 收盤的價格）` : "";
     wrap.append(Object.assign(document.createElement("h4"), { textContent: `對應的${kind}權證${as}` }),
       legTable(legs.map((r) => ({ ...r.w, stock_id: r.w.stock_id ?? r.id })), lights),
       Object.assign(document.createElement("p"), {
         className: "muted small",
         textContent: (noLeg ? `${noLeg} 檔沒有符合條件的${kind}權證，照樣留在名單上（名單是挑股票，權證另外看）：${noLegText(legs.map((r) => r.w))}。${futuresNote(legs.map((r) => r.w))}` : "")
-          + `每檔列的是同一邊${kind}權證裡可行機率最高的一檔（和權證分頁的方向型名單相同）。買進價是那天收盤的最佳委賣價（一單位，一張是 1,000 單位）；`
+          + `每檔列的是同一邊${kind}權證裡可行機率最高的一檔（和權證分頁的方向型名單相同）。買進價是那天收盤的賣價（一單位，一張是 1,000 單位；寫「約」的是估計的）；`
           + `可行機率只看權證本身貴不貴，不押方向，只供參考。每檔可行機率最高的 5 檔在「個股燈號」線圖下方，全部的權證在「權證」分頁的「查權證」。不是投資建議。`,
       }));
   }
@@ -1400,7 +1414,7 @@ function reviewCard(r) {
     ...(r.paper ?? []).map((p) => [[`紙上交易 ${p.name}${p.retired ? "（已淘汰）" : ""}`], [`${p.periods} 次（持有中 ${p.holding}）`, "num"],
       [p.mean == null ? "—" : signedPct(p.mean), "num"], [p.p_feasible == null ? "—" : pct(p.p_feasible), "num"],
       [p.note ?? (p.ready_by ? `約 ${p.ready_by} 滿 12 次` : "")]]),
-    ...(r.warrants ?? []).map((w) => [[w.name], [`${w.settled} 筆（持有中 ${w.holding}、等進場 ${w.pending}）`, "num"],
+    ...(r.warrants ?? []).map((w) => [[w.name], [`${w.settled} 筆（持有中 ${w.holding}、等進場 ${w.pending}${w.estimated ? `；${w.estimated} 筆用到估計的價格` : ""}）`, "num"],
       [w.mean == null ? "—" : `${signedPct(w.mean)}（預估 ${signedPct(w.pred_mean)}）`, "num"], [w.p_feasible == null ? "—" : pct(w.p_feasible), "num"],
       [w.ready_by ? `約 ${w.ready_by} 滿 6 個月` : ""]]),
   ];
@@ -1468,7 +1482,7 @@ async function loadAdvice() {
   cards.append(...main.slice(0, 2).map(card));
   const about = el("p", { className: "muted small", textContent: `資料到 ${r.as_of}。每個策略的規則定好後就不再改：每天收盤後照規則產生名單，假設隔天開盤用股票期貨（每口 2,000 股）買進或放空。`
     + "「建立前的回測」是用過去資料算的，只供參考；要等紙上交易累積 10 次以上的結果才算確認。這不是投資建議。" });
-  fill($("advice-list"), board ? boardCard(board) : why,
+  fill($("advice-list"), board ? boardCard(board, review?.soon) : why,
     board && why ? foldBar("每一檔為什麼看好或不看好、大盤會漲還是會跌", why) : null,
     past.length ? foldBar("以前說的，後來準不準", ...past) : null,
     foldBar(`其他挑股票的方法（${r.strategies.length} 種，只做紙上交易）`, about, adviceOverview(main), cards, ...rest));
@@ -1535,16 +1549,15 @@ function warrantLegs(legs) {
   head.innerHTML = "<tr><th>代號</th><th>名稱</th><th>類型</th><th class=\"num\">履約價</th><th class=\"num\">行使比例</th>"
     + "<th>最後交易日</th><th class=\"num\">買價</th><th class=\"num\">賣價</th>"
     + "<th class=\"num\" title=\"用賣價反推；越高代表權證越貴\">價格裡的漲跌幅度（一年）</th>"
-    + "<th class=\"num\">價內外</th><th class=\"num\">當天成交（張）</th><th class=\"num\">掛買／掛賣（張）</th>"
+    + "<th class=\"num\">價內外</th><th class=\"num\">成交（張）</th>"
     + "<th class=\"num\" title=\"過去模型預估相近的股票，到這檔權證到期為止實際的漲跌幅度\">到期前模型預估的漲跌幅度（一年）</th></tr>";
   const body = document.createElement("tbody");
   body.replaceChildren(...legs.map((x) => {
     const tr = document.createElement("tr");
     tr.append(cell(x.code), cell(x.name), cell(x.type), cell(fmtNum(x.strike), "num"), cell(String(x.ratio), "num"),
-      cell(x.last_day), cell(x.bid.toFixed(2), "num"), cell(x.ask.toFixed(2), "num"), cell(pct(x.iv_ask), "num"),
+      cell(x.last_day), cell(about(x, x.bid), "num"), cell(askText(x), "num"), cell(pct(x.iv_ask), "num"),
       cell(`${x.moneyness >= 0 ? "價內" : "價外"} ${pct(Math.abs(x.moneyness), 1)}`, "num"),
       cell(x.volume == null ? "—" : fmtNum(Math.round(x.volume)), "num"),
-      cell(x.bid_size == null ? "—" : `${Math.round(x.bid_size)}／${Math.round(x.ask_size)}`, "num"),
       cell(x.vol_to_expiry == null ? "—" : pct(x.vol_to_expiry), "num"));
     return tr;
   }));
@@ -1606,9 +1619,9 @@ function warrantPaperCard(p, horizon) {
     return card;
   }
   const pairs = [
-    ["開始日期", `${p.first_signal} 開始；每天記下前 10 名，隔天收盤用賣價買進，放 ${horizon} 個交易日後用收盤的買價賣出`
+    ["開始日期", `${p.first_signal} 開始；每天記下前 10 名，隔天收盤用賣價買進，放 ${horizon} 個交易日後用收盤的買價賣出（上市權證 2026-12-28 起用估計的價格）`
       + (p.hold_days?.some((d) => d !== horizon) ? `（2026-12-04 起從 ${Math.max(...p.hold_days)} 天改成 ${horizon} 天；之前記下的照 ${Math.max(...p.hold_days)} 天結算）` : "")],
-    ["目前", `等進場 ${p.pending} 組、持有中 ${p.holding} 組、已結算 ${p.settled} 組（${p.signal_days} 天的名單）${p.failed ? `、買不到 ${p.failed} 組` : ""}`],
+    ["目前", `等進場 ${p.pending} 組、持有中 ${p.holding} 組、已結算 ${p.settled} 組（${p.signal_days} 天的名單${p.estimated ? `，${p.estimated} 組用到估計的價格` : ""}）${p.failed ? `、買不到 ${p.failed} 組` : ""}`],
   ];
   if (p.settled) {
     pairs.push(
@@ -1646,16 +1659,15 @@ function directionalCard(d, paper, horizon, lights = new Map()) {
     [dirChance(lights, c, ai || cur), "num"],
     // 核心 AI 的名單：沒有符合條件權證的股票照樣列（c.leg 是 null）
     [c.leg ? `${c.leg.code} ${c.leg.name}` : `沒有符合條件的${c.side === "看多" ? "認購" : "認售"}權證`],
-    [c.leg ? c.leg.ask.toFixed(2) : "—", "num"], [c.leg ? pct(c.leg.iv_ask) : "—", "num"], [c.pred_vol == null ? "—" : pct(c.pred_vol), "num"],
+    [askText(c.leg), "num"], [c.leg ? pct(c.leg.iv_ask) : "—", "num"], [c.pred_vol == null ? "—" : pct(c.pred_vol), "num"],
     [c.leg ? fmtNum(Math.round(c.leg.volume)) : "—", "num"],
-    [c.leg?.bid_size == null ? "—" : `${Math.round(c.leg.bid_size)}／${Math.round(c.leg.ask_size)}`, "num"],
     [c.feasibility == null ? "—" : pct(c.feasibility), "num"], [c.p_win == null ? "—" : pct(c.p_win), "num"], [c.mean == null ? "—" : signedPct(c.mean), "num"],
     [c.expiry ? String(c.expiry.days) : "—", "num"], [c.expiry ? pct(c.expiry.vol) : "—", "num"],
     [c.expiry ? `${pct(c.expiry.feasibility)}／${signedPct(c.expiry.mean)}／${signedPct(c.expiry.median)}／${pct(c.expiry.p_win)}` : "—", "num"],
   ]);
   card.append(h, simpleTable([[ai ? `名次（共 ${d.rank_n ?? "—"} 檔）` : "#", "num"], ["股票"], ["方向"], ["燈號"],
     [`${MONTH_TH}（有歷史驗證）`, "num"], ["權證"], ["買進價（賣價）", "num"],
-    ["價格裡的漲跌幅度（一年）", "num"], ["模型預估的漲跌幅度（一年）", "num"], ["當天成交（張）", "num"], ["掛買／掛賣（張）", "num"], ["可行機率", "num"],
+    ["價格裡的漲跌幅度（一年）", "num"], ["模型預估的漲跌幅度（一年）", "num"], ["成交（張）", "num"], ["可行機率", "num"],
     ["單次賺錢的機會", "num"], ["平均報酬", "num"], ["離到期還有幾個交易日", "num"], ["到期前預估的漲跌幅度（一年）", "num"],
     ["放到到期：可行機率／平均／中間值／賺錢機會", "num"]], rows));
   const lines = [
@@ -1677,7 +1689,7 @@ function directionalCard(d, paper, horizon, lights = new Map()) {
   const how = paper?.rule === AI_RULE ? "核心 AI 挑的" : "照方向機率挑";
   if (paper?.first_signal) {
     lines.push(paper.settled
-      ? `紙上交易（${paper.first_signal} 起，${how}）：已結算 ${paper.settled} 筆，實際平均 ${signedPct(paper.mean)}（模型說 ${signedPct(paper.pred_mean)}）、`
+      ? `紙上交易（${paper.first_signal} 起，${how}）：已結算 ${paper.settled} 筆${paper.estimated ? `（${paper.estimated} 筆用到估計的價格）` : ""}，實際平均 ${signedPct(paper.mean)}（模型說 ${signedPct(paper.pred_mean)}）、`
         + `賺錢的比例 ${pct(paper.win)}（模型說 ${pct(paper.pred_p_win)}）、方向猜對 ${pct(paper.dir_ok)}`
       : `紙上交易（${paper.first_signal} 起，${how}）：等進場 ${paper.pending}、持有中 ${paper.holding}，第一批 ${horizon} 個交易日後結算。`);
   }
@@ -1699,15 +1711,15 @@ async function loadWarrants() {
   if (!key) return;
   const lights = lightMap(stl);
   // 2026-12-26 起：最上面是今天要做的事，再來是名單上每一檔合用的權證、查一檔股票的權證；算得比較細的收在下面
-  const first = [board ? foldBar(`名單上每一檔合用的權證（${mdDate(board.as_of)} 收盤的價格）`, el("div", { className: "card" }, board.late ? note(board.late) : null, legGrid(board))) : null, warrantLookupCard()];
+  const first = [board ? foldBar(`名單上每一檔合用的權證（${mdDate(board.as_of)} 收盤的價格）`, el("div", { className: "card" }, board.late ? note(board.late) : null, legGrid(board), estText(r) ? el("p", { className: "muted small", textContent: estText(r) }) : null)) : null, warrantLookupCard()];
   if (!r.top || !r.top.length) {
     fill($("warrants-list"), ...first, el("p", { className: "muted", textContent: "還沒有權證的資料：等今晚的每日更新跑完就會出現。" }));
     return;
   }
   const one = [], cards = [el("p", { className: "muted small", textContent: `每天收盤後，替每檔股票找出最好的「認購＋認售」組合：兩邊張數配好，小漲小跌時盈虧互抵，不押方向。`
-    + `只挑當天成交至少 10 張、買賣價各掛至少 10 張、買賣價差不超過 5% 的權證，假設買進後放 ${r.horizon} 個交易日（約三週）。`
+    + `只挑最近一個交易日成交至少 10 張、買賣價差不超過 5% 的權證（上市的看不到收盤的買賣價，改看平常有沒有好好掛價），假設買進後放 ${r.horizon} 個交易日（約三週）。`
     + "可行機率 = 一直這樣做會賺錢的機率；單次賺錢的機會 = 做一次會賺錢的機率。權證沒有免費的歷史價格可以回測，這些數字是用模型推算的。"
-    + `報價日期 ${r.as_of}；比較了 ${r.stocks} 檔股票的 ${fmtNum(r.pairs)} 種組合（權證 ${fmtNum(r.candidates)} 檔）。這不是投資建議。` })];
+    + `價格是 ${r.as_of} 收盤的；比較了 ${r.stocks} 檔股票的 ${fmtNum(r.pairs)} 種組合（權證 ${fmtNum(r.candidates)} 檔）。這不是投資建議。` })];
   if (r.top[0].feasibility < 0.8) {
     cards.push(Object.assign(document.createElement("p"), {
       className: "card muted",
@@ -1770,8 +1782,8 @@ async function loadWarrants() {
       [["名次", "num"], ["股票"], ["分組"], ["模型預估的漲跌幅度（一年）", "num"], ["可行機率", "num"], ["平均報酬", "num"], ["認購"], ["認售"]],
       r.all.map((c, k) => [[String(k + 1), "num"], [`${c.stock_id} ${c.stock_name}`], [c.tier], [pct(c.pred_vol), "num"],
         [pct(c.feasibility), "num"], [signedPct(c.mean), "num"],
-        [`${c.legs[0].code}（${c.legs[0].ask} 元，價格裡的漲跌幅度 ${pct(c.legs[0].iv_ask)}）`],
-        [`${c.legs[1].code}（${c.legs[1].ask} 元，價格裡的漲跌幅度 ${pct(c.legs[1].iv_ask)}）`]]),
+        [`${c.legs[0].code}（${askText(c.legs[0])} 元，價格裡的漲跌幅度 ${pct(c.legs[0].iv_ask)}）`],
+        [`${c.legs[1].code}（${askText(c.legs[1])} 元，價格裡的漲跌幅度 ${pct(c.legs[1].iv_ask)}）`]]),
     ));
     cards.push(box);
   }
@@ -1805,10 +1817,11 @@ function moneyRead(v) {
   return `${fmtNum(n, { maximumFractionDigits: 2 })} ${unit}`;
 }
 
-// open：每一種買法最後一張單子上有哪幾件（換一天時問沒有打勾的做了沒有）；ask：還沒回答的那一次；quiet：說過「都沒有做」，下次打勾以前不再問
+// open：每一種買法最後一張單子上有哪幾件（換一天時問沒有打勾的做了沒有）；ask：還沒回答的那一次；quiet：說過「都沒有做」，下次打勾以前不再問；
+// cant：今天在券商 App 上買不到的權證代號（換一天就清掉）
 function todoRead() {
   const blank = { stock: 0, warrant: 0, way: "stock", wayW: "call", count: 0, all: false, day: "",
-    held0: [], listed0: [], legs0: [], done: [], open: {}, ask: null, quiet: false };
+    held0: [], listed0: [], legs0: [], done: [], open: {}, ask: null, quiet: false, cant: [] };
   try {
     const v = JSON.parse(localStorage.getItem(TODO_KEY) ?? "{}");
     return v && typeof v === "object" ? { ...blank, ...v } : blank;
@@ -1880,7 +1893,8 @@ async function todoLoad() {
     todoSnap(s);
     todoSave();
   }
-  const ask = { money: way === "stock" ? s.stock : s.warrant, count: s.count, way, all: s.all, held: s.held0, listed: s.listed0, legs: s.legs0 };
+  const ask = { money: way === "stock" ? s.stock : s.warrant, count: s.count, way, all: s.all, held: s.held0, listed: s.listed0, legs: s.legs0,
+    cant: way === "stock" ? [] : s.cant };
   const key = JSON.stringify(ask);
   if (todo.asked === key && Date.now() - todo.at < SHARED_TTL) return todoDraw();
   const turn = (todo.turn = {});
@@ -1899,7 +1913,7 @@ async function todoLoad() {
     const left = new Map(Object.values(s.open).flat().filter((t) => !ticked.has(t.key)).map((t) => [t.key, t]));
     if (s.day && left.size && !s.quiet) s.ask = { day: s.day, items: [...left.values()] };
     todoSnap(s);
-    Object.assign(s, { open: {}, day: r.day });
+    Object.assign(s, { open: {}, day: r.day, cant: [] });
     todoSave();
     return todoLoad();
   }
@@ -1939,8 +1953,18 @@ function todoRow(a, sell) {
     todoTicked();
   });
   li.append(el("label", {}, box, el("span", {}, todoWhat(a, sell),
-    sub([a.leg && a.id ? `${a.id} ${a.name}` : "", a.money].filter(Boolean).join("，")), sub(a.why))), ...moreRows(a.more));
+    sub([a.leg && a.id ? `${a.id} ${a.name}` : "", a.money].filter(Boolean).join("，")), sub(a.why))),
+  ...moreRows(a.more, ...(a.leg && !sell ? [todoCant([...s.cant, a.leg.code], "App 上買不到，換一檔", item.key)] : [])));
   return li;
+}
+// 在券商 App 上買不到（沒有人在賣、貴太多）：改買下一順位，整張單子重算；別檔的張數不會變
+function todoCant(cant, text, key) {
+  return el("button", { type: "button", className: "linkish small", textContent: text, onclick: () => {
+    const s = todo.state;
+    Object.assign(s, { cant, done: s.done.filter((t) => t.key !== key) });
+    todoSave();
+    todoLoad().catch(showError);
+  } });
 }
 // 打勾以後：記下來、手上的股票跟著變、數一數做完幾件
 function todoTicked() {
@@ -2010,19 +2034,20 @@ function todoDraw(error = "") {
   if (error || !r) return fill(out, el("p", { className: "muted", textContent: error || "計算中…" }));
   const rows = [...r.sell.map((a) => todoRow(a, true)), ...r.buy.map((a) => todoRow(a, false))];
   if (rows.length) todo.bar = el("div", { className: "todo-bar" });
-  const facts = [["會漲還是會跌", r.odds], ["會賺會賠多少", r.risk], ["之後怎麼做", r.next],
+  const facts = [["會漲還是會跌", r.odds], ["會賺會賠多少", r.risk], ["手續費", r.fee], ["之後怎麼做", r.next],
     ["先不要買", r.avoid.length ? `${r.avoid.join("、")}（不看好的；手上有的，單子會寫「賣掉」）` : ""]].filter(([, v]) => v);
   const para = (t) => el("p", { className: "small", textContent: t });
   fill(out, s.ask ? todoLeft() : null, r.late ? note(r.late) : null,
     r.sample ? note(`還沒有填金額，先用 ${moneyRead(r.sample)}示範。`, true) : null,
     el("p", { className: "today-line", textContent: r.head }), todo.bar,
     rows.length ? el("ul", { className: "todo-list" }, ...rows) : null,
+    r.cant ? el("p", { className: "muted small" }, `你說買不到的 ${r.cant} 檔換掉了。`, todoCant([], "全部換回原本的")) : null,
     r.keep.length ? el("details", { className: "fold", open: r.keep.length <= 6 }, el("summary", { textContent: `手上的 ${r.keep.length} 檔不用賣` }),
       el("ul", { className: "todo-list" }, ...r.keep.map(todoKeep))) : null,
     el("div", { className: "advice todo-facts" }, dl(facts)),
     r.buy.length || r.sell.length ? fold(stock ? "怎麼下單" : "權證怎麼下單", el("ol", { className: "small" }, ...r.how.map((t) => el("li", { textContent: t })))) : null,
     r.notes.length ? fold("為什麼這樣買", ...r.notes.map(para)) : null,
-    fold("有多少把握：以前的成績", para(r.sure)),
+    fold(r.past.length ? "有多少把握：以前的成績，和放 0050 比" : "有多少把握：以前的成績", para(r.sure), ...r.past.map(para)),
     el("p", { className: "muted small", textContent: `${r.note}金額、打勾、手上有什麼只存在這個瀏覽器（手機和電腦各記各的）。` }));
   todoCount();
   return undefined;
@@ -2146,9 +2171,19 @@ function legList(lines) {
     sub(l.rows.find(([k]) => k === "怎樣才賺")?.[1])), ...moreRows(l.rows))));
 }
 const PUT_REF = "不看好的股票常常買不到認售權證，所以另外列名次也在後面、買得到的；這樣換沒有檢驗過，只當參考。";
-function boardCard(b) {
+// 名單走到哪了：不用等一個月，每晚用收盤價算（只給人看，不拿來下結論、不拿來改模型）；0050 是「不挑股票、買了放著」的對照
+function soonPart(soon) {
+  if (!soon?.text) return [];
+  const one = (v) => [v == null ? "—" : `${v > 0 ? "+" : ""}${(v * 100).toFixed(1)}%`, `num ${v > 0 ? "up" : v < 0 ? "down" : ""}`];
+  const each = soon.lists.length ? fold("一份一份看", simpleTable([["名單"], ["過了", "num"], ["看好的", "num"], ["不看好的", "num"], ["全部股票", "num"], ["0050", "num"]],
+    soon.lists.map((s) => [[mdDate(s.date)], [`${s.days} 天`, "num"], ...[s.top, s.bottom, s.all, s.etf].map(one)]))) : null;
+  each?.classList.add("soon");
+  return [soon.done ? el("p", { className: "small" }, el("b", { textContent: "和放 0050 比：" }), soon.done) : null,
+    el("p", { className: "small" }, el("b", { textContent: "以前的名單走到哪了：" }), soon.text), each];
+}
+function boardCard(b, soon) {
   const more = (title, lines, kind, ...kids) => (lines.length ? fold(title, ...kids, boardList(lines, kind)) : null);
-  return el("div", { className: "card", id: "advice-board" }, el("h2", { textContent: `名單和對應的權證（${mdDate(b.as_of)} 收盤後算的）` }), b.late ? note(b.late) : null,
+  return el("div", { className: "card", id: "advice-board" }, el("h2", { textContent: `名單和對應的權證（${mdDate(b.as_of)} 收盤後算的）` }), b.late ? note(b.late) : null, ...soonPart(soon),
     el("div", { className: "grid2" },
       el("div", {}, el("h3", { textContent: `看好的 ${b.up.length} 檔：要買就從這裡買` }), boardList(b.up, "認購"),
         more(`另外 ${b.up_kept.length} 檔進過名單、還在前 20 名：手上有的先留著，不用再買`, b.up_kept, "認購")),
@@ -2224,6 +2259,11 @@ function evenText(up, down, bu, bd) {
   return a >= 0.05 && b >= 0.05 ? "漲、跌的機會都比平常高，兩邊差不多"
     : a <= -0.05 && b <= -0.05 ? "漲、跌的機會都比平常低，兩邊差不多" : "漲跌的機會和平常差不多";
 }
+// 兩邊的機會一起變高、變低時，先說是什麼意思（和大腦的 so 相同）
+function soText(w) {
+  return w.startsWith("漲、跌的機會都比平常高") ? `會震得比平常大，往哪邊走看不準（${w}）`
+    : w.startsWith("漲、跌的機會都比平常低") ? `會比平常平靜，往哪邊走看不準（${w}）` : w;
+}
 function directionHeadline(t, n) {
   const parts = [], tilts = [];
   const ok = (k) => Boolean(t.warnings?.[k]?.["通過"]);
@@ -2241,10 +2281,10 @@ function directionHeadline(t, n) {
     if (n.base_up != null && n.base_down != null) tilts.push(["5 個交易日", tiltText(n.up, n.down, n.base_up, n.base_down)]);
   }
   if (!parts.length) return "—";
-  const end = !tilts.length ? "" : tilts.length === 1 ? `${tilts[0][1]}。`
-    : tilts.every(([, w]) => w === tilts[0][1]) ? `兩段都是${tilts[0][1]}。`
+  // 先說結論，再給數字
+  const lead = !tilts.length ? "" : tilts.every(([, w]) => w === tilts[0][1]) ? `${soText(tilts[0][1])}。`
     : `${tilts.map(([k, w]) => `${k}${w}`).join("，")}（兩段不一樣）。`;
-  return `方向機率${verified ? "（有歷史驗證）" : ""}：${parts.join("；")}。${end}`;
+  return `方向機率${verified ? "（有歷史驗證）" : ""}：${lead}${parts.join("；")}。`;
 }
 // 兩週（10 個交易日）後跌超過 3%：和漲超過 3% 同一個門檻（使用者 2026-12-08「應該都以 3% 來比較」），但模型檢驗沒有通過
 // （docs/preregistration/market_3way_10d.md），只寫平常的比例（market_next5.json 的 two_week）。和大腦的方向機率相同
@@ -2465,7 +2505,7 @@ async function loadSummary() {
     load("plan").catch(() => null)]);
   const key = changed("summary", [a, w, tp, stl, rv, n5, risk, board]);
   if (!key) return;
-  $("summary-asof").textContent = a.as_of ? `資料到 ${a.as_of}${w.as_of ? `；權證報價 ${w.as_of}` : ""}` : "";
+  $("summary-asof").textContent = a.as_of ? `資料到 ${a.as_of}${w.as_of ? `；權證價格 ${w.as_of}` : ""}` : "";
   $("summary-top").replaceChildren(...todayTop(tp, n5, risk, stl, w));
   const cards = [];
   const lights = lightMap(stl);
@@ -3698,11 +3738,11 @@ function chartBody(cc, id, stl) {
 // 3. 全部權證的清單（warrant_list，打開才讀，一次一檔）
 const moneyText = (m) => (Math.abs(m) < 0.005 ? "價平" : `${m > 0 ? "價內" : "價外"} ${pct(Math.abs(m))}`);
 const nf = (n) => fmtNum(Number(n));
-const WARRANT_LIQ = ["quote", "spread", "volume", "depth", "iv"]; // 成交、掛單或報價不夠（清單裡分開列）
+const WARRANT_LIQ = ["unknown", "quote", "spread", "volume", "cheap", "unsteady", "iv"]; // 太少人買賣、沒有好好掛價（清單裡分開列）
 function warrantCountText(b, reasons) {
   const n = (k) => b.counts?.[k] ?? 0;
   const parts = [[reasons.days ?? "快到期", n("days")], [reasons.money ?? "價內外太多", n("money")],
-    ["成交、掛單太少或沒有報價", WARRANT_LIQ.reduce((s, k) => s + n(k), 0)], ["牛熊證等其他類型", n("kind")], ["資料不完整", n("data")],
+    ["太少人買賣、沒有好好掛價或估不出價格", WARRANT_LIQ.reduce((s, k) => s + n(k), 0)], ["牛熊證等其他類型", n("kind")], ["資料不完整", n("data")],
     ["剛發行、還沒開始交易", n("listing")]]
     .filter(([, v]) => v > 0).map(([t, v]) => `${t}${t.endsWith("）") ? "" : " "}${nf(v)} 檔`);
   return `還在交易的有 ${nf(b.total)} 檔（認購 ${nf(b.calls)}、認售 ${nf(b.puts)}），符合條件的 ${nf(n("ok"))} 檔`
@@ -3712,8 +3752,8 @@ function warrantCountText(b, reasons) {
 function warrantListBody(r, reasons, preset = "") {
   const small = (t) => Object.assign(document.createElement("p"), { className: "muted small", textContent: t });
   if (!r?.rows) return [small("還沒有權證清單：等今晚的每日更新跑完就會出現。")];
-  // 每列：代號、名稱、認購（1）／認售（0）、履約價、最後交易日、價內外、買價、賣價、成交張數、原因、收盤價（ml/warrants.py 的 LIST_FIELDS；
-  // 收盤價 2026-12-14 起才有，舊檔案沒有）
+  // 每列：代號、名稱、認購（1）／認售（0）、履約價、最後交易日、價內外、買價、賣價、成交張數、原因、成交價、估計（1：買賣價是估的）
+  // （crates/app/src/warrantjob/lists.rs 的 LIST_FIELDS）
   const groups = new Map(Object.keys(reasons).map((k) => [k, []]));
   for (const row of r.rows) {
     if (!groups.has(row[9])) groups.set(row[9], []);
@@ -3722,7 +3762,7 @@ function warrantListBody(r, reasons, preset = "") {
   const search = Object.assign(document.createElement("input"), { type: "search", placeholder: "搜尋權證代號或名稱，例如 043363", value: preset });
   search.setAttribute("aria-label", "搜尋這檔股票的權證");
   const holder = document.createElement("div");
-  const fix = (v) => (v == null ? "—" : v.toFixed(2));
+  const fix = (v, est) => about({ est }, v);
   // 預設打開的一組：符合條件的；名單範圍以外的標的沒有，打開「只列出」的那一組（2026-12-15 起清單有全部標的）
   const first = groups.get("ok")?.length ? "ok" : groups.get("other")?.length ? "other" : null;
   const draw = () => {
@@ -3734,10 +3774,10 @@ function warrantListBody(r, reasons, preset = "") {
       const g = document.createElement("details");
       g.open = Boolean(q) || k === first;
       g.append(Object.assign(document.createElement("summary"), { textContent: `${reasons[k] ?? k}：${nf(hit.length)} 檔` }),
-        simpleTable([["權證"], ["類型"], ["履約價", "num"], ["價內外", "num"], ["最後交易日"], ["買價", "num"], ["賣價", "num"], ["收盤價", "num"],
+        simpleTable([["權證"], ["類型"], ["履約價", "num"], ["價內外", "num"], ["最後交易日"], ["買價", "num"], ["賣價", "num"], ["成交價", "num"],
           ["成交（張）", "num"]],
           hit.map((x) => [[`${x[0]} ${x[1]}`], [x[2] ? "認購" : "認售"], [priceFmt(x[3]), "num"], [x[5] == null ? "—" : moneyText(x[5]), "num"],
-            [x[4]], [fix(x[6]), "num"], [fix(x[7]), "num"], [fix(x[10]), "num"], [x[8] == null ? "—" : nf(x[8]), "num"]])));
+            [x[4]], [fix(x[6], x[11]), "num"], [fix(x[7], x[11]), "num"], [fix(x[10]), "num"], [x[8] == null ? "—" : nf(x[8]), "num"]])));
       parts.push(g);
     }
     holder.replaceChildren(...(parts.length ? parts
@@ -3745,11 +3785,10 @@ function warrantListBody(r, reasons, preset = "") {
   };
   search.addEventListener("input", draw);
   draw();
-  return [small(`資料日期 ${r.as_of ?? "—"}，來源是證交所、櫃買中心的權證資料，標的照官方的股票代號對。每檔只寫第一個不符合的條件`
-    + "（照分組的順序檢查）。" + (r.otc_quotes == null ? "買價、賣價、成交只有通過前面條件的才去抓。"
-      : "買價、賣價、收盤價、成交是那天收盤的資料，每一檔都查："
-        + (r.otc_quotes ? "" : "上櫃權證的官方收盤資料沒有買價、賣價，這次還沒另外查（下一次每日更新會補上）；")
-        + "「—」表示收盤時沒有人掛買單或賣單，或那天沒有成交；剛發行、那天還沒開始交易的，放在「還沒開始交易」那一組。")), search, holder];
+  return [small(`資料日期 ${r.as_of ?? "—"}，來源是證交所、櫃買中心的權證資料。每檔只寫第一個不符合的條件（照分組的順序檢查）。`
+    + `上櫃權證（代號 7 開頭）的買價、賣價、成交價、張數是那天收盤的${r.otc_quotes === false ? "，但這次沒有抓到（下一次每日更新會補上）" : ""}；`
+    + `上市權證（代號 0 開頭）的買價、賣價是估計的（寫「約」），成交價是一天的平均、和張數一樣是${r.traded_on ? ` ${mdDate(r.traded_on)} ` : "前一個交易日"}的。`
+    + "「—」表示沒有人掛單、那天沒有成交，或沒有估（快到期、離現在的股價太遠、標的不在名單範圍的不估）。"), search, holder];
 }
 
 // 查權證（使用者 2026-12-15 要求「重新查詢完整的權証資料，好像很多權証都不存在」）：清單從這天起有全部標的
@@ -3803,7 +3842,7 @@ function warrantLookupCard() {
   form.append(input, Object.assign(document.createElement("button"), { type: "submit", className: "primary", textContent: "查詢" }));
   card.append(Object.assign(document.createElement("h2"), { textContent: "查權證：所有還在交易的權證" }),
     para("輸入股票代號或名稱（例如 2330、宜鼎、IX0001 臺股指數），或權證代號（例如 043363），列出那個標的全部還在交易的權證，"
-      + "包括剛發行、還沒開始交易的。資料是證交所、櫃買中心那天收盤的官方資料。系統每天看的股票以外的標的只列出，不算可行機率。"),
+      + "包括剛發行、還沒開始交易的。上櫃的價格是那天收盤的，上市的買賣價是估計的（寫「約」）。系統每天看的股票以外的標的只列出，不算可行機率。"),
     form, out);
   warrantLookupEl = card;
   return card;
@@ -3837,7 +3876,7 @@ function stockWarrants(wt, id, x) {
   const b = wt?.by_stock?.[id];
   const name = x?.name ?? b?.name ?? "";
   const out = [Object.assign(document.createElement("h2"), {
-    textContent: `${id}${name ? ` ${name}` : ""} 的權證${wt?.as_of ? `（報價日期 ${wt.as_of}）` : ""}`,
+    textContent: `${id}${name ? ` ${name}` : ""} 的權證${wt?.as_of ? `（${wt.as_of} 收盤）` : ""}`,
   })];
   const e = wt?.directional?.each?.[id];
   const reasons = wt?.reasons ?? {};
@@ -3853,7 +3892,7 @@ function stockWarrants(wt, id, x) {
     const table = (legs) => simpleTable([["#", "num"], ["權證"], ["履約價", "num"], ["價內外", "num"], ["到期"], ["買進價", "num"],
       ["價格裡的漲跌幅度", "num"], ["成交（張）", "num"], ["可行機率", "num"], ["單次賺錢的機會", "num"], ["平均報酬", "num"]],
     legs.map((l, k) => [[String(k + 1), "num"], [`${l.code} ${l.name}`], [priceFmt(l.strike), "num"], [moneyText(l.moneyness), "num"],
-      [l.last_day], [l.ask.toFixed(2), "num"], [pct(l.iv_ask), "num"], [fmtNum(Math.round(l.volume)), "num"],
+      [l.last_day], [askText(l), "num"], [pct(l.iv_ask), "num"], [fmtNum(Math.round(l.volume)), "num"],
       [pct(l.feasibility), "num"], [pct(l.p_win), "num"], [signedPct(l.mean), "num"]]));
     for (const [nm, legs, n] of [["認購（股價漲才會賺）", e.calls, e.n_calls], ["認售（股價跌才會賺）", e.puts, e.n_puts]]) {
       out.push(Object.assign(document.createElement("h3"), {
@@ -3884,7 +3923,7 @@ function stockWarrants(wt, id, x) {
       : `；燈號是${lightOf(x)}（${side > 0 ? "上漲" : "下跌"}的機會比平常高），和燈號同方向的是${side > 0 ? "認購" : "認售"}`) + "。"
       + `模型預估這檔一年的漲跌幅度約 ${pct(e.pred_vol)}：權證價格裡的漲跌幅度比它大，代表偏貴；認售通常比認購貴，可行機率通常比較低。`));
     out.push(para(`可行機率 = 一直這樣買、放 ${horizon} 個交易日後賣掉，長期會賺錢的機率（不押方向，只看權證本身貴不貴，只供參考；權證貴不貴不影響名單，你要求的）。單次賺錢的機會和平均報酬是做一次的結果。`
-      + "價格裡的漲跌幅度 = 照權證現在的賣價反推，市場算進去的一年漲跌幅度；買進價是一單位權證的賣價（元；一張是 1,000 單位），成交是報價當天的張數。"
+      + "價格裡的漲跌幅度 = 照權證現在的賣價反推，市場算進去的一年漲跌幅度；買進價是收盤時一單位權證的賣價（元；一張是 1,000 單位）。" + estText(wt)
       + `算法和「權證」分頁收起來的「完整的數字」相同（這檔如果在那份名單上，名單上的權證就是這裡那一邊的第一名）：假設今天用賣價買、${horizon} 個交易日後用買價賣，`
       + "權證的貴度不變，沒算手續費。這些是模型推算的數字，沒有驗證過，僅供參考；不是投資建議。"));
   } else if (b?.total) {

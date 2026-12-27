@@ -141,7 +141,7 @@ const SAME: [(&str, &str); 10] = [
 ];
 
 /// 股票 → 產業（去掉籠統標籤、合併同義標籤；多個產業時取全市場家數最少的，同數取名稱小的）
-pub(crate) fn industries(conn: &Connection) -> Result<HashMap<String, String>> {
+pub fn industries(conn: &Connection) -> Result<HashMap<String, String>> {
     let mut st = conn.prepare("SELECT stock_id, industry FROM security_industries")?;
     let mut pairs = std::collections::BTreeSet::new();
     for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {

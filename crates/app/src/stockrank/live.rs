@@ -1017,6 +1017,107 @@ pub fn outcomes(con: &Connection, table: &str) -> Result<BTreeMap<String, Option
     Ok(out)
 }
 
+/// 拿來比的 ETF：不想挑股票的人，最簡單的做法就是買它放著
+pub const ETF: &str = "0050";
+
+/// 一份名單走到哪了：過了幾個交易日（滿一個月就停在那一天），看好、不看好的 10 檔、全部股票、0050 各漲跌多少（從名單那天的收盤算起，還原除權息）
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Soon {
+    pub date: NaiveDate,
+    pub days: usize,
+    pub top: f64,
+    pub bottom: f64,
+    pub all: f64,
+    /// 資料庫裡沒有 0050 時是 None
+    pub etf: Option<f64>,
+}
+
+/// 每一份名單走到哪了，由早到晚；隔天還沒收盤的不列。不用等一個月就看得到，但滿一個月（[`H`] 天）才算答案
+pub fn so_far(con: &Connection, table: &str) -> Result<Vec<Soon>> {
+    if !has_log(con, table)? {
+        return Ok(Vec::new());
+    }
+    let days: Vec<NaiveDate> = con
+        .prepare(&format!("SELECT date FROM daily_bars WHERE stock_id = 'TAIEX' AND date >= (SELECT MIN(date) FROM {table}) ORDER BY date"))?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .map(|d| Ok(d?.parse()?))
+        .collect::<Result<_>>()?;
+    let (Some(first), Some(last)) = (days.first(), days.last()) else { return Ok(Vec::new()) };
+    let rows: Vec<(NaiveDate, String, usize, usize)> = con
+        .prepare(&format!("SELECT date, id, rank, n FROM {table} WHERE date < ?1 ORDER BY date, rank"))?
+        .query_map([last.to_string()], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, i64>(2)? as usize, r.get::<_, i64>(3)? as usize)))?
+        .map(|r| r.map_err(anyhow::Error::from).and_then(|(d, id, k, n)| Ok((d.parse()?, id, k, n))))
+        .collect::<Result<_>>()?;
+    let mut frames: HashMap<&str, Option<shape::Frame>> = HashMap::new();
+    for id in rows.iter().map(|r| r.1.as_str()).chain([ETF]) {
+        if !frames.contains_key(id) {
+            frames.insert(id, shape::frame_from(con, id, &first.to_string(), None, 1)?);
+        }
+    }
+    // 停牌的用之前最後一天的收盤
+    let moved = |from: NaiveDate, to: NaiveDate, id: &str| {
+        let f = frames[id].as_ref()?;
+        let end = f.dates.partition_point(|d| *d <= to).checked_sub(1)?;
+        Some(f.close[end] / f.close[f.dates.binary_search(&from).ok()?] - 1.0)
+    };
+    Ok(rows
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter_map(|day| {
+            let date = day[0].0;
+            let at = days.binary_search(&date).ok()?;
+            let end = (at + H).min(days.len() - 1);
+            let of = |keep: &dyn Fn(usize, usize) -> bool| {
+                let v: Vec<f64> = day.iter().filter(|r| keep(r.2, r.3)).filter_map(|r| moved(date, days[end], &r.1)).collect();
+                (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+            };
+            Some(Soon { date, days: end - at, top: of(&|k, _| k <= N)?, bottom: of(&|k, n| k + N > n)?, all: of(&|_, _| true)?, etf: moved(date, days[end], ETF) })
+        })
+        .collect())
+}
+
+/// 以前的名單過了幾天，看好、不看好的平均比全部股票多幾個百分點（2016～2026 年 534 次；`stock_range_300 exits-path`，2026-12-27）
+const USUAL_GAP: [(f64, f64, f64); 4] = [(5.0, 0.38, -0.69), (10.0, 0.64, -1.25), (15.0, 0.84, -1.62), (20.0, 0.97, -2.12)];
+
+fn moved_text(x: f64) -> String {
+    format!("{} {:.1}%", if x < 0.0 { "跌" } else { "漲" }, x.abs() * 100.0)
+}
+
+/// 還沒滿一個月的走到哪了，說成話；一份都沒有是 None
+pub fn so_far_text(v: &[Soon]) -> Option<String> {
+    let v: Vec<&Soon> = v.iter().filter(|s| s.days < H).collect();
+    let last = v.last()?;
+    let mean = |f: &dyn Fn(&Soon) -> f64| v.iter().map(|s| f(s)).sum::<f64>() / v.len() as f64;
+    let days = mean(&|s| s.days as f64);
+    let who = if v.len() == 1 {
+        format!("{} 的名單過了 {} 天", crate::plan::md(last.date), last.days)
+    } else {
+        format!("還沒滿一個月的 {} 份名單，平均過了 {days:.0} 天", v.len())
+    };
+    let near = USUAL_GAP.iter().min_by(|a, b| (a.0 - days).abs().total_cmp(&(b.0 - days).abs())).expect("有四格");
+    let usual = if days < 3.0 {
+        "才過幾天，還看不出好壞；滿一個月才算答案。".to_string()
+    } else {
+        format!("滿一個月才算答案；以前過了 {:.0} 天，看好的平均只比全部多 {:.1} 個百分點、不看好的少 {:.1} 個百分點。", near.0, near.1, -near.2)
+    };
+    let etf = if v.iter().all(|s| s.etf.is_some()) { format!("，{ETF} {}", moved_text(mean(&|s| s.etf.unwrap_or(0.0)))) } else { String::new() };
+    Some(format!("{who}：看好的平均{}、不看好的平均{}，全部股票平均{}{etf}。{usual}", moved_text(mean(&|s| s.top)), moved_text(mean(&|s| s.bottom)), moved_text(mean(&|s| s.all))))
+}
+
+/// 滿一個月的，和同一段時間放 0050 比，說成話；一份都沒有是 None
+pub fn done_text(v: &[Soon]) -> Option<String> {
+    let v: Vec<(&Soon, f64)> = v.iter().filter(|s| s.days >= H).filter_map(|s| Some((s, s.etf?))).collect();
+    let n = v.len();
+    let mean = |f: &dyn Fn(&(&Soon, f64)) -> f64| v.iter().map(f).sum::<f64>() / n as f64;
+    let won = v.iter().filter(|(s, e)| s.top > *e).count();
+    (n > 0).then(|| {
+        format!(
+            "滿一個月的 {n} 份名單：看好的平均{}，同一段時間 {ETF} {}、全部股票平均{}（都還沒扣手續費和稅）。看好的贏過 {ETF} 的有 {won} 份、沒贏的 {} 份。{}",
+            moved_text(mean(&|x| x.0.top)), moved_text(mean(&|x| x.1)), moved_text(mean(&|x| x.0.all)), n - won,
+            if n < 120 { "一天一份，前後幾天的名單大部分一樣，滿半年再下結論。" } else { "" }
+        )
+    })
+}
+
 // ---------------------------------------------------------------- 每晚的步驟
 
 pub struct Opts {
@@ -1435,6 +1536,40 @@ pub(crate) mod tests {
         assert!((p.chance(0.05) - (p.usual + (p.diff[0] + p.diff[1]) / 2.0)).abs() < 1e-12);
         assert_eq!(p.chance(0.0), p.usual + p.diff[0]);
         assert_eq!(p.chance(1.0), p.usual + p.diff[GROUPS_OF_DAY - 1]);
+    }
+
+    #[test]
+    fn lists_show_how_far_they_got_before_the_month_is_over() {
+        let con = sample(30, &[0, 9, 10, 27, 29]);
+        for k in 0..30 {
+            con.execute("INSERT INTO daily_bars VALUES ('TAIEX', ?1, 1, 100)", [date(k)]).unwrap();
+        }
+        let all = so_far(&con, LOG).unwrap();
+        // 第 0、9 天的滿一個月了（停在第 20 天），第 29 天的隔天還沒收盤
+        assert_eq!(all.iter().map(|s| (s.date.to_string(), s.days, s.etf)).collect::<Vec<_>>(), [(date(0), 20, None), (date(9), 20, None), (date(10), 19, None), (date(27), 2, None)]);
+        assert_eq!(done_text(&all), None, "資料庫裡沒有 0050 就不比");
+        let v = all[2..].to_vec();
+        assert_eq!(so_far_text(&all), so_far_text(&v), "滿一個月的不算在裡面");
+        // 不看好的 73 → 71；看好的 9 檔 127 → 129，除過息的那一檔 77 → 79
+        assert!((v[1].bottom - (71.0 / 73.0 - 1.0)).abs() < 1e-12);
+        assert!((v[1].top - (9.0 * (129.0 / 127.0 - 1.0) + (79.0 / 77.0 - 1.0)) / 10.0).abs() < 1e-12);
+        assert!(v[1].bottom < v[1].all && v[1].all < v[1].top);
+        let one = so_far_text(&v[1..]).unwrap();
+        assert!(one.contains("的名單過了 2 天：看好的平均漲 1.7%、不看好的平均跌 2.7%，全部股票平均跌 ") && one.ends_with("才過幾天，還看不出好壞；滿一個月才算答案。"), "{one}");
+        let two = so_far_text(&v).unwrap();
+        assert!(two.starts_with("還沒滿一個月的 2 份名單，平均過了 1") && two.ends_with("以前過了 10 天，看好的平均只比全部多 0.6 個百分點、不看好的少 1.2 個百分點。"), "{two}");
+        assert_eq!((so_far_text(&[]), so_far_text(&all[..2]), done_text(&[])), (None, None, None));
+        // 有 0050 的時候一起比：100 天天漲 1，除過一次息
+        for k in 0..30 {
+            con.execute("INSERT INTO daily_bars (stock_id, date, volume, close) VALUES ('0050', ?1, 1, ?2)", rusqlite::params![date(k), 100.0 + k as f64]).unwrap();
+        }
+        let all = so_far(&con, LOG).unwrap();
+        assert!((all[0].etf.unwrap() - 0.20).abs() < 1e-12 && (all[3].etf.unwrap() - (129.0 / 127.0 - 1.0)).abs() < 1e-12, "{all:?}");
+        assert!(so_far_text(&all[3..]).unwrap().contains("，0050 漲 1.6%。才過幾天"));
+        let done = done_text(&all).unwrap();
+        assert!(done.starts_with("滿一個月的 2 份名單：看好的平均漲 ") && done.contains("同一段時間 0050 漲 19.2%") && done.contains("份、沒贏的 ") && done.ends_with("滿半年再下結論。"), "{done}");
+        // 沒有紀錄表就是空的
+        assert!(so_far(&Connection::open_in_memory().unwrap(), LOG).unwrap().is_empty());
     }
 
     #[test]

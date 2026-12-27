@@ -692,6 +692,48 @@ pub fn check(work: &Path, threads: usize) -> Result<()> {
     Ok(())
 }
 
+/// 考試挑出來、已經上線的那一種再走一次，只為了拿 2020 年起每一天的名單（由最看好排起）：[原本的, 新的]。
+/// 不挑、不改設定；名單的平均漲跌要和考試存的一模一樣才給
+pub fn lists(work: &Path, threads: usize) -> Result<[super::exits::Lists; 2]> {
+    let pick = Way { learns: false, round: 5000, many: true, yearly: true };
+    let saved: Value = serde_json::from_slice(&std::fs::read(OUT)?)?;
+    ensure!(saved["pick"] == pick.describe(), "和考試挑的不是同一種");
+    let t0 = Instant::now();
+    let t = setup(work)?;
+    let rel: Vec<f32> = t.data.rows.iter().map(|r| r.rel).collect();
+    let a = Arena::new(&t.data, &t.stuff, &t.dates, &t.base, &rel, None);
+    let w = Walks::run(&a, &minds(&[pick]), threads, Q)?;
+    println!("[{:>4.0}s] 走完了", t0.elapsed().as_secs_f64());
+    let days = &a.days[a.days.partition_point(|d| d.date.year() < 2020)..];
+    let score = [days.iter().map(|d| a.say(d, &[], &[])).collect::<Vec<_>>(), w.scores(&a, days, pick, threads)?];
+    let sid = |i: u32| t.data.sids[t.data.rows[i as usize].sid as usize].as_str();
+    // 和考試存的名單成績對一次
+    let full = score.each_ref().map(|s| {
+        let mut v = vec![f64::NAN; t.data.rows.len()];
+        days.iter().zip(s).for_each(|(d, s)| d.rows.iter().zip(s).for_each(|(&i, s)| v[i as usize] = *s));
+        v
+    });
+    let pairs: Vec<_> = days
+        .iter()
+        .filter_map(|d| {
+            let l = (d.date, d.rows.iter().map(|&i| i as usize).collect::<Vec<usize>>());
+            Some((d.date, marks(&ones(&t.data, &l, &full[0]))?, marks(&ones(&t.data, &l, &full[1]))?))
+        })
+        .collect();
+    ensure!(widen(&pairs)["all"] == saved["lists"]["all"], "名單的成績和考試存的不一樣");
+    println!("名單的成績和考試存的一模一樣（{} 天）", pairs.len());
+    Ok(score.map(|s| {
+        days.iter()
+            .zip(s)
+            .map(|(d, s)| {
+                let mut who: Vec<usize> = (0..d.rows.len()).filter(|&k| s[k].is_finite()).collect();
+                who.sort_by(|&a, &b| s[b].total_cmp(&s[a]).then_with(|| sid(d.rows[a]).cmp(sid(d.rows[b]))));
+                (d.date, who.into_iter().map(|k| sid(d.rows[k]).to_string()).collect())
+            })
+            .collect()
+    }))
+}
+
 /// 每一季都一樣（例如一條公式都沒用上）時 t 算不出來：就是沒有差別
 pub fn or_zero(t: f64) -> f64 {
     if t.is_nan() { 0.0 } else { t }

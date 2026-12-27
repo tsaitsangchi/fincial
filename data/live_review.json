@@ -844,8 +844,44 @@
    "overdue": 0,
    "compare": "已記錄 2 天，第一批 20 個交易日後對答案（檢驗時準 3.7 個百分點）",
    "ready_by": "2027-10-22"
+  },
+  {
+   "group": "名單",
+   "name": "名單加上核心 AI 自己寫的公式，比只用原本的核心 AI 準（一個月後）",
+   "type": "rank",
+   "horizon": 20,
+   "expected_backtest": 0.0144,
+   "periods": 0,
+   "actual": null,
+   "expected": null,
+   "p_feasible": null,
+   "p_vs_expected": null,
+   "status": "累積中",
+   "compare": "從下一次每日更新開始記錄"
   }
  ],
+ "soon": {
+  "text": "還沒滿一個月的 2 份名單，平均過了 2 天：看好的平均跌 2.8%、不看好的平均跌 2.9%，全部股票平均跌 1.9%，0050 漲 0.6%。才過幾天，還看不出好壞；滿一個月才算答案。",
+  "done": "",
+  "lists": [
+   {
+    "date": "2026-12-23",
+    "days": 1,
+    "top": 0.01243933236528214,
+    "bottom": -0.014850493965019352,
+    "all": 0.010544574461811448,
+    "etf": 0.0252728317059161
+   },
+   {
+    "date": "2026-12-22",
+    "days": 2,
+    "top": -0.06790897524980352,
+    "bottom": -0.04269400981291012,
+    "all": -0.04842433211204274,
+    "etf": -0.013266998341625258
+   }
+  ]
+ },
  "market_light": {
   "days": 16,
   "first": "2026-12-01",
@@ -1040,6 +1076,7 @@
    "pred_p_win": null,
    "dir_ok": null,
    "pred_p_dir": null,
+   "estimated": 0,
    "months": 0,
    "p_feasible": null,
    "ready_by": "2027-06-01"
@@ -1056,6 +1093,7 @@
    "pred_p_win": null,
    "dir_ok": null,
    "pred_p_dir": null,
+   "estimated": 0,
    "months": 0,
    "p_feasible": null,
    "ready_by": "2027-06-22"
@@ -1072,6 +1110,7 @@
    "pred_p_win": null,
    "dir_ok": null,
    "pred_p_dir": null,
+   "estimated": 0,
    "months": 0,
    "p_feasible": null,
    "ready_by": "2027-06-09"
@@ -1088,6 +1127,7 @@
    "pred_p_win": null,
    "dir_ok": null,
    "pred_p_dir": null,
+   "estimated": 0,
    "months": 0,
    "p_feasible": null,
    "ready_by": "2027-06-04"
@@ -1104,6 +1144,7 @@
    "pred_p_win": null,
    "dir_ok": null,
    "pred_p_dir": null,
+   "estimated": 0,
    "months": 0,
    "p_feasible": null,
    "ready_by": "2027-06-01"

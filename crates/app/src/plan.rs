@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::health;
 use crate::stockrank::{keep, lists::N};
-use crate::warrantjob::{H, TAX, bs};
+use crate::warrantjob::{H, TAX, bs, estimate::tick};
 
 pub const PLAN_FILE: &str = "plan.json";
 
@@ -33,12 +33,15 @@ const SAMPLE: [f64; 2] = [100_000.0, 10_000.0];
 /// 常態分布 10%、90% 的位置（個股範圍的上下緣）
 const TENTH: f64 = 1.281_551_565_5;
 const REVIEW: &str = "核心 AI 看好的 10 檔";
+/// 真的賣價比這裡寫的貴一成以上就先不要買
+const DEAR: f64 = 0.1;
 /// 權證說明裡，清單那一行已經寫了的兩項
 const WHICH: &str = "買哪一檔";
 const NEED: &str = "怎樣才賺";
+pub(crate) const ELSE: &str = "買不到的話";
 /// 收盤的時間；每晚的更新大約這時候做完
 const CLOSE: NaiveTime = NaiveTime::from_hms_opt(13, 30, 0).unwrap();
-const READY: &str = "晚上 11 點半";
+pub(crate) const READY: &str = "晚上 11 點半";
 /// 一定要一起看的一句
 pub const NOTE: &str = "這是照系統的規則算出來的，不是買賣建議；買不買、買多少，由你決定。";
 
@@ -55,7 +58,7 @@ pub struct Plan {
     /// 股票放一個月、權證放三個星期，大約到哪一天
     pub month: NaiveDate,
     pub weeks: NaiveDate,
-    /// 想讓賺賠的幅度和平常差不多，股票放幾成（「今日風險」同一個數字）
+    /// 大盤震得比平常大時，股票先放幾成（「今日風險」同一個數字）
     pub share: Option<f64>,
     /// 股票平均有多常一起漲跌（估幾檔一起的賺賠）
     pub rho: Option<f64>,
@@ -71,9 +74,21 @@ pub struct Plan {
     pub usual: Option<u32>,
     /// 有多少把握：以前的成績、上線以後的成績
     pub sure: String,
+    /// 上線以後的名單走到哪了，和同一段時間放 0050 比（也接在 `sure` 後面）；還沒有是空的
+    #[serde(default)]
+    pub versus: String,
+    /// 名單下一個交易日晚上要換排名：先說一聲，免得早上照著買、晚上就被叫賣掉幾檔；不換是空的
+    #[serde(default)]
+    pub swap: String,
     /// 買權證有多少把握：只有上線以後的紙上交易（沒有以前的報價可以檢驗）
     #[serde(default)]
     pub legs_sure: String,
+    /// 名單以前放一個月（20 個交易日）平均漲跌多少：看好、不看好
+    #[serde(default)]
+    pub past: [Option<f64>; 2],
+    /// 上市權證的價格是估計的，和真的賣價差多少（一句話）
+    #[serde(default)]
+    pub legs_price: String,
     /// 另一種玩法：同一檔股票的認購和認售一起買
     #[serde(default)]
     pub pairs: Vec<Pair>,
@@ -83,6 +98,9 @@ pub struct Plan {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Stock {
     pub name: String,
+    /// 產業（去掉「電子工業」這種籠統的）
+    #[serde(default)]
+    pub industry: Option<String>,
     pub price: Option<f64>,
     /// 第幾名（1 是最看好）
     pub rank: Option<usize>,
@@ -108,14 +126,23 @@ pub struct Leg {
     pub code: String,
     pub name: String,
     pub call: bool,
-    /// 賣價（買的時候付的，一單位；一張 1,000 單位）
+    /// 收盤時的賣價（買的時候付的，一單位；一張 1,000 單位）
     pub ask: f64,
+    /// 賣價是估的（上市權證，2026-12-28 起；`warrantjob::estimate`）
+    #[serde(default)]
+    pub est: bool,
+    /// 股價每動 1%，權證大約動百分之幾
+    #[serde(default)]
+    pub lever: Option<f64>,
     pub last_day: NaiveDate,
     /// 放三個星期賣掉：賺錢的機會（%）、平均賺賠（沒有把看好、不看好算進去）
     pub win: Option<u32>,
     pub mean: Option<f64>,
     /// 到時候股價在哪裡剛好不賺不賠
     pub even: Option<f64>,
+    /// 下單時買不到的話，改買哪一檔：同一檔股票、同一邊的下一順位。上市權證的價格是估計的，看不出有沒有人在賣，所以要有備選
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Box<Leg>>,
 }
 
 /// 使用者填的
@@ -135,6 +162,8 @@ pub struct Ask {
     pub listed: Vec<String>,
     /// 手上照名單買的權證
     pub legs: Vec<Own>,
+    /// 下單時買不到的權證（代號）：換成下一順位，或清單上的下一檔股票
+    pub cant: Vec<String>,
 }
 
 /// 手上的一檔權證
@@ -165,7 +194,7 @@ pub struct Todo {
     pub day: NaiveDate,
     /// 沒有填金額，用這個金額示範（元）
     pub sample: Option<f64>,
-    /// 清單過了日子：先不要照著做
+    /// 照著做以前先看的一句：清單過了日子，或名單馬上要換排名
     pub late: Option<String>,
     pub head: String,
     pub sell: Vec<Act>,
@@ -174,6 +203,8 @@ pub struct Todo {
     /// 買的這些：漲跌的機會、會賺會賠多少
     pub odds: Option<String>,
     pub risk: Option<String>,
+    /// 錢少的時候：最低手續費一年會吃掉多少
+    pub fee: Option<String>,
     /// 之後怎麼做
     pub next: String,
     /// 先不要買的（不看好名單）
@@ -184,8 +215,12 @@ pub struct Todo {
     pub how: Vec<String>,
     /// 有多少把握
     pub sure: String,
+    /// 以前的名單量到的（買股票才有）：做多久才看得出好壞、大跌的時候會怎樣
+    pub past: Vec<&'static str>,
     /// 全部打勾以後說的話
     pub after: String,
+    /// 使用者說買不到、已經換掉的有幾檔
+    pub cant: usize,
     pub note: &'static str,
 }
 
@@ -227,11 +262,20 @@ fn quote(l: &Value, call: bool) -> Option<Leg> {
         name: l["name"].as_str()?.into(),
         call,
         ask: num(&l["ask"]).filter(|a| *a > 0.0)?,
+        est: l["est"].as_bool().unwrap_or(false),
+        lever: None,
         last_day: l["last_day"].as_str()?.parse().ok()?,
         win: num(&l["p_win"]).map(percent),
         mean: num(&l["mean"]),
         even: None,
+        next: None,
     })
+}
+
+/// 股價每動 1%，權證大約動百分之幾
+fn lever(l: &Value, leg: &Leg, spot: f64, as_of: NaiveDate) -> Option<f64> {
+    let (k, iv, t) = (num(&l["strike"])?, num(&l["iv_ask"])?, (leg.last_day - as_of).num_days() as f64 / 365.0);
+    Some(bs::delta(spot, k, t, iv, leg.call).abs() * spot / bs::bs(spot, k, t, iv, leg.call)).filter(|v| v.is_finite())
 }
 
 /// 放 [`H`] 個交易日後，股價在哪裡這檔權證剛好不賺不賠。算法和權證步驟算賺賠的一樣（`warrantjob::score`）：
@@ -247,7 +291,7 @@ fn break_even(l: &Value, leg: &Leg, spot: f64, as_of: NaiveDate) -> Option<f64> 
     Some(bs::brentq(gain, spot * 0.1, spot * 10.0, 1e-9, 1e-12, 200)).filter(|v| v.is_finite())
 }
 
-/// 認購、認售各挑好的那一檔：名單上寫的（和權證分頁同一檔），沒有就用每檔可行機率最高的
+/// 認購、認售各挑好的那一檔：名單上寫的（和權證分頁同一檔），沒有就用每檔可行機率最高的；再記下一順位
 fn leg_of(d: &Value, id: &str, call: bool, spot: Option<f64>, as_of: NaiveDate) -> Option<Leg> {
     let side = if call { "看多" } else { "看空" };
     let listed = ["top", "kept"].iter().flat_map(|k| d[*k].as_array().into_iter().flatten()).chain(d["reference"][side].as_array().into_iter().flatten());
@@ -259,10 +303,16 @@ fn leg_of(d: &Value, id: &str, call: bool, spot: Option<f64>, as_of: NaiveDate) 
         }
         l
     });
-    let l = named.chain(d["each"][id][if call { "calls" } else { "puts" }].as_array().into_iter().flatten().take(1).cloned()).next()?;
-    let leg = quote(&l, call)?;
-    let even = spot.and_then(|s| break_even(&l, &leg, s, as_of));
-    Some(Leg { even, ..leg })
+    let mut order = named.chain(d["each"][id][if call { "calls" } else { "puts" }].as_array().into_iter().flatten().cloned());
+    let full = |l: &Value| {
+        let leg = quote(l, call)?;
+        let even = spot.and_then(|s| break_even(l, &leg, s, as_of));
+        let lever = spot.and_then(|s| lever(l, &leg, s, as_of));
+        Some(Leg { even, lever, ..leg })
+    };
+    let first = full(&order.next()?)?;
+    let next = order.filter(|l| l["code"].as_str() != Some(first.code.as_str())).find_map(|l| full(&l)).map(Box::new);
+    Some(Leg { next, ..first })
 }
 
 /// 每晚的更新在權證步驟之後叫：讀當晚算好的檔，寫 `plan.json`
@@ -283,16 +333,33 @@ pub fn make(store: &SqliteStorage, db: &Path, dir: &Path) -> Result<Plan> {
     let review = read(crate::LIVE_REVIEW_FILE).unwrap_or(Value::Null);
     let first = review["items"].as_array().into_iter().flatten().find(|i| i["name"].as_str().is_some_and(|n| n.starts_with(REVIEW)));
     let first_answer = first.and_then(|i| i["first"].as_str()?.parse().ok()).map(|d| health::nth_open(dir, d, MONTH));
-    let sure = sure(&w["directional"], first, first_answer);
+    let soon = &review["soon"];
+    let versus = soon["done"].as_str().unwrap_or("").to_string() + soon["text"].as_str().filter(|_| !soon["lists"].as_array().is_none_or(Vec::is_empty)).unwrap_or("");
+    let sure = sure(&w["directional"], first, first_answer) + &versus;
     let paper = &w["directional_paper"];
     let first_sale = paper["first_signal"].as_str().and_then(|s| s.parse().ok()).map(|d| health::nth_open(dir, d, 1 + H));
     let legs_sure = legs_sure(paper, first_sale);
     let p = build(&w["directional"], &read(crate::STOCK_TURNING_FILE)?, &read(crate::CHART_COMPARE_FILE)?, as_of, [days(1), days(MONTH), days(1 + H)], &left);
-    let p = Plan { share, rho, sure, legs_sure, pairs: pairs(w["top"].as_array().into_iter().flatten()), ..p };
+    let swap = read(crate::stockthink::night::OUT).map_or_else(|_| String::new(), |v| swap(&v, as_of, days(1)));
+    let mut p = Plan { share, rho, sure, versus, swap, legs_sure, legs_price: legs_price(&w["estimate"]), pairs: pairs(w["top"].as_array().into_iter().flatten()), ..p };
+    let mut industry = crate::paper::industries(&con).unwrap_or_default();
+    p.stocks.iter_mut().for_each(|(id, s)| s.industry = industry.remove(id));
     let out = dir.join(PLAN_FILE);
     let tmp = out.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec(&p)?).and_then(|()| std::fs::rename(&tmp, &out)).with_context(|| format!("寫不了 {}", out.display()))?;
     Ok(p)
+}
+
+/// 名單下一個交易日晚上要換排名（`use.on` 是決定，`on` 是最近一次的名單用了沒有）：還沒買的可以等新單子
+fn swap(v: &Value, as_of: NaiveDate, day: NaiveDate) -> String {
+    let (to, on) = (v["use"]["on"] == true, v["on"] == true);
+    let same = v["lists"]["same_good"].as_u64().filter(|_| v["as_of"].as_str() == Some(as_of.to_string().as_str()));
+    if to == on || same == Some(N as u64) {
+        return String::new();
+    }
+    let what = if to { "成新排名（核心 AI 加上自己寫的公式）" } else { "回原本的排名（只有核心 AI）" };
+    let same = same.map_or(String::new(), |k| format!("，看好的 {N} 檔和這張只有 {k} 檔一樣"));
+    format!("{}晚上名單要換{what}{same}。還沒買的，可以等那天晚上的新單子再買，少換幾檔、省手續費；要先買也可以，晚上的單子會寫哪幾檔要換。", weekday(day))
 }
 
 /// 最近 [`MONTH`] 份名單裡離開看好名單、現在也不在的：哪一天離開的。更早以前離開的不提（機會只說一個月）
@@ -324,7 +391,11 @@ fn build(d: &Value, st: &Value, cc: &Value, as_of: NaiveDate, days: [NaiveDate; 
         puts: ids(&d["reference"]["看空"], "看空"),
         usual: num(&d["base"]).map(percent),
         sure: String::new(),
+        versus: String::new(),
+        swap: String::new(),
         legs_sure: String::new(),
+        past: [num(&d["tested"]["top_ret"]), num(&d["tested"]["bottom_ret"])],
+        legs_price: String::new(),
         pairs: Vec::new(),
         stocks: BTreeMap::new(),
     };
@@ -341,6 +412,7 @@ fn build(d: &Value, st: &Value, cc: &Value, as_of: NaiveDate, days: [NaiveDate; 
         };
         let s = Stock {
             name: x["name"].as_str().unwrap_or("").into(),
+            industry: None,
             price,
             rank: d["ranks"][id].as_u64().map(|r| r as usize),
             up,
@@ -428,6 +500,9 @@ fn act(p: &Plan, id: &str) -> String {
     }
 }
 
+/// 上線以後還沒有答案時寫的（AI 對話用這一句知道要不要說「還在等答案」）
+pub(crate) const WAITING: &str = "上線以後還沒有對過答案";
+
 /// 有多少把握：以前這樣挑的成績（檢驗的數字照抄），和上線以後對過幾次答案
 fn sure(d: &Value, review: Option<&Value>, first_answer: Option<NaiveDate>) -> String {
     let t = &d["tested"];
@@ -443,7 +518,7 @@ fn sure(d: &Value, review: Option<&Value>, first_answer: Option<NaiveDate>) -> S
         _ => String::new(),
     };
     let live = match (review.and_then(|r| r["periods"].as_u64()), first_answer) {
-        (Some(0), Some(day)) => format!("上線以後還沒有對過答案（第一個在 {} 左右），所以現在不能說它真的會賺。", md(day)),
+        (Some(0), Some(day)) => format!("{WAITING}（第一個在 {} 左右），所以現在不能說它真的會賺。", md(day)),
         (Some(n), _) if n > 0 => {
             format!("上線以後對過 {n} 次答案：{}。", review.and_then(|r| r["compare"].as_str()).unwrap_or("看「實際結果檢討」"))
         }
@@ -458,13 +533,30 @@ fn legs_sure(t: &Value, first_sale: Option<NaiveDate>) -> String {
     match (t["settled"].as_u64(), num(&t["win"]), num(&t["mean"])) {
         (Some(n), Some(win), Some(mean)) if n > 0 => {
             let w = percent(win);
-            format!("{past}照名單買、已經賣掉的 {n} 檔，{w}% 賺、{}% 賠，平均一次{}（紙上交易）。", 100 - w, gain(mean))
+            let est = t["estimated"].as_u64().filter(|e| *e > 0).map_or(String::new(), |e| format!("，其中 {e} 檔用估計的價格算"));
+            format!("{past}照名單買、已經賣掉的 {n} 檔，{w}% 賺、{}% 賠，平均一次{}（紙上交易{est}）。", 100 - w, gain(mean))
         }
         _ => {
             let when = first_sale.map_or(String::new(), |d| format!("（第一批在 {} 左右）", md(d)));
             format!("{past}照名單買的還沒有一檔到要賣的時候{when}，所以現在不能說買權證會賺。")
         }
     }
+}
+
+/// 上市權證的價格是估計的：和真的賣價差多少、有多常買得到（`warrants_top.json` 的 `estimate`）。沒有估計價的是空的
+fn legs_price(e: &Value) -> String {
+    let of = |k: &str| num(&e["exam"][k]).filter(|x| *x > 0.0);
+    let (Some(half), Some(most)) = (of("half"), of("most")) else { return String::new() };
+    let price = format!(
+        "上市權證的價格是用成交均價估計的（代號 0 開頭）。用 2026 年 12 月真的賣價考過：一半差不到 {:.1}%，九成差不到 {:.1}%。",
+        half * 100.0,
+        most * 100.0
+    );
+    let buy = of("real").zip(of("next")).map(|(a, b)| {
+        let (a, b) = (percent(a), percent(b));
+        format!("收盤時 {a}% 買得到、{}% 買不到（沒有人在賣，或貴太多）；買不到就換細節裡的另一檔，兩檔裡有一檔買得到的是 {b}%。", 100 - a)
+    });
+    price + &buy.unwrap_or_default()
 }
 
 // ---------------------------------------------------------------- 今天要做的事
@@ -488,6 +580,11 @@ impl Plan {
             d if d == self.day && now.time() >= CLOSE => Some(format!("{day}已經收盤，這張清單用完了；下一張{READY}左右出來。")),
             _ => None,
         }
+    }
+
+    /// 照名單買股票以前先看的一句：清單過了日子，或名單馬上要換排名（權證照日期賣，名單換了不受影響）
+    pub(crate) fn first(&self, now: NaiveDateTime) -> Option<String> {
+        self.late(now).or_else(|| (!self.swap.is_empty()).then(|| self.swap.clone()))
     }
 }
 
@@ -523,6 +620,45 @@ fn together(p: &Plan, bought: &[(&str, f64)]) -> Option<(f64, f64)> {
     Some((total * (1.0 - (-v).exp()), total * (v.exp() - 1.0)))
 }
 
+/// 照單子做（前 10 名各買一份、掉出前 20 名才賣、賣掉的錢買新的），做多久才看得出好壞：2016–2026 年 534 份名單各當一次起點，
+/// 已經扣掉手續費和稅（docs/preregistration/list_vs_0050.md，`stock_range_300 follow`，2026-12-27）
+pub const LONG: &str = "做越久越可靠：以前照單子做一個月，100 次有 68 次賺、32 次賠；做三個月 81 次賺，半年 89 次，一年 97 次賺、3 次賠（已經扣掉手續費和稅）。只做一次看不出好壞。";
+
+/// 同一段時間直接買 0050 放著（同一份登記）。不挑股票的人最簡單的做法，一定要拿來比
+pub const FUND: &str = "和直接買 0050 放著比：2016～2026 年一年一年看，8 年是照單子賺得多、3 年是 0050 賺得多（2020、2024、2026 年）。最近三年 0050 贏很多：100 萬元照單子做變 151 萬（用 12/28 起的新排名是 178 萬），放 0050 變 285 萬。0050 有六成左右跟著台積電走，而台積電漲成 3.7 倍。";
+
+/// 照單子做，10 檔裡一個月平均換 11.2 檔（2016–2026 年；同一份登記）：一檔的錢一年大約換這麼多次
+const SWAPS_A_YEAR: f64 = 1.12 * 12.0;
+
+/// 一年的手續費和稅大約是本錢的幾成：一檔放 `each` 元、券商一筆最少收 `least` 元
+fn yearly_cost(each: f64, least: f64) -> f64 {
+    (2.0 * (each * 0.001425).max(least) / each + 0.003) * SWAPS_A_YEAR
+}
+
+/// 一檔放的錢太少，最低手續費會吃掉優勢；差不多的時候是 None
+fn small_note(each: f64) -> Option<String> {
+    let (dear, cheap) = (yearly_cost(each, 20.0), yearly_cost(each, 1.0));
+    (dear > cheap + 0.02).then(|| {
+        format!(
+            "每檔約 {}：券商一筆最少收 20 元的話，一年的手續費和稅大約是本錢的 {:.0}%；最少收 1 元的大約 {:.0}%。先問你的券商零股最少收多少。",
+            yuan(each),
+            dear * 100.0,
+            cheap * 100.0
+        )
+    })
+}
+
+/// 大盤大跌的時候，照名單買會怎樣（2016–2026 年 522 次名單，扣掉手續費和稅；docs/preregistration/list_sizing.md）
+pub const FALL: &str = "碰到大跌一樣會賠：以前全部股票一個月平均跌超過 5% 的時候（100 次裡約 15 次），照名單買 100 次有 84 次賠、16 次賺，平均賠 5.4%；全部股票平均賠 10.6%。";
+
+/// 買的這幾檔擠在同一個產業（3 檔以上、占四成以上）：會一起漲、一起跌
+fn crowded(p: &Plan, bought: &[(&str, f64)]) -> Option<String> {
+    let mut n: BTreeMap<&str, usize> = BTreeMap::new();
+    bought.iter().filter_map(|b| p.stocks.get(b.0)?.industry.as_deref()).for_each(|i| *n.entry(i).or_default() += 1);
+    let (name, k) = n.into_iter().max_by_key(|x| x.1).filter(|x| x.1 >= 3 && x.1 * 5 >= bought.len() * 2)?;
+    Some(if k == bought.len() { format!("{k} 檔都是{name}，常常一起漲、一起跌。") } else { format!("其中 {k} 檔是{name}，常常一起漲、一起跌。") })
+}
+
 /// 使用者填的 → 今天要做的事。`now` 是現在的時間（台灣）
 pub fn todo(p: &Plan, a: &Ask, now: NaiveDateTime) -> Todo {
     let mut t = if a.way == Way::Stock { stocks(p, a) } else { warrants(p, a) };
@@ -540,8 +676,8 @@ pub fn todo(p: &Plan, a: &Ask, now: NaiveDateTime) -> Todo {
     if due > 0 {
         t.head = format!("{}先賣 {due} 檔到期的權證。{}", weekday(day), t.head);
     }
-    t.late = p.late(now);
-    t.sure = if a.way == Way::Stock { p.sure.clone() } else { legs_and_stocks(p) };
+    t.late = if a.way == Way::Stock { p.first(now) } else { p.late(now) };
+    (t.sure, t.past) = if a.way == Way::Stock { (p.sure.clone(), vec![LONG, FUND, FALL]) } else { (legs_and_stocks(p), Vec::new()) };
     t
 }
 
@@ -576,7 +712,7 @@ pub fn view(p: &Plan, id: &str, now: NaiveDateTime) -> Option<View> {
         id: id.into(),
         name: s.name.clone(),
         as_of: p.as_of,
-        late: p.late(now),
+        late: if matches!(at(p, id), At::Good | At::GoodKept) { p.first(now) } else { p.late(now) },
         act: s.act.clone(),
         stock: stock_rows(p, s, Bought::No),
         call: rows(&s.call, &s.no_call, "認購"),
@@ -674,7 +810,7 @@ pub struct Pair {
 pub const PAIRS: [&str; 3] = [
     "同一檔股票的認購和認售一起買，張數配好：股價小漲小跌時一邊賺一邊賠、差不多抵掉，漲跌夠大才賺。",
     "划得來的機會（可行機率）：平均起來會賺錢的機會，只看權證貴不貴，不猜漲跌；沒有算手續費。",
-    "權證沒有以前的報價可以檢驗，這些是用股票過去的漲跌幅度算出來的，只當參考。",
+    "權證沒有以前的報價可以檢驗，這些是用股票過去的漲跌幅度算出來的，上市權證（代號 0 開頭）的價格是估計的，只當參考。",
 ];
 
 /// 權證步驟挑好的組合（`warrants_top.json` 的 top），寫成人話
@@ -734,13 +870,14 @@ pub fn report(t: &Todo) -> Vec<String> {
         v.push(format!("  ☐ {}{}", a.line(), if a.why.is_empty() { String::new() } else { format!("：{}", a.why) }));
         v.extend(a.more.iter().map(|(k, w)| format!("      {k}：{w}")));
     }
-    v.extend(t.odds.iter().chain(&t.risk).cloned());
+    v.extend(t.odds.iter().chain(&t.risk).cloned().chain(t.fee.iter().map(|f| format!("手續費：{f}"))));
     v.push(t.next.clone());
     if !t.avoid.is_empty() {
         v.push(format!("先不要買：{}。", t.avoid.join("、")));
     }
     v.extend(t.notes.iter().chain(&t.how).map(|n| format!("- {n}")));
     v.push(t.sure.clone());
+    v.extend(t.past.iter().map(ToString::to_string));
     v.push(t.note.into());
     v
 }
@@ -762,12 +899,15 @@ fn blank(p: &Plan) -> Todo {
         keep: Vec::new(),
         odds: None,
         risk: None,
+        fee: None,
         next: String::new(),
         avoid: Vec::new(),
         notes: Vec::new(),
         how: Vec::new(),
         sure: String::new(),
+        past: Vec::new(),
         after: format!("都做完了。下一張單子 {} {READY}以後出來。", md(p.day)),
+        cant: 0,
         note: NOTE,
     }
 }
@@ -865,15 +1005,17 @@ fn stocks(p: &Plan, a: &Ask) -> Todo {
         let (who, all) = if bought.len() == 1 { ("這檔".to_string(), "") } else { (format!("這 {} 檔", bought.len()), "都") };
         t.odds = odds(p, bought.iter().map(|b| b.0)).map(|o| format!("{who}{all}是看好的：一個月後 {o}。"));
         t.risk = together(p, &bought).map(|(lose, win)| format!("{who}放一個月，10 次約 8 次會在賠 {}到賺 {}之間（估計）；運氣差的時候會賠更多。", yuan(lose), yuan(win)));
+        if let (Some(risk), Some(same)) = (t.risk.as_mut(), crowded(p, &bought)) {
+            risk.push_str(&same);
+            t.notes.push("為什麼同一個產業買這麼多檔：照名次挑的。以前試過同一個產業最多買 2、3、4 檔，賺賠都差不多，所以不限制。".into());
+        }
         if share < 0.995 {
             t.notes.push(format!("為什麼不全部買：{}想全部買就選「全部拿去買」。", share_note(share)));
         }
         if staying + bought.len() < N {
             t.notes.push(format!("檢驗過的做法是 {N} 檔平均分；檔數越少，運氣的成分越大。"));
         }
-        if total / (bought.len() as f64) < 1000.0 {
-            t.notes.push("每檔不到 1,000 元，手續費會吃掉不少（很多券商每一筆有最低收費）：檔數少一點比較划算。".into());
-        }
+        t.fee = small_note(total / bought.len() as f64);
     }
     t.next = format!("每個交易日看一次就好：寫「賣掉」才賣，沒寫就不用動。一檔大約放一個月（到 {} 左右），掉出前 {} 名就會寫「賣掉」。", md(p.month), keep::KEEP);
     t.avoid = p.down.iter().map(|id| called(p, id)).collect();
@@ -898,7 +1040,7 @@ fn warrants(p: &Plan, a: &Ask) -> Todo {
     let mut can: Vec<_> = list.iter().filter_map(leg).collect();
     let none = list.len() - can.len();
     let mut only_reference = false;
-    let (side, kind, way) = if call { ("看好", "認購", "上") } else { ("不看好", "認售", "下") };
+    let (side, kind) = if call { ("看好", "認購") } else { ("不看好", "認售") };
     if none > 0 && none < list.len() {
         t.notes.push(format!("{side}的 {} 檔裡，{none} 檔今天沒有合用的{kind}權證（快到期、離現在的股價太遠，或沒什麼人買賣）。", list.len()));
     }
@@ -913,46 +1055,73 @@ fn warrants(p: &Plan, a: &Ask) -> Todo {
     let picked = if busy || money <= 0.0 { Vec::new() } else { split(money, &units, want) };
     if let Some(last) = picked.last() {
         let dear: Vec<String> =
-            (0..last.0).filter(|i| !picked.iter().any(|x| x.0 == *i)).map(|i| format!("{}（1 張 {}）", called(p, &can[i].0), yuan(units[i]))).collect();
+            (0..last.0).filter(|i| !picked.iter().any(|x| x.0 == *i)).map(|i| format!("{}（1 張{} {}）", called(p, &can[i].0), can[i].2.about(), yuan(units[i]))).collect();
         if !dear.is_empty() {
             t.notes.push(format!("分到的錢買不到 1 張，先跳過：{}。", dear.join("、")));
         }
     }
-    for &(i, n) in &picked {
-        let (id, s, l) = &can[i];
+    // 使用者說買不到的：那一份錢改買下一順位，沒得換就給清單上的下一檔股票。別檔的張數不變（可能已經買了）
+    let cant = clean(&a.cant);
+    t.cant = can.iter().flat_map(|x| std::iter::once(x.2).chain(x.2.next.as_deref())).filter(|l| cant.contains(&l.code)).count();
+    let each = money / picked.len().max(1) as f64;
+    let buy = |i: usize| {
+        let l = std::iter::once(can[i].2).chain(can[i].2.next.as_deref()).find(|l| !cant.contains(&l.code))?;
+        Some((i, l, (each / (l.ask * 1000.0)) as u64)).filter(|x| x.2 > 0)
+    };
+    let mut buys: Vec<(usize, &Leg, u64)> = picked.iter().filter_map(|x| buy(x.0)).collect();
+    let more = (0..can.len()).filter(|i| !picked.iter().any(|x| x.0 == *i)).filter_map(buy);
+    buys.extend(more.take(picked.len() - buys.len()).collect::<Vec<_>>());
+    buys.sort_by_key(|x| x.0);
+    let gone: Vec<String> = picked.iter().filter(|x| buy(x.0).is_none()).map(|x| called(p, &can[x.0].0)).collect();
+    if !gone.is_empty() {
+        t.notes.push(format!("你說買不到、也沒有別檔可以換的，先跳過：{}。", gone.join("、")));
+    }
+    for &(i, l, n) in &buys {
+        let (id, s, first) = &can[i];
+        let mut more: Vec<Row> = leg_rows(p, l, s.price).into_iter().filter(|(k, _)| k != WHICH && k != NEED).collect();
+        let swapped = l.code != first.code;
+        if swapped || l.next.as_ref().is_some_and(|n| cant.contains(&n.code)) {
+            more.iter_mut().filter(|r| r.0 == ELSE).for_each(|r| r.1 = "先不買這檔股票".into());
+        }
+        if swapped {
+            more.insert(0, ("換過了".into(), format!("原本是 {} {}，你說買不到", first.code, first.name)));
+        }
         t.buy.push(Act {
             id: id.clone(),
             name: s.name.clone(),
             leg: Some(Own { code: l.code.clone(), name: l.name.clone(), by: p.weeks }),
             what: format!("買 {} 張", commas(n as f64)),
-            money: format!("約 {}", yuan(units[i] * n as f64)),
+            money: format!("{} {}", if l.est { "估計約" } else { "約" }, yuan(l.ask * 1000.0 * n as f64)),
             why: need(l, s.price, p.weeks),
-            more: leg_rows(p, l, s.price).into_iter().filter(|(k, _)| k != WHICH && k != NEED).collect(),
+            more,
         });
     }
-    let total: f64 = picked.iter().map(|&(i, n)| units[i] * n as f64).sum();
-    let least = units.iter().copied().fold(f64::INFINITY, f64::min);
-    t.head = match t.buy.len() {
-        0 if busy => "今天不用再買權證，手上的還沒到要賣的時候。".into(),
-        0 if least.is_finite() => format!("這筆錢連 1 張都買不到：最便宜的 1 張要 {}。", yuan(least)),
-        0 => format!("今天沒有合用的{kind}權證，不用買。"),
-        n if only_reference => {
+    let total: f64 = buys.iter().map(|&(_, l, n)| l.ask * 1000.0 * n as f64).sum();
+    let least = (0..units.len()).min_by(|a, b| units[*a].total_cmp(&units[*b]));
+    t.head = match (t.buy.len(), least) {
+        (0, _) if busy => "今天不用再買權證，手上的還沒到要賣的時候。".into(),
+        (0, _) if !picked.is_empty() => format!("你說買不到的都跳過了，今天沒有別的{kind}權證可以買。"),
+        (0, Some(i)) => format!("這筆錢連 1 張都買不到：最便宜的 1 張要{} {}。", can[i].2.about(), yuan(units[i])),
+        (0, None) => format!("今天沒有合用的{kind}權證，不用買。"),
+        (n, _) if only_reference => {
             format!("{side}的 {} 檔今天都買不到合用的{kind}權證。下面 {n} 檔名次也在後面、買得到（一共約 {}），但是這樣換沒有檢驗過，只當參考。", list.len(), yuan(total))
         }
-        n => format!("{}買 {n} 檔權證，一共約 {}。", weekday(p.day), yuan(total)),
+        (n, _) => format!("{}買 {n} 檔權證，一共約 {}。", weekday(p.day), yuan(total)),
     };
-    let means: Vec<f64> = picked.iter().filter_map(|&(i, _)| can[i].2.mean).collect();
+    if !p.legs_price.is_empty() && buys.iter().any(|x| x.1.est) {
+        t.notes.push(p.legs_price.clone());
+    }
     if !t.buy.is_empty() {
         let more = if call { "漲" } else { "跌" };
-        t.odds = odds(p, picked.iter().map(|&(i, _)| can[i].0.as_str())).map(|o| format!("股票本身一個月後 {o}；權證要{more}得夠多才賺。"));
-        let mean = means.iter().sum::<f64>() / means.len().max(1) as f64;
-        let price = if means.is_empty() { String::new() } else { format!("只看價格的話，平均一次{}；股價真的往{way}走才會賺。", gain(mean)) };
-        t.risk = Some(format!("最多就是賠光這 {}。{price}只拿賠光也沒關係的錢來買。", yuan(total)));
+        t.odds = odds(p, buys.iter().map(|x| can[x.0].0.as_str())).map(|o| format!("股票本身一個月後 {o}；權證要{more}得夠多才賺。"));
+        let price = worth(p, call, buys.iter().map(|x| x.1), !only_reference);
+        t.risk = Some(format!("最多就是賠光這 {}，只拿賠光也沒關係的錢來買。{price}", yuan(total)));
     }
     t.next = format!("{} 左右就賣掉，賺賠都賣：權證放越久越不值錢，不要放到最後一天。", md(p.weeks));
     t.how = [
         "第一次買權證，要先在券商簽「風險預告書」。",
-        "打開券商的 App，選「買進」，輸入權證的代號（不是股票的代號）和張數，價格填現在的賣價。",
+        "打開券商的 App，選「買進」，輸入權證的代號（不是股票的代號）和張數，價格填 App 上現在的賣價，不是這裡寫的。",
+        "App 上沒有賣價，或比「細節」寫的上限貴：不要追，照細節裡「買不到的話」那一行換一檔。",
         "買到以後在這裡打勾，時間到了網頁會提醒你賣。",
     ]
     .map(str::to_string)
@@ -961,6 +1130,42 @@ fn warrants(p: &Plan, a: &Ask) -> Todo {
 }
 
 // ---------------------------------------------------------------- 句子
+
+/// 買權證平均起來划不划算：股票平均要漲（跌）多少才打平，名單以前有沒有漲（跌）到那麼多。`listed`：這幾檔就是名單上的。
+/// 權證賺賠 ≈ 只看價格的賺賠 ＋ 槓桿 × 股票漲跌（和一筆一筆模擬的差 0.2 個百分點以內；docs/preregistration/warrant_pick.md）。
+/// 沒有賺賠或槓桿是空的
+pub fn worth<'a>(p: &Plan, call: bool, legs: impl Iterator<Item = &'a Leg>, listed: bool) -> String {
+    let v: Vec<(f64, f64)> = legs.filter_map(|l| Some((l.mean?, l.lever.filter(|x| *x > 0.0)?))).collect();
+    if v.is_empty() {
+        return String::new();
+    }
+    let avg = |f: &dyn Fn(&(f64, f64)) -> f64| v.iter().map(f).sum::<f64>() / v.len() as f64;
+    let (mean, lever) = (avg(&|x| x.0), avg(&|x| x.1));
+    let (way, side) = if call { ("漲", "看好") } else { ("跌", "不看好") };
+    let head = format!("只看價格，平均一次{}", gain(mean));
+    if mean >= 0.0 {
+        return head + "。";
+    }
+    let head = format!("{head}；股票平均要{way} {:.1}% 才打平", -mean / lever * 100.0);
+    // 名單放一個月（20 個交易日）的平均，換成放三個星期的
+    let Some(moved) = p.past[usize::from(!call)].map(|r| r * H as f64 / 20.0 * if call { 1.0 } else { -1.0 }) else { return head + "。" };
+    let past = if moved > 0.0 { format!("平均{}{way} {:.1}%", if call { "" } else { "只" }, moved * 100.0) } else { format!("平均沒有{way}") };
+    if !listed {
+        return format!("{head}，連{side}的名單以前放同樣久，{past}。");
+    }
+    let got = mean + lever * moved;
+    let end = match got {
+        x if x.abs() < 0.005 => "就算和以前一樣準，也大約只是打平".to_string(),
+        x if x > 0.0 => format!("和以前一樣準的話，平均賺 {:.1}%", x * 100.0),
+        x => format!("就算和以前一樣準，平均還是賠 {:.1}%", -x * 100.0),
+    };
+    format!("{head}，{side}的名單以前放同樣久{past}：{end}（推算的，還沒有真的成績）。")
+}
+
+/// 看好名單上買得到的認購，平均起來划不划算（AI 對話「買股票還是買權證」用）
+pub fn calls_worth(p: &Plan) -> String {
+    worth(p, true, p.up.iter().filter_map(|id| p.stocks.get(id)?.call.as_ref()), true)
+}
 
 /// 「61% 會漲、39% 會跌」
 pub fn chance(s: &Stock) -> String {
@@ -1018,7 +1223,10 @@ fn need(l: &Leg, spot: Option<f64>, day: NaiveDate) -> String {
 
 /// 股票放幾成、為什麼（[`Plan::share`]）
 pub fn share_note(share: f64) -> String {
-    format!("大盤現在震得比平常大，股票只放 {}%，賺賠的幅度才和平常差不多。這只會讓你少賠也少賺，不會變得比較準；", percent(share))
+    format!(
+        "大盤現在震得比平常大，股票先放 {}%，賺賠都會小一點。以前（2016–2026 年）照這樣做，平均一個月少賺 0.3%，最慘的時候也只少賠一點點（從高點最多掉 27.5%，全部買掉 28.2%）；",
+        percent(share)
+    )
 }
 
 /// 看了大盤的數字以後怎麼做（今日風險分頁、AI 對話的大盤回答共用）
@@ -1042,9 +1250,36 @@ pub fn leg_line(p: &Plan, l: &Leg, spot: Option<f64>) -> String {
 }
 
 impl Leg {
-    /// 046512 愛普國票66購03，1 張 1,130 元
+    /// 046512 愛普國票66購03，1 張約 1,130 元（真的賣價不寫「約」）
     pub fn short(&self) -> String {
-        format!("{} {}，1 張 {}", self.code, self.name, yuan(self.ask * 1000.0))
+        format!("{} {}，1 張{} {}", self.code, self.name, self.about(), yuan(self.ask * 1000.0))
+    }
+
+    /// 估計的價格前面寫「約」
+    fn about(&self) -> &'static str {
+        if self.est { "約" } else { "" }
+    }
+
+    /// 下單前要看什麼：這裡的價格不是下單時的價格。真的賣價貴太多的話（估得不準、或開盤跳很多），寫的賺賠機會就不對了
+    fn look(&self, as_of: NaiveDate) -> String {
+        let here = if self.est { "這裡寫的是估計的".into() } else { format!("這裡寫的是 {} 收盤的", md(as_of)) };
+        let side = if self.call { "高" } else { "低" };
+        let more = self.lever.map(|v| self.ask * v / 100.0).filter(|m| *m >= 0.005);
+        let more = more.map_or(String::new(), |m| format!("；股價比 {} 收盤每{side} 1%，可以多付 {m:.2} 元", md(as_of)));
+        format!("看 App 上真的賣價，{here}：{} 元以下才買{more}。買價和賣價都要有，兩個差不到 5%", price_text(self.most()))
+    }
+
+    /// 買不到的話怎麼辦
+    pub fn other(&self) -> String {
+        self.next.as_ref().map_or("今天沒有第二檔合用的，先不買這檔股票".into(), |n| {
+            format!("改買 {} {}，{} 元以下才買（1 張{} {}）", n.code, n.name, price_text(n.most()), n.about(), yuan(n.ask * 1000.0))
+        })
+    }
+
+    /// 最多出到多少：比寫的賣價貴一成以內，照跳動單位
+    fn most(&self) -> f64 {
+        let most = self.ask * (1.0 + DEAR);
+        (most / tick(most) + 1e-9).floor() * tick(most)
     }
 }
 
@@ -1054,10 +1289,12 @@ pub fn leg_rows(p: &Plan, l: &Leg, spot: Option<f64>) -> Vec<Row> {
     let lot = l.ask * 1000.0;
     let mut rows: Vec<Row> = vec![
         (WHICH.into(), format!("{} {}（{kind}：股價{way}才會賺）", l.code, l.name)),
-        ("多少錢".into(), format!("{} 元，1 張 {}（手續費另外算）", l.ask, yuan(lot))),
+        ("多少錢".into(), format!("{0}{1} 元，1 張{2} {3}（手續費另外算）", if l.est { "估計約 " } else { "" }, l.ask, l.about(), yuan(lot))),
+        ("下單前".into(), l.look(p.as_of)),
         ("什麼時候賣".into(), format!("放三個星期，{} 左右就賣；最後一天是 {}，不要放到那天", md(p.weeks), l.last_day.format("%Y/%-m/%-d"))),
         (NEED.into(), need(l, spot, p.weeks)),
     ];
+    rows.insert(3, (ELSE.into(), l.other()));
     if let Some(w) = l.win {
         let mean = l.mean.map_or(String::new(), |m| format!("，平均一次{}", gain(m)));
         rows.push(("會賺會賠多少".into(), format!("{w}% 會賺、{}% 會賠{mean}（沒有把看好、不看好算進去）；最多賠光 {}", 100 - w, yuan(lot))));
@@ -1183,7 +1420,11 @@ pub(crate) mod tests {
         let left = BTreeMap::from([("L1".to_string(), d("2027-03-05"))]);
         let p = build(&w, &turning, &charts, d("2027-03-05"), [d("2027-03-08"), d("2027-04-01"), d("2027-03-26")], &left);
         let sure = sure(&w, Some(&json!({"periods": 0})), Some(d("2027-04-01")));
-        Plan { share: Some(0.4), rho: Some(0.5), sure, ..p }
+        let mut p = Plan { share: Some(0.4), rho: Some(0.5), sure, ..p };
+        for (id, i) in [("A1", "半導體業"), ("A2", "半導體業"), ("A3", "半導體業"), ("K1", "金融保險")] {
+            p.stocks.get_mut(id).unwrap().industry = Some(i.into());
+        }
+        p
     }
 
     fn ids(v: &[Act]) -> Vec<(&str, &str)> {
@@ -1216,6 +1457,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn small_money_is_told_about_the_lowest_fee() {
+        // 1.5 萬元一檔：0.1425% 已經超過 20 元，兩種券商一樣，一年約 7.9%
+        assert!((yearly_cost(15_000.0, 20.0) - 0.0786).abs() < 1e-3 && (yearly_cost(15_000.0, 1.0) - yearly_cost(15_000.0, 20.0)).abs() < 1e-12);
+        assert_eq!(small_note(15_000.0), None);
+        assert_eq!(small_note(12_000.0), None, "差不到 2 個百分點的不說");
+        let t = small_note(4_000.0).unwrap();
+        assert!(t.starts_with("每檔約 4,000 元：") && t.contains("大約是本錢的 17%；最少收 1 元的大約 8%"), "{t}");
+        let p = sample();
+        let t = todo(&p, &Ask { money: 30_000.0, ..Ask::default() }, at_time("2027-03-06 10:00"));
+        assert!(t.fee.as_ref().is_some_and(|f| f.starts_with("每檔約 3,")), "{:?}", t.fee);
+        assert!(report(&t).iter().any(|l| l.starts_with("手續費：每檔約")));
+        assert_eq!(todo(&p, &Ask { money: 200_000.0, ..Ask::default() }, at_time("2027-03-06 10:00")).fee, None);
+    }
+
+    #[test]
     fn the_first_list_says_what_to_buy_and_how_much() {
         let p = sample();
         let t = todo(&p, &Ask { money: 100_000.0, ..Ask::default() }, at_time("2027-03-06 10:00"));
@@ -1226,11 +1482,15 @@ pub(crate) mod tests {
         assert!(t.risk.as_ref().unwrap().contains("10 次約 8 次會在賠"), "{:?}", t.risk);
         assert!(t.sell.is_empty() && t.keep.is_empty() && t.late.is_none() && t.sample.is_none());
         assert_eq!(t.avoid, ["B1 B1公司", "B2 B2公司"]);
-        assert!(t.notes[0].contains("股票只放 40%"), "{:?}", t.notes);
+        // 都是同一個產業的說出來，並且說為什麼不限制
+        assert!(t.risk.as_ref().unwrap().ends_with("會賠更多。3 檔都是半導體業，常常一起漲、一起跌。"), "{:?}", t.risk);
+        assert!(t.notes[0].starts_with("為什麼同一個產業買這麼多檔") && t.notes[1].contains("股票先放 40%"), "{:?}", t.notes);
+        assert!(t.past.len() == 3 && t.past[0].contains("一年 97 次賺、3 次賠") && t.past[1].contains("8 年是照單子賺得多、3 年是 0050 賺得多") && t.past[2].contains("84 次賠、16 次賺"));
         assert!(t.sure.contains("62% 會漲、38% 會跌，平均賺 2.4%") && t.sure.contains("平均賠 0.7%") && t.sure.contains("第一個在 4/1 左右"), "{}", t.sure);
         // 全部拿去買、只買 2 檔
         let t = todo(&p, &Ask { money: 100_000.0, count: 2, all: true, ..Ask::default() }, at_time("2027-03-06 10:00"));
         assert_eq!(ids(&t.buy), [("A1", "買 500 股"), ("A2", "買 250 股")]);
+        assert!(!t.risk.as_ref().unwrap().contains("常常一起漲"), "只有 2 檔不說擠在一起");
         assert_eq!(t.head, "3/8（一）開盤買 2 檔，一共約 10 萬元。");
         // 分到的錢不夠買 1 股的跳過，並且說出來
         let t = todo(&p, &Ask { money: 5_000.0, ..Ask::default() }, at_time("2027-03-06 10:00"));
@@ -1268,11 +1528,22 @@ pub(crate) mod tests {
         assert_eq!((t.buy.len(), t.buy[0].what.as_str(), t.buy[0].money.as_str()), (1, "買 4 張", "約 4,080 元"));
         assert_eq!(t.buy[0].leg, Some(Own { code: "C1".into(), name: "C1權證".into(), by: d("2027-03-26") }));
         assert!(t.buy[0].why.starts_with("3/26 時股價要在 ") && t.buy[0].why.contains("元以上才賺（比現在高 "), "{}", t.buy[0].why);
-        assert!(t.risk.as_ref().unwrap().starts_with("最多就是賠光這 4,080 元。"), "{:?}", t.risk);
+        // 只看價格賠 4%；名單以前一個月漲 2.4% → 三個星期 1.8%，槓桿 3.7 倍 → 一樣準的話會賺
+        let risk = t.risk.as_ref().unwrap();
+        assert!(risk.starts_with("最多就是賠光這 4,080 元，只拿賠光也沒關係的錢來買。只看價格，平均一次賠 4.0%；股票平均要漲 1.1% 才打平"), "{risk}");
+        assert!(risk.contains("看好的名單以前放同樣久平均漲 1.8%：和以前一樣準的話，平均賺 2."), "{risk}");
+        assert!(risk.ends_with(&calls_worth(&p)) && !calls_worth(&p).is_empty());
+        // 名單以前沒有往那邊走、或看不到以前的成績
+        let leg = Leg { lever: Some(2.0), mean: Some(-0.05), ..p.stocks["A1"].call.clone().unwrap() };
+        let of = |past: [Option<f64>; 2], call: bool| worth(&Plan { past, ..p.clone() }, call, [&leg].into_iter(), true);
+        assert!(of([Some(0.033), None], true).contains("也大約只是打平"), "{}", of([Some(0.033), None], true));
+        assert!(of([None, Some(-0.007)], false).contains("平均只跌 0.5%：就算和以前一樣準，平均還是賠 4.0%"), "{}", of([None, Some(-0.007)], false));
+        assert!(of([None, Some(0.01)], false).contains("平均沒有跌") && of([None, None], true).ends_with("才打平。"));
         // 不看好名單買不到認售：換成參考的，並且說清楚
         let t = todo(&p, &Ask { money: 5_000.0, way: Way::Put, ..Ask::default() }, now);
         assert!(t.head.contains("都買不到合用的認售權證") && t.head.contains("沒有檢驗過"), "{}", t.head);
         assert!(t.buy[0].why.contains("元以下才賺（比現在低 "), "{}", t.buy[0].why);
+        assert!(t.risk.as_ref().unwrap().ends_with("才打平，連不看好的名單以前放同樣久，平均只跌 0.5%。"), "{:?}", t.risk);
         // 手上的：還沒到期就留著、不再買；到了就賣，看股票的時候也會提醒
         let own = |by: &str| Own { code: "C1".into(), name: "C1權證".into(), by: d(by) };
         let t = todo(&p, &Ask { money: 5_000.0, way: Way::Call, legs: vec![own("2027-03-20")], ..Ask::default() }, now);
@@ -1283,12 +1554,116 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn estimated_prices_say_so_everywhere() {
+        let now = at_time("2027-03-06 10:00");
+        let mut p = sample();
+        p.legs_price = legs_price(&json!({"exam": {"half": 0.0091, "most": 0.0332}}));
+        let ask = Ask { money: 5_000.0, way: Way::Call, ..Ask::default() };
+        assert!(!todo(&p, &ask, now).notes.contains(&p.legs_price), "真的賣價不用說是估計的");
+        let leg = p.stocks.get_mut("A1").unwrap().call.as_mut().unwrap();
+        leg.est = true;
+        let n = leg.lever.unwrap();
+        assert!((3.0..9.0).contains(&n), "{n}");
+        let t = todo(&p, &ask, now);
+        assert_eq!(t.buy[0].money, "估計約 4,080 元");
+        assert!(t.notes.iter().any(|x| x.contains("一半差不到 0.9%，九成差不到 3.3%")), "{:?}", t.notes);
+        let v = view(&p, "A1", now).unwrap().call;
+        assert_eq!(v[1].1, "估計約 1.02 元，1 張約 1,020 元（手續費另外算）");
+        assert!(v[2].1.contains("這裡寫的是估計的：1.12 元以下才買；") && v[2].1.contains(&format!("每高 1%，可以多付 {:.2} 元", 1.02 * n / 100.0)), "{}", v[2].1);
+        assert_eq!(board(&p, now).up[0].leg.as_deref(), Some("C1 C1權證，1 張約 1,020 元"));
+        // 認售反過來
+        let put = &view(&p, "M2", now).unwrap().put[2].1;
+        assert!(put.contains("收盤每低 1%，可以多付"), "{put}");
+        let v = legs_price(&json!({"exam": {"half": 0.01, "most": 0.04, "real": 0.812, "next": 0.888}}));
+        assert!(v.ends_with("九成差不到 4.0%。收盤時 81% 買得到、19% 買不到（沒有人在賣，或貴太多）；買不到就換細節裡的另一檔，兩檔裡有一檔買得到的是 89%。"), "{v}");
+        // 還沒有估計價的檔案（12/24 以前的）
+        assert_eq!((legs_price(&json!({})), legs_price(&Value::Null)), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn the_second_choice_is_the_next_one_on_the_same_side() {
+        let leg = |code: &str| json!({"code": code, "name": format!("{code}權證"), "strike": 110.0, "last_day": "2027-09-01", "bid": 1.0, "ask": 1.02, "iv_ask": 0.6, "p_win": 0.3, "mean": -0.05});
+        let w = json!({"top": [{"stock_id": "A1", "side": "看多", "leg": leg("C1"), "p_win": 0.36, "mean": -0.04}],
+            "each": {"A1": {"calls": [leg("C1"), leg("C2"), leg("C3")], "puts": [leg("P1")]}, "A2": {"calls": [leg("D1"), leg("D2")], "puts": []}}});
+        let of = |id: &str, call: bool| leg_of(&w, id, call, Some(100.0), d("2027-03-05"));
+        let a = of("A1", true).unwrap();
+        let next = a.next.as_ref().unwrap();
+        assert_eq!((a.code.as_str(), a.win, next.code.as_str(), next.win), ("C1", Some(36), "C2", Some(30)));
+        assert!(next.next.is_none() && next.even.is_some() && next.lever.is_some());
+        assert!(of("A1", false).unwrap().next.is_none(), "只有一檔合用的");
+        // 不在名單上的：每檔可行機率最高的兩檔
+        let b = of("A2", true).unwrap();
+        assert_eq!((b.code.as_str(), b.next.unwrap().code.as_str()), ("D1", "D2"));
+        assert!(of("A2", false).is_none());
+    }
+
+    #[test]
+    fn what_cannot_be_bought_is_swapped_and_the_rest_stay() {
+        let now = at_time("2027-03-06 10:00");
+        let mut p = sample();
+        let c1 = p.stocks["A1"].call.clone().unwrap();
+        let leg = |code: &str, ask: f64| Leg { code: code.into(), name: format!("{code}權證"), ask, ..c1.clone() };
+        let put = |p: &mut Plan, id: &str, l: Leg| p.stocks.get_mut(id).unwrap().call = Some(l);
+        put(&mut p, "A1", Leg { next: Some(Box::new(leg("C9", 0.8))), ..leg("C1", 1.02) });
+        put(&mut p, "A2", leg("D1", 1.5));
+        put(&mut p, "A3", leg("E1", 1.0));
+        let of = |count: usize, cant: &[&str]| {
+            let t = todo(&p, &Ask { money: 9_000.0, way: Way::Call, count, cant: cant.iter().map(|c| c.to_string()).collect(), ..Ask::default() }, now);
+            let buy: Vec<(String, String)> = t.buy.iter().map(|b| (b.leg.as_ref().unwrap().code.clone(), b.what.clone())).collect();
+            (buy, t)
+        };
+        let list = |x: &[(&str, u32)]| -> Vec<(String, String)> { x.iter().map(|(c, n)| (c.to_string(), format!("買 {n} 張"))).collect() };
+        let (buy, t) = of(3, &[]);
+        assert_eq!((buy, t.cant), (list(&[("C1", 2), ("D1", 2), ("E1", 3)]), 0));
+        let row = |t: &Todo, i: usize, k: &str| t.buy[i].more.iter().find(|r| r.0 == k).map(|r| r.1.clone());
+        assert_eq!(row(&t, 0, "買不到的話").as_deref(), Some("改買 C9 C9權證，0.88 元以下才買（1 張 800 元）"));
+        assert_eq!(row(&t, 1, "買不到的話").as_deref(), Some("今天沒有第二檔合用的，先不買這檔股票"));
+        // 換成下一順位：同一份錢，別檔的張數不變；打勾記的是新的那一檔
+        let (buy, t) = of(3, &["c1"]);
+        assert_eq!((buy, t.cant), (list(&[("C9", 3), ("D1", 2), ("E1", 3)]), 1));
+        assert_eq!((t.buy[0].money.as_str(), row(&t, 0, "換過了").as_deref()), ("約 2,400 元", Some("原本是 C1 C1權證，你說買不到")));
+        assert_eq!(row(&t, 0, "買不到的話").as_deref(), Some("先不買這檔股票"));
+        assert_eq!(t.head, "3/8（一）買 3 檔權證，一共約 8,400 元。");
+        // 沒有下一順位：先跳過；清單上還有別檔股票就換那一檔
+        let (buy, t) = of(3, &["D1"]);
+        assert_eq!(buy, list(&[("C1", 2), ("E1", 3)]));
+        assert!(t.notes.iter().any(|n| n == "你說買不到、也沒有別檔可以換的，先跳過：A2 A2公司。"), "{:?}", t.notes);
+        assert_eq!(of(2, &["D1"]).0, list(&[("C1", 4), ("E1", 4)]));
+        // 說過買不到的下一順位不再提
+        assert_eq!(row(&of(3, &["C9"]).1, 0, "買不到的話").as_deref(), Some("先不買這檔股票"));
+        let (buy, t) = of(3, &["C1", "C9", "D1", "E1"]);
+        assert!(buy.is_empty() && t.head.starts_with("你說買不到的都跳過了") && t.cant == 4, "{}", t.head);
+    }
+
+    #[test]
     fn an_old_list_is_not_to_be_followed() {
         let p = sample();
         let late = |s: &str| todo(&p, &Ask::default(), at_time(s)).late;
         assert_eq!(late("2027-03-08 13:29"), None);
         assert!(late("2027-03-08 13:30").unwrap().contains("已經收盤"));
         assert!(late("2027-03-09 08:00").unwrap().contains("已經過了"));
+    }
+
+    #[test]
+    fn a_list_about_to_change_says_so_before_buying() {
+        let mut p = sample();
+        let v = |to: bool, on: bool, same: u32| json!({"as_of": "2027-03-05", "on": on, "use": {"on": to}, "lists": {"same_good": same}});
+        for no in [v(true, true, 4), v(false, false, 4), v(true, false, 10), Value::Null] {
+            assert_eq!(swap(&no, p.as_of, p.day), "", "{no}");
+        }
+        assert!(swap(&v(false, true, 4), p.as_of, p.day).starts_with("3/8（一）晚上名單要換回原本的排名"));
+        // 別天的比對不拿來說
+        assert!(!swap(&v(true, false, 4), d("2027-03-08"), d("2027-03-09")).contains("檔一樣"));
+        p.swap = swap(&v(true, false, 4), p.as_of, p.day);
+        let before = at_time("2027-03-06 10:00");
+        let said = todo(&p, &Ask::default(), before).late.unwrap();
+        assert!(said.starts_with("3/8（一）晚上名單要換成新排名（核心 AI 加上自己寫的公式），看好的 10 檔和這張只有 4 檔一樣。還沒買的，可以等"), "{said}");
+        assert_eq!(report(&todo(&p, &Ask::default(), before))[0], format!("※ {said}"));
+        // 過了日子的只說過期；權證照日期賣，不受影響；單一檔股票，在看好名單上的才提
+        assert!(todo(&p, &Ask::default(), at_time("2027-03-08 13:30")).late.unwrap().contains("已經收盤"));
+        assert_eq!(todo(&p, &Ask { way: Way::Call, ..Ask::default() }, before).late, None);
+        let of = |id: &str| view(&p, id, before).unwrap().late;
+        assert_eq!((of("A1"), of("K1"), of("M1"), of("B1")), (Some(said.clone()), Some(said), None, None));
     }
 
     #[test]
@@ -1304,7 +1679,10 @@ pub(crate) mod tests {
         let v = view(&p, "A1", at_time("2027-03-06 10:00")).unwrap();
         assert_eq!(v.stock[0].1, "100 元（3/5 收盤）；1 張 10 萬元，也可以只買零股");
         assert_eq!(v.stock[1].1, "61% 會漲、39% 會跌（平常一檔股票 52%、48%）；10 次約 8 次在 80～125 元之間");
-        assert_eq!(v.call.len(), 5);
+        assert_eq!((v.call.len(), v.call[3].1.as_str()), (7, "今天沒有第二檔合用的，先不買這檔股票"));
+        assert_eq!(v.call[1].1, "1.02 元，1 張 1,020 元（手續費另外算）");
+        // 1.02 元的一成以上是 1.122：照跳動單位 1.12 元
+        assert!(v.call[2].1.starts_with("看 App 上真的賣價，這裡寫的是 3/5 收盤的：1.12 元以下才買；股價比 3/5 收盤每高 1%，可以多付 0.0"), "{}", v.call[2].1);
         assert!(v.put.is_empty());
         assert_eq!(view(&p, "B1", at_time("2027-03-06 10:00")).unwrap().put[0].0, "沒有合用的認售權證");
         // 沒有驗證過的機會不拿來用
