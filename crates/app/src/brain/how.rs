@@ -53,7 +53,7 @@ fn chinese(s: &[char]) -> Option<f64> {
     Some(total + digit.unwrap_or(0.0)).filter(|v| *v > 0.0)
 }
 
-/// 問題裡的金額（元）：10 萬、10萬元、5,000 元、三十萬、兩千塊。後面接「張、股、檔」的不是錢，「6187 萬潤」也不是
+/// 問題裡的金額（元）：10 萬、10萬元、5,000 元、三十萬、兩千塊、「我有 100000」。後面接「張、股、檔」的不是錢，「6187 萬潤」也不是
 pub(super) fn money_of(q: &str) -> Option<f64> {
     let c: Vec<char> = q.chars().filter(|c| !c.is_whitespace() && *c != ',').collect();
     let number = |c: &char| c.is_ascii_digit() || *c == '.' || "零一二兩三四五六七八九十百千".contains(*c);
@@ -83,12 +83,13 @@ pub(super) fn money_of(q: &str) -> Option<f64> {
         if ["元", "塊"].iter().any(|u| after.starts_with(u)) {
             return Some(v * big.map_or(1.0, |u| u.1));
         }
-        // 沒有寫「元」：要有萬、億，而且後面不是張數，也不是名稱裡的萬（萬潤、萬海、萬國…）
+        // 沒有寫「元」：要有萬、億，而且後面不是張數，也不是名稱裡的萬（萬潤、萬海、萬國…）；
+        // 連萬都沒有的，要是一萬以上的整數，前面還要說是手上的錢（「我有 100000 怎麼買」）
         let named = ["張", "股", "檔", "點", "潤", "海", "國", "泰", "旭", "在", "企", "機", "寶", "洲", "人", "倍", "筆"];
-        if let Some(u) = big
-            && !named.iter().any(|n| after.starts_with(n))
-        {
-            return Some(v * u.1);
+        let before: String = c[..from].iter().collect();
+        let mine = || v >= 10_000.0 && word.ends_with("00") && ["有", "拿", "拿出", "用", "花", "錢", "資金", "本金"].iter().any(|w| before.ends_with(w));
+        if !named.iter().any(|n| after.starts_with(n)) && (big.is_some() || mine()) {
+            return Some(v * big.map_or(1.0, |u| u.1));
         }
     }
     None
@@ -99,15 +100,19 @@ fn count_of(q: &str) -> usize {
     let c: Vec<char> = q.chars().filter(|c| !c.is_whitespace()).collect();
     let Some(i) = c.iter().position(|x| *x == '檔') else { return 0 };
     let from = c[..i].iter().rposition(|x| !x.is_ascii_digit() && !"一二兩三四五六七八九十".contains(*x)).map_or(0, |k| k + 1);
+    // 「哪一檔」「每一檔」「這一檔」不是在說要買幾檔
+    if from > 0 && "哪每這那同某".contains(c[from - 1]) {
+        return 0;
+    }
     let word: String = c[from..i].iter().collect();
     word.parse::<usize>().ok().or_else(|| chinese(&c[from..i]).map(|v| v as usize)).unwrap_or(0)
 }
 
-fn lines(title: &str, v: impl IntoIterator<Item = String>) -> Section {
+pub(super) fn lines(title: &str, v: impl IntoIterator<Item = String>) -> Section {
     v.into_iter().filter(|l| !l.is_empty()).fold(Section::new(title), Section::line)
 }
 
-fn rows(title: impl Into<String>, v: &[plan::Row]) -> Section {
+pub(super) fn rows(title: impl Into<String>, v: &[plan::Row]) -> Section {
     v.iter().fold(Section::new(title), |s, (k, w)| s.fact(k.clone(), w.clone(), ""))
 }
 
@@ -148,7 +153,9 @@ impl Brain {
         let part = |title: &str, v: &[Act]| {
             v.iter().fold(Section::new(title), |s, a| {
                 let what = Act { money: String::new(), ..a.clone() }.line();
-                let value = [a.money.as_str(), a.why.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join("；");
+                // 權證：買不到的話改買哪一檔
+                let other = a.more.iter().find(|r| r.0 == plan::ELSE && r.1.starts_with("改買")).map_or(String::new(), |r| format!("{}，{}", r.0, r.1));
+                let value = [a.money.as_str(), a.why.as_str(), other.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join("；");
                 s.fact(what, value, "")
             })
         };
@@ -159,15 +166,64 @@ impl Brain {
             .section(part("要賣的", &t.sell))
             .section(part("要買的", &t.buy))
             .section(part("手上的", &t.keep))
-            .section(lines("會賺會賠多少", t.odds.iter().chain(&t.risk).cloned()))
+            .section(lines("會賺會賠多少", t.odds.iter().chain(&t.risk).cloned().chain(t.fee.iter().map(|f| format!("手續費：{f}")))))
             .section(lines("之後怎麼做", [t.next.clone(), avoid]))
             .section(lines("為什麼這樣買", t.notes.iter().cloned()))
-            .section(lines("怎麼下單", t.how.iter().filter(|l| !l.contains("打勾")).cloned()))
+            .section(lines("怎麼下單", t.how.iter().filter(|l| !l.contains("打勾") && !l.contains("細節")).cloned()))
             .section(lines("有多少把握", [t.sure.clone()]))
-            .suggest(if way == Way::Stock { &["拿 5000 元買權證", "做多名單", "做空名單", "大盤現在怎樣"] } else { &[ASK_MONEY, "認購權證", "認售權證", "大盤現在怎樣"] });
+            .suggest(if way == Way::Stock { &["拿 5000 元買權證", "做多名單", "做空名單", "大盤現在怎樣"] } else { &[legs::ASK_CANNOT, ASK_MONEY, "認購權證", "認售權證"] });
         r.as_of = Some(t.as_of.to_string());
         r.note = Some(format!("{}想讓網頁記得你買了什麼、之後提醒你賣，用「今日重點」最上面的單子打勾。", plan::NOTE));
         r
+    }
+
+    /// 核心 AI 沒有排的（ETF、成交金額不夠大的）問要不要買賣：沒有名單可以照，說它是什麼、買以前要知道的。
+    /// 有排名的、還沒有單子是 None
+    pub(super) fn no_rank(&self, id: &str, q: &str) -> Option<BrainReply> {
+        let p = self.plan.as_ref()?;
+        let s = p.stocks.get(id);
+        if s.is_some_and(|s| s.rank.is_some()) || (s.is_none() && self.ids.iter().all(|x| x != id)) {
+            return None;
+        }
+        let name = self.name_of(id);
+        let (head, why) = match self.etf(id) {
+            Some(what) => (format!("沒有名單可以照：核心 AI 只排個股，不排 ETF。{what}。"), plan::market(p)),
+            None => (
+                "沒有名單可以照：核心 AI 沒有排這檔（成交金額不夠大、上市不到三年，或資料不齊）。".to_string(),
+                vec!["所以會漲還是會跌，系統不知道。手上有的，名單也沒有叫你賣。".to_string(), "想照名單買，看好的 10 檔在「做多名單」。".into()],
+            ),
+        };
+        let mut r = BrainReply::new("stock", format!("{id} {name}：{head}"))
+            .section(lines(if self.etf(id).is_some() { "跟著大盤的，要看大盤" } else { "" }, why))
+            .section(rows("現在和一個月後", &plan::view(p, id, plan::now()).map_or_else(Vec::new, |v| v.stock)))
+            .section(self.numbers(id))
+            .suggest(&[ASK_TODAY, "大盤現在怎樣", "做多名單"]);
+        if has_any(q, &["定期定額", "存股", "長期", "一直放"]) {
+            r = r.suggest(&["定期定額好不好"]);
+        }
+        r.as_of = Some(p.as_of.to_string());
+        r.note = Some(plan::NOTE.into());
+        r.ctx.stock = Some(id.to_string());
+        Some(r)
+    }
+
+    /// 這檔 ETF 是什麼樣的、買以前要知道的一句話；不是 ETF 是 None
+    pub(super) fn etf(&self, id: &str) -> Option<&'static str> {
+        let s = self.k.stocks.iter().find(|s| s.id == id && s.industry.as_deref() == Some("ETF"))?;
+        let has = |w: &[&str]| w.iter().any(|x| s.name.contains(x));
+        Some(if id.ends_with('L') || has(&["正2"]) {
+            "它一天的漲跌大約是大盤（或它跟的東西）的 2 倍，漲跌都是；放久了會和 2 倍差很多，不適合一直放著"
+        } else if id.ends_with('R') || has(&["反1"]) {
+            "大盤（或它跟的東西）跌它才會漲，漲它就跌；放久了會越來越少，不適合一直放著"
+        } else if has(&["高股息", "高息"]) {
+            "它專挑配息多的股票；配息多不代表賺得多，除息那天價格會先扣掉股息"
+        } else if id.ends_with('B') || has(&["債"]) {
+            "它買的是債券，不是股票"
+        } else if ["0050", "006208", "00692", "00850"].contains(&id) {
+            "它一次買幾十家大公司，漲跌和大盤差不多"
+        } else {
+            "它一次買一籃子股票"
+        })
     }
 
     /// 手上有好幾檔，問要不要賣：每一檔照名單怎麼做
@@ -180,7 +236,7 @@ impl Brain {
         if known.is_empty() {
             return None;
         }
-        let s = known.iter().fold(Section::new("照名單怎麼做"), |s, (id, x)| s.fact(format!("{id} {}", x.name), x.act.clone(), ""));
+        let s = known.iter().fold(Section::new("照名單怎麼做"), |s, (id, x)| s.fact(format!("{id} {}", x.name), plan::own(p, id).unwrap_or_else(|| x.act.clone()), ""));
         let mut r = BrainReply::new("todo", format!("你問的 {} 檔，照名單各自怎麼做：", known.len()))
             .section(self.late(p))
             .section(s)
@@ -220,7 +276,7 @@ impl Brain {
                 (n, false, false) => format!("不看好的 {n} 檔{which}：先不要買；手上有的，照名單是賣掉"),
             }
         };
-        let mut r = BrainReply::new("list", format!("{}。", sides.clone().map(head).collect::<Vec<_>>().join("；"))).section(self.late(p));
+        let mut r = BrainReply::new("list", format!("{}。", sides.clone().map(head).collect::<Vec<_>>().join("；"))).section(lines("", p.first(plan::now())));
         for (good, v) in sides {
             r = self.side_of_list(r, p, good, v, legs, limit >= 10 && lights.is_empty());
         }
@@ -275,7 +331,7 @@ impl Brain {
         // 沒有合用權證的：原因一樣的寫在一起
         let mut why: Vec<(&str, Vec<String>)> = Vec::new();
         for (id, s) in v.iter().filter(|(_, s)| leg(s, good).is_none()) {
-            let w = if good { &s.no_call } else { &s.no_put }.as_deref().unwrap_or("今天的報價裡沒有");
+            let w = if good { &s.no_call } else { &s.no_put }.as_deref().unwrap_or("今天的資料裡沒有");
             let name = format!("{id} {}", s.name);
             match why.iter_mut().find(|x| x.0 == w) {
                 Some(x) => x.1.push(name),
@@ -339,12 +395,16 @@ impl Brain {
         }
     }
 
-    /// 「台積電可以買嗎」：第一句就說照名單怎麼做
-    pub(super) fn trade(&self, id: &str, name: &str) -> Option<BrainReply> {
+    /// 「台積電可以買嗎」「我買了愛普，要賣嗎」：第一句就說照名單怎麼做；手上已經有的，說留著還是賣
+    pub(super) fn trade(&self, id: &str, name: &str, q: &str) -> Option<BrainReply> {
         let p = self.plan.as_ref()?;
         let v = plan::view(p, id, plan::now())?;
-        let mut r = BrainReply::new("stock", format!("{id} {name}：{}", v.act))
+        let cut = has_any(q, &["停損", "停利", "加碼", "攤平"]);
+        let mine = cut || has_any(q, HAVE) || has_any(q, &["留著", "抱"]) || (q.contains('賣') && !q.contains('買'));
+        let act = if mine { plan::own(p, id) } else { None }.unwrap_or(v.act);
+        let mut r = BrainReply::new("stock", format!("{id} {name}：{act}"))
             .section(lines("", v.late.clone()))
+            .section(lines("", cut.then(|| "不用另外設停損、停利，也不用加碼攤平：以前試過跌多少就賣、漲多少就賣，都沒有比「掉出前 20 名才賣」好。".to_string())))
             .section(rows("現在和一個月後", &v.stock))
             .section(lines("有多少把握", [p.sure.clone()]))
             .suggest(&[format!("{name}的全部數字"), format!("{name}的權證")])
@@ -356,7 +416,7 @@ impl Brain {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -370,6 +430,10 @@ mod tests {
             ("兩千塊買權證", Some(2_000.0)),
             ("3千元", Some(3_000.0)),
             ("1.5億", Some(150_000_000.0)),
+            ("我有 100000 怎麼買", Some(100_000.0)),
+            ("我有 10000 股台積電", None),
+            ("成交量 100000 怎麼看", None),
+            ("拿 720500 買股票", Some(720_500.0)),
             ("6187 萬潤要賣嗎", None),
             ("成交 2 萬張", None),
             ("2330 要買嗎", None),
@@ -377,7 +441,7 @@ mod tests {
         ] {
             assert_eq!(money_of(&normalize(q)), want, "{q}");
         }
-        for (q, want) in [("10 萬買 3 檔", 3), ("買五檔", 5), ("買 10 檔", 10), ("怎麼買", 0), ("這檔怎麼買", 0)] {
+        for (q, want) in [("10 萬買 3 檔", 3), ("買五檔", 5), ("買 10 檔", 10), ("怎麼買", 0), ("這檔怎麼買", 0), ("權證要買哪一檔", 0), ("每一檔買多少", 0)] {
             assert_eq!(count_of(q), want, "{q}");
         }
     }
@@ -394,7 +458,7 @@ mod tests {
         assert!(!asks_trade("台積電外資買超多少") && !asks_trade("2454 賣權") && !asks_trade("台積電會漲嗎"));
     }
 
-    fn brain() -> Brain {
+    pub(in crate::brain) fn brain() -> Brain {
         let v = || Value::Null;
         let st = json!({"as_of": "2027-03-05", "stocks": [
             {"stock_id": "2330", "name": "台積電", "light": "紅", "prob": {"up": 0.61, "up_label": "有歷史驗證"}, "position": {}},
@@ -413,7 +477,7 @@ mod tests {
         b
     }
 
-    fn text(r: &BrainReply) -> String {
+    pub(in crate::brain) fn text(r: &BrainReply) -> String {
         let s = r.sections.iter().flat_map(|s| std::iter::once(s.title.clone()).chain(s.facts.iter().map(|f| format!("{}：{}", f.label, f.value))).chain(s.lines.clone()));
         std::iter::once(r.headline.clone()).chain(s).collect::<Vec<_>>().join("\n")
     }
@@ -473,12 +537,23 @@ mod tests {
         // 權證：漲才賺、跌才賺
         assert!(ask("拿 5000 元買權證").headline.contains("買 1 檔權證"));
         assert!(ask("5000 元買認售權證").headline.contains("認售"));
+        // 買不到的話改買哪一檔，和單子的細節同一句；沒有第二檔的不寫
+        let fact = |b: &Brain| b.ask("拿 5000 元買權證", &BrainCtx::default()).sections.iter().find(|s| s.title == "要買的").unwrap().facts[0].value.clone();
+        assert!(!fact(&b).contains("買不到"), "{}", fact(&b));
+        let mut b2 = brain();
+        let s = b2.plan.as_mut().unwrap().stocks.values_mut().find(|s| s.call.is_some()).unwrap();
+        let next = plan::Leg { code: "C9".into(), name: "C9權證".into(), ..s.call.clone().unwrap() };
+        s.call.as_mut().unwrap().next = Some(Box::new(next));
+        assert!(fact(&b2).contains("；買不到的話，改買 C9 C9權證，1.12 元以下才買"), "{}", fact(&b2));
         // 一檔股票：要不要買賣，第一句就說怎麼做
         let r = ask("台積電可以買嗎");
         assert!(r.headline.starts_with("2330 台積電：在看好名單（第 1 名）。照名單做："), "{}", r.headline);
         assert_eq!(r.sections.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["現在和一個月後", "有多少把握"]);
         assert_eq!(ask("台積電怎麼樣").sections[0].title, "照名單怎麼做");
-        assert!(ask("鴻海要賣嗎").headline.contains("手上有的先賣掉"));
+        assert!(ask("鴻海要賣嗎").headline.starts_with("2317 鴻海：照名單是先賣掉，或至少不要再加碼：在不看好名單（倒數第 1 名）"), "{}", ask("鴻海要賣嗎").headline);
+        assert!(ask("我買了台積電怎麼辦").headline.starts_with("2330 台積電：先留著：在看好名單（第 1 名）。掉出前 20 名才賣"), "{}", ask("我買了台積電怎麼辦").headline);
+        assert!(ask("台積電可以買嗎").headline.contains("開盤買，放一個月左右"), "{}", ask("台積電可以買嗎").headline);
+        assert!(text(&ask("台積電停損設多少")).contains("不用另外設停損、停利"));
         // 手上好幾檔
         let r = ask("我有台積電和鴻海，要賣嗎");
         assert_eq!((r.kind.as_str(), r.sections.iter().map(|s| s.facts.len()).sum::<usize>()), ("todo", 2));

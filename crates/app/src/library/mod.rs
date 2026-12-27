@@ -2734,6 +2734,12 @@ pub fn search_in(lib: &Library, q: &str, k: usize) -> Vec<Hit> {
         .collect()
 }
 
+/// 這一段和問題的意思有多像（0～1）。老師還沒讀過這一段、或老師開不起來是 None
+pub fn like(lib: &Library, q: &str, h: &Hit) -> Option<f64> {
+    let d = lib.index.doc_of(&h.book, h.passage)?;
+    lib.mind.as_ref()?.like(&mind::ask(q)?, d)
+}
+
 /// 書庫裡的名詞解釋（問「X 是什麼」時）
 pub fn definitions_of(lib: &Library, term: &str) -> Vec<(Arc<Book>, Definition)> {
     let t = index::clean_query(term);

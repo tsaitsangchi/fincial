@@ -229,8 +229,14 @@ fn embed(texts: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>> {
     Ok(v)
 }
 
+/// 剛問過的那一題：找段落算一次，看「這一段和問題有沒有關係」再用同一份
+static LAST: Mutex<Option<(String, Vec<i8>)>> = Mutex::new(None);
+
 /// 問題的意思；老師開不起來就是 None（照原本的找法）
 pub fn ask(q: &str) -> Option<Vec<i8>> {
+    if let Some((_, v)) = lock(&LAST).as_ref().filter(|x| x.0 == q) {
+        return Some(v.clone());
+    }
     if lock(&RESTING).is_some_and(|t| t.elapsed() < REST) {
         return None;
     }
@@ -242,7 +248,10 @@ pub fn ask(q: &str) -> Option<Vec<i8>> {
         Ok(small(&embed(&[query_prompt(cut(q, TEXT_CHARS))], Duration::from_secs(20))?[0]))
     };
     match one() {
-        Ok(v) => Some(v),
+        Ok(v) => {
+            *lock(&LAST) = Some((q.to_string(), v.clone()));
+            Some(v)
+        }
         Err(_) => {
             *lock(&RESTING) = Some(Instant::now());
             None

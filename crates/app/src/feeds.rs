@@ -1175,6 +1175,27 @@ fn among<'a>(from: impl Iterator<Item = &'a Source>, keep: impl Fn(&Source) -> b
     format!("i.source IN ({})", from.filter(|s| keep(s)).map(|s| format!("'{}'", s.key)).collect::<Vec<_>>().join(","))
 }
 
+/// 一檔股票最近的新聞和公告：（時間、來源、標題），新的在前；`words` 不是空的時候，標題要有其中一個字
+pub fn about_stock(dir: &Path, id: &str, words: &[&str], most: usize) -> Result<Vec<(String, String, String)>> {
+    let Some(con) = open_read(dir)? else { return Ok(Vec::new()) };
+    let mut q = con.prepare(
+        "SELECT CASE WHEN i.published = '' THEN i.day ELSE i.published END, i.source, i.title FROM item_stocks s JOIN items i ON i.id = s.item WHERE s.stock_id = ?1 ORDER BY 1 DESC, i.id DESC",
+    )?;
+    let rows = q.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for row in rows {
+        let (at, key, title) = row?;
+        // 同一則新聞常常有好幾家轉載
+        if (words.is_empty() || words.iter().any(|w| title.contains(w))) && !out.iter().any(|x| x.2 == title) {
+            out.push((at, source(&key).map_or(key.clone(), |s| s.name.to_string()), title));
+        }
+        if out.len() >= most {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// 找一檔股票（代號或名稱）、一個關鍵字，或一種來源（公告、新聞、政策、文章）的最新幾則
 pub fn find(dir: &Path, names: &Names, q: &str, kind: &str) -> Result<Value> {
     let Some(con) = open_read(dir)? else {
@@ -1297,7 +1318,8 @@ mod tests {
 
     #[test]
     fn short_feed_items_are_filled_from_the_page() {
-        let con = open(&folder("fill")).unwrap();
+        let d = folder("fill");
+        let con = open(&d).unwrap();
         let src = source("infoq").unwrap();
         let it = |t: &str, u: &str, d: &str| Item { title: t.into(), link: u.into(), guid: u.into(), published: d.into(), summary: "Shrinking a memory-hungry model".into(), body: "Shrinking a memory-hungry model".into(), ..Default::default() };
         let list = vec![it("Old", "https://www.infoq.com/a?utm_source=rss&id=3&utm_medium=x", "2026-12-20"), it("New", "https://www.infoq.com/b?utm_source=rss", "2026-12-23")];
@@ -1310,6 +1332,8 @@ mod tests {
         assert_eq!(fill(&due[0], b"<html><body>403</body></html>"), due[0], "網頁讀不出來就照 RSS 的");
         save_page(&con, src, &due[0].link, "2026-12-24 22:30", Some(&full)).unwrap();
         assert_eq!(items_due(&con, src, list).unwrap().len(), 1, "讀過的不再抓");
+        drop(con);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -1353,6 +1377,26 @@ mod tests {
         assert!(wanted(source("arxivai").unwrap(), &it("Anything", "")), "搜尋時已經挑過");
         assert_eq!(full_link(source("sakana").unwrap(), "/post-1/"), "https://sakana.ai/post-1/");
         assert_eq!(web_link("//evil.example.com/x"), "");
+    }
+
+    #[test]
+    fn lists_the_titles_about_one_stock() {
+        let dir = folder("one-stock");
+        let mut con = open(&dir).unwrap();
+        let n = names();
+        let it = |k: &str, title: &str, at: &str| Item { guid: k.into(), title: title.into(), published: at.into(), ..Default::default() };
+        let (a, b) = (source("cna").unwrap(), source("ltn").unwrap());
+        save(&mut con, a, &[it("1", "台積電法說會下週登場", "2026-12-23 08:00"), it("2", "聯電漲停", "2026-12-23 09:00"), it("3", "台積電漲價", "2026-12-24 10:00")], &n, "2026-12-24 22:30").unwrap();
+        save(&mut con, b, &[it("4", "台積電漲價", "2026-12-24 11:00")], &n, "2026-12-24 22:30").unwrap();
+        drop(con);
+        // 新的在前；好幾家轉載同一則的只列一次
+        let of = |id: &str, words: &[&str], most: usize| about_stock(&dir, id, words, most).unwrap().into_iter().map(|x| (x.0, x.2)).collect::<Vec<_>>();
+        assert_eq!(of("2330", &[], 8), [("2026-12-24 11:00".to_string(), "台積電漲價".to_string()), ("2026-12-23 08:00".into(), "台積電法說會下週登場".into())]);
+        assert_eq!(of("2330", &["法說"], 8).len(), 1);
+        assert_eq!(of("2330", &[], 1).len(), 1);
+        assert!(of("2317", &[], 8).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(about_stock(&dir, "2330", &[], 8).unwrap().is_empty(), "還沒讀過任何來源");
     }
 
     #[test]

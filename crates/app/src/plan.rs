@@ -500,6 +500,23 @@ fn act(p: &Plan, id: &str) -> String {
     }
 }
 
+/// 手上已經有這檔的人，照名單怎麼做（一句話，先說動作；AI 對話用）。沒有這檔是 None
+pub(crate) fn own(p: &Plan, id: &str) -> Option<String> {
+    let s = p.stocks.get(id)?;
+    let rank = s.rank.unwrap_or(0);
+    let last = (p.ranked + 1).saturating_sub(rank);
+    let day = weekday(p.day);
+    Some(match at(p, id) {
+        At::Good => format!("先留著：在看好名單（第 {rank} 名）。掉出前 {} 名才賣，照名單通常放一個月左右。", keep::KEEP),
+        At::GoodKept => format!("先留著：進過看好名單，現在第 {rank} 名。掉出前 {} 名才賣。", keep::KEEP),
+        At::Left => format!("照名單買的，{day}開盤賣：{} 離開看好名單（現在第 {rank} 名）。不是照名單買的不用管它。", s.left.map(md).unwrap_or_default()),
+        At::Bad => format!("照名單是先賣掉，或至少不要再加碼：在不看好名單（倒數第 {last} 名）。"),
+        At::BadKept => format!("先不要再加碼：進過不看好名單，現在倒數第 {last} 名。"),
+        At::Middle => format!("不用動：不在名單上（第 {rank} 名，共 {} 檔），名單沒有叫你賣，也沒有叫你買。", p.ranked),
+        At::Unranked => s.act.clone(),
+    })
+}
+
 /// 上線以後還沒有答案時寫的（AI 對話用這一句知道要不要說「還在等答案」）
 pub(crate) const WAITING: &str = "上線以後還沒有對過答案";
 
