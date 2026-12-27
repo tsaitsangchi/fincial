@@ -1818,10 +1818,11 @@ function moneyRead(v) {
 }
 
 // open：每一種買法最後一張單子上有哪幾件（換一天時問沒有打勾的做了沒有）；ask：還沒回答的那一次；quiet：說過「都沒有做」，下次打勾以前不再問；
-// cant：今天在券商 App 上買不到的權證代號（換一天就清掉）
+// cant：今天在券商 App 上買不到的權證代號（換一天就清掉）；fund：一半放 0050；paid0：照單子買的股票各花了多少（代號 → 元），
+// 0050 那一半才知道還差多少、還有沒有錢買
 function todoRead() {
-  const blank = { stock: 0, warrant: 0, way: "stock", wayW: "call", count: 0, all: false, day: "",
-    held0: [], listed0: [], legs0: [], done: [], open: {}, ask: null, quiet: false, cant: [] };
+  const blank = { stock: 0, warrant: 0, way: "stock", wayW: "call", count: 0, all: false, fund: false, day: "",
+    held0: [], listed0: [], legs0: [], paid0: {}, done: [], open: {}, ask: null, quiet: false, cant: [] };
   try {
     const v = JSON.parse(localStorage.getItem(TODO_KEY) ?? "{}");
     return v && typeof v === "object" ? { ...blank, ...v } : blank;
@@ -1856,23 +1857,29 @@ function setHeld(ids) {
 }
 // 打了這些勾以後，手上有什麼（listed：照單子買的股票；legs：照單子買的權證，記得哪一天賣）
 function todoAfter(s) {
-  const held = new Set(s.held0), listed = new Set(s.listed0), legs = new Map(s.legs0.map((l) => [l.code, l]));
+  const held = new Set(s.held0), listed = new Set(s.listed0), legs = new Map(s.legs0.map((l) => [l.code, l])), paid = new Map(Object.entries(s.paid0));
   for (const t of s.done) {
-    if (t.leg) t.sell ? legs.delete(t.leg.code) : legs.set(t.leg.code, t.leg);
-    else for (const set of [held, listed]) t.sell ? set.delete(t.id) : set.add(t.id);
+    if (t.leg) {
+      t.sell ? legs.delete(t.leg.code) : legs.set(t.leg.code, t.leg);
+      continue;
+    }
+    for (const set of [held, listed]) t.sell ? set.delete(t.id) : set.add(t.id);
+    if (t.sell) paid.delete(t.id);
+    else if (t.cost) paid.set(t.id, (paid.get(t.id) ?? 0) + t.cost);
   }
-  return { held: [...held], listed: [...listed].filter((id) => held.has(id)), legs: [...legs.values()] };
+  return { held: [...held], listed: [...listed].filter((id) => held.has(id)), legs: [...legs.values()],
+    paid: Object.fromEntries([...paid].filter(([id]) => held.has(id))) };
 }
 // 打過勾的算進手上有的
 function todoSnap(s) {
   const a = todoAfter(s), ticked = new Set(s.done.map((t) => t.key));
   for (const k of Object.keys(s.open)) s.open[k] = s.open[k].filter((t) => !ticked.has(t.key));
-  Object.assign(s, { held0: a.held, listed0: a.listed, legs0: a.legs, done: [] });
+  Object.assign(s, { held0: a.held, listed0: a.listed, legs0: a.legs, paid0: a.paid, done: [] });
 }
 const todoWay = () => (todo.tab === "warrants" ? todo.state.wayW : todo.state.way);
 // 單子上的一件事；key 是打勾用的名字（買是 +、賣是 -，後面接股票或權證的代號）
 const todoWho = (a) => (a.leg ? `${a.leg.code} ${a.leg.name}` : `${a.id} ${a.name}`);
-const todoItem = (a, sell, way) => ({ key: `${sell ? "-" : "+"}${a.leg ? a.leg.code : a.id}`, sell, way, id: a.id, leg: a.leg ?? null, text: `${a.what} ${todoWho(a)}` });
+const todoItem = (a, sell, way) => ({ key: `${sell ? "-" : "+"}${a.leg ? a.leg.code : a.id}`, sell, way, id: a.id, leg: a.leg ?? null, cost: a.cost ?? 0, text: `${a.what} ${todoWho(a)}` });
 
 // 別的地方改過手上的股票（「我的持股」分頁）：照新的重新開一張
 function todoSync() {
@@ -1881,6 +1888,7 @@ function todoSync() {
     todoSnap(s);
     s.held0 = now;
     s.listed0 = s.listed0.filter((id) => now.includes(id));
+    s.paid0 = Object.fromEntries(Object.entries(s.paid0).filter(([id]) => now.includes(id)));
     todoSave();
   }
   return todoLoad();
@@ -1894,7 +1902,7 @@ async function todoLoad() {
     todoSave();
   }
   const ask = { money: way === "stock" ? s.stock : s.warrant, count: s.count, way, all: s.all, held: s.held0, listed: s.listed0, legs: s.legs0,
-    cant: way === "stock" ? [] : s.cant };
+    ...(way === "stock" ? { fund: s.fund, paid: s.paid0 } : { cant: s.cant }) };
   const key = JSON.stringify(ask);
   if (todo.asked === key && Date.now() - todo.at < SHARED_TTL) return todoDraw();
   const turn = (todo.turn = {});
@@ -1994,7 +2002,10 @@ function todoKeep(a) {
     const s = todo.state;
     todoSnap(s);
     if (a.leg) s.legs0 = s.legs0.filter((l) => l.code !== a.leg.code);
-    else [s.held0, s.listed0] = [s.held0, s.listed0].map((v) => v.filter((id) => id !== a.id));
+    else {
+      [s.held0, s.listed0] = [s.held0, s.listed0].map((v) => v.filter((id) => id !== a.id));
+      delete s.paid0[a.id];
+    }
     todoSave();
     setHeld(s.held0);
     todoLoad().catch(showError);
@@ -2068,6 +2079,7 @@ function todoForm(force = false) {
   todo.read.textContent = v ? moneyRead(v) : "";
   todo.count.value = String(s.count);
   todo.all.checked = s.all;
+  todo.fund.checked = s.fund;
   if (document.activeElement !== todo.held) todo.held.value = holdingsText();
   for (const x of todo.stockOnly) x.hidden = !stock;
 }
@@ -2108,6 +2120,8 @@ function todoCard() {
   todo.count = el("select", { onchange: () => edit({ count: Number(todo.count.value) }) },
     ...TODO_COUNTS.map(([v, t]) => el("option", { value: String(v), textContent: t })));
   todo.all = el("input", { type: "checkbox", onchange: () => edit({ all: todo.all.checked }) });
+  todo.fund = el("input", { type: "checkbox", onchange: () => edit({ fund: todo.fund.checked }) });
+  const half = el("label", { className: "check" }, todo.fund, "一半放 0050（買了放著），另一半照名單");
   todo.held = el("input", { type: "text", autocomplete: "off", placeholder: "代號或名稱，例如 2330、台積電" });
   todo.held.addEventListener("input", () => later(() => {
     const text = todo.held.value;
@@ -2119,14 +2133,15 @@ function todoCard() {
     $("holdings").value = text;
     return todoSync();
   }));
-  todo.stockOnly = [
+  const more = [
     el("label", { className: "check" }, todo.all, "全部拿去買（不留現金，賺賠都比較大）"),
     el("label", { className: "grow" }, "我手上有的股票（買的時候打勾就會自動記）", todo.held)];
+  todo.stockOnly = [half, ...more];
   todo.asof = el("span", { className: "muted small" });
   todo.options = el("summary");
   todo.form = el("div", {}, ways, el("div", { className: "todo-ask" },
-    el("label", {}, todo.label, el("span", { className: "with-unit" }, todo.money, "元", todo.read))),
-  el("details", { className: "fold" }, todo.options, el("div", { className: "todo-ask" }, el("label", {}, "買幾檔", todo.count), ...todo.stockOnly)));
+    el("label", {}, todo.label, el("span", { className: "with-unit" }, todo.money, "元", todo.read)), half),
+  el("details", { className: "fold" }, todo.options, el("div", { className: "todo-ask" }, el("label", {}, "買幾檔", todo.count), ...more)));
   todo.out = el("div", {}, el("p", { className: "muted", textContent: "計算中…" }));
   todo.box = el("div", { className: "card todo", id: "todo-card" },
     el("div", { className: "row-between" }, el("h2", { textContent: "今天要做的事" }), todo.asof), todo.form, todo.out);
@@ -2145,9 +2160,9 @@ function todoPlace(tab) {
 
 // 「我的持股」分頁：手上的每一檔照名單要怎麼做
 async function loadHoldPlan() {
-  const held = heldNow() ?? [], a = todoAfter(todo.state ?? todoRead());
+  const held = heldNow() ?? [], state = todo.state ?? todoRead(), a = todoAfter(state);
   if (!held.length && !a.legs.length) return fill($("hold-plan"));
-  const r = await invoke("todo", { ask: { held, listed: a.listed.filter((id) => held.includes(id)), legs: a.legs } });
+  const r = await invoke("todo", { ask: { held, listed: a.listed.filter((id) => held.includes(id)), legs: a.legs, fund: state.fund, paid: a.paid } });
   const row = (x, sell) => el("li", {}, el("span", {}, todoWhat(x, sell), sub(x.why)), ...moreRows(x.more));
   return fill($("hold-plan"), el("div", { className: "card" },
     el("h2", { textContent: `照名單，手上的要怎麼做（${mdDate(r.as_of)} 收盤後算的）` }), r.late ? note(r.late) : null,

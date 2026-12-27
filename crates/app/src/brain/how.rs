@@ -2,6 +2,7 @@
 //! 「今天可以怎麼做」「我有 10 萬元怎麼買」「拿 5000 元買權證」「我有 2330、6187 要賣嗎」。
 //! 和網頁用同一份清單（[`crate::plan`]），這裡只看懂問題、把清單寫成回答。
 
+use super::about::FUNDS;
 use super::*;
 use crate::plan::{self, Act, Ask, Plan, Todo, Way};
 
@@ -132,6 +133,11 @@ fn one(p: &Plan, s: &plan::Stock, good: bool, legs: bool) -> String {
     }
 }
 
+/// 問題裡說的：多少錢、買幾檔、是不是全部拿去買
+fn asked(q: &str) -> Ask {
+    Ask { money: money_of(q).unwrap_or(0.0), count: count_of(q), all: has_any(q, &["全部", "ALL IN", "梭哈", "全押"]), ..Ask::default() }
+}
+
 impl Brain {
     /// 沒有講哪一檔、問怎麼操作的：今天要做的事。不是問這個，或清單還沒有算過，是 None
     pub(super) fn today(&self, q: &str) -> Option<BrainReply> {
@@ -144,12 +150,20 @@ impl Brain {
             (true, Some("看空")) => Way::Put,
             (true, _) => Way::Call,
         };
-        let all = has_any(q, &["全部", "ALL IN", "梭哈", "全押"]);
-        let t = plan::todo(p, &Ask { money: money_of(q).unwrap_or(0.0), count: count_of(q), way, all, ..Ask::default() }, plan::now());
-        Some(self.told(&t, way).uses(SLOT_WARRANT, way != Way::Stock))
+        let t = plan::todo(p, &Ask { way, ..asked(q) }, plan::now());
+        Some(self.told(&t, way, false).uses(SLOT_WARRANT, way != Way::Stock))
     }
 
-    fn told(&self, t: &Todo, way: Way) -> BrainReply {
+    /// 「我有 10 萬元，一半放 0050 怎麼買」：單子上選「一半放 0050」的那一張。只是問好不好的不算
+    pub(super) fn half(&self, q: &str) -> Option<BrainReply> {
+        let how = money_of(q).is_some() || has_any(q, &["怎麼買", "怎麼做", "怎麼分", "怎麼操作", "如何買", "買幾股", "買多少", "多少股", "買什麼", "要做什麼", "買哪"]);
+        if !how || has_any(q, &["好嗎", "好不好", "比較好", "可行"]) {
+            return None;
+        }
+        Some(self.told(&plan::todo(self.plan.as_ref()?, &Ask { fund: true, ..asked(q) }, plan::now()), Way::Stock, true))
+    }
+
+    fn told(&self, t: &Todo, way: Way, fund: bool) -> BrainReply {
         let part = |title: &str, v: &[Act]| {
             v.iter().fold(Section::new(title), |s, a| {
                 let what = Act { money: String::new(), ..a.clone() }.line();
@@ -170,8 +184,8 @@ impl Brain {
             .section(lines("之後怎麼做", [t.next.clone(), avoid]))
             .section(lines("為什麼這樣買", t.notes.iter().cloned()))
             .section(lines("怎麼下單", t.how.iter().filter(|l| !l.contains("打勾") && !l.contains("細節")).cloned()))
-            .section(lines("有多少把握", [t.sure.clone()]))
-            .suggest(if way == Way::Stock { &["拿 5000 元買權證", "做多名單", "做空名單", "大盤現在怎樣"] } else { &[legs::ASK_CANNOT, ASK_MONEY, "認購權證", "認售權證"] });
+            .section(lines("有多少把握", [t.sure.clone(), if fund { plan::HALF.into() } else { String::new() }]))
+            .suggest(if fund { &["名單和 0050 哪個好", ASK_MONEY, "0050 現在可以買嗎", "大盤現在怎樣"] } else if way == Way::Stock { &["拿 5000 元買權證", "做多名單", "做空名單", "大盤現在怎樣"] } else { &[legs::ASK_CANNOT, ASK_MONEY, "認購權證", "認售權證"] });
         r.as_of = Some(t.as_of.to_string());
         r.note = Some(format!("{}想讓網頁記得你買了什麼、之後提醒你賣，用「今日重點」最上面的單子打勾。", plan::NOTE));
         r
@@ -200,6 +214,9 @@ impl Brain {
             .suggest(&[ASK_TODAY, "大盤現在怎樣", "做多名單"]);
         if has_any(q, &["定期定額", "存股", "長期", "一直放"]) {
             r = r.suggest(&["定期定額好不好"]);
+        }
+        if FUNDS.contains(&id) {
+            r = r.suggest(&["名單和 0050 哪個好", "一半放 0050 好嗎"]);
         }
         r.as_of = Some(p.as_of.to_string());
         r.note = Some(plan::NOTE.into());

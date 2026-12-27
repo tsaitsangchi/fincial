@@ -125,19 +125,23 @@ fn against_fund() -> (usize, String) {
 }
 
 /// 跟著大盤的 ETF：不挑股票、買了放著的對照
-const FUNDS: [&str; 4] = ["0050", "006208", "00692", "00850"];
+pub(super) const FUNDS: [&str; 4] = ["0050", "006208", "00692", "00850"];
+
+/// 各放一半的說法，和它的例子
+const HALVES: &[&str] = &["一半", "各半", "對半"];
+const ASK_HALF: &str = "我有 10 萬元，一半放 0050 怎麼買";
 
 /// 「名單和 0050 哪個好」「買 0050 就好嗎」「系統贏得過大盤嗎」「不想挑股票怎麼辦」：照單子做，和買一檔跟著大盤的 ETF 放著比
 fn asks_fund(q: &str) -> bool {
     const NAMES: &[&str] = &["0050", "006208", "台灣50", "台灣五十", "ETF", "市值型"];
     const OURS: &[&str] = &["名單", "單子", "系統", "照做", "照著做", "核心AI", "挑股票", "選股", "自己挑", "自己選"];
-    const AGAINST: &[&str] = &["比", "還是", "贏", "輸", "哪個", "哪一個", "哪一種", "選哪", "不如", "打敗", "差多少", "差別", "一半", "各半"];
+    const AGAINST: &[&str] = &["比", "還是", "贏", "輸", "哪個", "哪一個", "哪一種", "選哪", "不如", "打敗", "差多少", "差別", "一半", "各半", "對半"];
     let bare: String = q.split_whitespace().collect::<String>().to_uppercase();
     let has = |w: &[&str]| has_any(&bare, w);
     if has(&["燈", "會漲", "會跌", "權證", "認購", "認售"]) {
         return false;
     }
-    let only = has(NAMES) && has(&["就好", "直接買", "不如買", "放著就", "還不如", "輸給", "贏過", "贏得過", "打敗", "一半", "各半"]);
+    let only = has(NAMES) && has(&["就好", "直接買", "不如買", "放著就", "還不如", "輸給", "贏過", "贏得過", "打敗", "一半", "各半", "對半"]);
     // 「買 ETF 好嗎」：沒有說是哪一檔（說了的照那一檔回答）
     let any = has(&["ETF"]) && has(&["好嗎", "好不好", "可以買", "要不要買", "適合買", "該買"]);
     let lazy = has(&["不想挑股", "不想選股", "不會挑股", "不會選股", "懶得挑", "懶得選", "不想自己挑", "不想自己選"]);
@@ -569,6 +573,9 @@ impl Brain {
         if !asks_fund(q) {
             return None;
         }
+        if has_any(q, HALVES) {
+            return Some(self.half(q).unwrap_or_else(|| self.half_or_all(q)));
+        }
         let (won, lost) = against_fund();
         let (y, list, fund) = YEARS[YEARS.len() - 1];
         let past = Section::new("以前的成績（都扣掉手續費和稅）")
@@ -585,11 +592,36 @@ impl Brain {
             ]))
             .section(lines("上線以後", self.plan.as_ref().map(|p| p.versus.clone())))
             .section(lines("所以怎麼做", [
-                "要買哪一種、還是各買一半，由你決定。各放一半的話，以前做一年 100 次有 93 次賺、7 次賠。".to_string(),
+                "要買哪一種、還是各買一半，由你決定。想各放一半：在「今天要做的事」的金額旁邊勾「一半放 0050」，以前做一年 100 次有 93 次賺、7 次賠。".to_string(),
                 "以前的成績是拿舊資料重算的，沒有真的買過；以後台積電會不會繼續漲得比別人多，這裡沒有算。".into(),
             ]))
-            .suggest(&["每一年照單子做賺多少", "照名單做可行嗎", ASK_TODAY]);
+            .suggest(&["一半放 0050 好嗎", "每一年照單子做賺多少", "照名單做可行嗎", ASK_TODAY]);
         Some(BrainReply { as_of: self.plan.as_ref().map(|p| p.as_of.to_string()), note: Some(plan::NOTE.into()), ..r })
+    }
+
+    /// 「一半放 0050 好嗎」「單子可以一半放 0050 嗎」：三種做法排在一起比，說在哪裡勾（同一份登記）
+    fn half_or_all(&self, q: &str) -> BrainReply {
+        let past = Section::new("以前的成績：照單子、各放一半、放 0050（都扣掉手續費和稅）")
+            .fact("做滿一年，100 次裡", "照單子 97 次賺、3 次賠；各放一半 93 次賺、7 次賠；放 0050 82 次賺、18 次賠", "")
+            .fact("做滿一年，平均", "照單子賺 31%；各放一半賺 28%；放 0050 賺 25%", "")
+            .fact("只做一個月，100 次裡", "照單子 68 次賺、32 次賠；各放一半 66 次賺、34 次賠；放 0050 63 次賺、37 次賠", "")
+            .fact("2024 年起，100 萬元變多少", "照單子 151 萬；各放一半 218 萬；放 0050 285 萬", "")
+            .fact("最差的一年（2016～2026 年）", "照單子賠 0.6%（2026 年到 12/23）；各放一半賠 1.7%（2022 年）；放 0050 賠 19.3%（2022 年）", "");
+        let same = if q.contains("006208") { "單子上寫的是 0050。006208 跟著同一個指數，漲跌幾乎一樣。" } else { "" };
+        let r = BrainReply::new("about", "各放一半，結果會落在照單子和放 0050 的中間：以前做滿一年，100 次有 93 次賺、7 次賠，平均賺 28%。")
+            .section(lines("怎麼做", [
+                "在「今天要做的事」的金額旁邊勾「一半放 0050」，單子就會寫 0050 買幾股、名單的每一檔買幾股。沒有勾就是全部照名單。".to_string(),
+                "0050 那一半買了就放著，單子不會叫你賣；名單那一半和原本一樣，掉出前 20 名才賣。".into(),
+                same.into(),
+            ]))
+            .section(past)
+            .section(lines("要注意", [
+                "哪一邊以後會比較好，這裡算不出來。各放一半不會是最好的，也不會是最差的。".to_string(),
+                format!("0050 也會大跌：{}。", plan::WORST),
+                "名單那一半的錢變少，每一檔的最低手續費會比較吃虧，單子會照你填的金額算出來。".into(),
+            ]))
+            .suggest(&[ASK_HALF, "名單和 0050 哪個好", "每一年照單子做賺多少"]);
+        BrainReply { as_of: self.plan.as_ref().map(|p| p.as_of.to_string()), note: Some(plan::NOTE.into()), ..r }
     }
 
     /// 名單今天多了哪幾檔、少了哪幾檔，買了的人怎麼做
@@ -781,6 +813,18 @@ mod tests {
         assert!(b.versus_fund("台積電贏得過 0050 嗎").is_none(), "還有別檔");
         assert_eq!(b.versus_fund("為什麼輸給 0050").unwrap().headline, r.headline);
         assert!(text(&b.versus_fund("定期定額 0050 好嗎").unwrap()).contains("定期定額通常是"));
+        // 「一半放 0050」：問怎麼買就給那一張單子，問好不好給比較、說在哪裡勾
+        for q in [ASK_HALF, "一半放 0050 怎麼買", "50 萬 0050 和名單各半", "0050 跟單子對半，要買幾股"] {
+            let r = b.versus_fund(q).unwrap_or_else(|| panic!("{q}"));
+            assert!(r.kind == "todo" && r.headline.contains("0050"), "{q}：{} {}", r.kind, r.headline);
+            assert!(text(&r).contains(plan::HALF), "{q}");
+        }
+        for q in ["一半放 0050 好嗎", "0050 和名單各買一半，好不好", "我有 10 萬元，一半放 0050 比較好嗎", "單子可以一半放 0050 嗎", "一半放 0050 會賠多少"] {
+            let r = b.versus_fund(q).unwrap_or_else(|| panic!("{q}"));
+            assert!(r.kind == "about" && r.headline.starts_with("各放一半，結果會落在") && text(&r).contains("勾「一半放 0050」"), "{q}：{}", r.headline);
+        }
+        assert!(text(&b.versus_fund("一半放 006208 可以嗎").unwrap()).contains("006208 跟著同一個指數"));
+        assert!(text(&r).contains("勾「一半放 0050」"), "一般的比較也要說在哪裡勾");
         assert!(b.years(b.plan.as_ref().unwrap(), "這三年賺多少").unwrap().headline.contains("100 萬元變 151 萬；同一段時間放 0050 變 285 萬"), "{}", b.years(b.plan.as_ref().unwrap(), "這三年賺多少").unwrap().headline);
     }
 
